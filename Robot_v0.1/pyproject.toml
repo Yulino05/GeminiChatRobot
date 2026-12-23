@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "qq-chat-robot"
+name = "gemini-chat-robot"
 version = "0.2.1"
-description = "基于 NapCatQQ (OneBot v11) 与 Google Gemini API 的多平台可扩展聊天陪伴机器人"
+description = "GeminiChatRobot：基于 Google Gemini API 与大脑/外设解耦架构的多平台聊天陪伴机器人"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }

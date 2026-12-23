@@ -1,11 +1,11 @@
-# QQChatRobot（NapCatQQ + 及其猫机器人）
+# GeminiChatRobot（多平台 Gemini 聊天陪伴机器人 · 及其猫）
 
-本仓库采用**协议端与机器人本体解耦分离**的双目录结构，方便独立维护、备份与升级机器人版本。
+本仓库采用**协议端与机器人本体分离 + 「大脑 (`core/`) / 外设 (`adapters/`)」解耦**结构，方便独立维护、备份、跨平台拓展（当前内置 QQ NapCat，后续可平滑扩展 B 站 / 微信 / Discord / Telegram）与升级机器人版本。
 
 ## 目录结构
 
 ```text
-QQChatRobot/
+GeminiChatRobot/
 ├── start_bot.bat          # 一键联合启动（自动检测/启动 NapCat + 机器人）
 ├── NapCat/                # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
 │   └── start_napcat.bat   # 单独启动 NapCat

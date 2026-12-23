@@ -1,6 +1,6 @@
-# 及其猫（暮暮）QQ 聊天机器人 v0.1
+# GeminiChatRobot · 及其猫（暮暮）
 
-基于 **NapCatQQ (OneBot v11)** 与 **Google Gemini API (`google-genai`)** 手写异步 WebSocket 构建的轻量级 QQ 群聊/私聊陪伴机器人，主打「像真人群友一样自然聊天」、严格按群隔离记忆与低 Token 成本运行。
+基于 **Google Gemini API (`google-genai`)** 与**「大脑 (`core/`) + 外设 (`adapters/`)」多平台解耦架构**构建的轻量级聊天陪伴机器人（当前内置 **NapCatQQ OneBot v11** 外设，后续可无痛扩展 B 站 / 微信 / Discord / Telegram），主打「像真人群友一样自然聊天」、严格按群隔离记忆与低 Token 成本运行。
 
 ---
 
