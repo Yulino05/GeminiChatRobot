@@ -1,6 +1,6 @@
-"""及其猫 v0.1 本地测试工具（无需登录 QQ 即可测试各模块与完整链路）。
+"""及其猫本地测试工具（无需登录 QQ 即可测试各模块与完整链路）。
 
-用法（在 Robot_v0.1 目录下运行）：
+用法（在 ChatRobot 目录下运行）：
   1. 离线单元测试（无需 API Key、无需 NapCat）：
      python src/test_local.py unit
 
@@ -708,6 +708,7 @@ def run_unit_tests() -> None:
                     return None
 
             try:
+                assert brain.http_client.headers.get("User-Agent") == "JiqimiaoBot/0.2.0"
                 mock_adapter = _MockBilibiliAdapter()
                 msg = IncomingMessage(
                     platform="bilibili",
@@ -1031,15 +1032,20 @@ def run_unit_tests() -> None:
     asyncio.run(_test_owner_memory())
     print("  PASS: 主人全局深层记忆提炼、隐私分级与跨群纪念日高亮全部正常")
 
-    print("=== [12/12] 测试版本更新日志感知工具 (热读取 + 自动递增版本 + 意图识别) ===")
-    from core.changelog_tool import ChangelogManager, bump_patch_version
+    print("=== [12/12] 测试版本更新日志感知工具 (热读取 + 自动递增版本 + 动态版本号 + 意图识别) ===")
+    import core
+    from core.changelog_tool import ChangelogManager, bump_patch_version, get_current_version
 
     assert bump_patch_version("v0.1.6") == "v0.1.7"
     assert bump_patch_version("") == "v0.1.1"
+    # 验证项目包级版本号动态同步自当前 prompts/changelog.md
+    live_ver = get_current_version()
+    assert core.__version__ == live_ver and live_ver != "0.0.0"
 
     with tempfile.TemporaryDirectory() as cl_tmp:
         cl_file = Path(cl_tmp) / "changelog.md"
         cl_mgr = ChangelogManager(cl_file)
+        assert cl_mgr.get_current_version() == "0.0.0"
 
         e1 = cl_mgr.append_entry(
             title="主人深层记忆",
@@ -1048,12 +1054,17 @@ def run_unit_tests() -> None:
             date_str="2026-12-23",
         )
         assert e1.version == "v0.1.5"
+        assert cl_mgr.get_current_version() == "0.1.5"
+        assert cl_mgr.get_current_version(strip_v=False) == "v0.1.5"
         e2 = cl_mgr.append_entry(
             title="版本更新感知工具",
             items=["自然语言问更新内容自动回答", "新增 /更新日志 与 /记更新"],
             date_str="2026-12-23",
         )
         assert e2.version == "v0.1.6"
+        assert cl_mgr.get_current_version() == "0.1.6"
+        assert get_current_version(cl_file) == "0.1.6"
+        assert get_current_version(cl_file, strip_v=False) == "v0.1.6"
 
         loaded = cl_mgr.load_entries()
         assert len(loaded) == 2
@@ -1271,7 +1282,7 @@ async def run_mock_napcat(group_id: int) -> None:
     async with websockets.serve(handler, host, port):
         print("=" * 60)
         print(f"Mock NapCat OneBot v11 服务器已启动: ws://{host}:{port}")
-        print(f"请在另一个终端运行: python v0.1/main.py")
+        print("请在另一个终端运行: python src/main.py")
         print(f"注意: .env 中请将 ALLOWED_GROUPS 设为包含 {group_id}")
         print("输入格式：直接输入文本将自动 @机器人 发送；输入 /exit 退出。")
         print("=" * 60)
@@ -1283,7 +1294,7 @@ async def run_mock_napcat(group_id: int) -> None:
             if text in {"/exit", "/quit"}:
                 break
             if not connected_clients:
-                print("尚未检测到 main.py 连接，请先在另一个终端运行 python v0.1/main.py")
+                print("尚未检测到 main.py 连接，请先在另一个终端运行 python src/main.py")
                 continue
 
             msg_seq += 1

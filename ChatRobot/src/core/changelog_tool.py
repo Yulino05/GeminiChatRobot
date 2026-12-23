@@ -1,14 +1,14 @@
 """版本更新日志热读取、意图检测与 CLI 同步工具（完全解耦，可被机器人热读也可命令行独立运行）。
 
-命令行用法（在 Robot_v0.1 或仓库根目录运行）：
+命令行用法（在 ChatRobot 或仓库根目录运行）：
   1. 查看最近更新记录：
-     python Robot_v0.1/src/core/changelog_tool.py list 5
+     python ChatRobot/src/core/changelog_tool.py list 5
 
   2. 手动记录一次新更新（自动递增小版本号并写入 prompts/changelog.md，机器人热生效）：
-     python Robot_v0.1/src/core/changelog_tool.py add "新增xxx能力" "支持了A" "优化了B"
+     python ChatRobot/src/core/changelog_tool.py add "新增xxx能力" "支持了A" "优化了B"
 
   3. 从最近 Git 提交 / 工作区改动快速生成一条更新记录：
-     python Robot_v0.1/src/core/changelog_tool.py from-git --title "本次代码同步"
+     python ChatRobot/src/core/changelog_tool.py from-git --title "本次代码同步"
 """
 
 from __future__ import annotations
@@ -187,6 +187,21 @@ class ChangelogManager:
         entries = self.load_entries()
         return entries[: max(1, limit)]
 
+    def get_current_version(
+        self,
+        *,
+        strip_v: bool = True,
+        default: str = "0.0.0",
+    ) -> str:
+        """返回更新日志最新条目的纯版本号（默认去掉前导 v，如 `0.2.1`）。"""
+        latest = self.get_latest(limit=1)
+        if not latest or not latest[0].version:
+            return default
+        ver = latest[0].version.strip()
+        if strip_v and ver[:1].lower() == "v":
+            ver = ver[1:].strip()
+        return ver or default
+
     def get_current_version_label(self) -> str:
         latest = self.get_latest(limit=1)
         if not latest:
@@ -227,7 +242,7 @@ class ChangelogManager:
         """格式化供 `/更新日志` 直接回复的清爽版本清单（0 Token）。"""
         entries = self.get_latest(limit=limit)
         if not entries:
-            return "更新日志里还是空的呢~ 管理员可以用 `/记更新 标题 | 更新要点` 或运行 `src/changelog_tool.py` 记录哦！"
+            return "更新日志里还是空的呢~ 管理员可以用 `/记更新 标题 | 更新要点` 或运行 `src/core/changelog_tool.py` 记录哦！"
         lines: list[str] = [f"【近期版本更新日志（最新 {len(entries)} 条）】"]
         for idx, e in enumerate(entries):
             badge = " ★最新" if idx == 0 else ""
@@ -371,6 +386,21 @@ def _default_changelog_path() -> Path:
     return Path(__file__).resolve().parent.parent.parent / "prompts" / "changelog.md"
 
 
+def get_current_version(
+    changelog_path: Path | str | None = None,
+    *,
+    strip_v: bool = True,
+    default: str = "0.0.0",
+) -> str:
+    """从更新日志动态读取当前版本号（作为全项目唯一版本真相源）。"""
+    path = Path(changelog_path) if changelog_path is not None else _default_changelog_path()
+    return ChangelogManager(path).get_current_version(strip_v=strip_v, default=default)
+
+
+# 供 pyproject.toml (setuptools dynamic version) 与包元数据直接引用的当前版本号
+__version__: str = get_current_version()
+
+
 def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="及其猫（暮暮）版本更新日志管理工具（修改后机器人无需重启即可热感知）",
@@ -378,9 +408,13 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--file",
         default=str(_default_changelog_path()),
-        help="更新日志文件路径（默认 Robot_v0.1/prompts/changelog.md）",
+        help="更新日志文件路径（默认 ChatRobot/prompts/changelog.md）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ver = sub.add_parser("version", help="输出当前日志中的最新版本号")
+    p_ver.add_argument("--plain", action="store_true", help="去掉前导 v（输出如 0.2.1）")
+    p_ver.add_argument("--label", action="store_true", help="输出带更新主题的完整版本标签")
 
     p_list = sub.add_parser("list", help="查看最近更新记录")
     p_list.add_argument("limit", nargs="?", type=int, default=5, help="显示条数（默认 5）")
@@ -399,6 +433,13 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     mgr = ChangelogManager(Path(args.file))
+
+    if args.command == "version":
+        if args.label:
+            print(mgr.get_current_version_label())
+        else:
+            print(mgr.get_current_version(strip_v=bool(args.plain)))
+        return 0
 
     if args.command == "list":
         print(mgr.format_for_command(limit=args.limit))

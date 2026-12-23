@@ -4,8 +4,8 @@ chcp 65001 >nul
 cd /d "%~dp0" || exit /b 1
 
 REM ================= 版本与路径配置 =================
-REM 以后升级到 Robot_v0.2 时，只需改这一行文件夹名即可
-set "ROBOT_DIR=%~dp0Robot_v0.1"
+REM 如需切换机器人本体目录，只需改这一行文件夹名即可
+set "ROBOT_DIR=%~dp0ChatRobot"
 set "NAPCAT_SCRIPT=%~dp0NapCat\start_napcat.bat"
 REM ==================================================
 

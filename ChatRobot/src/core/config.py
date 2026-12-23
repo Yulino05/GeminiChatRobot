@@ -10,7 +10,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # === 项目目录与配置文件路径常数 ===
-# Robot_v0.1 项目根目录（src/core/config.py 向上三级）
+# ChatRobot 项目根目录（src/core/config.py 向上三级）
 BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
 # 运行时热修环境变量文件路径
 ENV_PATH: Path = BASE_DIR / ".env"

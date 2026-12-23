@@ -168,7 +168,7 @@ class BotBrain:
             max_items=_MAX_BURST_ITEMS,
         )
         self.http_client = httpx.AsyncClient(
-            headers={"User-Agent": "JiqimiaoBot/0.2"},
+            headers={"User-Agent": f"JiqimiaoBot/{self.changelog.get_current_version()}"},
             timeout=_HTTP_TIMEOUT_SECONDS,
         )
 
