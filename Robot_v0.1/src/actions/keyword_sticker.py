@@ -1,0 +1,252 @@
+"""自然语言互动表情包工具（基于 prompts/keyword_stickers.txt 与 Gemini Function Calling）。"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import logging
+import random
+from pathlib import Path
+from typing import Any, Sequence
+
+from google.genai import types
+
+from actions.base import ActionContext, ActionTool
+from content_assets import StickerManager
+
+logger = logging.getLogger(__name__)
+
+AI_ACTION_TOOL_NAME = "trigger_action_sticker"
+
+
+@dataclass
+class ActionStickerRule:
+    actions: list[str]
+    sticker_ref: str
+    description: str = ""
+
+
+class ActionStickerRuleManager:
+    """热读取 prompts/keyword_stickers.txt，维护 AI 可调用的自然语言互动表情包清单。"""
+
+    def __init__(self, file_path: Path | str) -> None:
+        self.file_path = Path(file_path)
+
+    def load_rules(self) -> list[ActionStickerRule]:
+        if not self.file_path.is_file():
+            return []
+        try:
+            lines = self.file_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+
+        rules: list[ActionStickerRule] = []
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.replace("｜", "|").split("|")]
+            if len(parts) < 2:
+                continue
+            kw_raw = parts[0].replace("，", ",").replace("、", ",")
+            actions = [k.strip().lstrip("@").strip() for k in kw_raw.split(",") if k.strip().lstrip("@").strip()]
+            sticker_ref = parts[1].strip()
+            description = parts[2].strip() if len(parts) >= 3 else ""
+            if actions and sticker_ref:
+                rules.append(
+                    ActionStickerRule(
+                        actions=actions,
+                        sticker_ref=sticker_ref,
+                        description=description,
+                    )
+                )
+        return rules
+
+    def find_rule(self, action_name: str) -> tuple[ActionStickerRule | None, str]:
+        cleaned = (action_name or "").strip().lstrip("@").strip()
+        if not cleaned:
+            return None, ""
+        lowered = cleaned.lower()
+        rules = self.load_rules()
+        for rule in rules:
+            for act in rule.actions:
+                if act.lower() == lowered:
+                    return rule, act
+        for rule in rules:
+            for act in rule.actions:
+                if act.lower() in lowered or lowered in act.lower():
+                    return rule, act
+        return None, cleaned
+
+
+class KeywordStickerAction(ActionTool):
+    """通过 Function Calling 响应自然语言点名互动并发送对应表情包。"""
+
+    name = "action_sticker_ai"
+
+    def __init__(
+        self,
+        *,
+        rules_path: Path | str,
+        stickers: StickerManager,
+    ) -> None:
+        self.rule_manager = ActionStickerRuleManager(rules_path)
+        self.stickers = stickers
+
+    def get_ai_tool_declarations(self) -> list[types.FunctionDeclaration]:
+        rules = self.rule_manager.load_rules()
+        if not rules:
+            return []
+
+        action_names: list[str] = []
+        rule_hints: list[str] = []
+        for rule in rules:
+            primary = rule.actions[0]
+            action_names.append(primary)
+            aliases = "/".join(rule.actions)
+            if rule.description:
+                rule_hints.append(f"「{aliases}」：{rule.description}")
+            else:
+                rule_hints.append(f"「{aliases}」：当群友让你执行该互动动作时调用")
+
+        actions_list_str = "、".join(action_names)
+        rules_summary = "；".join(rule_hints)
+        return [
+            types.FunctionDeclaration(
+                name=AI_ACTION_TOOL_NAME,
+                description=(
+                    "互动表情包执行工具。仅当用户用自然语言明确要求你对某位群友执行以下互动动作时调用，"
+                    f"会自动 @ 目标群友并发送对应的专属表情包。当前可用动作：{rules_summary}。"
+                    "普通闲聊、知识问答或未要求执行这些动作时不要调用。"
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action_name": types.Schema(
+                            type=types.Type.STRING,
+                            description=f"要执行的动作名，优先选：{actions_list_str}",
+                        ),
+                        "target_qq": types.Schema(
+                            type=types.Type.STRING,
+                            description="被 @ 的目标群友 QQ 号（纯数字，从当前消息、历史记录或身份卡的 QQ:xxx 中提取；若不确定可填对方昵称或留空）",
+                        ),
+                        "comment": types.Schema(
+                            type=types.Type.STRING,
+                            description="可选，发在表情包前的一句极简猫娘口语吐槽（不超过 18 字；只想直接甩表情包时留空）",
+                        ),
+                    },
+                    required=["action_name"],
+                ),
+            )
+        ]
+
+    def supports_ai_tool(self, func_name: str) -> bool:
+        return func_name == AI_ACTION_TOOL_NAME
+
+    def _resolve_target_uids(self, raw_target: Any, ctx: ActionContext) -> list[int]:
+        if ctx.is_private:
+            return []
+        if raw_target is not None:
+            raw_str = str(raw_target).strip()
+            if raw_str.startswith("@"):
+                raw_str = raw_str[1:].strip()
+            if raw_str.isdigit():
+                uid = int(raw_str)
+                if uid != ctx.self_id:
+                    return [uid]
+            elif raw_str and ctx.resolve_nickname_to_qq is not None:
+                resolved = ctx.resolve_nickname_to_qq(ctx.session_id, raw_str)
+                if resolved is not None and resolved != ctx.self_id:
+                    return [resolved]
+        # 兜底：若用户本次消息本身 @ 了其他群友，自动沿用
+        return [uid for uid in dict.fromkeys(ctx.at_user_ids) if uid != ctx.self_id]
+
+    async def execute_ai_tool(
+        self,
+        func_name: str,
+        args: dict[str, Any],
+        ctx: ActionContext,
+        *,
+        fallback_text: str = "",
+    ) -> dict[str, Any]:
+        if func_name != AI_ACTION_TOOL_NAME:
+            return {"ok": False, "error": f"不支持的函数: {func_name}"}
+
+        action_name = str(args.get("action_name") or "").strip()
+        rule, matched_kw = self.rule_manager.find_rule(action_name)
+        sticker_ref = rule.sticker_ref if rule is not None else action_name
+        sticker_path = self.stickers.pick_sticker(sticker_ref)
+        if sticker_path is None:
+            logger.warning("AI 互动工具 %s 未找到动作 %r 对应的表情包", func_name, action_name)
+            return {"ok": False, "error": f"未找到动作「{action_name}」对应的表情包"}
+
+        target_at_uids = self._resolve_target_uids(args.get("target_qq"), ctx)
+        comment = str(args.get("comment") or "").strip() or fallback_text.strip()
+
+        sent_ok = await self._send_action(
+            ctx=ctx,
+            sticker_path=sticker_path,
+            action_label=matched_kw or action_name,
+            comment=comment,
+            target_at_uids=target_at_uids,
+        )
+        return {
+            "ok": sent_ok,
+            "action": matched_kw or action_name,
+            "sticker": sticker_path.name,
+            "target_at_uids": target_at_uids,
+            "comment": comment,
+        }
+
+    async def _send_action(
+        self,
+        *,
+        ctx: ActionContext,
+        sticker_path: Path,
+        action_label: str,
+        comment: str,
+        target_at_uids: Sequence[int],
+    ) -> bool:
+        if ctx.is_muted is not None and ctx.is_muted(ctx.session_id):
+            return False
+
+        sent_msg_id: int | None = None
+        if comment and ctx.send_text is not None:
+            sent_msg_id = await ctx.send_text(
+                target_id=ctx.target_id,
+                text=comment,
+                is_private=ctx.is_private,
+                reply_message_id=None,
+            )
+            await asyncio.sleep(random.uniform(0.35, 0.7))
+
+        if ctx.send_image is None:
+            return False
+        img_msg_id = await ctx.send_image(
+            target_id=ctx.target_id,
+            image_path=sticker_path,
+            is_private=ctx.is_private,
+            at_user_ids=target_at_uids,
+        )
+        sent_msg_id = sent_msg_id or img_msg_id
+        if sent_msg_id is None:
+            return False
+
+        if ctx.record_reply_sent is not None:
+            ctx.record_reply_sent(ctx.session_id, True)
+
+        saved_text = comment or (
+            f"（@了群友并发动了「{action_label}」表情包）" if target_at_uids else "（发了一张表情包）"
+        )
+        if ctx.save_assistant_message is not None:
+            ctx.save_assistant_message(ctx.session_id, sent_msg_id, ctx.self_id, saved_text)
+
+        logger.info(
+            "[%s %d] 自然语言互动工具: 「%s」%s -> %s",
+            "私聊" if ctx.is_private else "群",
+            ctx.target_id,
+            action_label,
+            f" @{list(target_at_uids)}" if target_at_uids else "",
+            sticker_path.name,
+        )
+        return True

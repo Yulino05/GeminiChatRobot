@@ -1,0 +1,26 @@
+# QQChatRobot（NapCatQQ + 及其猫机器人）
+
+本仓库采用**协议端与机器人本体解耦分离**的双目录结构，方便独立维护、备份与升级机器人版本。
+
+## 目录结构
+
+```text
+QQChatRobot/
+├── start_bot.bat          # 一键联合启动（自动检测/启动 NapCat + 机器人）
+├── NapCat/                # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
+│   └── start_napcat.bat   # 单独启动 NapCat
+└── Robot_v0.1/            # 机器人本体（完全自包含，可独立打包迁移）
+    ├── README.md          # 机器人完整功能、配置与指令文档
+    └── start_robot.bat    # 单独启动机器人本体
+```
+
+## 快速启动
+
+1. **首次使用**：先在 `Robot_v0.1/` 中参考 `.env.example` 配置 `.env`（填写 `GEMINI_API_KEY`、白名单群号、管理员 QQ 等）。
+2. **一键启动**：双击根目录 `start_bot.bat`：
+   - 若 NapCat（默认 WebUI 端口 `6099`）未运行，会自动在新窗口启动 `NapCat/start_napcat.bat` 并等待初始化；
+   - 随后自动启动 `Robot_v0.1/start_robot.bat`。
+3. **单独重启机器人**：NapCat 保持运行无需重启，只需在机器人窗口按 `Ctrl+C` 安全退出后，再次双击 `Robot_v0.1/start_robot.bat`。
+4. **版本升级**：后续新建 `Robot_v0.2/` 时，只需修改 `start_bot.bat` 顶部的 `ROBOT_DIR` 路径即可平滑切换。
+
+详细的功能说明、热修配置、群聊指令与本地测试方式，请参阅 **[Robot_v0.1/README.md](./Robot_v0.1/README.md)**。

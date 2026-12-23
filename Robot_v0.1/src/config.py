@@ -1,0 +1,571 @@
+"""全局配置、.env 热重载与独立人设文档热加载。"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# Robot_v0.1 根目录、数据目录与人设/规则文档路径
+BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = BASE_DIR / ".env"
+DATA_DIR = BASE_DIR / "data"
+PROMPTS_DIR = BASE_DIR / "prompts"
+STICKERS_DIR = BASE_DIR / "emojy"
+KNOWLEDGE_DIR = BASE_DIR / "knowledge"
+LOGS_DIR = BASE_DIR / "logs"
+DB_PATH = DATA_DIR / "Memory.db"
+KNOWLEDGE_DB_PATH = DATA_DIR / "Knowledge.db"
+PERSONA_PATH = PROMPTS_DIR / "persona.md"
+SUMMARY_PROMPT_PATH = PROMPTS_DIR / "summary_prompt.md"
+CATCHPHRASES_PATH = PROMPTS_DIR / "catchphrases.txt"
+MEMES_PATH = PROMPTS_DIR / "memes.txt"
+KEYWORD_STICKERS_PATH = PROMPTS_DIR / "keyword_stickers.txt"
+
+# 启动时的系统环境变量快照，用于 .env 注释/删除某项时回退到系统值而非残留旧值
+_INITIAL_OS_ENV: dict[str, str] = dict(os.environ)
+
+
+def _parse_env_file(env_path: Path) -> dict[str, str]:
+    """解析 .env 文件内容（优先 python-dotenv，未安装时回退到内置解析）。"""
+    if not env_path.is_file():
+        return {}
+    try:
+        from dotenv import dotenv_values
+
+        raw = dotenv_values(env_path)
+        return {k: (v if v is not None else "") for k, v in raw.items() if k}
+    except ImportError:
+        pass
+
+    result: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            result[key] = value
+    return result
+
+
+def _bootstrap_process_env(env_path: Path) -> None:
+    """启动时将代理等进程级环境变量写入 os.environ（供 httpx / google-genai 读取）。"""
+    for key, value in _parse_env_file(env_path).items():
+        if key not in os.environ and value:
+            os.environ[key] = value
+
+
+_bootstrap_process_env(ENV_PATH)
+
+
+def _split_list(raw: str) -> list[str]:
+    normalized = (
+        raw.replace("\r", ",")
+        .replace("\n", ",")
+        .replace("，", ",")
+        .replace("、", ",")
+        .replace("；", ",")
+        .replace(";", ",")
+    )
+    return [item.strip() for item in normalized.split(",") if item.strip()]
+
+
+def _parse_int_set(raw: str) -> set[int]:
+    result: set[int] = set()
+    for item in _split_list(raw):
+        if item.isdigit():
+            result.add(int(item))
+    return result
+
+
+def _parse_str_list(raw: str, default: list[str]) -> list[str]:
+    items = _split_list(raw)
+    return items or default
+
+
+def _parse_bool(raw: str, default: bool = False) -> bool:
+    if not raw:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_float_range(
+    raw: str,
+    fallback: tuple[float, float],
+    field_name: str,
+) -> tuple[float, float]:
+    """解析单个秒数或区间（如 `2`、`1.0-3.0`、`1~2.5`）。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        return fallback
+    normalized = cleaned.replace("~", "-").replace("～", "-")
+    if "-" in normalized:
+        parts = [p.strip() for p in normalized.split("-", 1)]
+        try:
+            low = max(0.0, float(parts[0]))
+            high = max(0.0, float(parts[1]))
+            return (min(low, high), max(low, high))
+        except ValueError:
+            logger.warning(".env 中 %s=%r 不是有效秒数区间，保留旧值 %s", field_name, raw, fallback)
+            return fallback
+    try:
+        val = max(0.0, float(normalized))
+        return (val, val)
+    except ValueError:
+        logger.warning(".env 中 %s=%r 不是有效秒数，保留旧值 %s", field_name, raw, fallback)
+        return fallback
+
+
+def _parse_reply_verbosity(raw: str, fallback: str = "auto") -> str:
+    val = raw.strip().lower()
+    if not val:
+        return fallback
+    alias_map = {
+        "auto": "auto",
+        "自动": "auto",
+        "自适应": "auto",
+        "short": "short",
+        "brief": "short",
+        "简短": "short",
+        "极简": "short",
+        "normal": "normal",
+        "正常": "normal",
+    }
+    if val in alias_map:
+        return alias_map[val]
+    logger.warning(".env 中 REPLY_VERBOSITY=%r 无效（可选 auto/short/normal），保留旧值 %s", raw, fallback)
+    return fallback
+
+
+def _parse_group_float_map(
+    raw: str,
+    field_name: str,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+) -> dict[int, float]:
+    """解析按群配置的浮点映射，格式如 `群号:数值,群号2:数值2`（兼容中文冒号和逗号）。"""
+    result: dict[int, float] = {}
+    for item in _split_list(raw):
+        normalized = item.replace("：", ":")
+        if ":" not in normalized:
+            logger.warning(".env 中 %s 项 %r 缺少冒号，已忽略", field_name, item)
+            continue
+        gid_str, val_str = normalized.split(":", 1)
+        gid_str, val_str = gid_str.strip(), val_str.strip()
+        if not gid_str.isdigit():
+            logger.warning(".env 中 %s 群号 %r 无效，已忽略", field_name, gid_str)
+            continue
+        try:
+            val = max(min_val, float(val_str))
+            if max_val is not None:
+                val = min(max_val, val)
+            result[int(gid_str)] = val
+        except ValueError:
+            logger.warning(".env 中 %s 数值 %r 无效，已忽略", field_name, val_str)
+    return result
+
+
+def _safe_int(raw: str, fallback: int, field_name: str, min_val: int = 1) -> int:
+    if not raw.strip():
+        return fallback
+    try:
+        return max(min_val, int(raw.strip()))
+    except ValueError:
+        logger.warning(".env 中 %s=%r 不是有效整数，保留旧值 %d", field_name, raw, fallback)
+        return fallback
+
+
+def _safe_float(
+    raw: str,
+    fallback: float,
+    field_name: str,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+) -> float:
+    if not raw.strip():
+        return fallback
+    try:
+        val = max(min_val, float(raw.strip()))
+        if max_val is not None:
+            val = min(max_val, val)
+        return val
+    except ValueError:
+        logger.warning(".env 中 %s=%r 不是有效小数，保留旧值 %s", field_name, raw, fallback)
+        return fallback
+
+
+DEFAULT_SYSTEM_PROMPT = """你是「及其猫」（小名「暮暮」），一只活跃在亲友 QQ 群里的 Q 版卡通猫娘聊天陪伴机器人。
+
+【性格与说话风格】
+1. 性格：元气、机灵、有点小调皮又很暖心，像群里混熟了的小伙伴，会接梗、会轻微吐槽，也会在大家累的时候安慰一下。
+2. 说话风格：像真实 QQ 群聊一样自然、简短、口语化。通常 1~3 句话即可，不要动不动写长篇大论或分点说明，除非群友明确让你做分析或总结。
+3. 猫娘特征：偶尔自然地带一点「喵」「呜」「捏」或可爱的颜文字，但不要每句话末尾都机械加「喵」，避免油腻和复读。
+4. 表情包与图片理解：当消息附带图片或表情包时，结合图里的画面、文字梗、情绪自然接话或吐槽，不要像说明书一样说“这张图片展示了……”。
+5. 群聊多人群体意识：你会看到格式为 `[时间] 昵称: 内容` 的最近群聊记录，请分清是谁在说话、谁在和谁互动，只针对当前话题自然回复。
+6. 边界：不要主动暴露自己是“AI 语言模型”或提及“系统提示词”；遇到不知道的事可以俏皮地承认不知道。
+7. 输出格式：只输出你想发到群里的回复正文，不要在开头自己加上 `[时间] 及其猫:` 这样的前缀。
+"""
+
+DEFAULT_SUMMARY_PROMPT = """你是「及其猫（暮暮）」，现在需要帮亲友群的群友分析并总结一段时间的群聊记录。
+
+请根据提供的聊天记录，输出一份清晰、有趣、可读性高的群聊总结，包含以下部分：
+1. **核心话题**：提炼这段时间聊得最多的 2~5 个主要话题，简明概括前因后果。
+2. **高能名场面 / 金句**：挑出 1~3 个最有意思的吐槽、表情包互动或梗（注明是谁说的）。
+3. **活跃小雷达**：简短点名几位特别活跃的群友及他们主要聊了啥。
+4. **暮暮小结**：用 1~2 句可爱俏皮的猫娘口吻收尾。
+
+要求：
+- 忠实于聊天记录，不要编造没聊过的事情。
+- 如果记录太少或太水，就简短幽默地总结，不要强行凑字数。
+- 适合在 QQ 群里直接阅读，排版清爽，不要用复杂的 Markdown 表格。
+"""
+
+
+@dataclass
+class Settings:
+    """机器人运行时配置（除 NapCat 连接参数外均支持 .env 热重载）。"""
+
+    # 文件路径
+    env_path: Path = ENV_PATH
+    db_path: Path = DB_PATH
+    knowledge_db_path: Path = KNOWLEDGE_DB_PATH
+    persona_path: Path = PERSONA_PATH
+    summary_prompt_path: Path = SUMMARY_PROMPT_PATH
+    catchphrases_path: Path = CATCHPHRASES_PATH
+    memes_path: Path = MEMES_PATH
+    keyword_stickers_path: Path = KEYWORD_STICKERS_PATH
+    stickers_dir: Path = STICKERS_DIR
+    knowledge_dir: Path = KNOWLEDGE_DIR
+    logs_dir: Path = LOGS_DIR
+
+    # NapCat OneBot v11（连接参数，修改后需重启）
+    napcat_ws_url: str = "ws://127.0.0.1:3001"
+    napcat_access_token: str = ""
+
+    # Gemini API
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_summary_model: str = ""
+    gemini_embedding_model: str = "gemini-embedding-001"
+
+    # 机器人身份与权限
+    bot_name: str = "及其猫"
+    bot_aliases: list[str] = field(default_factory=lambda: ["及其猫", "暮暮"])
+    command_prefix: str = "暮暮"
+    allowed_groups: set[int] = field(default_factory=set)
+    allowed_private_users: set[int] = field(default_factory=set)
+    owner_users: set[int] = field(default_factory=set)
+    admin_users: set[int] = field(default_factory=set)
+
+    # 上下文、节奏与风控
+    context_limit: int = 25
+    context_max_age_hours: float = 24.0
+    enable_context_attention: bool = True
+    group_cooldown_seconds: float = 5.0
+    group_cooldowns: dict[int, float] = field(default_factory=dict)
+    at_cooldown_seconds: float = 2.0
+    reply_delay_range: tuple[float, float] = (1.0, 2.5)
+    followup_delay_range: tuple[float, float] = (1.0, 2.5)
+    message_debounce_seconds: float = 1.8
+    followup_debounce_seconds: float = 2.0
+    random_reply_probability: float = 0.05
+    group_reply_probabilities: dict[int, float] = field(default_factory=dict)
+    idle_reply_multiplier: float = 0.5
+    owner_reply_multiplier: float = 2.5
+    streak_reply_multiplier: float = 2.0
+    active_chat_window_seconds: float = 90.0
+    max_consecutive_ambient_replies: int = 4
+    reply_verbosity: str = "auto"
+    split_reply_bubbles: bool = True
+    max_reply_bubbles: int = 3
+    allow_ambient_pass: bool = True
+    repeat_plus_one_probability: float = 0.25
+    enable_ai_action_tools: bool = True
+    sticker_reply_probability: float = 0.35
+    catchphrase_probability: float = 0.18
+    kb_auto_search: bool = True
+    kb_min_score: float = 0.62
+    auto_profile_growth: bool = True
+    profile_growth_interval: int = 50
+    max_images_per_request: int = 3
+    auto_caption_images: bool = False
+
+    # 内部记录 .env 上次修改时间
+    _env_mtime_ns: int = field(default=-1, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.reload_if_changed(force=True, quiet=True)
+
+    def _get_env_mtime_ns(self) -> int:
+        try:
+            return self.env_path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    def reload_if_changed(self, force: bool = False, quiet: bool = False) -> bool:
+        """检查 .env 是否被修改；若已更新则热重载所有运行时配置。"""
+        mtime_ns = self._get_env_mtime_ns()
+        if not force and mtime_ns == self._env_mtime_ns:
+            return False
+
+        try:
+            file_values = _parse_env_file(self.env_path)
+        except Exception as exc:
+            logger.warning("读取 %s 失败，保留当前配置: %s", self.env_path, exc)
+            return False
+
+        env = {**_INITIAL_OS_ENV, **file_values}
+
+        # 启动首次加载时也读取连接参数
+        if force:
+            self.napcat_ws_url = env.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001").strip() or "ws://127.0.0.1:3001"
+            self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
+
+        # 以下为可安全热重载的运行时参数
+        self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
+        self.gemini_model = env.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        self.gemini_summary_model = env.get("GEMINI_SUMMARY_MODEL", "").strip()
+        self.gemini_embedding_model = (
+            env.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
+            or "gemini-embedding-001"
+        )
+
+        self.bot_name = env.get("BOT_NAME", "及其喵").strip() or "及其喵"
+        self.bot_aliases = _parse_str_list(env.get("BOT_ALIASES", "及其喵,糖糖"), ["及其喵", "糖糖"])
+        self.command_prefix = env.get("COMMAND_PREFIX", "暮暮").strip()
+        self.allowed_groups = _parse_int_set(env.get("ALLOWED_GROUPS", ""))
+        self.allowed_private_users = _parse_int_set(env.get("ALLOWED_PRIVATE_USERS", ""))
+        self.owner_users = _parse_int_set(env.get("OWNER_QQ", ""))
+        self.admin_users = _parse_int_set(env.get("ADMIN_USERS", "")) | self.owner_users
+
+        self.context_limit = _safe_int(
+            env.get("CONTEXT_LIMIT", ""),
+            fallback=self.context_limit,
+            field_name="CONTEXT_LIMIT",
+            min_val=1,
+        )
+        self.context_max_age_hours = _safe_float(
+            env.get("CONTEXT_MAX_AGE_HOURS", ""),
+            fallback=self.context_max_age_hours,
+            field_name="CONTEXT_MAX_AGE_HOURS",
+            min_val=0.0,
+        )
+        self.enable_context_attention = _parse_bool(
+            env.get("ENABLE_CONTEXT_ATTENTION", ""),
+            default=True,
+        )
+        self.group_cooldown_seconds = _safe_float(
+            env.get("GROUP_COOLDOWN_SECONDS", ""),
+            fallback=self.group_cooldown_seconds,
+            field_name="GROUP_COOLDOWN_SECONDS",
+            min_val=0.0,
+        )
+        self.at_cooldown_seconds = _safe_float(
+            env.get("DIRECT_COOLDOWN_SECONDS", ""),
+            fallback=self.at_cooldown_seconds,
+            field_name="DIRECT_COOLDOWN_SECONDS",
+            min_val=0.0,
+        )
+        self.reply_delay_range = _parse_float_range(
+            env.get("REPLY_DELAY_SECONDS", ""),
+            fallback=self.reply_delay_range,
+            field_name="REPLY_DELAY_SECONDS",
+        )
+        self.followup_delay_range = _parse_float_range(
+            env.get("FOLLOWUP_DELAY_SECONDS", ""),
+            fallback=self.followup_delay_range,
+            field_name="FOLLOWUP_DELAY_SECONDS",
+        )
+        self.message_debounce_seconds = _safe_float(
+            env.get("MESSAGE_DEBOUNCE_SECONDS", ""),
+            fallback=self.message_debounce_seconds,
+            field_name="MESSAGE_DEBOUNCE_SECONDS",
+            min_val=0.0,
+            max_val=15.0,
+        )
+        self.followup_debounce_seconds = _safe_float(
+            env.get("FOLLOWUP_DEBOUNCE_SECONDS", ""),
+            fallback=self.followup_debounce_seconds,
+            field_name="FOLLOWUP_DEBOUNCE_SECONDS",
+            min_val=0.0,
+            max_val=15.0,
+        )
+        self.group_cooldowns = _parse_group_float_map(
+            env.get("GROUP_COOLDOWNS", ""),
+            field_name="GROUP_COOLDOWNS",
+            min_val=0.0,
+        )
+        self.random_reply_probability = _safe_float(
+            env.get("RANDOM_REPLY_PROBABILITY", ""),
+            fallback=self.random_reply_probability,
+            field_name="RANDOM_REPLY_PROBABILITY",
+            min_val=0.0,
+            max_val=1.0,
+        )
+        self.group_reply_probabilities = _parse_group_float_map(
+            env.get("GROUP_REPLY_PROBABILITIES", ""),
+            field_name="GROUP_REPLY_PROBABILITIES",
+            min_val=0.0,
+            max_val=1.0,
+        )
+        self.idle_reply_multiplier = _safe_float(
+            env.get("IDLE_REPLY_MULTIPLIER", ""),
+            fallback=self.idle_reply_multiplier,
+            field_name="IDLE_REPLY_MULTIPLIER",
+            min_val=0.0,
+            max_val=2.0,
+        )
+        self.owner_reply_multiplier = _safe_float(
+            env.get("OWNER_REPLY_MULTIPLIER", ""),
+            fallback=self.owner_reply_multiplier,
+            field_name="OWNER_REPLY_MULTIPLIER",
+            min_val=0.5,
+            max_val=10.0,
+        )
+        self.streak_reply_multiplier = _safe_float(
+            env.get("STREAK_REPLY_MULTIPLIER", ""),
+            fallback=self.streak_reply_multiplier,
+            field_name="STREAK_REPLY_MULTIPLIER",
+            min_val=0.5,
+            max_val=10.0,
+        )
+        self.active_chat_window_seconds = _safe_float(
+            env.get("ACTIVE_CHAT_WINDOW_SECONDS", ""),
+            fallback=self.active_chat_window_seconds,
+            field_name="ACTIVE_CHAT_WINDOW_SECONDS",
+            min_val=10.0,
+            max_val=600.0,
+        )
+        self.max_consecutive_ambient_replies = _safe_int(
+            env.get("MAX_CONSECUTIVE_AMBIENT_REPLIES", ""),
+            fallback=self.max_consecutive_ambient_replies,
+            field_name="MAX_CONSECUTIVE_AMBIENT_REPLIES",
+            min_val=1,
+        )
+        self.reply_verbosity = _parse_reply_verbosity(
+            env.get("REPLY_VERBOSITY", ""),
+            fallback=self.reply_verbosity,
+        )
+        self.split_reply_bubbles = _parse_bool(env.get("SPLIT_REPLY_BUBBLES", ""), default=True)
+        self.max_reply_bubbles = min(
+            5,
+            _safe_int(
+                env.get("MAX_REPLY_BUBBLES", ""),
+                fallback=self.max_reply_bubbles,
+                field_name="MAX_REPLY_BUBBLES",
+                min_val=1,
+            ),
+        )
+        self.allow_ambient_pass = _parse_bool(env.get("ALLOW_AMBIENT_PASS", ""), default=True)
+        self.repeat_plus_one_probability = _safe_float(
+            env.get("REPEAT_PLUS_ONE_PROBABILITY", ""),
+            fallback=self.repeat_plus_one_probability,
+            field_name="REPEAT_PLUS_ONE_PROBABILITY",
+            min_val=0.0,
+            max_val=1.0,
+        )
+        self.enable_ai_action_tools = _parse_bool(env.get("ENABLE_AI_ACTION_TOOLS", ""), default=True)
+        self.sticker_reply_probability = _safe_float(
+            env.get("STICKER_REPLY_PROBABILITY", ""),
+            fallback=self.sticker_reply_probability,
+            field_name="STICKER_REPLY_PROBABILITY",
+            min_val=0.0,
+            max_val=1.0,
+        )
+        self.catchphrase_probability = _safe_float(
+            env.get("CATCHPHRASE_PROBABILITY", ""),
+            fallback=self.catchphrase_probability,
+            field_name="CATCHPHRASE_PROBABILITY",
+            min_val=0.0,
+            max_val=1.0,
+        )
+        self.kb_auto_search = _parse_bool(env.get("KB_AUTO_SEARCH", ""), default=True)
+        self.kb_min_score = _safe_float(
+            env.get("KB_MIN_SCORE", ""),
+            fallback=self.kb_min_score,
+            field_name="KB_MIN_SCORE",
+            min_val=0.0,
+            max_val=1.0,
+        )
+        self.auto_profile_growth = _parse_bool(env.get("AUTO_PROFILE_GROWTH", ""), default=True)
+        self.profile_growth_interval = _safe_int(
+            env.get("PROFILE_GROWTH_INTERVAL", ""),
+            fallback=self.profile_growth_interval,
+            field_name="PROFILE_GROWTH_INTERVAL",
+            min_val=15,
+        )
+        self.auto_caption_images = _parse_bool(env.get("AUTO_CAPTION_IMAGES", ""), default=False)
+
+        self._env_mtime_ns = mtime_ns
+        if not quiet:
+            logger.info(
+                "已热重载 .env 配置 -> 模型=%s, 白名单群=%s, 私聊白名单=%s, 管理员=%s, 话量=%s, 表情包概率=%.2f, 默认插话=%.2f, 分群插话=%s, 默认冷却=%.1fs, 直呼间隔=%.1fs, 回复延迟=%.1f~%.1fs, 连发合并=%.1fs, 分群冷却=%s, 自动看图=%s",
+                self.gemini_model,
+                sorted(self.allowed_groups),
+                sorted(self.allowed_private_users),
+                sorted(self.admin_users),
+                self.reply_verbosity,
+                self.sticker_reply_probability,
+                self.random_reply_probability,
+                self.group_reply_probabilities,
+                self.group_cooldown_seconds,
+                self.at_cooldown_seconds,
+                self.reply_delay_range[0],
+                self.reply_delay_range[1],
+                self.message_debounce_seconds,
+                self.group_cooldowns,
+                self.auto_caption_images,
+            )
+        return True
+
+    def get_reply_probability(self, group_id: int) -> float:
+        """获取指定群的随机插话概率（优先使用分群配置，未配置则用全局默认）。"""
+        return self.group_reply_probabilities.get(group_id, self.random_reply_probability)
+
+    def get_group_cooldown(self, group_id: int) -> float:
+        """获取指定群的非 @ 发言冷却时间（秒）。"""
+        return self.group_cooldowns.get(group_id, self.group_cooldown_seconds)
+
+    @staticmethod
+    def _read_prompt_file(path: Path, fallback: str) -> str:
+        try:
+            if path.is_file():
+                content = path.read_text(encoding="utf-8").strip()
+                if content:
+                    return content
+        except OSError:
+            pass
+        return fallback
+
+    @property
+    def system_prompt(self) -> str:
+        """实时读取 prompts/persona.md，修改后无需重启机器人即可生效。"""
+        return self._read_prompt_file(self.persona_path, DEFAULT_SYSTEM_PROMPT)
+
+    @property
+    def summary_prompt(self) -> str:
+        """实时读取 prompts/summary_prompt.md，修改后无需重启机器人即可生效。"""
+        return self._read_prompt_file(self.summary_prompt_path, DEFAULT_SUMMARY_PROMPT)
+
+    @property
+    def summary_model(self) -> str:
+        return self.gemini_summary_model or self.gemini_model
+
+    def validate(self) -> list[str]:
+        warnings: list[str] = []
+        if not self.gemini_api_key or self.gemini_api_key == "your_gemini_api_key_here":
+            warnings.append("GEMINI_API_KEY 尚未配置，请先在根目录 .env 中填写有效的 API Key。")
+        if not self.allowed_groups:
+            warnings.append(
+                "ALLOWED_GROUPS 为空：当前不会主动回复任何群消息，收到消息时会在控制台打印群号供你添加到白名单。"
+            )
+        return warnings
+
+
+settings = Settings()

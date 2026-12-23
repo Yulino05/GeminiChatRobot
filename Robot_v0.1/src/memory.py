@@ -1,0 +1,765 @@
+"""基于 SQLite (Memory.db) 的群聊短期上下文、长期群友印象与聊天总结存储。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+
+@dataclass
+class StoredMessage:
+    id: int
+    group_id: int
+    message_id: int | None
+    user_id: int
+    nickname: str
+    role: str
+    content: str
+    image_urls: list[str]
+    image_caption: str
+    created_at: int
+
+
+@dataclass
+class UserProfile:
+    group_id: int
+    user_id: int
+    nickname: str
+    memo: str
+    updated_at: int
+    traits: str = ""
+
+
+@dataclass
+class UserRelation:
+    group_id: int
+    user_a: int
+    user_b: int
+    nick_a: str
+    nick_b: str
+    relation: str
+    updated_at: int
+
+
+@dataclass
+class StoredMeme:
+    group_id: int
+    keyword: str
+    meaning: str
+    auto_trigger: bool
+    updated_at: int
+
+
+class MemoryStore:
+    """轻量 SQLite 记忆层（所有表按 group_id 严格按会话隔离，私聊用 -user_id，不跨群共享）。"""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=15.0,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self.init_db()
+
+    def init_db(self) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_id INTEGER NOT NULL,
+                    message_id INTEGER,
+                    user_id INTEGER NOT NULL,
+                    nickname TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    image_urls TEXT NOT NULL DEFAULT '[]',
+                    image_caption TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_group_time
+                    ON messages (group_id, created_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_messages_group_id
+                    ON messages (group_id, id DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_messages_group_msgid
+                    ON messages (group_id, message_id);
+
+                CREATE TABLE IF NOT EXISTS session_meta (
+                    group_id INTEGER PRIMARY KEY,
+                    last_growth_msg_id INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS user_profiles (
+                    group_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    nickname TEXT NOT NULL,
+                    memo TEXT NOT NULL DEFAULT '',
+                    traits TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (group_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_relations (
+                    group_id INTEGER NOT NULL,
+                    user_a INTEGER NOT NULL,
+                    user_b INTEGER NOT NULL,
+                    relation TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (group_id, user_a, user_b)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_relations_group
+                    ON user_relations (group_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS summaries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_id INTEGER NOT NULL,
+                    start_time INTEGER NOT NULL,
+                    end_time INTEGER NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_summaries_group_time
+                    ON summaries (group_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS image_cache (
+                    sha256 TEXT PRIMARY KEY,
+                    caption TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS session_memes (
+                    group_id INTEGER NOT NULL,
+                    keyword TEXT NOT NULL,
+                    meaning TEXT NOT NULL,
+                    auto_trigger INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (group_id, keyword)
+                );
+                """
+            )
+            # 兼容旧版 Memory.db：自动补齐 user_profiles.traits 列
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(user_profiles)").fetchall()
+            }
+            if "traits" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE user_profiles ADD COLUMN traits TEXT NOT NULL DEFAULT ''"
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @staticmethod
+    def _row_to_message(row: sqlite3.Row) -> StoredMessage:
+        try:
+            urls = json.loads(row["image_urls"]) if row["image_urls"] else []
+            if not isinstance(urls, list):
+                urls = []
+        except json.JSONDecodeError:
+            urls = []
+        return StoredMessage(
+            id=int(row["id"]),
+            group_id=int(row["group_id"]),
+            message_id=int(row["message_id"]) if row["message_id"] is not None else None,
+            user_id=int(row["user_id"]),
+            nickname=str(row["nickname"]),
+            role=str(row["role"]),
+            content=str(row["content"]),
+            image_urls=[str(u) for u in urls],
+            image_caption=str(row["image_caption"] or ""),
+            created_at=int(row["created_at"]),
+        )
+
+    def save_message(
+        self,
+        *,
+        group_id: int,
+        user_id: int,
+        nickname: str,
+        role: str,
+        content: str,
+        message_id: int | None = None,
+        image_urls: list[str] | None = None,
+        image_caption: str = "",
+        created_at: int | None = None,
+    ) -> int:
+        ts = created_at if created_at is not None else int(time.time())
+        urls_json = json.dumps(image_urls or [], ensure_ascii=False)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO messages (
+                    group_id, message_id, user_id, nickname, role,
+                    content, image_urls, image_caption, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    group_id,
+                    message_id,
+                    user_id,
+                    nickname,
+                    role,
+                    content,
+                    urls_json,
+                    image_caption,
+                    ts,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def update_image_caption(self, row_id: int, caption: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE messages SET image_caption = ? WHERE id = ?",
+                (caption.strip(), row_id),
+            )
+
+    def get_recent_messages(
+        self,
+        group_id: int,
+        limit: int = 25,
+        max_age_seconds: int | None = None,
+    ) -> list[StoredMessage]:
+        with self._lock:
+            if max_age_seconds is not None and max_age_seconds > 0:
+                cutoff = int(time.time()) - int(max_age_seconds)
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE group_id = ? AND created_at >= ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (group_id, cutoff, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE group_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (group_id, limit),
+                ).fetchall()
+        # 翻转为按时间正序，方便拼接对话上下文
+        return [self._row_to_message(row) for row in reversed(rows)]
+
+    def get_messages_after_id(
+        self,
+        group_id: int,
+        after_id: int,
+        limit: int = 120,
+    ) -> list[StoredMessage]:
+        """按自增 ID 水位线获取尚未提炼过的新消息（按时间正序）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE group_id = ? AND id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (group_id, after_id, limit),
+            ).fetchall()
+        return [self._row_to_message(row) for row in rows]
+
+    def count_user_messages_after(self, group_id: int, after_id: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM messages
+                WHERE group_id = ? AND id > ? AND role = 'user'
+                """,
+                (group_id, after_id),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_last_growth_msg_id(self, group_id: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_growth_msg_id FROM session_meta WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+        return int(row["last_growth_msg_id"]) if row else 0
+
+    def set_last_growth_msg_id(self, group_id: int, msg_row_id: int) -> None:
+        ts = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO session_meta (group_id, last_growth_msg_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    last_growth_msg_id = excluded.last_growth_msg_id,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, int(msg_row_id), ts),
+            )
+
+    def get_messages_since(
+        self,
+        group_id: int,
+        since_ts: int,
+        limit: int = 300,
+    ) -> list[StoredMessage]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE group_id = ? AND created_at >= ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (group_id, since_ts, limit),
+            ).fetchall()
+        return [self._row_to_message(row) for row in reversed(rows)]
+
+    def get_message_by_onebot_id(
+        self,
+        group_id: int,
+        message_id: int,
+    ) -> StoredMessage | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE group_id = ? AND message_id = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (group_id, message_id),
+            ).fetchone()
+        return self._row_to_message(row) if row else None
+
+    @staticmethod
+    def _row_to_profile(row: sqlite3.Row) -> UserProfile:
+        return UserProfile(
+            group_id=int(row["group_id"]),
+            user_id=int(row["user_id"]),
+            nickname=str(row["nickname"]),
+            memo=str(row["memo"] or ""),
+            traits=str(row["traits"] or ""),
+            updated_at=int(row["updated_at"]),
+        )
+
+    def upsert_user_profile(
+        self,
+        group_id: int,
+        user_id: int,
+        nickname: str,
+        memo: str | None = None,
+        traits: str | None = None,
+    ) -> None:
+        clean_nick = nickname.strip() or str(user_id)
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT nickname, memo, traits FROM user_profiles WHERE group_id = ? AND user_id = ?",
+                (group_id, user_id),
+            ).fetchone()
+            # 仅同步昵称且昵称未变时跳过写盘，避免每次发言无意义刷新 updated_at
+            if existing and memo is None and traits is None and str(existing["nickname"]) == clean_nick:
+                return
+            ts = int(time.time())
+            final_memo = existing["memo"] if (memo is None and existing) else (memo or "")
+            final_traits = existing["traits"] if (traits is None and existing) else (traits or "")
+            self._conn.execute(
+                """
+                INSERT INTO user_profiles (group_id, user_id, nickname, memo, traits, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, user_id) DO UPDATE SET
+                    nickname = excluded.nickname,
+                    memo = excluded.memo,
+                    traits = excluded.traits,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    group_id,
+                    user_id,
+                    clean_nick,
+                    final_memo.strip()[:120],
+                    final_traits.strip()[:80],
+                    ts,
+                ),
+            )
+
+    def update_user_traits(
+        self,
+        group_id: int,
+        user_id: int,
+        traits: str,
+        nickname: str | None = None,
+    ) -> None:
+        """更新自动成长的性格/喜好标签（不覆盖手动 /记住 写的 memo）。"""
+        clean_traits = traits.strip()[:80]
+        if not clean_traits:
+            return
+        ts = int(time.time())
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT nickname, memo FROM user_profiles WHERE group_id = ? AND user_id = ?",
+                (group_id, user_id),
+            ).fetchone()
+            final_nick = nickname or (str(existing["nickname"]) if existing else str(user_id))
+            final_memo = str(existing["memo"]) if existing else ""
+            self._conn.execute(
+                """
+                INSERT INTO user_profiles (group_id, user_id, nickname, memo, traits, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, user_id) DO UPDATE SET
+                    nickname = excluded.nickname,
+                    traits = excluded.traits,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, user_id, final_nick, final_memo, clean_traits, ts),
+            )
+
+    def get_group_profiles(self, group_id: int, limit: int = 20) -> list[UserProfile]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM user_profiles
+                WHERE group_id = ? AND (memo != '' OR traits != '')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (group_id, limit),
+            ).fetchall()
+        return [self._row_to_profile(row) for row in rows]
+
+    def get_profiles_for_users(
+        self,
+        group_id: int,
+        user_ids: Sequence[int],
+    ) -> list[UserProfile]:
+        """仅查询当前在场成员的性格与备注，节省上下文 Token。"""
+        unique_ids = sorted({int(uid) for uid in user_ids})
+        if not unique_ids:
+            return []
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM user_profiles
+                WHERE group_id = ? AND user_id IN ({placeholders})
+                  AND (memo != '' OR traits != '')
+                ORDER BY updated_at DESC
+                """,
+                (group_id, *unique_ids),
+            ).fetchall()
+        return [self._row_to_profile(row) for row in rows]
+
+    def get_user_profile(self, group_id: int, user_id: int) -> UserProfile | None:
+        """查询当前会话中指定 QQ 的档案。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM user_profiles WHERE group_id = ? AND user_id = ?",
+                (group_id, user_id),
+            ).fetchone()
+        return self._row_to_profile(row) if row else None
+
+    def upsert_relation(
+        self,
+        group_id: int,
+        user_1: int,
+        user_2: int,
+        relation: str,
+    ) -> None:
+        """记录本群内两位成员之间的轻量关系（自动排序防重复，严格按群隔离）。"""
+        clean = relation.strip()[:40]
+        if not clean or user_1 == user_2:
+            return
+        ua, ub = (user_1, user_2) if user_1 < user_2 else (user_2, user_1)
+        ts = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO user_relations (group_id, user_a, user_b, relation, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, user_a, user_b) DO UPDATE SET
+                    relation = excluded.relation,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, ua, ub, clean, ts),
+            )
+
+    def delete_relation(self, group_id: int, user_1: int, user_2: int) -> bool:
+        ua, ub = (user_1, user_2) if user_1 < user_2 else (user_2, user_1)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM user_relations WHERE group_id = ? AND user_a = ? AND user_b = ?",
+                (group_id, ua, ub),
+            )
+            return cursor.rowcount > 0
+
+    def _hydrate_relations(self, group_id: int, rows: Sequence[sqlite3.Row]) -> list[UserRelation]:
+        if not rows:
+            return []
+        uids = {int(r["user_a"]) for r in rows} | {int(r["user_b"]) for r in rows}
+        nicks = self.get_known_nicknames(group_id, list(uids))
+        return [
+            UserRelation(
+                group_id=int(r["group_id"]),
+                user_a=int(r["user_a"]),
+                user_b=int(r["user_b"]),
+                nick_a=nicks.get(int(r["user_a"]), str(r["user_a"])),
+                nick_b=nicks.get(int(r["user_b"]), str(r["user_b"])),
+                relation=str(r["relation"]),
+                updated_at=int(r["updated_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_group_relations(self, group_id: int, limit: int = 20) -> list[UserRelation]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM user_relations
+                WHERE group_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (group_id, limit),
+            ).fetchall()
+        return self._hydrate_relations(group_id, rows)
+
+    def get_relations_for_users(
+        self,
+        group_id: int,
+        user_ids: Sequence[int],
+        limit: int = 12,
+    ) -> list[UserRelation]:
+        """仅查询涉及当前在场成员的关系（省 Token 且精准）。"""
+        unique_ids = sorted({int(uid) for uid in user_ids})
+        if not unique_ids:
+            return []
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM user_relations
+                WHERE group_id = ?
+                  AND (user_a IN ({placeholders}) OR user_b IN ({placeholders}))
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (group_id, *unique_ids, *unique_ids, limit),
+            ).fetchall()
+        return self._hydrate_relations(group_id, rows)
+
+    def get_known_nicknames(self, group_id: int, user_ids: Sequence[int]) -> dict[int, str]:
+        """批量查询当前会话内已知成员的昵称，用于将 @QQ号 翻译为 @昵称。"""
+        unique_ids = sorted({int(uid) for uid in user_ids})
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT user_id, nickname FROM user_profiles WHERE group_id = ? AND user_id IN ({placeholders})",
+                (group_id, *unique_ids),
+            ).fetchall()
+        return {int(row["user_id"]): str(row["nickname"]) for row in rows if row["nickname"]}
+
+    def find_user_id_by_nickname(self, group_id: int, name_query: str) -> int | None:
+        """在当前会话内按昵称或备注模糊查找成员 QQ 号。"""
+        query = (name_query or "").strip()
+        if not query:
+            return None
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT user_id, nickname, memo FROM user_profiles
+                WHERE group_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 200
+                """,
+                (group_id,),
+            ).fetchall()
+        q_lower = query.lower()
+        # 优先精确匹配昵称
+        for row in rows:
+            nick = str(row["nickname"] or "").strip()
+            if nick and nick.lower() == q_lower:
+                return int(row["user_id"])
+        # 其次子串匹配昵称或备注
+        for row in rows:
+            nick = str(row["nickname"] or "").strip().lower()
+            memo = str(row["memo"] or "").strip().lower()
+            if (nick and (q_lower in nick or nick in q_lower)) or (memo and q_lower in memo):
+                return int(row["user_id"])
+        return None
+
+    def save_summary(
+        self,
+        group_id: int,
+        start_time: int,
+        end_time: int,
+        summary_text: str,
+    ) -> int:
+        ts = int(time.time())
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO summaries (group_id, start_time, end_time, summary_text, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (group_id, start_time, end_time, summary_text, ts),
+            )
+            return int(cursor.lastrowid)
+
+    def get_image_caption_cache(self, sha256: str) -> str | None:
+        if not sha256:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT caption FROM image_cache WHERE sha256 = ?",
+                (sha256,),
+            ).fetchone()
+        return str(row["caption"]) if row and row["caption"] else None
+
+    def save_image_caption_cache(self, sha256: str, caption: str) -> None:
+        clean = caption.strip()
+        if not sha256 or not clean:
+            return
+        ts = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO image_cache (sha256, caption, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(sha256) DO UPDATE SET
+                    caption = excluded.caption,
+                    created_at = excluded.created_at
+                """,
+                (sha256, clean, ts),
+            )
+
+    def count_image_cache(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM image_cache").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def delete_user_profile_memo(self, group_id: int, user_id: int) -> bool:
+        """清除指定成员的长期印象备注与自动提炼性格，返回是否原本存在有效档案。"""
+        ts = int(time.time())
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT memo, traits FROM user_profiles WHERE group_id = ? AND user_id = ?",
+                (group_id, user_id),
+            ).fetchone()
+            if not existing or (
+                not str(existing["memo"] or "").strip()
+                and not str(existing["traits"] or "").strip()
+            ):
+                return False
+            self._conn.execute(
+                "UPDATE user_profiles SET memo = '', traits = '', updated_at = ? WHERE group_id = ? AND user_id = ?",
+                (ts, group_id, user_id),
+            )
+            return True
+
+    def clear_session_messages(self, group_id: int) -> int:
+        """清空指定会话的聊天流水并重置成长水位线（保留群友长期印象与图片缓存）。"""
+        ts = int(time.time())
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM messages WHERE group_id = ?",
+                (group_id,),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO session_meta (group_id, last_growth_msg_id, updated_at)
+                VALUES (?, 0, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    last_growth_msg_id = 0,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, ts),
+            )
+            return int(cursor.rowcount)
+
+    def count_session_messages(self, group_id: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def upsert_meme(
+        self,
+        group_id: int,
+        keyword: str,
+        meaning: str,
+        auto_trigger: bool = False,
+    ) -> None:
+        clean_kw = keyword.strip()[:40]
+        clean_meaning = meaning.strip()[:160]
+        if not clean_kw or not clean_meaning:
+            return
+        ts = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO session_memes (group_id, keyword, meaning, auto_trigger, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, keyword) DO UPDATE SET
+                    meaning = excluded.meaning,
+                    auto_trigger = excluded.auto_trigger,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, clean_kw, clean_meaning, 1 if auto_trigger else 0, ts),
+            )
+
+    def delete_meme(self, group_id: int, keyword: str) -> bool:
+        clean_kw = keyword.strip()
+        if not clean_kw:
+            return False
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM session_memes WHERE group_id = ? AND lower(keyword) = lower(?)",
+                (group_id, clean_kw),
+            )
+            return cursor.rowcount > 0
+
+    def get_session_memes(self, group_id: int, limit: int = 100) -> list[StoredMeme]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM session_memes
+                WHERE group_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (group_id, limit),
+            ).fetchall()
+        return [
+            StoredMeme(
+                group_id=int(r["group_id"]),
+                keyword=str(r["keyword"]),
+                meaning=str(r["meaning"]),
+                auto_trigger=bool(r["auto_trigger"]),
+                updated_at=int(r["updated_at"]),
+            )
+            for r in rows
+        ]

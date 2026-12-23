@@ -1,0 +1,332 @@
+"""本地内容资产管理：表情包目录扫描、二次元口癖池与热梗/黑话词典。"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+import random
+import re
+from typing import Any, Sequence
+
+_STICKER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+# 兼容 [表情:xxx]、[表情包:xxx]、[发了表情包:xxx]、[发送表情包:xxx] 及裸 [表情包]
+_STICKER_TAG_RE = re.compile(
+    r"\[(?:发了表情包|发送表情包|表情包|发表情|表情)(?:[:：]\s*([^\]\s]+))?\s*\]"
+)
+
+
+def _extract_flat_sticker_label(file_path: Path) -> tuple[str, list[str]]:
+    """从平铺表情包文件名提取主标签和匹配别名。
+
+    例如 `01_元气招手_😄.png` -> 主标签 `元气招手`，别名包含 `01_元气招手_😄`、`01`、`1`、`😄`。
+    """
+    stem = file_path.stem.strip()
+    parts = [p.strip() for p in stem.split("_") if p.strip()]
+    aliases: list[str] = [stem, file_path.name]
+
+    if len(parts) >= 2 and parts[0].isdigit():
+        label = parts[1]
+        aliases.append(label)
+        aliases.append(parts[0])
+        aliases.append(str(int(parts[0])))
+        if len(parts) >= 3:
+            aliases.append(parts[2])
+    else:
+        label = stem
+
+    return label, aliases
+
+
+class StickerManager:
+    """动态扫描表情包目录（兼容平铺命名文件如 `01_元气招手_😄.png` 与子目录分类）。
+
+    内置按会话的近期冷却与候选列表随机打乱机制，显著提高全套表情包覆盖率。
+    """
+
+    def __init__(self, stickers_dir: Path | str, recent_cooldown: int = 8) -> None:
+        self.stickers_dir = Path(stickers_dir)
+        self.recent_cooldown = max(0, recent_cooldown)
+        self._last_picked: dict[str, Path] = {}
+        self._recent_labels: dict[int, deque[str]] = {}
+
+    def scan_catalog(self) -> tuple[dict[str, list[Path]], dict[str, str]]:
+        """返回 (主标签 -> 图片路径列表, 别名 -> 主标签)。"""
+        categories: dict[str, list[Path]] = {}
+        alias_to_label: dict[str, str] = {}
+        if not self.stickers_dir.is_dir():
+            return categories, alias_to_label
+
+        for entry in sorted(self.stickers_dir.iterdir()):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                files = [
+                    f
+                    for f in sorted(entry.iterdir())
+                    if f.is_file() and f.suffix.lower() in _STICKER_EXTENSIONS
+                ]
+                if files:
+                    label = entry.name
+                    categories.setdefault(label, []).extend(files)
+                    alias_to_label[label] = label
+            elif entry.is_file() and entry.suffix.lower() in _STICKER_EXTENSIONS:
+                label, aliases = _extract_flat_sticker_label(entry)
+                categories.setdefault(label, []).append(entry)
+                alias_to_label[label] = label
+                for alias in aliases:
+                    alias_to_label.setdefault(alias, label)
+
+        return categories, alias_to_label
+
+    def scan_categories(self) -> dict[str, list[Path]]:
+        categories, _ = self.scan_catalog()
+        return categories
+
+    def list_available_categories(self) -> list[str]:
+        categories, _ = self.scan_catalog()
+        return list(categories.keys())
+
+    def get_shuffled_candidates(self, session_id: int) -> list[str]:
+        """返回打乱顺序且排除了本会话最近刚用过标签的候选列表。"""
+        all_labels = self.list_available_categories()
+        if not all_labels:
+            return []
+        recent = set(self._recent_labels.get(session_id, ()))
+        candidates = [label for label in all_labels if label not in recent]
+        if not candidates:
+            candidates = list(all_labels)
+        random.shuffle(candidates)
+        return candidates
+
+    def mark_used(self, session_id: int, label: str) -> None:
+        """记录某会话刚刚发过的表情包标签，近期内避免重复选中。"""
+        if self.recent_cooldown <= 0 or not label:
+            return
+        history = self._recent_labels.get(session_id)
+        if history is None:
+            history = deque(maxlen=self.recent_cooldown)
+            self._recent_labels[session_id] = history
+        history.append(label)
+
+    def resolve_label(self, raw_label: str) -> str | None:
+        """将模型输出的标签（支持主标签、编号、完整文件名或 emoji）解析为标准主标签。"""
+        _, alias_to_label = self.scan_catalog()
+        key = raw_label.strip()
+        if key in alias_to_label:
+            return alias_to_label[key]
+        for alias, label in alias_to_label.items():
+            if label and label in key:
+                return label
+        return None
+
+    def pick_sticker(self, category: str) -> Path | None:
+        categories, _ = self.scan_catalog()
+        resolved = category if category in categories else self.resolve_label(category)
+        if not resolved:
+            return None
+        files = categories.get(resolved)
+        if not files:
+            return None
+        if len(files) == 1:
+            choice = files[0]
+        else:
+            last = self._last_picked.get(resolved)
+            candidates = [f for f in files if f != last] or files
+            choice = random.choice(candidates)
+        self._last_picked[resolved] = choice
+        return choice
+
+
+def extract_sticker_tag(
+    reply_text: str,
+    valid_categories: Sequence[str],
+    sticker_manager: StickerManager | None = None,
+) -> tuple[str, str | None]:
+    """从模型回复中提取并清理表情包标签（兼容 [表情:xxx] / [发了表情包:xxx] / [表情包]）。"""
+    chosen: str | None = None
+    valid_set = set(valid_categories)
+    for match in _STICKER_TAG_RE.finditer(reply_text):
+        raw_candidate = match.group(1)
+        if not raw_candidate:
+            continue
+        candidate = raw_candidate.strip()
+        if chosen is None and valid_set:
+            if candidate in valid_set:
+                chosen = candidate
+            elif sticker_manager is not None:
+                resolved = sticker_manager.resolve_label(candidate)
+                if resolved in valid_set:
+                    chosen = resolved
+    clean_text = _STICKER_TAG_RE.sub("", reply_text).strip()
+    return clean_text, chosen
+
+
+@dataclass
+class CatchphraseEntry:
+    phrase: str
+    context: str = ""
+
+    def format_hint(self) -> str:
+        if self.context:
+            return f"「{self.phrase}」（适合：{self.context}）"
+        return f"「{self.phrase}」"
+
+
+class CatchphraseManager:
+    """热读取 prompts/catchphrases.txt，按概率抽签并防连续复读，精准控制口癖触发频率。"""
+
+    def __init__(self, file_path: Path | str, recent_cooldown: int = 5) -> None:
+        self.file_path = Path(file_path)
+        self.recent_cooldown = max(0, recent_cooldown)
+        self._recent_by_session: dict[int, deque[str]] = {}
+
+    def load_entries(self) -> list[CatchphraseEntry]:
+        if not self.file_path.is_file():
+            return []
+        entries: list[CatchphraseEntry] = []
+        try:
+            lines = self.file_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "|" in line or "｜" in line:
+                sep = "｜" if "｜" in line else "|"
+                phrase, ctx = line.split(sep, 1)
+                phrase, ctx = phrase.strip(), ctx.strip()
+                if phrase:
+                    entries.append(CatchphraseEntry(phrase=phrase, context=ctx))
+            else:
+                entries.append(CatchphraseEntry(phrase=line))
+        return entries
+
+    def roll_catchphrase(self, session_id: int, probability: float) -> CatchphraseEntry | None:
+        if probability <= 0:
+            return None
+        entries = self.load_entries()
+        if not entries or random.random() >= probability:
+            return None
+
+        recent = set(self._recent_by_session.get(session_id, ()))
+        candidates = [e for e in entries if e.phrase not in recent] or entries
+        choice = random.choice(candidates)
+
+        if self.recent_cooldown > 0:
+            history = self._recent_by_session.get(session_id)
+            if history is None:
+                history = deque(maxlen=self.recent_cooldown)
+                self._recent_by_session[session_id] = history
+            history.append(choice.phrase)
+        return choice
+
+
+@dataclass
+class MemeRule:
+    keywords: list[str]
+    meaning: str
+    auto_trigger: bool = False
+
+
+@dataclass
+class MemeMatch:
+    matched_keyword: str
+    meaning: str
+    auto_trigger: bool
+
+
+class MemeManager:
+    """热读取 prompts/memes.txt 并合并本群学到的梗，实现 0 Token 本地关键词命中与按需注入。"""
+
+    def __init__(self, file_path: Path | str) -> None:
+        self.file_path = Path(file_path)
+
+    def load_global_rules(self) -> list[MemeRule]:
+        if not self.file_path.is_file():
+            return []
+        try:
+            lines = self.file_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+
+        rules: list[MemeRule] = []
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            normalized = line.replace("｜", "|")
+            parts = [p.strip() for p in normalized.split("|")]
+            if len(parts) < 2:
+                continue
+            kw_raw = parts[0].replace("，", ",").replace("、", ",")
+            keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
+            meaning = parts[1]
+            if not keywords or not meaning:
+                continue
+            flag = parts[2].lower() if len(parts) >= 3 else ""
+            auto_trigger = flag in {"触发", "自动触发", "trigger", "true", "1", "yes"}
+            rules.append(MemeRule(keywords=keywords, meaning=meaning, auto_trigger=auto_trigger))
+        return rules
+
+    def match_text(
+        self,
+        text: str,
+        session_memes: Sequence[Any] = (),
+        max_hits: int = 6,
+    ) -> tuple[list[MemeMatch], bool]:
+        """检查文本命中了哪些热梗/黑话，返回 (命中列表, 是否应强制触发回复)。"""
+        cleaned = text.strip()
+        if not cleaned:
+            return [], False
+        text_lower = cleaned.lower()
+
+        rules: list[MemeRule] = []
+        for sm in session_memes:
+            kw_raw = str(getattr(sm, "keyword", "")).replace("，", ",").replace("、", ",")
+            kws = [k.strip() for k in kw_raw.split(",") if k.strip()]
+            meaning = str(getattr(sm, "meaning", "")).strip()
+            if kws and meaning:
+                rules.append(
+                    MemeRule(
+                        keywords=kws,
+                        meaning=meaning,
+                        auto_trigger=bool(getattr(sm, "auto_trigger", False)),
+                    )
+                )
+        rules.extend(self.load_global_rules())
+
+        hits: list[MemeMatch] = []
+        seen_meanings: set[str] = set()
+        should_trigger = False
+
+        for rule in rules:
+            matched_kw = ""
+            for kw in rule.keywords:
+                if kw.lower() in text_lower:
+                    matched_kw = kw
+                    break
+            if not matched_kw:
+                continue
+            if rule.auto_trigger:
+                should_trigger = True
+            if rule.meaning not in seen_meanings:
+                seen_meanings.add(rule.meaning)
+                hits.append(
+                    MemeMatch(
+                        matched_keyword=matched_kw,
+                        meaning=rule.meaning,
+                        auto_trigger=rule.auto_trigger,
+                    )
+                )
+            if len(hits) >= max_hits:
+                break
+
+        return hits, should_trigger
+
+    @staticmethod
+    def format_matches_for_prompt(matches: Sequence[MemeMatch]) -> str:
+        if not matches:
+            return ""
+        return "\n".join(f"- 「{m.matched_keyword}」：{m.meaning}" for m in matches)

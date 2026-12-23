@@ -1,0 +1,26 @@
+# === 敏感配置与密钥（严禁提交到 GitHub） ===
+.env
+**/.env
+*.key
+
+# === 运行时数据库、锁文件与日志 ===
+**/data/*.db
+**/data/*.db-wal
+**/data/*.db-shm
+**/data/*.lock
+**/data/*.pid
+**/logs/
+*.log
+
+# === NapCat / QQ 二进制、登录缓存与含个人小号 QQ 的本地启动脚本 ===
+NapCat/NapCat.Shell.Windows.OneKey/
+NapCat/start_napcat.bat
+
+# === Python 虚拟环境与缓存 ===
+**/.venv/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store
+Thumbs.db
