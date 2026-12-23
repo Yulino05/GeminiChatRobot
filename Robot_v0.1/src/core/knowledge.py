@@ -17,10 +17,14 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf"}
+# 本地知识库支持解析与增量索引的文档扩展名集合
+_SUPPORTED_SUFFIXES: set[str] = {".md", ".txt", ".pdf"}
+# 关键词回退检索使用的中英文分词正则
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*|[\u4e00-\u9fff]+")
-_EMBED_DIM = 768
-_EMBED_BATCH_SIZE = 20
+# Gemini Embedding 输出向量维度（与 gemini-embedding-001 对齐）
+_EMBED_DIM: int = 768
+# 单次批量调用 Embedding 接口的最大文本片段数，避免请求超载
+_EMBED_BATCH_SIZE: int = 20
 
 
 @dataclass

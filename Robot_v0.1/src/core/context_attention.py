@@ -1,19 +1,24 @@
-"""应用层上下文注意力机制（0 Token 本地多维打分 + 动态预算裁剪 + 分层 Prompt 构建）。"""
+"""应用层注意力机制：上下文五维打分分层 + 0 Token 关键词/话题注意力唤醒。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from pathlib import Path
 import re
 import time
 from typing import Sequence
 
-from memory import StoredMessage
-from onebot_parser import format_timestamp
+from core.media import format_timestamp
+from core.memory import StoredMessage
 
+# === 文本分词、噪音过滤与注意力打分常数 ===
+# 匹配长度 >= 2 的英文/数字/下划线词元，用于跨消息话题重叠计算
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}", re.IGNORECASE)
+# 匹配长度 >= 2 的连续中文字符片段，用于提取 2-gram 话题特征
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
-_NOISE_EXACT = {
+# 常见纯水群/无实质语义短词与纯占位标签集合（上下文降权，唤醒阶段 0 Token 抑制）
+_NOISE_EXACT: set[str] = {
     "草",
     "哈哈",
     "哈哈哈",
@@ -40,8 +45,103 @@ _NOISE_EXACT = {
     "[QQ小黄脸]",
     "（发了一张表情包）",
 }
-_SALIENCE_CUES = ("叫我", "记住", "以后", "不要", "别", "喜欢", "讨厌", "怎么", "为什么", "在哪", "多少", "？", "?")
-_CJK_STOP_CHARS = set("的了呢啊吗吧哦嗯哈呀哇嘛就都还也在是我你他她它这那和跟把被给让")
+# 指示消息具备高信息密度或长期设定价值的提示词（如设定称呼、提问、偏好表达）
+_SALIENCE_CUES: tuple[str, ...] = (
+    "叫我", "记住", "以后", "不要", "别", "喜欢", "讨厌", "怎么", "为什么", "在哪", "多少", "？", "?"
+)
+# 指示消息具备开放提问/求助互动信号的触发词（用于提高注意力唤醒分）
+_ENGAGE_CUES: tuple[str, ...] = (
+    "谁知道", "怎么", "为什么", "为啥", "啥", "吗", "呢", "推荐", "求助", "有没有", "怎么弄", "？", "?"
+)
+# 提取中文 2-gram 话题词时需排除的高频虚词单字集合
+_CJK_STOP_CHARS: set[str] = set("的了呢啊吗吧哦嗯哈呀哇嘛就都还也在是我你他她它这那和跟把被给让")
+# 上下文注意力时间衰减特征尺度（秒），10 分钟衰减至 1/e
+_TIME_DECAY_SCALE_SECONDS: float = 600.0
+# 群聊中注意力背景层允许纳入的历史消息最大年龄（秒，1 小时）
+_BACKGROUND_MAX_AGE_SECONDS: int = 3600
+# 主人近期发言获得上下文温和提权的时间窗口（秒，30 分钟）
+_OWNER_RECENCY_WINDOW_SECONDS: int = 1800
+# 同人追问被视为「紧接上一轮快节奏续聊」的最大间隔秒数
+_SAME_USER_FAST_TURN_SECONDS: float = 45.0
+# 同人追问命中唤醒阈值时触发超高回复概率与极短冷却缩放的时间上限（秒）
+_SAME_USER_BOOST_WINDOW_SECONDS: float = 60.0
+
+
+@dataclass
+class AttentionKeywordRule:
+    keywords: list[str]
+    weight: float = 0.30
+
+
+@dataclass
+class AttentionActivationResult:
+    score: float
+    effective_probability: float
+    cooldown_scale: float
+    direct_wake: bool
+    mode_label: str
+    matched_keywords: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+
+
+class AttentionKeywordManager:
+    """热读取 prompts/attention_keywords.txt，维护 0 Token 注意力唤醒兴趣词表。"""
+
+    def __init__(self, file_path: Path | str) -> None:
+        self.file_path = Path(file_path)
+
+    def load_rules(self) -> list[AttentionKeywordRule]:
+        if not self.file_path.is_file():
+            return []
+        try:
+            lines = self.file_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+
+        rules: list[AttentionKeywordRule] = []
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.replace("｜", "|").split("|")]
+            kw_raw = parts[0].replace("，", ",").replace("、", ",")
+            keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
+            if not keywords:
+                continue
+            weight = 0.30
+            if len(parts) >= 2 and parts[1]:
+                try:
+                    weight = max(0.05, min(0.60, float(parts[1])))
+                except ValueError:
+                    weight = 0.30
+            rules.append(AttentionKeywordRule(keywords=keywords, weight=weight))
+        return rules
+
+    def count_keywords(self) -> int:
+        return sum(len(r.keywords) for r in self.load_rules())
+
+
+def _keyword_in_text(keyword: str, lowered_text: str) -> bool:
+    kw = keyword.strip().lower()
+    if not kw:
+        return False
+    # 短纯英文/数字词（如 SC、AI、C2）要求两侧非字母数字边界，防止误匹配 script/mail
+    if len(kw) <= 3 and re.fullmatch(r"[a-z0-9]+", kw):
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", lowered_text))
+    return kw in lowered_text
+
+
+def _is_noise_text(text: str, *, has_images: bool = False) -> bool:
+    if has_images:
+        return False
+    cleaned = (text or "").strip().lower()
+    if not cleaned or cleaned in _NOISE_EXACT:
+        return True
+    if len(cleaned) <= 2 and not any(cue in cleaned for cue in _SALIENCE_CUES):
+        return True
+    if re.fullmatch(r"[哈呵嘿笑草6?？!！.。~～]+", cleaned):
+        return True
+    return False
 
 
 @dataclass
@@ -186,7 +286,7 @@ class ContextAttentionEngine:
             reasons: list[str] = []
 
             # 1. 时间衰减 + 轮次临近度（最高 0.34）
-            time_decay = math.exp(-age_sec / 600.0)
+            time_decay = math.exp(-age_sec / _TIME_DECAY_SCALE_SECONDS)
             rank_decay = math.exp(-recency_rank / 10.0)
             recency_score = 0.34 * (0.65 * time_decay + 0.35 * rank_decay)
             score = recency_score
@@ -234,7 +334,7 @@ class ContextAttentionEngine:
                     score += 0.04
 
             # 5. 主人近期发言温和提权（+0.08）
-            if msg.user_id in owner_user_ids and age_sec <= 1800:
+            if msg.user_id in owner_user_ids and age_sec <= _OWNER_RECENCY_WINDOW_SECONDS:
                 score += 0.08
                 reasons.append("主人发言")
 
@@ -264,7 +364,7 @@ class ContextAttentionEngine:
             if len(bg_indices) >= bg_budget:
                 break
             age_sec = max(0, now - int(item.message.created_at))
-            if item.score >= 0.20 and age_sec <= 3600:
+            if item.score >= 0.20 and age_sec <= _BACKGROUND_MAX_AGE_SECONDS:
                 bg_indices.add(orig_idx)
                 item.tier = "background"
 
@@ -321,3 +421,160 @@ class ContextAttentionEngine:
             sections.append(f"{bg_title}\n" + "\n".join(bg_lines))
 
         return "\n\n".join(sections)
+
+    def evaluate_activation(
+        self,
+        *,
+        text: str,
+        has_images: bool,
+        base_probability: float,
+        dynamic_probability: float,
+        dynamic_cooldown_scale: float,
+        dynamic_mode: str,
+        is_owner: bool,
+        in_active_window: bool,
+        ambient_streak: int,
+        max_ambient_streak: int,
+        keyword_rules: Sequence[AttentionKeywordRule],
+        recent_bot_texts: Sequence[str] = (),
+        meme_hits_count: int = 0,
+        wake_threshold: float = 0.72,
+        is_replied_user: bool = False,
+        seconds_since_bot_reply: float | None = None,
+    ) -> AttentionActivationResult:
+        """0 Token 计算群消息的注意力唤醒分，并动态调节插话概率与冷却缩放。"""
+        if base_probability <= 0:
+            return AttentionActivationResult(
+                score=0.0,
+                effective_probability=0.0,
+                cooldown_scale=1.0,
+                direct_wake=False,
+                mode_label="关闭",
+            )
+
+        cleaned = (text or "").strip()
+        lowered = cleaned.lower()
+        reasons: list[str] = []
+        matched_keywords: list[str] = []
+
+        # 1. 兴趣关键词表匹配（最高 +0.55）
+        kw_weights: list[float] = []
+        for rule in keyword_rules:
+            for kw in rule.keywords:
+                if _keyword_in_text(kw, lowered):
+                    matched_keywords.append(kw)
+                    kw_weights.append(rule.weight)
+                    break
+
+        is_noise = (not matched_keywords) and (meme_hits_count == 0) and _is_noise_text(
+            cleaned, has_images=has_images
+        )
+        if is_noise:
+            return AttentionActivationResult(
+                score=0.05,
+                effective_probability=min(dynamic_probability, 0.01),
+                cooldown_scale=max(1.0, dynamic_cooldown_scale),
+                direct_wake=False,
+                mode_label="注意力水词抑制",
+                reasons=["纯水词"],
+            )
+
+        score = 0.14  # 有效普通消息基础注意力
+        if kw_weights:
+            kw_weights.sort(reverse=True)
+            kw_boost = min(0.55, kw_weights[0] + 0.08 * (len(kw_weights) - 1))
+            score += kw_boost
+            reasons.append("关键词:" + "/".join(matched_keywords[:2]))
+
+        if meme_hits_count > 0:
+            meme_boost = min(0.28, 0.20 + 0.08 * (meme_hits_count - 1))
+            score += meme_boost
+            reasons.append("热梗命中")
+
+        # 2. 与机器人近期发言的话头延续度 + 同人追问亲和度
+        has_topic_overlap = False
+        if in_active_window and recent_bot_texts:
+            msg_tokens = _extract_topic_tokens(cleaned)
+            bot_tokens: set[str] = set()
+            for bt in recent_bot_texts:
+                bot_tokens |= _extract_topic_tokens(bt)
+            overlap = msg_tokens & bot_tokens
+            if overlap:
+                has_topic_overlap = True
+                score += min(0.34, 0.24 + 0.05 * len(overlap))
+                reasons.append("延续话头")
+            elif ambient_streak < max_ambient_streak:
+                score += 0.14
+                reasons.append("热聊窗口")
+
+        # 刚回复过的同一位群友紧接着追问/搭话（没再 @ 机器人也应自然接住）
+        if in_active_window and is_replied_user and ambient_streak < max_ambient_streak:
+            within_fast_turn = (
+                seconds_since_bot_reply is None
+                or seconds_since_bot_reply <= _SAME_USER_FAST_TURN_SECONDS
+            )
+            if within_fast_turn and ambient_streak == 0:
+                score += 0.44
+                reasons.append("同人追问")
+            elif within_fast_turn:
+                score += 0.32
+                reasons.append("同人续聊")
+            else:
+                score += 0.22
+                reasons.append("同人续聊")
+
+        # 3. 互动信号：开放提问、信息量、图片、主人加权
+        if any(cue in cleaned for cue in _ENGAGE_CUES):
+            score += 0.16
+            reasons.append("提问互动")
+        if len(cleaned) >= 12:
+            score += 0.08
+        if has_images:
+            score += 0.12
+            reasons.append("含图")
+        if is_owner:
+            score += 0.15
+            reasons.append("主人")
+
+        # 4. 连聊防刷屏阻尼：达到上限后自动大幅降温
+        cooled_down = in_active_window and ambient_streak >= max_ambient_streak
+        if cooled_down:
+            score *= 0.35
+            reasons.append("连聊降温")
+        elif ambient_streak >= 2:
+            score *= 0.85
+
+        score = max(0.0, min(1.0, score))
+
+        # 5. 将注意力分映射为最终插话概率与冷却缩放
+        direct_wake = False
+        cd_scale = dynamic_cooldown_scale
+        if (not cooled_down) and score >= wake_threshold:
+            eff_prob = max(dynamic_probability, min(0.95, 0.72 + (score - wake_threshold) * 1.2))
+            cd_scale = min(dynamic_cooldown_scale, 0.5)
+            if is_replied_user and (
+                seconds_since_bot_reply is None
+                or seconds_since_bot_reply <= _SAME_USER_BOOST_WINDOW_SECONDS
+            ):
+                eff_prob = max(eff_prob, 0.95 if has_topic_overlap else 0.90)
+                cd_scale = min(cd_scale, 0.25)
+            direct_wake = True
+            mode_label = f"注意力唤醒[{'/'.join(reasons[:2]) or dynamic_mode}]"
+        elif score >= 0.40:
+            attn_mult = 1.0 + (score - 0.35) * 3.0
+            eff_prob = min(0.85, max(dynamic_probability * attn_mult, score * 0.65))
+            cd_scale = min(dynamic_cooldown_scale, 0.7)
+            mode_label = f"注意力提权[{'/'.join(reasons[:2]) or dynamic_mode}]"
+        else:
+            eff_prob = min(0.85, dynamic_probability * (0.45 + score))
+            mode_label = f"注意力低频({dynamic_mode})"
+
+        return AttentionActivationResult(
+            score=score,
+            effective_probability=max(0.0, min(0.95, eff_prob)),
+            cooldown_scale=cd_scale,
+            direct_wake=direct_wake,
+            mode_label=mode_label,
+            matched_keywords=matched_keywords,
+            reasons=reasons,
+        )

@@ -9,21 +9,39 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# Robot_v0.1 根目录、数据目录与人设/规则文档路径
-BASE_DIR = Path(__file__).resolve().parent.parent
-ENV_PATH = BASE_DIR / ".env"
-DATA_DIR = BASE_DIR / "data"
-PROMPTS_DIR = BASE_DIR / "prompts"
-STICKERS_DIR = BASE_DIR / "emojy"
-KNOWLEDGE_DIR = BASE_DIR / "knowledge"
-LOGS_DIR = BASE_DIR / "logs"
-DB_PATH = DATA_DIR / "Memory.db"
-KNOWLEDGE_DB_PATH = DATA_DIR / "Knowledge.db"
-PERSONA_PATH = PROMPTS_DIR / "persona.md"
-SUMMARY_PROMPT_PATH = PROMPTS_DIR / "summary_prompt.md"
-CATCHPHRASES_PATH = PROMPTS_DIR / "catchphrases.txt"
-MEMES_PATH = PROMPTS_DIR / "memes.txt"
-KEYWORD_STICKERS_PATH = PROMPTS_DIR / "keyword_stickers.txt"
+# === 项目目录与配置文件路径常数 ===
+# Robot_v0.1 项目根目录（src/core/config.py 向上三级）
+BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
+# 运行时热修环境变量文件路径
+ENV_PATH: Path = BASE_DIR / ".env"
+# 运行时持久化数据目录（存放 SQLite 数据库与进程锁）
+DATA_DIR: Path = BASE_DIR / "data"
+# 热加载提示词、词典与规则配置目录
+PROMPTS_DIR: Path = BASE_DIR / "prompts"
+# 本地表情包图库目录
+STICKERS_DIR: Path = BASE_DIR / "emojy"
+# 本地攻略知识库文档目录（支持 .md / .txt / .pdf）
+KNOWLEDGE_DIR: Path = BASE_DIR / "knowledge"
+# 按天轮转运行日志输出目录
+LOGS_DIR: Path = BASE_DIR / "logs"
+# 聊天流水、群友档案与主人深层记忆 SQLite 数据库路径
+DB_PATH: Path = DATA_DIR / "Memory.db"
+# 星际公民攻略 RAG 向量索引 SQLite 数据库路径
+KNOWLEDGE_DB_PATH: Path = DATA_DIR / "Knowledge.db"
+# 机器人人设与说话风格热加载文档路径
+PERSONA_PATH: Path = PROMPTS_DIR / "persona.md"
+# `/总结` 专用提示词热加载文档路径
+SUMMARY_PROMPT_PATH: Path = PROMPTS_DIR / "summary_prompt.md"
+# 二次元口癖彩蛋池热加载文本路径
+CATCHPHRASES_PATH: Path = PROMPTS_DIR / "catchphrases.txt"
+# 全局热梗/谐音/黑话词典热加载文本路径
+MEMES_PATH: Path = PROMPTS_DIR / "memes.txt"
+# AI Function Calling 自然语言互动表情包规则表路径
+KEYWORD_STICKERS_PATH: Path = PROMPTS_DIR / "keyword_stickers.txt"
+# 0 Token 注意力关键词唤醒词表与权重配置路径
+ATTENTION_KEYWORDS_PATH: Path = PROMPTS_DIR / "attention_keywords.txt"
+# 版本更新日志热加载 Markdown 路径
+CHANGELOG_PATH: Path = PROMPTS_DIR / "changelog.md"
 
 # 启动时的系统环境变量快照，用于 .env 注释/删除某项时回退到系统值而非残留旧值
 _INITIAL_OS_ENV: dict[str, str] = dict(os.environ)
@@ -200,6 +218,7 @@ def _safe_float(
         return fallback
 
 
+# 当 prompts/persona.md 不存在或为空时使用的内置默认人设系统提示词
 DEFAULT_SYSTEM_PROMPT = """你是「及其猫」（小名「暮暮」），一只活跃在亲友 QQ 群里的 Q 版卡通猫娘聊天陪伴机器人。
 
 【性格与说话风格】
@@ -212,6 +231,7 @@ DEFAULT_SYSTEM_PROMPT = """你是「及其猫」（小名「暮暮」），一�
 7. 输出格式：只输出你想发到群里的回复正文，不要在开头自己加上 `[时间] 及其猫:` 这样的前缀。
 """
 
+# 当 prompts/summary_prompt.md 不存在或为空时使用的内置默认聊天总结提示词
 DEFAULT_SUMMARY_PROMPT = """你是「及其猫（暮暮）」，现在需要帮亲友群的群友分析并总结一段时间的群聊记录。
 
 请根据提供的聊天记录，输出一份清晰、有趣、可读性高的群聊总结，包含以下部分：
@@ -240,6 +260,8 @@ class Settings:
     catchphrases_path: Path = CATCHPHRASES_PATH
     memes_path: Path = MEMES_PATH
     keyword_stickers_path: Path = KEYWORD_STICKERS_PATH
+    attention_keywords_path: Path = ATTENTION_KEYWORDS_PATH
+    changelog_path: Path = CHANGELOG_PATH
     stickers_dir: Path = STICKERS_DIR
     knowledge_dir: Path = KNOWLEDGE_DIR
     logs_dir: Path = LOGS_DIR
@@ -267,6 +289,8 @@ class Settings:
     context_limit: int = 25
     context_max_age_hours: float = 24.0
     enable_context_attention: bool = True
+    enable_attention_activation: bool = True
+    attention_wake_threshold: float = 0.72
     group_cooldown_seconds: float = 5.0
     group_cooldowns: dict[int, float] = field(default_factory=dict)
     at_cooldown_seconds: float = 2.0
@@ -293,6 +317,8 @@ class Settings:
     kb_min_score: float = 0.62
     auto_profile_growth: bool = True
     profile_growth_interval: int = 50
+    enable_owner_memory: bool = True
+    owner_memory_sync_interval: int = 6
     max_images_per_request: int = 3
     auto_caption_images: bool = False
 
@@ -359,6 +385,17 @@ class Settings:
         self.enable_context_attention = _parse_bool(
             env.get("ENABLE_CONTEXT_ATTENTION", ""),
             default=True,
+        )
+        self.enable_attention_activation = _parse_bool(
+            env.get("ENABLE_ATTENTION_ACTIVATION", ""),
+            default=True,
+        )
+        self.attention_wake_threshold = _safe_float(
+            env.get("ATTENTION_WAKE_THRESHOLD", ""),
+            fallback=self.attention_wake_threshold,
+            field_name="ATTENTION_WAKE_THRESHOLD",
+            min_val=0.3,
+            max_val=1.0,
         )
         self.group_cooldown_seconds = _safe_float(
             env.get("GROUP_COOLDOWN_SECONDS", ""),
@@ -499,6 +536,13 @@ class Settings:
             fallback=self.profile_growth_interval,
             field_name="PROFILE_GROWTH_INTERVAL",
             min_val=15,
+        )
+        self.enable_owner_memory = _parse_bool(env.get("ENABLE_OWNER_MEMORY", ""), default=True)
+        self.owner_memory_sync_interval = _safe_int(
+            env.get("OWNER_MEMORY_SYNC_INTERVAL", ""),
+            fallback=self.owner_memory_sync_interval,
+            field_name="OWNER_MEMORY_SYNC_INTERVAL",
+            min_val=2,
         )
         self.auto_caption_images = _parse_bool(env.get("AUTO_CAPTION_IMAGES", ""), default=False)
 

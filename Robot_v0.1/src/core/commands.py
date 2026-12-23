@@ -10,17 +10,33 @@ import time
 from typing import Any, Awaitable, Callable
 
 from actions import ActionRegistry
-from config import Settings
-from content_assets import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
-from knowledge import KnowledgeBase
-from llm import GeminiLLM
-from memory import MemoryStore
-from profile_growth import ProfileGrowthService
-from tools import DynamicInterjectionTracker, MessageDebouncer, extract_command_text
+from core.changelog_tool import ChangelogManager
+from core.config import Settings
+from core.content_assets import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
+from core.knowledge import KnowledgeBase
+from core.llm import GeminiLLM
+from core.memory import MemoryStore
+from core.owner_memory import (
+    OwnerMemoryService,
+    extract_mmdd_from_text,
+    infer_owner_memory_category,
+)
+from core.profile_growth import ProfileGrowthService
+from core.tools import DynamicInterjectionTracker, MessageDebouncer, extract_command_text
 
 logger = logging.getLogger(__name__)
 
-_ADMIN_CMDS = (
+# 仅限 OWNER_QQ 本人使用的主人全局深层记忆管理指令集合
+_OWNER_MEMORY_CMDS: tuple[str, ...] = (
+    "/记主人",
+    "/看主人记忆",
+    "/主人记忆",
+    "/忘主人记忆",
+    "/同步主人记忆",
+)
+
+# 仅限管理员（ADMIN_USERS 与 OWNER_QQ）使用的会话与运维指令集合
+_ADMIN_CMDS: tuple[str, ...] = (
     "/静音",
     "/闭嘴",
     "/恢复",
@@ -34,6 +50,9 @@ _ADMIN_CMDS = (
     "/成长",
     "/更新知识库",
     "/重载知识库",
+    "/记更新",
+    "/写更新",
+    "/记录更新",
     "/状态",
     "/status",
 )
@@ -51,6 +70,7 @@ class CommandContext:
     at_user_ids: list[int]
     is_private: bool
     is_at_bot: bool = False
+    send_text: Callable[..., Awaitable[int | None]] | None = None
 
 
 class CommandHandler:
@@ -68,6 +88,8 @@ class CommandHandler:
         debouncer: MessageDebouncer[Any],
         actions: ActionRegistry,
         growth: ProfileGrowthService,
+        owner_memory: OwnerMemoryService,
+        changelog: ChangelogManager,
         muted_sessions: set[int],
         send_text: Callable[..., Awaitable[int | None]],
         get_runtime_stats: Callable[[], tuple[int, int]],
@@ -84,6 +106,8 @@ class CommandHandler:
         self.debouncer = debouncer
         self.actions = actions
         self.growth = growth
+        self.owner_memory = owner_memory
+        self.changelog = changelog
         self._muted_sessions = muted_sessions
         self._send_text = send_text
         self._get_runtime_stats = get_runtime_stats
@@ -106,7 +130,8 @@ class CommandHandler:
         return f"- 昵称：{ctx.nickname} | QQ：{ctx.user_id} | 身份：{role_label} | 备注：{memo}"
 
     async def _reply(self, ctx: CommandContext, text: str) -> int | None:
-        return await self._send_text(
+        sender = ctx.send_text or self._send_text
+        return await sender(
             target_id=ctx.target_id,
             text=text,
             is_private=ctx.is_private,
@@ -128,6 +153,8 @@ class CommandHandler:
 
         if await self._handle_help(ctx, cmd, pfx, is_admin):
             return True
+        if await self._handle_changelog_query(ctx, cmd):
+            return True
         if await self._handle_kb_query(ctx, cmd, pfx, is_admin):
             return True
         if await self._handle_summary(ctx, cmd):
@@ -135,6 +162,8 @@ class CommandHandler:
         if await self._handle_profile_commands(ctx, cmd):
             return True
         if await self._handle_meme_commands(ctx, cmd, pfx, is_admin):
+            return True
+        if await self._handle_owner_memory_commands(ctx, cmd, pfx):
             return True
         if await self._handle_admin_commands(ctx, cmd, pfx, is_admin):
             return True
@@ -149,21 +178,41 @@ class CommandHandler:
                 "1. 直接文字、发图片/表情包，或引用消息和我聊",
                 f"2. {pfx}/查攻略 <问题> — 检索星际公民攻略；{pfx}/查梗 <词> — 联网查热梗",
                 f"3. {pfx}/总结 [数量/时间] — 总结私聊记录（如 {pfx}/总结、{pfx}/总结 今天）",
-                f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 备注 | {pfx}/看档案",
+                f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 备注 | {pfx}/看档案 | {pfx}/更新日志",
             ]
         else:
             lines = [
                 f"喵~ 我是{self.cfg.bot_name}！群内指令请加前缀「{self.cfg.command_prefix}」（或 @我）：",
                 "1. 直接 @我 或叫我名字，就能陪你聊天、看图、接热梗、问星际公民攻略、自然语言点名互动",
-                f"2. {pfx}/查攻略 <问题> — 查星际公民攻略 | {pfx}/查梗 <词> — 联网查最新热梗",
+                f"2. {pfx}/查攻略 <问题> — 查星际公民攻略 | {pfx}/查梗 <词> — 联网查最新热梗 | {pfx}/更新日志 — 查看最近更新",
                 f"3. {pfx}/总结 [数量/时间] — 总结群聊内容（如 {pfx}/总结、{pfx}/总结 100、{pfx}/总结 今天）",
                 f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 [@群友] 备注 | {pfx}/关系 @A @B 关系 | {pfx}/看档案",
             ]
         if is_admin:
             lines.append(
-                f"【管理员指令】{pfx}/静音、{pfx}/恢复、{pfx}/状态、{pfx}/清空上下文、{pfx}/忘记、{pfx}/忘关系、{pfx}/忘梗、{pfx}/提炼档案、{pfx}/更新知识库"
+                f"【管理员指令】{pfx}/静音、{pfx}/恢复、{pfx}/状态、{pfx}/清空上下文、{pfx}/忘记、{pfx}/忘关系、{pfx}/忘梗、{pfx}/提炼档案、{pfx}/更新知识库、{pfx}/记更新"
+            )
+        if self._is_owner(ctx.user_id):
+            lines.append(
+                f"【主人深层记忆】{pfx}/记主人 [私密] <内容>、{pfx}/看主人记忆、{pfx}/忘主人记忆 <ID/词>、{pfx}/同步主人记忆"
             )
         await self._reply(ctx, "\n".join(lines))
+        return True
+
+    async def _handle_changelog_query(self, ctx: CommandContext, cmd: str) -> bool:
+        matched_prefix = ""
+        for prefix in ("/更新日志", "/更新", "/版本", "/changelog"):
+            if cmd == prefix or cmd.startswith(prefix + " "):
+                matched_prefix = prefix
+                break
+        if not matched_prefix:
+            return False
+
+        arg = cmd[len(matched_prefix) :].strip()
+        limit = 5
+        if arg.isdigit():
+            limit = max(1, min(12, int(arg)))
+        await self._reply(ctx, self.changelog.format_for_command(limit=limit))
         return True
 
     async def _handle_kb_query(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
@@ -404,6 +453,123 @@ class CommandHandler:
 
         return False
 
+    async def _handle_owner_memory_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        if not any(cmd == c or cmd.startswith(c + " ") for c in _OWNER_MEMORY_CMDS):
+            return False
+        if not self._is_owner(ctx.user_id):
+            await self._reply(ctx, "呜喵，主人深层记忆指令只有主人本人才可以用哦~")
+            return True
+
+        if cmd == "/记主人" or cmd.startswith("/记主人 "):
+            raw_arg = cmd[len("/记主人") :].strip()
+            share_in_group = True
+            for priv_tag in ("私密 ", "仅私聊 ", "[私密]", "（私密）", "(私密)"):
+                if raw_arg.startswith(priv_tag):
+                    share_in_group = False
+                    raw_arg = raw_arg[len(priv_tag) :].strip()
+                    break
+            if not raw_arg:
+                await self._reply(
+                    ctx,
+                    f"用法：{pfx}/记主人 [私密] <内容>\n"
+                    f"示例：{pfx}/记主人 12月23日是我的生日\n"
+                    f"示例：{pfx}/记主人 私密 最近工作有点累（加「私密」仅在私聊记住，绝不在群里提）",
+                )
+                return True
+
+            event_mmdd = extract_mmdd_from_text(raw_arg)
+            category = infer_owner_memory_category(raw_arg, event_mmdd=event_mmdd)
+            mem_id = self.memory.upsert_owner_memory(
+                owner_id=ctx.user_id,
+                category=category,
+                content=raw_arg,
+                share_in_group=share_in_group,
+                event_mmdd=event_mmdd,
+            )
+            scope_tag = "跨群共享" if share_in_group else "仅限私聊"
+            date_tip = f" | 纪念日：{event_mmdd}" if event_mmdd else ""
+            priv_tip = "（提示：私密条目以后直接私聊我记更稳妥哦~）" if (not share_in_group and not ctx.is_private) else ""
+            await self._reply(
+                ctx,
+                f"牢记在心啦主人喵~ #{mem_id} [{category}]（{scope_tag}{date_tip}）：{raw_arg}{priv_tip}",
+            )
+            return True
+
+        if cmd in {"/看主人记忆", "/主人记忆"}:
+            owner_ids = list(self.cfg.owner_users) or [ctx.user_id]
+            visible = self.memory.get_owner_memories(
+                owner_ids,
+                for_group=(not ctx.is_private),
+                limit=25,
+            )
+            total_all = self.memory.count_owner_memories(owner_ids)
+            hidden_private = max(0, total_all - len(visible)) if not ctx.is_private else 0
+            if not visible:
+                if hidden_private > 0:
+                    await self._reply(
+                        ctx,
+                        f"公开的跨群记忆还是空的呢~（另有 {hidden_private} 条[仅私聊]记忆已自动隐藏，私聊我发送 /看主人记忆 可查看全部）",
+                    )
+                else:
+                    await self._reply(
+                        ctx,
+                        f"主人深层记忆库还是空的呢~ 和我私聊日常会自动提炼，也可以用 {pfx}/记主人 <内容> 手动记下哦！",
+                    )
+                return True
+
+            today_mmdd = datetime.now().strftime("%m-%d")
+            now = int(time.time())
+            lines = ["【主人深层记忆小本本】"]
+            for m in visible:
+                scope_label = "群共享" if m.share_in_group else "仅私聊"
+                tags = [scope_label]
+                if m.event_mmdd:
+                    tags.append("★今日纪念日" if m.event_mmdd == today_mmdd else f"日期:{m.event_mmdd}")
+                if m.expires_at is not None:
+                    remain_days = max(1, (m.expires_at - now + 86399) // 86400)
+                    tags.append(f"约剩{remain_days}天")
+                lines.append(f"- #{m.id} [{m.category}] {m.content}（{' | '.join(tags)}）")
+            if hidden_private > 0:
+                lines.append(f"（为保护隐私，另有 {hidden_private} 条[仅私聊]记忆已隐藏，请私聊我查看）")
+            await self._reply(ctx, "\n".join(lines))
+            return True
+
+        if cmd == "/忘主人记忆" or cmd.startswith("/忘主人记忆 "):
+            query = cmd[len("/忘主人记忆") :].strip()
+            if not query:
+                await self._reply(ctx, f"用法：{pfx}/忘主人记忆 <编号ID 或 关键词>（先发 {pfx}/看主人记忆 查看编号）")
+                return True
+            owner_ids = list(self.cfg.owner_users) or [ctx.user_id]
+            removed = self.memory.delete_owner_memory(owner_ids, query)
+            await self._reply(
+                ctx,
+                f"已从主人深层记忆中抹掉 {removed} 条相关记录啦~"
+                if removed > 0
+                else f"主人深层记忆里没找到匹配「{query}」的条目呢~",
+            )
+            return True
+
+        if cmd == "/同步主人记忆":
+            await self._reply(ctx, "收到主人！正在翻看我们的私聊记录提炼最新深层记忆...")
+            saved, scanned = await self.owner_memory.sync_from_private(
+                -ctx.user_id,
+                ctx.user_id,
+                manual=True,
+            )
+            if scanned == 0:
+                await self._reply(ctx, "我们还没有新的私聊记录可以提炼呢，先私聊和我唠两句吧~")
+            elif saved == 0:
+                await self._reply(ctx, f"刚翻看了 {scanned} 条私聊消息，里面暂时没有需要新增的长期重点记忆哦~")
+            else:
+                await self._reply(
+                    ctx,
+                    f"同步完成啦主人喵~ 本次扫描 {scanned} 条私聊消息，新增/更新了 {saved} 条深层记忆"
+                    f"（发 {pfx}/看主人记忆 查看）。",
+                )
+            return True
+
+        return False
+
     async def _handle_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
         if not any(cmd == c or cmd.startswith(c + " ") for c in _ADMIN_CMDS):
             return False
@@ -504,6 +670,36 @@ class CommandHandler:
             )
             return True
 
+        for log_prefix in ("/记更新", "/写更新", "/记录更新"):
+            if cmd == log_prefix or cmd.startswith(log_prefix + " "):
+                raw_body = cmd[len(log_prefix) :].strip()
+                if not raw_body:
+                    await self._reply(
+                        ctx,
+                        f"用法：{pfx}/记更新 <更新主题> | <要点1> ; <要点2>\n"
+                        f"示例：{pfx}/记更新 优化群聊节奏 | 缩短追问等待 ; 减少重复表情包",
+                    )
+                    return True
+                normalized = raw_body.replace("｜", "|")
+                if "|" in normalized:
+                    title_part, items_part = normalized.split("|", 1)
+                    title = title_part.strip()
+                    items = [
+                        seg.strip()
+                        for seg in re.split(r"[;；\n]+", items_part)
+                        if seg.strip()
+                    ]
+                else:
+                    title = normalized.strip()
+                    items = [title]
+                entry = self.changelog.append_entry(title=title, items=items)
+                await self._reply(
+                    ctx,
+                    f"新版本记录已写入小本本并热生效啦喵~ {entry.version} | {entry.date} | {entry.title}"
+                    f"（共 {len(entry.items)} 条要点，随时可以问我更新了什么或发 {pfx}/更新日志 查看）",
+                )
+                return True
+
         if cmd in {"/状态", "/status"}:
             await self._handle_status(ctx)
             return True
@@ -518,12 +714,18 @@ class CommandHandler:
         catchphrase_count = len(self.catchphrases.load_entries())
         meme_count = len(self.memes.load_global_rules()) + len(self.memory.get_session_memes(ctx.session_id))
         kb_files, kb_chunks = self.kb.get_stats()
+        owner_mem_count = self.memory.count_owner_memories(list(self.cfg.owner_users))
         muted_text = "已静音" if ctx.session_id in self._muted_sessions else "正常对话中"
         lines = [
             f"【{self.cfg.bot_name} 运行状态】",
             f"- 当前状态：{muted_text}",
+            f"- 当前版本：{self.changelog.get_current_version_label()}",
             f"- 模型：{self.cfg.gemini_model}（话量：{self.cfg.reply_verbosity}）",
             f"- 本会话已存记录：{msg_count} 条",
+            (
+                f"- 主人深层记忆：{'开' if self.cfg.enable_owner_memory else '关'}"
+                f"（有效 {owner_mem_count} 条 / 每 {self.cfg.owner_memory_sync_interval} 条私聊同步）"
+            ),
             f"- 星际公民攻略库：{kb_files} 个文档 / {kb_chunks} 条片段（自动检索：{'开' if self.cfg.kb_auto_search else '关'}）",
             f"- 表情包库存：{sticker_count} 张（发图概率 {self.cfg.sticker_reply_probability:.0%}）",
             f"- 二次元口癖池：{catchphrase_count} 条（触发概率 {self.cfg.catchphrase_probability:.0%}）",
@@ -534,6 +736,7 @@ class CommandHandler:
                 f" | 自主[PASS]({'开' if self.cfg.allow_ambient_pass else '关'})"
                 f" | +1复读({self.cfg.repeat_plus_one_probability:.0%})"
                 f" | 上下文注意力({'开' if self.cfg.enable_context_attention else '关'})"
+                f" | 关键词唤醒({'开' if self.cfg.enable_attention_activation else '关'}/阈值{self.cfg.attention_wake_threshold:.2f})"
             ),
             (
                 f"- 互动工具：{', '.join(self.actions.list_tool_names())}"

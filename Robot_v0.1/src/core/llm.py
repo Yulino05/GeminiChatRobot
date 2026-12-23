@@ -10,9 +10,9 @@ from typing import Any, Sequence
 from google import genai
 from google.genai import types
 
-from config import Settings
-from memory import StoredMessage, UserProfile, UserRelation
-from tools import (
+from core.config import Settings
+from core.memory import OwnerMemory, StoredMessage, UserProfile, UserRelation
+from core.tools import (
     PreparedImage,
     format_current_time,
     format_timestamp,
@@ -20,6 +20,34 @@ from tools import (
 )
 
 logger = logging.getLogger(__name__)
+
+# === Gemini 生成温度与输出 Token 上限常数 ===
+# 日常闲聊采样温度（略高以保持自然活泼的猫娘口语变化）
+_TEMP_CHAT: float = 0.85
+# 攻略知识库问答采样温度（偏低以减少数值与流程幻觉）
+_TEMP_KNOWLEDGE: float = 0.6
+# 聊天总结采样温度（兼顾准确性与活泼收尾）
+_TEMP_SUMMARY: float = 0.5
+# 联网查梗采样温度（优先忠实搜索结果）
+_TEMP_ONLINE_LOOKUP: float = 0.4
+# 后台图片描述与结构化 JSON 提炼采样温度（要求客观稳定）
+_TEMP_STRUCTURED: float = 0.2
+# 攻略问答场景最小输出 Token 上限
+_KB_MIN_MAX_OUTPUT_TOKENS: int = 600
+# 版本更新介绍场景最小输出 Token 上限
+_CHANGELOG_MIN_MAX_OUTPUT_TOKENS: int = 450
+# 后台图片极简描述输出 Token 上限
+_CAPTION_MAX_OUTPUT_TOKENS: int = 256
+# 群聊/私聊总结报告输出 Token 上限
+_SUMMARY_MAX_OUTPUT_TOKENS: int = 1200
+# 后台提炼群友性格与关系 JSON 输出 Token 上限
+_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS: int = 700
+# 后台提炼主人深层记忆 JSON 输出 Token 上限
+_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS: int = 600
+# 联网查梗回答输出 Token 上限
+_ONLINE_MEME_MAX_OUTPUT_TOKENS: int = 500
+# 本地知识库默认语义向量维度
+_DEFAULT_EMBED_DIM: int = 768
 
 
 @dataclass
@@ -142,6 +170,8 @@ class GeminiLLM:
         allow_pass: bool = False,
         available_stickers: Sequence[str] = (),
         catchphrase_hint: str = "",
+        owner_memory_context: str = "",
+        changelog_context: str = "",
     ) -> str:
         """兼容纯文本调用入口：返回生成的回复文本。"""
         result = await self.chat_reply_with_tools(
@@ -161,6 +191,8 @@ class GeminiLLM:
             allow_pass=allow_pass,
             available_stickers=available_stickers,
             catchphrase_hint=catchphrase_hint,
+            owner_memory_context=owner_memory_context,
+            changelog_context=changelog_context,
             function_declarations=(),
         )
         return result.text
@@ -185,10 +217,15 @@ class GeminiLLM:
         available_stickers: Sequence[str] = (),
         catchphrase_hint: str = "",
         attention_context_block: str = "",
+        owner_memory_context: str = "",
+        changelog_context: str = "",
         function_declarations: Sequence[types.FunctionDeclaration] = (),
     ) -> ChatReplyResult:
         """结合上下文、对话对象身份卡片、在场成员性格与关系、印象和附带图片/表情包，生成回复。"""
         prompt_sections: list[str] = [f"【当前时间】\n{format_current_time()}"]
+
+        if owner_memory_context:
+            prompt_sections.append(owner_memory_context)
 
         profile_block = self._format_profiles(profiles)
         if profile_block:
@@ -225,6 +262,9 @@ class GeminiLLM:
                 f"{meme_context}"
             )
 
+        if changelog_context:
+            prompt_sections.append(changelog_context)
+
         if is_private:
             trigger_hint = f"好友「{current_sender}」正在和你一对一私聊"
         elif is_direct:
@@ -249,7 +289,13 @@ class GeminiLLM:
                 "【字数控制：攻略问答】群友正在问星际公民攻略，请把关键步骤、位置或数值讲清楚"
                 "（简洁有条理，约 2~5 句话，保持猫娘口语化不要太死板）。"
             )
-            max_tokens = max(max_tokens, 600)
+            max_tokens = max(max_tokens, _KB_MIN_MAX_OUTPUT_TOKENS)
+        elif changelog_context:
+            length_guidance = (
+                "【字数控制：介绍近期更新】对方在问你最近更新了什么或有哪些新功能，"
+                "请依据上面的更新日志重点挑最新 1~3 个亮点，用俏皮自然的猫娘口语简洁讲清楚（2~4 句话）。"
+            )
+            max_tokens = max(max_tokens, _CHANGELOG_MIN_MAX_OUTPUT_TOKENS)
 
         sticker_hint = ""
         if available_stickers:
@@ -294,7 +340,7 @@ class GeminiLLM:
 
         config_kwargs: dict[str, Any] = {
             "system_instruction": self.settings.system_prompt,
-            "temperature": 0.6 if (knowledge_context or is_knowledge_query) else 0.85,
+            "temperature": _TEMP_KNOWLEDGE if (knowledge_context or is_knowledge_query) else _TEMP_CHAT,
             "max_output_tokens": max_tokens,
         }
         if function_declarations and not (knowledge_context or is_knowledge_query):
@@ -332,8 +378,8 @@ class GeminiLLM:
                 model=self.settings.gemini_model,
                 contents=contents,
                 config=types.GenerateContentConfig(
-                    temperature=0.2,
-                    max_output_tokens=256,
+                    temperature=_TEMP_STRUCTURED,
+                    max_output_tokens=_CAPTION_MAX_OUTPUT_TOKENS,
                 ),
             )
             return self._extract_text(response)
@@ -367,8 +413,8 @@ class GeminiLLM:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=self.settings.summary_prompt,
-                    temperature=0.5,
-                    max_output_tokens=1200,
+                    temperature=_TEMP_SUMMARY,
+                    max_output_tokens=_SUMMARY_MAX_OUTPUT_TOKENS,
                 ),
             )
             result = self._extract_text(response)
@@ -382,7 +428,7 @@ class GeminiLLM:
         texts: Sequence[str],
         *,
         task_type: str = "RETRIEVAL_DOCUMENT",
-        output_dim: int = 768,
+        output_dim: int = _DEFAULT_EMBED_DIM,
     ) -> list[list[float]] | None:
         """批量生成文本语义向量，供本地知识库 RAG 检索使用。"""
         if not texts:
@@ -441,8 +487,8 @@ class GeminiLLM:
                 model=self.settings.gemini_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
-                    temperature=0.2,
-                    max_output_tokens=700,
+                    temperature=_TEMP_STRUCTURED,
+                    max_output_tokens=_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS,
                     response_mime_type="application/json",
                 ),
             )
@@ -462,6 +508,75 @@ class GeminiLLM:
         except Exception as exc:
             logger.warning("后台提炼群友性格与关系失败: %s", exc)
             return {"profiles": [], "relations": []}
+
+    async def extract_owner_memories(
+        self,
+        *,
+        messages: Sequence[StoredMessage],
+        existing_memories: Sequence[OwnerMemory],
+        current_time_str: str,
+    ) -> list[dict[str, Any]]:
+        """从主人私聊中提炼高价值深层记忆胶囊（生日/纪念日/偏好/近况/约定），自动分级私密性。"""
+        if not messages:
+            return []
+
+        transcript = self._format_history(messages)
+        if existing_memories:
+            old_lines = [
+                f"- [{m.category}]{'(' + m.event_mmdd + ')' if m.event_mmdd else ''} {m.content}"
+                f"（{'可跨群' if m.share_in_group else '仅私聊'}）"
+                for m in existing_memories
+            ]
+            old_block = "\n".join(old_lines)
+        else:
+            old_block = "（暂无）"
+
+        prompt = (
+            "你是主人的贴心长期记忆整理助手。请从下面一段【主人与机器人的私聊记录】中，"
+            "提炼出值得跨群长期记住的「主人重要事实胶囊」。\n\n"
+            f"【当前时间】\n{current_time_str}\n\n"
+            f"【已记住的主人深层记忆】\n{old_block}\n\n"
+            f"【最近私聊记录】\n{transcript}\n\n"
+            "【严格提取规则】\n"
+            "1. 只提炼主人明确说出的重要事实：生日/纪念日、长期喜好/雷点/称呼习惯、近期重要状态（如生病/出差/考试/放假/旅游）、或交代机器人的约定；\n"
+            "   普通寒暄、随口调侃、一次性闲聊不要提炼！若没有值得新记住的内容，返回空列表。\n"
+            "2. 相对日期必须结合【当前时间】换算为具体日期！例如当前是 2026-12-23，主人说「今天是我生日」→ "
+            'category="纪念日", content="12月23日是主人的生日", event_mmdd="12-23", ttl_days=null。\n'
+            "3. 严格做好隐私分级（share_in_group）：\n"
+            "   - true（可同步到亲友群）：生日/纪念日、公开兴趣爱好、称呼偏好、可以大方聊的近况（如放假/打游戏/旅游）；\n"
+            "   - false（仅限私聊，绝不可在群里泄露）：情绪倾诉/私密吐槽、健康隐私、感情/工作秘密、住址/手机号/账号，或主人说「别告诉别人/保密/私下说」。\n"
+            "4. 时效设置（ttl_days）：生日、偏好、长期约定填 null（永久有效）；短期近况（如今天感冒、这周出差、明天考试）填 3~14 之间的合理天数。\n"
+            "5. 与已有记忆完全重复的不要重复输出；每条 content 控制在 40 字以内，客观清晰。\n"
+            "严格输出如下 JSON：\n"
+            '{"memories": [{"category": "纪念日", "content": "12月23日是主人的生日", '
+            '"share_in_group": true, "event_mmdd": "12-23", "ttl_days": null}]}'
+        )
+
+        try:
+            response = await self._get_client().aio.models.generate_content(
+                model=self.settings.gemini_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=_TEMP_STRUCTURED,
+                    max_output_tokens=_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw_text = self._extract_text(response)
+            if not raw_text:
+                return []
+            cleaned = raw_text.strip()
+            if cleaned.startswith("```"):
+                cleaned = cleaned.strip("`").lstrip("json").strip()
+            data = json.loads(cleaned)
+            if isinstance(data, dict) and isinstance(data.get("memories"), list):
+                return [item for item in data["memories"] if isinstance(item, dict)]
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict)]
+            return []
+        except Exception as exc:
+            logger.warning("后台提炼主人深层记忆失败: %s", exc)
+            return []
 
     async def lookup_meme_online(
         self,
@@ -486,8 +601,8 @@ class GeminiLLM:
                 contents="\n\n".join(sections),
                 config=types.GenerateContentConfig(
                     system_instruction=self.settings.system_prompt,
-                    temperature=0.4,
-                    max_output_tokens=500,
+                    temperature=_TEMP_ONLINE_LOOKUP,
+                    max_output_tokens=_ONLINE_MEME_MAX_OUTPUT_TOKENS,
                     tools=[types.Tool(google_search=types.GoogleSearch())],
                 ),
             )

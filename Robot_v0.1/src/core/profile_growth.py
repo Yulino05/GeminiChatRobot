@@ -5,11 +5,19 @@ from __future__ import annotations
 import logging
 from typing import Any, Awaitable, Callable
 
-from config import Settings
-from llm import GeminiLLM
-from memory import MemoryStore
+from core.config import Settings
+from core.llm import GeminiLLM
+from core.memory import MemoryStore
 
 logger = logging.getLogger(__name__)
+
+# === 群友性格与关系增量提炼阈值常数 ===
+# 手动执行 `/提炼档案` 所需的最少新增用户消息条数
+_MIN_MANUAL_GROWTH_MESSAGES: int = 3
+# 后台自动成长触发模型提炼所需的最少新增用户消息条数
+_MIN_AUTO_GROWTH_MESSAGES: int = 8
+# 单次成长任务从 SQLite 读取水位线之后新消息的最小拉取上限
+_MIN_GROWTH_FETCH_LIMIT: int = 120
 
 
 class ProfileGrowthService:
@@ -58,14 +66,14 @@ class ProfileGrowthService:
         self._running_sessions.add(session_id)
         try:
             last_id = self.memory.get_last_growth_msg_id(session_id)
-            fetch_limit = max(sample_limit * 2, 120)
+            fetch_limit = max(sample_limit * 2, _MIN_GROWTH_FETCH_LIMIT)
             messages = self.memory.get_messages_after_id(
                 session_id,
                 after_id=last_id,
                 limit=fetch_limit,
             )
             user_msgs = [m for m in messages if m.role == "user"]
-            min_needed = 3 if manual else 8
+            min_needed = _MIN_MANUAL_GROWTH_MESSAGES if manual else _MIN_AUTO_GROWTH_MESSAGES
             if len(user_msgs) < min_needed:
                 return 0, 0, len(user_msgs)
 

@@ -9,8 +9,9 @@ import random
 import re
 from typing import Any, Sequence
 
-_STICKER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-# 兼容 [表情:xxx]、[表情包:xxx]、[发了表情包:xxx]、[发送表情包:xxx] 及裸 [表情包]
+# 支持自动扫描入库的本地表情包图片文件扩展名集合
+_STICKER_EXTENSIONS: set[str] = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+# 提取回复末尾表情包标签的正则（兼容 [表情:xxx]、[发了表情包:xxx] 及裸 [表情包]）
 _STICKER_TAG_RE = re.compile(
     r"\[(?:发了表情包|发送表情包|表情包|发表情|表情)(?:[:：]\s*([^\]\s]+))?\s*\]"
 )

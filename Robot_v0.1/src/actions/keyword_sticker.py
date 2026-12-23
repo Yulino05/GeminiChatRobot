@@ -12,11 +12,14 @@ from typing import Any, Sequence
 from google.genai import types
 
 from actions.base import ActionContext, ActionTool
-from content_assets import StickerManager
+from core.content_assets import StickerManager
 
 logger = logging.getLogger(__name__)
 
-AI_ACTION_TOOL_NAME = "trigger_action_sticker"
+# 暴露给 Gemini Function Calling 的互动表情包工具函数名
+AI_ACTION_TOOL_NAME: str = "trigger_action_sticker"
+# 先发吐槽文字再紧接发表情包时的拟人停顿区间（秒）
+_ACTION_COMMENT_DELAY_RANGE: tuple[float, float] = (0.35, 0.7)
 
 
 @dataclass
@@ -218,7 +221,7 @@ class KeywordStickerAction(ActionTool):
                 is_private=ctx.is_private,
                 reply_message_id=None,
             )
-            await asyncio.sleep(random.uniform(0.35, 0.7))
+            await asyncio.sleep(random.uniform(*_ACTION_COMMENT_DELAY_RANGE))
 
         if ctx.send_image is None:
             return False

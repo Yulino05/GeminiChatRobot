@@ -12,7 +12,17 @@ from actions.base import ActionContext, ActionTool
 
 logger = logging.getLogger(__name__)
 
-_REPEAT_IGNORED_PREFIXES = ("/", "[图片", "[表情", "[语音", "[视频", "[文件", "[CQ:", "@")
+# 不参与 +1 复读队形检测的消息前缀（指令、媒体占位符、CQ 码与 @ 开头）
+_REPEAT_IGNORED_PREFIXES: tuple[str, ...] = (
+    "/",
+    "[图片",
+    "[表情",
+    "[语音",
+    "[视频",
+    "[文件",
+    "[CQ:",
+    "@",
+)
 
 
 @dataclass

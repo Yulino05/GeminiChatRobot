@@ -25,9 +25,17 @@ from typing import Any
 from PIL import Image
 
 from actions import RepeatDetector
-from config import BASE_DIR, settings
-from memory import MemoryStore
-from tools import (
+from adapters import (
+    IncomingMessage,
+    NapCatAdapter,
+    PlatformAdapter,
+    parse_group_message_event,
+    parse_private_message_event,
+)
+from core.brain import BotBrain
+from core.config import BASE_DIR, settings
+from core.memory import MemoryStore
+from core.tools import (
     CatchphraseManager,
     DynamicInterjectionTracker,
     GroupCooldown,
@@ -41,8 +49,6 @@ from tools import (
     extract_command_text,
     extract_sticker_tag,
     is_pass_reply,
-    parse_group_message_event,
-    parse_private_message_event,
     resolve_reply_length_profile,
     should_trigger_reply,
     split_human_bubbles,
@@ -51,7 +57,7 @@ from tools import (
 
 # === 1. 离线单元测试（零外部依赖、不消耗 API 额度） ===
 def run_unit_tests() -> None:
-    print("=== [1/10] 测试 MemoryStore (SQLite 建表与读写) ===")
+    print("=== [1/12] 测试 MemoryStore (SQLite 建表与读写) ===")
     with tempfile.TemporaryDirectory() as tmpdir:
         db_file = Path(tmpdir) / "test_memory.db"
         store = MemoryStore(db_file)
@@ -149,7 +155,7 @@ def run_unit_tests() -> None:
             store.close()
     print("  PASS: MemoryStore 读写、哈希缓存、过期过滤、水位线与群友档案正常")
 
-    print("=== [2/10] 测试 OneBot v11 消息解析 (Array 与 CQ 码) ===")
+    print("=== [2/12] 测试 OneBot v11 消息解析 (Array 与 CQ 码) ===")
     array_event = {
         "group_id": 100001,
         "user_id": 20001,
@@ -196,7 +202,7 @@ def run_unit_tests() -> None:
     assert parsed_priv.text == "私聊测试一下"
     print("  PASS: OneBot 群聊/私聊消息段与 CQ 码解析正常")
 
-    print("=== [3/10] 测试图片透明底处理与 GIF 动图抽帧拼接 ===")
+    print("=== [3/12] 测试图片透明底处理与 GIF 动图抽帧拼接 ===")
     # 1) 透明 PNG
     png_buf = io.BytesIO()
     Image.new("RGBA", (300, 300), (255, 100, 100, 128)).save(png_buf, format="PNG")
@@ -226,13 +232,15 @@ def run_unit_tests() -> None:
         )
     print("  PASS: 静态图转码与动图 3 帧拼接正常")
 
-    print("=== [4/10] 测试触发判断与冷却控制 ===")
+    print("=== [4/12] 测试触发判断与冷却控制 ===")
     cd = GroupCooldown(normal_seconds=10.0, at_seconds=1.0, per_group_seconds={100001: 0.0, 100002: 30.0})
     trigger, is_direct = should_trigger_reply(parsed, ["及其喵", "糖糖"], 0.0, cd)
     assert trigger is True and is_direct is True
     cd.mark_replied(100001)
     trigger_again, _ = should_trigger_reply(parsed, ["及其喵", "糖糖"], 0.0, cd)
     assert trigger_again is False, "冷却期内不应重复触发"
+    assert cd.remaining_seconds(100001, is_direct=True) > 0.0
+    assert cd.remaining_seconds(100001, is_direct=False) == 0.0
     # 验证分群非 @ 冷却：100001 设为 0s 可立即插话，100002 设为 30s 被拦截
     cd.mark_replied(100002)
     assert cd.can_reply(100001, is_direct=False) is True
@@ -331,8 +339,8 @@ def run_unit_tests() -> None:
     assert rep.observe_and_should_repeat(group_id=100001, user_id=5, text="[图片/表情包]", probability=1.0) is None
     print("  PASS: 触发判断、分群冷却、动态插话、分段连发、[PASS]与+1复读正常")
 
-    print("=== [5/10] 测试 .env 配置热重载与容错保护 ===")
-    from config import Settings
+    print("=== [5/12] 测试 .env 配置热重载与容错保护 ===")
+    from core.config import Settings
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_env = Path(tmpdir) / ".env"
@@ -372,7 +380,7 @@ def run_unit_tests() -> None:
         assert cfg.reload_if_changed() is False
     print("  PASS: .env 热重载与格式容错正常")
 
-    print("=== [6/10] 测试本地表情包扫描、标签解析与 Base64 编码 ===")
+    print("=== [6/12] 测试本地表情包扫描、标签解析与 Base64 编码 ===")
     with tempfile.TemporaryDirectory() as tmpdir:
         s_dir = Path(tmpdir) / "emojy"
         (s_dir / "开心").mkdir(parents=True)
@@ -453,7 +461,7 @@ def run_unit_tests() -> None:
         assert trig3 is False and hits3 == []
     print("  PASS: 表情包、二次元口癖与热梗词典按需命中正常")
 
-    print("=== [7/10] 测试连发消息合并 (MessageDebouncer) ===")
+    print("=== [7/12] 测试连发消息合并 (MessageDebouncer) ===")
 
     async def _test_debouncer() -> None:
         flushed: list[tuple[int, list[str]]] = []
@@ -506,8 +514,8 @@ def run_unit_tests() -> None:
     asyncio.run(_test_debouncer())
     print("  PASS: 连发消息窗口合并与上限立即触发正常")
 
-    print("=== [8/10] 测试星际公民本地 RAG 知识库切分、增量索引与检索 ===")
-    from knowledge import KnowledgeBase, chunk_document
+    print("=== [8/12] 测试星际公民本地 RAG 知识库切分、增量索引与检索 ===")
+    from core.knowledge import KnowledgeBase, chunk_document
 
     sample_md = (
         "# 星际公民打捞攻略\n\n"
@@ -544,7 +552,7 @@ def run_unit_tests() -> None:
     asyncio.run(_test_kb())
     print("  PASS: 星际公民知识库标题切分、增量索引与关键词检索正常")
 
-    print("=== [9/10] 测试解耦互动工具层 (纯自然语言 Function Calling) 与拆分模块 ===")
+    print("=== [9/12] 测试解耦互动工具层 (纯自然语言 Function Calling) 与拆分模块 ===")
     from actions import (
         AI_ACTION_TOOL_NAME,
         ActionContext,
@@ -552,11 +560,12 @@ def run_unit_tests() -> None:
         KeywordStickerAction,
         RepeatPlusOneAction,
     )
-    from commands import CommandContext, CommandHandler
+    from core.commands import CommandContext, CommandHandler
+    from core.profile_growth import ProfileGrowthService
     from main import SingleInstanceLock
-    from profile_growth import ProfileGrowthService
 
     assert CommandContext is not None and CommandHandler is not None and ProfileGrowthService is not None
+    assert BotBrain is not None and NapCatAdapter is not None and PlatformAdapter is not None
 
     with tempfile.TemporaryDirectory() as lock_tmp:
         lk1 = SingleInstanceLock(Path(lock_tmp) / "bot.lock", Path(lock_tmp) / "bot.pid")
@@ -653,11 +662,78 @@ def run_unit_tests() -> None:
             mem.close()
 
     asyncio.run(_test_actions())
-    print("  PASS: 纯自然语言互动工具层与拆分模块全部正常")
 
-    print("=== [10/10] 测试应用层上下文注意力机制 (五维打分 / 话题召回 / 动态裁剪) ===")
-    from context_attention import ContextAttentionEngine, compute_context_budget
-    from memory import StoredMessage
+    # 验证「大脑 (BotBrain) + 自定义外设 (PlatformAdapter)」完全解耦可独立运行（模拟 B站/Discord 外设）
+    async def _test_core_adapter_decoupling() -> None:
+        with tempfile.TemporaryDirectory() as ad_tmp:
+            ad_root = Path(ad_tmp)
+            ad_env = ad_root / ".env"
+            ad_env.write_text("BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\n", encoding="utf-8")
+            ad_cl = ad_root / "changelog.md"
+            ad_cl.write_text("## v0.2.0 | 2026-12-24 | 大脑与外设解耦\n- 支持多平台外设接入\n", encoding="utf-8")
+            ad_cfg = Settings(
+                env_path=ad_env,
+                db_path=ad_root / "Memory.db",
+                knowledge_db_path=ad_root / "Knowledge.db",
+                changelog_path=ad_cl,
+            )
+            brain = BotBrain(ad_cfg)
+            sent_out: list[tuple[int, str, bool]] = []
+
+            class _MockBilibiliAdapter(PlatformAdapter):
+                platform_name = "bilibili"
+
+                async def send_text(
+                    self,
+                    *,
+                    target_id: int,
+                    text: str,
+                    is_private: bool,
+                    reply_message_id: int | None = None,
+                ) -> int | None:
+                    sent_out.append((target_id, text, is_private))
+                    return 777
+
+                async def send_image(
+                    self,
+                    *,
+                    target_id: int,
+                    image_path: Path,
+                    is_private: bool,
+                    at_user_ids: Any = (),
+                ) -> int | None:
+                    return 778
+
+                async def run_forever(self) -> None:
+                    return None
+
+            try:
+                mock_adapter = _MockBilibiliAdapter()
+                msg = IncomingMessage(
+                    platform="bilibili",
+                    session_id=90001,
+                    target_id=90001,
+                    user_id=50001,
+                    self_id=99999,
+                    message_id=1001,
+                    nickname="B站观众",
+                    text="暮暮 /更新日志",
+                    display_content="暮暮 /更新日志",
+                    is_private=False,
+                    is_at_bot=True,
+                )
+                await brain.handle_incoming(msg, mock_adapter)
+                assert len(sent_out) == 1
+                assert sent_out[0][0] == 90001 and "v0.2.0" in sent_out[0][1]
+            finally:
+                await brain.shutdown()
+
+    asyncio.run(_test_core_adapter_decoupling())
+    print("  PASS: 大脑/外设解耦架构与纯自然语言互动工具层全部正常")
+
+    print("=== [10/12] 测试应用层注意力机制 (上下文分层 + 关键词/话题注意力唤醒) ===")
+    from core.context_attention import AttentionKeywordManager, ContextAttentionEngine, compute_context_budget
+    from core.memory import StoredMessage
 
     now_ts = int(time.time())
     mock_history = [
@@ -705,14 +781,305 @@ def run_unit_tests() -> None:
     assert res_attn.dropped_count >= 1
     formatted_attn = attn.format_for_prompt(res_attn, is_private=False)
     assert "【核心焦点上下文" in formatted_attn
-    print("  PASS: 应用层上下文注意力打分、话题召回、噪音裁剪与分层格式化正常")
+
+    # 验证注意力关键词唤醒模式（水词抑制 / 兴趣词+提问唤醒 / 延续话头唤醒 / 连聊降温 / 短英文词边界保护）
+    with tempfile.TemporaryDirectory() as kw_tmp:
+        ak_file = Path(kw_tmp) / "attention_keywords.txt"
+        ak_file.write_text("星际公民,SC,30k,派罗,秃鹫 | 0.42\nAI,烤鱼 | 0.30\n", encoding="utf-8")
+        ak_mgr = AttentionKeywordManager(ak_file)
+        rules = ak_mgr.load_rules()
+        assert ak_mgr.count_keywords() == 7
+
+        # 1) 纯水词被 0 Token 抑制
+        r_noise = attn.evaluate_activation(
+            text="哈哈",
+            has_images=False,
+            base_probability=0.10,
+            dynamic_probability=0.05,
+            dynamic_cooldown_scale=1.0,
+            dynamic_mode="平时降频",
+            is_owner=False,
+            in_active_window=False,
+            ambient_streak=0,
+            max_ambient_streak=4,
+            keyword_rules=rules,
+        )
+        assert r_noise.effective_probability <= 0.01 and r_noise.direct_wake is False
+
+        # 2) 短英文词边界保护（mail 不误命中 AI，script 不误命中 SC）
+        r_mail = attn.evaluate_activation(
+            text="check my mail script",
+            has_images=False,
+            base_probability=0.10,
+            dynamic_probability=0.05,
+            dynamic_cooldown_scale=1.0,
+            dynamic_mode="平时降频",
+            is_owner=False,
+            in_active_window=False,
+            ambient_streak=0,
+            max_ambient_streak=4,
+            keyword_rules=rules,
+        )
+        assert r_mail.matched_keywords == []
+
+        # 3) 高兴趣关键词 + 提问 → 高注意力软激活
+        r_sc = attn.evaluate_activation(
+            text="星际公民 30k 以后秃鹫号怎么找回？",
+            has_images=False,
+            base_probability=0.10,
+            dynamic_probability=0.05,
+            dynamic_cooldown_scale=1.0,
+            dynamic_mode="平时降频",
+            is_owner=False,
+            in_active_window=False,
+            ambient_streak=0,
+            max_ambient_streak=4,
+            keyword_rules=rules,
+        )
+        assert r_sc.direct_wake is True and r_sc.effective_probability >= 0.65
+
+        # 4) 紧接机器人话头延续 → 无需 @ 也能高概率自然接话
+        r_cont = attn.evaluate_activation(
+            text="派罗那边海盗多不多？",
+            has_images=False,
+            base_probability=0.10,
+            dynamic_probability=0.20,
+            dynamic_cooldown_scale=0.4,
+            dynamic_mode="连聊提频",
+            is_owner=False,
+            in_active_window=True,
+            ambient_streak=1,
+            max_ambient_streak=4,
+            keyword_rules=rules,
+            recent_bot_texts=["那我们去派罗拉货喵"],
+        )
+        assert r_cont.direct_wake is True and "延续话头" in r_cont.reasons
+
+        # 4b) 刚回复过的同一位群友紧接着追问（未 @ 也没中兴趣词），应高概率自动接住
+        r_same_user = attn.evaluate_activation(
+            text="那加上半个奢华罐头",
+            has_images=False,
+            base_probability=0.10,
+            dynamic_probability=0.20,
+            dynamic_cooldown_scale=0.4,
+            dynamic_mode="连聊提频",
+            is_owner=False,
+            in_active_window=True,
+            ambient_streak=0,
+            max_ambient_streak=4,
+            keyword_rules=rules,
+            recent_bot_texts=["才1.1条就想拐走本喵呀？\n哼，至少得加个豪华罐头才考虑喵~"],
+            is_replied_user=True,
+            seconds_since_bot_reply=18.0,
+        )
+        assert r_same_user.direct_wake is True and r_same_user.effective_probability >= 0.90
+        assert "同人追问" in r_same_user.reasons
+
+        # 5) 连聊达上限自动降温 & 0.0 关闭群保持静默
+        r_cool = attn.evaluate_activation(
+            text="星际公民 30k 以后秃鹫号怎么找回？",
+            has_images=False,
+            base_probability=0.10,
+            dynamic_probability=0.05,
+            dynamic_cooldown_scale=1.0,
+            dynamic_mode="连聊降温",
+            is_owner=False,
+            in_active_window=True,
+            ambient_streak=4,
+            max_ambient_streak=4,
+            keyword_rules=rules,
+        )
+        assert r_cool.direct_wake is False and r_cool.effective_probability < 0.25
+
+        r_off = attn.evaluate_activation(
+            text="星际公民 30k",
+            has_images=False,
+            base_probability=0.0,
+            dynamic_probability=0.0,
+            dynamic_cooldown_scale=1.0,
+            dynamic_mode="关闭",
+            is_owner=True,
+            in_active_window=True,
+            ambient_streak=0,
+            max_ambient_streak=4,
+            keyword_rules=rules,
+        )
+        assert r_off.effective_probability == 0.0
+
+    print("  PASS: 应用层上下文分层与关键词/话题注意力唤醒全部正常")
+
+    print("=== [11/12] 测试主人全局深层记忆 (私聊提炼 + 隐私隔离 + 跨群纪念日高亮) ===")
+    from datetime import datetime
+    from core.owner_memory import OwnerMemoryService, extract_mmdd_from_text, infer_owner_memory_category
+
+    bday_ts = int(datetime(2026, 12, 23, 12, 0, 0).timestamp())
+    normal_ts = int(datetime(2026, 12, 25, 12, 0, 0).timestamp())
+    assert extract_mmdd_from_text("今天是我生日", now_ts=bday_ts) == "12-23"
+    assert extract_mmdd_from_text("12月23日是我的生日", now_ts=normal_ts) == "12-23"
+    assert extract_mmdd_from_text("明天是纪念日", now_ts=bday_ts) == "12-24"
+    assert infer_owner_memory_category("今天是我生日", event_mmdd="12-23") == "纪念日"
+
+    async def _test_owner_memory() -> None:
+        with tempfile.TemporaryDirectory() as om_tmp:
+            om_db = Path(om_tmp) / "owner_mem.db"
+            om_env = Path(om_tmp) / ".env"
+            om_env.write_text("OWNER_QQ=10000001\nENABLE_OWNER_MEMORY=true\nOWNER_MEMORY_SYNC_INTERVAL=4\n", encoding="utf-8")
+            om_cfg = Settings(env_path=om_env)
+            om_store = MemoryStore(om_db)
+
+            class _StubLLM:
+                async def extract_owner_memories(self, **kwargs: Any) -> list[dict[str, Any]]:
+                    return [
+                        {
+                            "category": "纪念日",
+                            "content": "12月23日是主人的生日",
+                            "share_in_group": True,
+                            "event_mmdd": "12-23",
+                            "ttl_days": None,
+                        },
+                        {
+                            "category": "近况",
+                            "content": "主人私下吐槽今天加班很累",
+                            "share_in_group": False,
+                            "event_mmdd": "",
+                            "ttl_days": 5,
+                        },
+                    ]
+
+            om_svc = OwnerMemoryService(
+                cfg=om_cfg,
+                memory=om_store,
+                llm=_StubLLM(),  # type: ignore[arg-type]
+                spawn_task=lambda coro: asyncio.create_task(coro),
+            )
+            try:
+                # 1) 主人私聊写入消息并触发提炼同步
+                priv_sid = -10000001
+                r1 = om_store.save_message(
+                    group_id=priv_sid,
+                    message_id=801,
+                    user_id=10000001,
+                    nickname="测试主人",
+                    role="user",
+                    content="今天是我生日，不过别在群里说我加班很累",
+                )
+                saved, scanned = await om_svc.sync_from_private(priv_sid, 10000001, manual=False)
+                assert saved == 2 and scanned == 1
+                assert om_store.get_last_owner_mem_msg_id(priv_sid) == r1
+
+                # 2) 验证群聊严格过滤私密条目，且过期条目自动隐藏
+                expired_id = om_store.upsert_owner_memory(
+                    owner_id=10000001,
+                    category="近况",
+                    content="上周感冒了",
+                    share_in_group=True,
+                    expires_at=bday_ts - 3600,
+                )
+                assert expired_id > 0
+                group_mems = om_store.get_owner_memories([10000001], for_group=True, now_ts=bday_ts)
+                priv_mems = om_store.get_owner_memories([10000001], for_group=False, now_ts=bday_ts)
+                assert len(group_mems) == 1 and "生日" in group_mems[0].content
+                assert len(priv_mems) == 2
+
+                # 3) 生日当天即使主人暂未发言，也跨群高亮注入生日，且绝不泄露私密内容
+                ctx_bday = om_svc.build_prompt_context(
+                    [10000001],
+                    is_private=False,
+                    owner_present=False,
+                    current_text="大家早上好",
+                    now_ts=bday_ts,
+                )
+                assert "★今天正好是这一天！" in ctx_bday
+                assert "加班很累" not in ctx_bday
+
+                # 4) 非生日当天且群里未出现/未提及主人 → 不注入（省 Token）
+                ctx_unrelated = om_svc.build_prompt_context(
+                    [10000001],
+                    is_private=False,
+                    owner_present=False,
+                    current_text="今晚去派罗拉货吗",
+                    owner_nicknames=["测试主人"],
+                    now_ts=normal_ts,
+                )
+                assert ctx_unrelated == ""
+
+                # 5) 主人在场或私聊场景 → 正常注入（私聊含仅私聊标签）
+                ctx_owner_in_group = om_svc.build_prompt_context(
+                    [10000001],
+                    is_private=False,
+                    owner_present=True,
+                    current_text="我上线了",
+                    now_ts=normal_ts,
+                )
+                assert "12月23日是主人的生日" in ctx_owner_in_group and "加班很累" not in ctx_owner_in_group
+
+                ctx_private = om_svc.build_prompt_context(
+                    [10000001],
+                    is_private=True,
+                    owner_present=True,
+                    current_text="在干嘛",
+                    now_ts=normal_ts,
+                )
+                assert "加班很累" in ctx_private and "仅私聊/勿外传" in ctx_private
+
+                # 6) 按关键词删除记忆
+                assert om_store.delete_owner_memory([10000001], "加班") == 1
+                assert om_store.count_owner_memories([10000001], now_ts=bday_ts) == 1
+            finally:
+                om_store.close()
+
+    asyncio.run(_test_owner_memory())
+    print("  PASS: 主人全局深层记忆提炼、隐私分级与跨群纪念日高亮全部正常")
+
+    print("=== [12/12] 测试版本更新日志感知工具 (热读取 + 自动递增版本 + 意图识别) ===")
+    from core.changelog_tool import ChangelogManager, bump_patch_version
+
+    assert bump_patch_version("v0.1.6") == "v0.1.7"
+    assert bump_patch_version("") == "v0.1.1"
+
+    with tempfile.TemporaryDirectory() as cl_tmp:
+        cl_file = Path(cl_tmp) / "changelog.md"
+        cl_mgr = ChangelogManager(cl_file)
+
+        e1 = cl_mgr.append_entry(
+            title="主人深层记忆",
+            items=["支持从私聊提炼生日并跨群同步"],
+            version="v0.1.5",
+            date_str="2026-12-23",
+        )
+        assert e1.version == "v0.1.5"
+        e2 = cl_mgr.append_entry(
+            title="版本更新感知工具",
+            items=["自然语言问更新内容自动回答", "新增 /更新日志 与 /记更新"],
+            date_str="2026-12-23",
+        )
+        assert e2.version == "v0.1.6"
+
+        loaded = cl_mgr.load_entries()
+        assert len(loaded) == 2
+        assert loaded[0].version == "v0.1.6" and loaded[1].version == "v0.1.5"
+        assert "v0.1.6" in cl_mgr.get_current_version_label()
+
+        # 验证 0 Token 更新意图识别（正例与负例）
+        assert cl_mgr.is_update_query("暮暮你最近更新了什么呀？") is True
+        assert cl_mgr.is_update_query("这次升级多了啥新功能") is True
+        assert cl_mgr.is_update_query("你现在是什么版本") is True
+        assert cl_mgr.is_update_query("晚上吃什么火锅") is False
+        assert cl_mgr.is_update_query("秃鹫号打捞怎么卖货") is False
+
+        prompt_block = cl_mgr.format_for_prompt(limit=2)
+        assert "★最新" in prompt_block and "版本更新感知工具" in prompt_block
+        cmd_block = cl_mgr.format_for_command(limit=2)
+        assert "v0.1.6" in cmd_block and "v0.1.5" in cmd_block
+
+    print("  PASS: 版本更新日志热读取、版本自增与意图识别全部正常")
 
     print("\n全部离线单元测试通过！")
 
 
 # === 2. 终端交互式模拟群聊（测试 Gemini 人设、本地表情包识别、/总结） ===
 async def run_interactive_chat() -> None:
-    from llm import GeminiLLM
+    from core.llm import GeminiLLM
 
     if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
         print("错误：请先在根目录创建 .env 并填入有效的 GEMINI_API_KEY。")

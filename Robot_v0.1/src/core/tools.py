@@ -1,8 +1,4 @@
-"""群聊节奏控制工具：冷却、动态插话、字数档位、连发合并、多气泡拆分与 [PASS] 解析。
-
-协议解析与图片处理已拆至 onebot_parser.py；表情包/口癖/热梗资产管理已拆至 content_assets.py；
-互动动作与复读机已拆至 actions/ 包。本文件保留常用符号重导出以保持向后兼容。
-"""
+"""全平台共用对话节奏控制工具：冷却、动态插话、字数档位、连发合并、多气泡拆分与 [PASS] 解析。"""
 
 from __future__ import annotations
 
@@ -12,9 +8,9 @@ import logging
 import random
 import re
 import time
-from typing import Any, Awaitable, Callable, Generic, TypeVar
+from typing import Any, Awaitable, Callable, Generic, Sequence, TypeVar
 
-from content_assets import (
+from core.content_assets import (
     CatchphraseEntry,
     CatchphraseManager,
     MemeMatch,
@@ -23,11 +19,9 @@ from content_assets import (
     StickerManager,
     extract_sticker_tag,
 )
-from onebot_parser import (
+from core.media import (
     MAX_IMAGE_BYTES,
     MAX_IMAGE_EDGE,
-    ParsedGroupMessage,
-    ParsedPrivateMessage,
     PreparedImage,
     _process_image_sync,
     download_and_prepare_image,
@@ -35,14 +29,19 @@ from onebot_parser import (
     encode_file_to_base64,
     format_current_time,
     format_timestamp,
-    parse_group_message_event,
-    parse_private_message_event,
-    parse_segments,
 )
 
+# 泛型消息类型变量，用于 MessageDebouncer 缓冲队列类型标注
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+# 冷却缩放系数下限，防止极高热度下群冷却被缩放到接近 0 导致刷屏
+_MIN_COOLDOWN_SCALE: float = 0.2
+# 多气泡连发时模拟真人打字停顿的最短等待秒数
+_BUBBLE_TYPING_MIN_SECONDS: float = 0.6
+# 多气泡连发时模拟真人打字停顿的最长等待秒数
+_BUBBLE_TYPING_MAX_SECONDS: float = 2.4
 
 
 class GroupCooldown:
@@ -59,23 +58,40 @@ class GroupCooldown:
         self.per_group_seconds: dict[int, float] = dict(per_group_seconds or {})
         self._last_reply_ts: dict[int, float] = {}
 
+    def _compute_limit(
+        self,
+        group_id: int,
+        is_direct: bool,
+        cooldown_scale: float = 1.0,
+    ) -> float:
+        if is_direct:
+            return self.at_seconds
+        base_limit = self.per_group_seconds.get(group_id, self.normal_seconds)
+        if base_limit <= 0:
+            return 0.0
+        scaled = base_limit * max(_MIN_COOLDOWN_SCALE, cooldown_scale)
+        return min(base_limit, max(self.at_seconds, scaled)) if cooldown_scale < 1.0 else scaled
+
+    def remaining_seconds(
+        self,
+        group_id: int,
+        is_direct: bool,
+        cooldown_scale: float = 1.0,
+    ) -> float:
+        """返回距离冷却结束还剩多少秒（已过冷却则返回 0.0）。"""
+        last = self._last_reply_ts.get(group_id, 0.0)
+        if last <= 0:
+            return 0.0
+        limit = self._compute_limit(group_id, is_direct=is_direct, cooldown_scale=cooldown_scale)
+        return max(0.0, limit - (time.monotonic() - last))
+
     def can_reply(
         self,
         group_id: int,
         is_direct: bool,
         cooldown_scale: float = 1.0,
     ) -> bool:
-        last = self._last_reply_ts.get(group_id, 0.0)
-        if is_direct:
-            limit = self.at_seconds
-        else:
-            base_limit = self.per_group_seconds.get(group_id, self.normal_seconds)
-            if base_limit <= 0:
-                limit = 0.0
-            else:
-                scaled = base_limit * max(0.2, cooldown_scale)
-                limit = min(base_limit, max(self.at_seconds, scaled)) if cooldown_scale < 1.0 else scaled
-        return (time.monotonic() - last) >= limit
+        return self.remaining_seconds(group_id, is_direct=is_direct, cooldown_scale=cooldown_scale) <= 0.0
 
     def mark_replied(self, group_id: int) -> None:
         self._last_reply_ts[group_id] = time.monotonic()
@@ -92,12 +108,22 @@ class DynamicInterjectionTracker:
     def __init__(self) -> None:
         self._last_bot_reply_ts: dict[int, float] = {}
         self._ambient_streak: dict[int, int] = {}
+        self._last_replied_users: dict[int, set[int]] = {}
 
-    def record_bot_reply(self, group_id: int, *, is_direct: bool, active_window: float) -> None:
+    def record_bot_reply(
+        self,
+        group_id: int,
+        *,
+        is_direct: bool,
+        active_window: float,
+        replied_user_ids: Sequence[int] = (),
+    ) -> None:
         now = time.monotonic()
         last = self._last_bot_reply_ts.get(group_id, 0.0)
         in_window = last > 0 and (now - last) <= active_window
         self._last_bot_reply_ts[group_id] = now
+        if replied_user_ids:
+            self._last_replied_users[group_id] = {int(uid) for uid in replied_user_ids}
         if is_direct:
             self._ambient_streak[group_id] = 0
         else:
@@ -106,11 +132,33 @@ class DynamicInterjectionTracker:
     def reset_group(self, group_id: int) -> None:
         self._last_bot_reply_ts.pop(group_id, None)
         self._ambient_streak.pop(group_id, None)
+        self._last_replied_users.pop(group_id, None)
 
     def is_in_active_window(self, group_id: int, active_window: float) -> bool:
         """判断当前会话是否处于机器人刚发言后的「热聊追问窗口」内。"""
         last = self._last_bot_reply_ts.get(group_id, 0.0)
         return last > 0 and (time.monotonic() - last) <= max(0.0, active_window)
+
+    def get_streak_state(self, group_id: int, active_window: float) -> tuple[bool, int]:
+        """返回 (是否处于热聊窗口内, 当前连续主动插话次数)。"""
+        in_window = self.is_in_active_window(group_id, active_window)
+        streak = self._ambient_streak.get(group_id, 0) if in_window else 0
+        return in_window, streak
+
+    def get_reply_affinity(
+        self,
+        group_id: int,
+        user_id: int,
+        active_window: float,
+    ) -> tuple[bool, float | None]:
+        """判断发言者是否是机器人刚刚在活跃窗口内回复过的对象，并返回距上次回复秒数。"""
+        last = self._last_bot_reply_ts.get(group_id, 0.0)
+        if last <= 0:
+            return False, None
+        elapsed = max(0.0, time.monotonic() - last)
+        if elapsed > max(0.0, active_window):
+            return False, None
+        return (int(user_id) in self._last_replied_users.get(group_id, set())), elapsed
 
     def compute_effective_probability(
         self,
@@ -154,7 +202,7 @@ class DynamicInterjectionTracker:
 
 
 def should_trigger_reply(
-    parsed: ParsedGroupMessage,
+    parsed: Any,
     bot_aliases: list[str],
     random_probability: float,
     cooldown: GroupCooldown,
@@ -189,6 +237,7 @@ class ReplyLengthProfile:
     max_output_tokens: int
 
 
+# 不同回复档位对应的字数引导提示与最大输出 Token 上限配置
 _LENGTH_PROFILES: dict[str, ReplyLengthProfile] = {
     "ambient": ReplyLengthProfile(
         mode="ambient",
@@ -350,10 +399,12 @@ class MessageDebouncer(Generic[T]):
             await asyncio.gather(*self._flush_tasks, return_exceptions=True)
 
 
+# 匹配模型返回的自主跳过信号（兼容 `[PASS]`、`【skip】`、中文跳过标记及末尾标点）
 _PASS_REPLY_RE = re.compile(
     r"^\s*(?:\[|【|\()?\s*(?:pass|skip|跳过|不说话|沉默)\s*(?:\]|】|\))?\s*[。.!！~～]*\s*$",
     re.IGNORECASE,
 )
+# 识别编号列表、项目符号、章节标题或代码块等结构化排版行（命中时不强行拆气泡）
 _STRUCTURED_LINE_RE = re.compile(r"^\s*(?:\d+[.、\)]|[-*•]|【|```)")
 
 
@@ -432,7 +483,7 @@ def compute_bubble_typing_delay(text: str) -> float:
     """根据下一条气泡的字数模拟真人敲字停顿（约 0.6~2.4 秒）。"""
     base = 0.45 + len((text or "").strip()) * 0.08
     jitter = random.uniform(-0.18, 0.22)
-    return max(0.6, min(2.4, base + jitter))
+    return max(_BUBBLE_TYPING_MIN_SECONDS, min(_BUBBLE_TYPING_MAX_SECONDS, base + jitter))
 
 
 __all__ = [
@@ -446,8 +497,6 @@ __all__ = [
     "MemeManager",
     "MemeRule",
     "MessageDebouncer",
-    "ParsedGroupMessage",
-    "ParsedPrivateMessage",
     "PreparedImage",
     "ReplyLengthProfile",
     "StickerManager",
@@ -462,9 +511,6 @@ __all__ = [
     "format_current_time",
     "format_timestamp",
     "is_pass_reply",
-    "parse_group_message_event",
-    "parse_private_message_event",
-    "parse_segments",
     "resolve_reply_length_profile",
     "should_trigger_reply",
     "split_human_bubbles",

@@ -10,6 +10,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+# === 数据库字段长度上限常数 ===
+# 单条群友关系描述的最大存储字符数
+_MAX_RELATION_CHARS: int = 40
+# 本会话热梗关键词的最大存储字符数
+_MAX_MEME_KEYWORD_CHARS: int = 40
+# 本会话热梗含义说明的最大存储字符数
+_MAX_MEME_MEANING_CHARS: int = 160
+# 主人深层记忆分类标签的最大存储字符数
+_MAX_OWNER_MEM_CATEGORY_CHARS: int = 12
+# 主人深层记忆正文的最大存储字符数
+_MAX_OWNER_MEM_CONTENT_CHARS: int = 160
+# 主人纪念日月日字段（MM-DD）的固定最大长度
+_MAX_OWNER_MEM_MMDD_CHARS: int = 5
+
 
 @dataclass
 class StoredMessage:
@@ -55,8 +69,21 @@ class StoredMeme:
     updated_at: int
 
 
+@dataclass
+class OwnerMemory:
+    id: int
+    owner_id: int
+    category: str
+    content: str
+    share_in_group: bool
+    event_mmdd: str
+    expires_at: int | None
+    created_at: int
+    updated_at: int
+
+
 class MemoryStore:
-    """轻量 SQLite 记忆层（所有表按 group_id 严格按会话隔离，私聊用 -user_id，不跨群共享）。"""
+    """轻量 SQLite 记忆层（普通群友表按 group_id 严格隔离；owner_memories 为主人专属全局深层记忆）。"""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -153,9 +180,24 @@ class MemoryStore:
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (group_id, keyword)
                 );
+
+                CREATE TABLE IF NOT EXISTS owner_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL,
+                    category TEXT NOT NULL DEFAULT '偏好',
+                    content TEXT NOT NULL,
+                    share_in_group INTEGER NOT NULL DEFAULT 1,
+                    event_mmdd TEXT NOT NULL DEFAULT '',
+                    expires_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_owner_memories_lookup
+                    ON owner_memories (owner_id, share_in_group, updated_at DESC);
                 """
             )
-            # 兼容旧版 Memory.db：自动补齐 user_profiles.traits 列
+            # 兼容旧版 Memory.db：自动补齐新增列
             cols = {
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(user_profiles)").fetchall()
@@ -163,6 +205,14 @@ class MemoryStore:
             if "traits" not in cols:
                 self._conn.execute(
                     "ALTER TABLE user_profiles ADD COLUMN traits TEXT NOT NULL DEFAULT ''"
+                )
+            meta_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(session_meta)").fetchall()
+            }
+            if "last_owner_mem_msg_id" not in meta_cols:
+                self._conn.execute(
+                    "ALTER TABLE session_meta ADD COLUMN last_owner_mem_msg_id INTEGER NOT NULL DEFAULT 0"
                 )
 
     def close(self) -> None:
@@ -486,7 +536,7 @@ class MemoryStore:
         relation: str,
     ) -> None:
         """记录本群内两位成员之间的轻量关系（自动排序防重复，严格按群隔离）。"""
-        clean = relation.strip()[:40]
+        clean = relation.strip()[:_MAX_RELATION_CHARS]
         if not clean or user_1 == user_2:
             return
         ua, ub = (user_1, user_2) if user_1 < user_2 else (user_2, user_1)
@@ -713,8 +763,8 @@ class MemoryStore:
         meaning: str,
         auto_trigger: bool = False,
     ) -> None:
-        clean_kw = keyword.strip()[:40]
-        clean_meaning = meaning.strip()[:160]
+        clean_kw = keyword.strip()[:_MAX_MEME_KEYWORD_CHARS]
+        clean_meaning = meaning.strip()[:_MAX_MEME_MEANING_CHARS]
         if not clean_kw or not clean_meaning:
             return
         ts = int(time.time())
@@ -763,3 +813,185 @@ class MemoryStore:
             )
             for r in rows
         ]
+
+    # === 主人全局深层记忆（仅针对 OWNER_QQ，可按 share_in_group 安全跨群共享） ===
+
+    def get_last_owner_mem_msg_id(self, session_id: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_owner_mem_msg_id FROM session_meta WHERE group_id = ?",
+                (session_id,),
+            ).fetchone()
+        return int(row["last_owner_mem_msg_id"]) if row else 0
+
+    def set_last_owner_mem_msg_id(self, session_id: int, msg_row_id: int) -> None:
+        ts = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO session_meta (group_id, last_growth_msg_id, last_owner_mem_msg_id, updated_at)
+                VALUES (?, 0, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    last_owner_mem_msg_id = MAX(last_owner_mem_msg_id, excluded.last_owner_mem_msg_id),
+                    updated_at = excluded.updated_at
+                """,
+                (session_id, msg_row_id, ts),
+            )
+
+    def upsert_owner_memory(
+        self,
+        *,
+        owner_id: int,
+        category: str,
+        content: str,
+        share_in_group: bool = True,
+        event_mmdd: str = "",
+        expires_at: int | None = None,
+    ) -> int:
+        """写入或更新一条主人深层记忆（同内容或同纪念日日期自动合并去重）。"""
+        clean_cat = (category or "偏好").strip()[:_MAX_OWNER_MEM_CATEGORY_CHARS] or "偏好"
+        clean_content = (content or "").strip()[:_MAX_OWNER_MEM_CONTENT_CHARS]
+        clean_mmdd = (event_mmdd or "").strip()[:_MAX_OWNER_MEM_MMDD_CHARS]
+        if not clean_content:
+            return 0
+
+        ts = int(time.time())
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                """
+                SELECT id FROM owner_memories
+                WHERE owner_id = ? AND lower(content) = lower(?)
+                LIMIT 1
+                """,
+                (owner_id, clean_content),
+            ).fetchone()
+            if existing is None and clean_mmdd and clean_cat == "纪念日":
+                existing = self._conn.execute(
+                    """
+                    SELECT id FROM owner_memories
+                    WHERE owner_id = ? AND category = '纪念日' AND event_mmdd = ?
+                    LIMIT 1
+                    """,
+                    (owner_id, clean_mmdd),
+                ).fetchone()
+
+            if existing is not None:
+                mem_id = int(existing["id"])
+                self._conn.execute(
+                    """
+                    UPDATE owner_memories
+                    SET category = ?, content = ?, share_in_group = ?, event_mmdd = ?, expires_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_cat,
+                        clean_content,
+                        1 if share_in_group else 0,
+                        clean_mmdd,
+                        expires_at,
+                        ts,
+                        mem_id,
+                    ),
+                )
+                return mem_id
+
+            cursor = self._conn.execute(
+                """
+                INSERT INTO owner_memories (
+                    owner_id, category, content, share_in_group, event_mmdd, expires_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    owner_id,
+                    clean_cat,
+                    clean_content,
+                    1 if share_in_group else 0,
+                    clean_mmdd,
+                    expires_at,
+                    ts,
+                    ts,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def get_owner_memories(
+        self,
+        owner_ids: Sequence[int],
+        *,
+        for_group: bool = False,
+        limit: int = 15,
+        now_ts: int | None = None,
+    ) -> list[OwnerMemory]:
+        """读取有效（未过期）的主人深层记忆；群聊场景自动过滤私密条目。"""
+        unique_ids = sorted({int(uid) for uid in owner_ids})
+        if not unique_ids:
+            return []
+        now = int(now_ts if now_ts is not None else time.time())
+        placeholders = ",".join("?" for _ in unique_ids)
+        group_clause = "AND share_in_group = 1" if for_group else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM owner_memories
+                WHERE owner_id IN ({placeholders})
+                  {group_clause}
+                  AND (expires_at IS NULL OR expires_at > ?)
+                ORDER BY
+                    CASE WHEN category = '纪念日' THEN 0 ELSE 1 END ASC,
+                    updated_at DESC
+                LIMIT ?
+                """,
+                (*unique_ids, now, limit),
+            ).fetchall()
+        return [
+            OwnerMemory(
+                id=int(r["id"]),
+                owner_id=int(r["owner_id"]),
+                category=str(r["category"]),
+                content=str(r["content"]),
+                share_in_group=bool(r["share_in_group"]),
+                event_mmdd=str(r["event_mmdd"] or ""),
+                expires_at=(int(r["expires_at"]) if r["expires_at"] is not None else None),
+                created_at=int(r["created_at"]),
+                updated_at=int(r["updated_at"]),
+            )
+            for r in rows
+        ]
+
+    def delete_owner_memory(self, owner_ids: Sequence[int], id_or_keyword: str) -> int:
+        """按记忆编号 (#ID) 或关键词子串删除主人深层记忆，返回删除条数。"""
+        unique_ids = sorted({int(uid) for uid in owner_ids})
+        query = (id_or_keyword or "").strip().lstrip("#")
+        if not unique_ids or not query:
+            return 0
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock, self._conn:
+            if query.isdigit():
+                cursor = self._conn.execute(
+                    f"DELETE FROM owner_memories WHERE owner_id IN ({placeholders}) AND id = ?",
+                    (*unique_ids, int(query)),
+                )
+                return int(cursor.rowcount)
+            cursor = self._conn.execute(
+                f"DELETE FROM owner_memories WHERE owner_id IN ({placeholders}) AND lower(content) LIKE lower(?)",
+                (*unique_ids, f"%{query}%"),
+            )
+            return int(cursor.rowcount)
+
+    def count_owner_memories(self, owner_ids: Sequence[int], now_ts: int | None = None) -> int:
+        unique_ids = sorted({int(uid) for uid in owner_ids})
+        if not unique_ids:
+            return 0
+        now = int(now_ts if now_ts is not None else time.time())
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM owner_memories
+                WHERE owner_id IN ({placeholders})
+                  AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (*unique_ids, now),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
