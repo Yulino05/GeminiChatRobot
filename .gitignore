@@ -13,6 +13,10 @@
 **/logs/
 *.log
 
+# === MUAI 运行期实例数据（仅保留 .gitkeep） ===
+ChatRobot/instances/*
+!ChatRobot/instances/.gitkeep
+
 # === NapCat / QQ 二进制、登录缓存与含个人小号 QQ 的本地启动脚本 ===
 NapCat/NapCat.Shell.Windows.OneKey/
 NapCat/start_napcat.bat

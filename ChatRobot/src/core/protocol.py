@@ -51,10 +51,21 @@ class IncomingMessage:
         return self.session_id
 
 
+@dataclass(frozen=True)
+class AdapterCapabilities:
+    """外设平台能力声明：供状态机、隐私隔离与主动调度层做硬边界判定。"""
+
+    supports_proactive: bool = False
+    proactive_window_hours: int | None = None
+    supports_markdown: bool = False
+    is_public_channel: bool = False
+
+
 class PlatformAdapter:
     """外设适配器抽象基类：接入新平台（如 B站 / 微信 / Discord / Telegram）只需继承并实现下列方法。"""
 
     platform_name: str = "generic"
+    capabilities: AdapterCapabilities = AdapterCapabilities()
 
     async def send_text(
         self,

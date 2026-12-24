@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from typing import Iterable
+
 DEFAULT_PLATFORM: str = "qq"
 
 SessionId = str
@@ -150,3 +152,25 @@ def extract_raw_id(namespaced_id: str | int) -> str:
     if text.startswith("-") and text[1:].isdigit():
         return text[1:]
     return text
+
+
+def is_owner_dm(
+    session_id: str | int,
+    owner_users: Iterable[UserId | int],
+    *,
+    default_platform: str = DEFAULT_PLATFORM,
+) -> bool:
+    """判断给定会话是否为任一主人的同平台一对一私聊会话。"""
+    if not is_private_session_id(session_id):
+        return False
+    norm_session = normalize_session_id(session_id, default_platform=default_platform, is_private=True)
+    parts = norm_session.split(":", 2)
+    if len(parts) != 3 or parts[1] != "dm" or not parts[2]:
+        return False
+    expected_user: UserId = f"{parts[0]}:user:{parts[2]}"
+    normalized_owners = {
+        normalize_user_id(owner, default_platform=default_platform)
+        for owner in owner_users
+        if str(owner).strip()
+    }
+    return expected_user in normalized_owners

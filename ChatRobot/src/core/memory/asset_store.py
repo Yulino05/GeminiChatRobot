@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import time
+from typing import Any
 
 from core.identifiers import SessionId
 from core.memory.database import BaseRepository
@@ -109,3 +111,40 @@ class AssetRepository(BaseRepository):
             )
             for r in rows
         ]
+
+    def get_media_cache(self, cache_key: str) -> dict[str, Any] | None:
+        """读取通用媒体缓存（如 `video:bili:<bvid>`，对应 Phase 6 预留契约）。"""
+        key = (cache_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM media_cache WHERE cache_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None or not row["payload_json"]:
+            return None
+        try:
+            parsed = json.loads(str(row["payload_json"]))
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    def save_media_cache(self, cache_key: str, payload: dict[str, Any]) -> None:
+        """写入通用媒体 JSON 缓存。"""
+        key = (cache_key or "").strip()
+        if not key or not isinstance(payload, dict):
+            return
+        ts = int(time.time())
+        serialized = json.dumps(payload, ensure_ascii=False)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO media_cache (cache_key, payload_json, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    created_at = excluded.created_at
+                """,
+                (key, serialized, ts),
+            )

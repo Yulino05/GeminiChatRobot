@@ -7,9 +7,10 @@
 4. 在 `src/main.py` 里把新外设加入运行列表即可——`src/core/` 大脑代码一行都不用改。
 """
 
-from core.protocol import IncomingMessage, PlatformAdapter
+from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
 
 __all__ = [
+    "AdapterCapabilities",
     "IncomingMessage",
     "PlatformAdapter",
 ]

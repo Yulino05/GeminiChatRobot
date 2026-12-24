@@ -1,0 +1,311 @@
+"""MUAI Phase 4：主动日常分享、防打扰退避、格式适配与惰性补算调度。
+
+核心硬门禁（主动分享路径对 `owner_dm` 一律不放宽）：
+1. 适配器必须声明 `supports_proactive=True` 且 `is_public_channel=False`；
+2. 若 `proactive_window_hours` 非空，距上次聊天超时即拦截；
+3. 休眠时段、低 `energy`、低 `social_battery` 一律拦截（含 `owner_dm`）；
+4. 候选未分享素材池为空时 0 Token 直接退出；
+5. 代码层二次复核：仅 `hook_quality == "strong"` 且 `should_send is True` 且文案非空才发送。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import logging
+from pathlib import Path
+import random
+import re
+import time
+from typing import Any, Awaitable, Callable
+
+from core.identifiers import SessionId, extract_raw_id
+from core.instance_manager import PresetData
+from core.memory.models import TimelineEvent
+from core.memory.timeline_store import TimelineRepository
+from core.protocol import AdapterCapabilities, PlatformAdapter
+from core.state import PhysicalSignal, StateEngine, is_in_sleep_hours
+
+logger = logging.getLogger(__name__)
+
+# 原生 Structured Outputs Schema（对应 MUAI_PLAN.md Phase 4）
+PROACTIVE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "hook_quality": {"type": "STRING", "enum": ["strong", "weak", "none"]},
+        "should_send": {"type": "BOOLEAN"},
+        "message": {"type": "STRING", "nullable": True},
+        "material_id": {"type": "STRING", "nullable": True},
+        "timeline_note": {"type": "STRING", "nullable": True},
+    },
+    "required": ["hook_quality", "should_send"],
+}
+
+StructuredCaller = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*|__([^_]+)__")
+_MD_ITALIC_RE = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
+_MD_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+
+
+def strip_markdown(text: str) -> str:
+    """在 `supports_markdown=False` 的平台上发送前剥离常见 Markdown 标记。"""
+    out = _MD_LINK_RE.sub(r"\1", text or "")
+    out = _MD_BOLD_RE.sub(lambda m: m.group(1) or m.group(2) or "", out)
+    out = _MD_ITALIC_RE.sub(r"\1", out)
+    out = _MD_CODE_RE.sub(r"\1", out)
+    out = _MD_HEADING_RE.sub("", out)
+    return out.strip()
+
+
+@dataclass(frozen=True)
+class ProactiveDecision:
+    sent: bool
+    blocked_reason: str = ""
+    hook_quality: str = "none"
+    message: str | None = None
+    material_id: str | None = None
+    llm_called: bool = False
+
+
+class LifecycleScheduler:
+    """主动分享心跳调度器：防打扰退避、硬门禁、素材去重与离线惰性单次补算。"""
+
+    SHAREABLE_EVENT_TYPES: tuple[str, ...] = ("chat_highlight", "watched_video", "daily_diary")
+
+    def __init__(
+        self,
+        *,
+        state_engine: StateEngine,
+        timeline: TimelineRepository,
+        preset: PresetData,
+        prompt_path: Path | str,
+        llm_caller: StructuredCaller | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.state_engine = state_engine
+        self.timeline = timeline
+        self.preset = preset
+        self.prompt_path = Path(prompt_path)
+        self._llm_caller = llm_caller
+        self._rng = rng or random.Random()
+
+    def compute_next_interval_seconds(self) -> int:
+        """计算下一次主动评估间隔：白天 1–2 小时 + 随机抖动；连续被忽略达阈值显著退避。"""
+        st = self.state_engine.get_state()
+        base = self._rng.randint(3600, 7200)
+        threshold = max(1, int(self.preset.knobs.ignored_backoff_threshold))
+        if st.consecutive_ignored >= threshold:
+            exponent = min(4, st.consecutive_ignored - threshold + 1)
+            base *= 2 ** exponent
+        return base
+
+    def on_user_reply(self, now_ts: int | None = None) -> None:
+        """收到用户回复时清零连续被忽略计数。"""
+        ts = int(now_ts if now_ts is not None else time.time())
+        st = self.state_engine.get_state()
+        if st.consecutive_ignored != 0:
+            st.consecutive_ignored = 0
+            st.updated_at = ts
+            self.state_engine.save_state(st)
+
+    def check_hard_gates(
+        self,
+        *,
+        capabilities: AdapterCapabilities,
+        now_ts: int,
+        last_chat_ts: int,
+        local_hour: int | None = None,
+    ) -> tuple[bool, str, list[TimelineEvent]]:
+        """执行主动分享前的全部本地 0 Token 硬门禁（对 owner_dm 一律不放宽）。"""
+        if not capabilities.supports_proactive:
+            return False, "adapter_no_proactive", []
+        if capabilities.is_public_channel:
+            return False, "public_channel_blocked", []
+
+        hours_since_chat = max(0.0, (now_ts - last_chat_ts) / 3600.0) if last_chat_ts > 0 else 0.0
+        if capabilities.proactive_window_hours is not None:
+            if hours_since_chat > float(capabilities.proactive_window_hours):
+                return False, "proactive_window_expired", []
+
+        hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(now_ts).hour
+        st = self.state_engine.get_state()
+
+        if is_in_sleep_hours(hour, self.preset.knobs.sleep_hours) or st.activity_mode == "休眠":
+            return False, "sleep_hours_blocked", []
+        if st.energy <= 30.0:
+            return False, "low_energy_blocked", []
+        if st.social_battery <= 35.0:
+            return False, "low_social_battery_blocked", []
+
+        # 抽取近期（72 小时内）未分享素材；池空直接 0 Token 退出
+        materials = self.timeline.get_unshared_events(
+            limit=5,
+            event_types=self.SHAREABLE_EVENT_TYPES,
+            since_ts=now_ts - 72 * 3600,
+        )
+        if not materials:
+            return False, "empty_material_pool", []
+
+        return True, "", materials
+
+    def _render_prompt(
+        self,
+        *,
+        now_ts: int,
+        hours_since_last_chat: float,
+        tone_cue_text: str,
+        materials: list[TimelineEvent],
+    ) -> str:
+        tpl = self.prompt_path.read_text(encoding="utf-8")
+        knobs = self.preset.knobs
+        style = (
+            f"主动度：{knobs.proactive_level:.2f}｜精炼度：{knobs.reply_conciseness:.2f}｜"
+            f"口吻：{knobs.diary_tone}"
+        )
+        mat_lines = "\n".join(
+            f"- [material_id={ev.id} | type={ev.event_type}] {ev.first_person_summary}"
+            for ev in materials
+        )
+        time_str = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M")
+        return (
+            tpl.replace("{{persona_name}}", self.preset.display_name)
+            .replace("{{innate_traits_and_share_style}}", style)
+            .replace("{{current_time}}", time_str)
+            .replace("{{hours_since_last_chat}}", f"{hours_since_last_chat:.1f}")
+            .replace("{{synthesized_tone_cue}}", tone_cue_text)
+            .replace("{{available_materials}}", mat_lines)
+            .strip()
+        )
+
+    async def evaluate_and_maybe_send(
+        self,
+        *,
+        adapter: PlatformAdapter,
+        target_session_id: SessionId,
+        last_chat_ts: int,
+        now_ts: int | None = None,
+        local_hour: int | None = None,
+        min_interval_seconds: int = 3600,
+    ) -> ProactiveDecision:
+        """执行单次主动分享评估（离线长恢复先推进衰减，且单次调用最多评估 1 次）。"""
+        ts = int(now_ts if now_ts is not None else time.time())
+        hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(ts).hour
+
+        # 离线恢复先推进状态衰减
+        st = self.state_engine.advance_time(ts, local_hour=hour)
+
+        # 防密集补发：距上次评估不足最小间隔（含退避）直接跳过
+        threshold = max(1, int(self.preset.knobs.ignored_backoff_threshold))
+        eff_interval = max(60, int(min_interval_seconds))
+        if st.consecutive_ignored >= threshold:
+            eff_interval *= 2 ** min(4, st.consecutive_ignored - threshold + 1)
+        if st.last_proactive_ts > 0 and (ts - st.last_proactive_ts) < eff_interval:
+            return ProactiveDecision(sent=False, blocked_reason="cooldown_or_backoff")
+
+        ok, reason, materials = self.check_hard_gates(
+            capabilities=adapter.capabilities,
+            now_ts=ts,
+            last_chat_ts=last_chat_ts,
+            local_hour=hour,
+        )
+        if not ok:
+            return ProactiveDecision(sent=False, blocked_reason=reason)
+
+        if self._llm_caller is None:
+            return ProactiveDecision(sent=False, blocked_reason="no_llm_caller")
+
+        # 记录本次评估时间戳（确保离线 12 小时恢复后绝不连续补发）
+        st = self.state_engine.get_state()
+        st.last_proactive_ts = ts
+        st.updated_at = ts
+        self.state_engine.save_state(st)
+
+        cue = self.state_engine.synthesize_tone_cue(
+            PhysicalSignal(
+                session_id=target_session_id,
+                user_id="",
+                text="",
+                now_ts=ts,
+                local_hour=hour,
+                is_owner_dm=True,
+                is_public_channel=False,
+            ),
+            commit_last_cue=False,
+        )
+        hours_since = max(0.0, (ts - last_chat_ts) / 3600.0) if last_chat_ts > 0 else 0.0
+        prompt = self._render_prompt(
+            now_ts=ts,
+            hours_since_last_chat=hours_since,
+            tone_cue_text=cue.synthesized_tone_cue,
+            materials=materials,
+        )
+
+        raw = await self._llm_caller(prompt, PROACTIVE_SCHEMA)
+        if not isinstance(raw, dict):
+            return ProactiveDecision(sent=False, blocked_reason="malformed_llm_output", llm_called=True)
+
+        hook_quality = str(raw.get("hook_quality") or "none").strip().lower()
+        should_send = bool(raw.get("should_send") is True)
+        raw_msg = raw.get("message")
+        message = str(raw_msg).strip() if isinstance(raw_msg, str) and raw_msg.strip() else None
+        raw_mid = raw.get("material_id")
+        material_id = str(raw_mid).strip() if raw_mid is not None and str(raw_mid).strip() else None
+        raw_note = raw.get("timeline_note")
+        timeline_note = str(raw_note).strip()[:120] if isinstance(raw_note, str) and raw_note.strip() else None
+
+        # 代码层二次硬复核：仅 hook_quality == "strong" 且 should_send is True 且文案非空才允许发送
+        if hook_quality != "strong" or not should_send or not message:
+            return ProactiveDecision(
+                sent=False,
+                blocked_reason="hook_quality_not_strong" if should_send and hook_quality != "strong" else "model_declined",
+                hook_quality=hook_quality,
+                llm_called=True,
+            )
+
+        # 校验素材 ID 命中未分享素材，防止同一 material_id 重复发送
+        mat_by_id = {str(ev.id): ev for ev in materials}
+        chosen_event = mat_by_id.get(material_id or "") or materials[0]
+        if chosen_event.shared_at > 0:
+            return ProactiveDecision(
+                sent=False,
+                blocked_reason="material_already_shared",
+                hook_quality=hook_quality,
+                material_id=str(chosen_event.id),
+                llm_called=True,
+            )
+
+        final_text = message if adapter.capabilities.supports_markdown else strip_markdown(message)
+        if not final_text:
+            return ProactiveDecision(sent=False, blocked_reason="empty_after_strip", llm_called=True)
+
+        await adapter.send_text(
+            target_id=extract_raw_id(target_session_id),
+            text=final_text,
+            is_private=True,
+        )
+
+        # 持久化防重 + 写入 proactive_share 时间线 + 递增连续未回复计数
+        self.timeline.mark_shared(chosen_event.id, shared_at=ts)
+        self.timeline.add_event(
+            event_type="proactive_share",
+            first_person_summary=timeline_note or f"主动发了一句：{final_text[:60]}",
+            sanitized_source_platform=adapter.platform_name,
+            source_ref_id=f"mat:{chosen_event.id}",
+            mood_tag="proactive",
+            timestamp=ts,
+        )
+        st = self.state_engine.get_state()
+        st.consecutive_ignored += 1
+        st.updated_at = ts
+        self.state_engine.save_state(st)
+
+        return ProactiveDecision(
+            sent=True,
+            hook_quality=hook_quality,
+            message=final_text,
+            material_id=str(chosen_event.id),
+            llm_called=True,
+        )

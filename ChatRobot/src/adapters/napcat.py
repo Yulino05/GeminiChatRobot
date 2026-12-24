@@ -12,7 +12,7 @@ import uuid
 
 import websockets
 
-from adapters.base import PlatformAdapter
+from adapters.base import AdapterCapabilities, PlatformAdapter
 from adapters.napcat_parser import (
     parse_group_message_event,
     parse_private_message_event,
@@ -44,6 +44,12 @@ class NapCatAdapter(PlatformAdapter):
     """QQ NapCat OneBot v11 正向 WebSocket 外设适配器。"""
 
     platform_name = "qq"
+    capabilities = AdapterCapabilities(
+        supports_proactive=True,
+        proactive_window_hours=None,
+        supports_markdown=False,
+        is_public_channel=False,
+    )
 
     def __init__(self, cfg: Settings, brain: BotBrain) -> None:
         self.cfg = cfg

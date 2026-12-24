@@ -1,0 +1,51 @@
+"""MUAI Phase 6（预留占位）：伙伴导向视频理解报告契约与可替换感官源基类。"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class VideoReport:
+    """伙伴导向的视频/内容理解报告契约（可复用于 B 站、RSS、博客或更新日志）。"""
+
+    bvid: str
+    title: str
+    author: str
+    duration_sec: int
+    tier_used: str
+    source_url: str
+    summary: str
+    hooks: tuple[str, ...] = ()
+    video_focus: str = "details_and_mood"
+    source_platform: str = "bili"
+
+    @property
+    def cache_key(self) -> str:
+        return f"video:{self.source_platform}:{self.bvid}"
+
+    def to_cache_payload(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["hooks"] = list(self.hooks)
+        return data
+
+    @classmethod
+    def from_cache_payload(cls, payload: dict[str, Any]) -> VideoReport:
+        return cls(
+            bvid=str(payload.get("bvid", "")),
+            title=str(payload.get("title", "")),
+            author=str(payload.get("author", "")),
+            duration_sec=int(payload.get("duration_sec", 0)),
+            tier_used=str(payload.get("tier_used", "placeholder")),
+            source_url=str(payload.get("source_url", "")),
+            summary=str(payload.get("summary", "")),
+            hooks=tuple(str(h) for h in (payload.get("hooks") or []) if str(h).strip()),
+            video_focus=str(payload.get("video_focus", "details_and_mood")),
+            source_platform=str(payload.get("source_platform", "bili")),
+        )
+
+    def to_timeline_summary(self) -> str:
+        """生成适合写回 `self_timeline`（`event_type='watched_video'`）的第一人称简短摘要。"""
+        hook_part = f"（槽点/钩子：{self.hooks[0]}）" if self.hooks else ""
+        return f"刚看了《{self.title}》：{self.summary[:100]}{hook_part}"[:200]

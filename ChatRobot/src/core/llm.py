@@ -218,6 +218,8 @@ class GeminiLLM:
         catchphrase_hint: str = "",
         owner_memory_context: str = "",
         changelog_context: str = "",
+        system_instruction_override: str = "",
+        dynamic_tail_cue: str = "",
         session_id: str = "",
     ) -> str:
         """兼容纯文本调用入口：返回生成的回复文本。"""
@@ -244,6 +246,8 @@ class GeminiLLM:
             catchphrase_hint=catchphrase_hint,
             owner_memory_context=owner_memory_context,
             changelog_context=changelog_context,
+            system_instruction_override=system_instruction_override,
+            dynamic_tail_cue=dynamic_tail_cue,
             function_declarations=(),
             session_id=session_id,
         )
@@ -275,6 +279,8 @@ class GeminiLLM:
         attention_context_block: str = "",
         owner_memory_context: str = "",
         changelog_context: str = "",
+        system_instruction_override: str = "",
+        dynamic_tail_cue: str = "",
         function_declarations: Sequence[types.FunctionDeclaration] = (),
         session_id: str = "",
     ) -> ChatReplyResult:
@@ -388,6 +394,9 @@ class GeminiLLM:
             rendered_cp = tpl.render("catchphrase_hint", catchphrase=catchphrase_hint)
             catchphrase_block = f"\n{rendered_cp}" if rendered_cp else ""
 
+        if dynamic_tail_cue:
+            prompt_sections.append(dynamic_tail_cue.strip())
+
         prompt_sections.append(
             f"【当前触发消息】\n{trigger_hint}：\n{current_sender}: {current_content}{image_hint}\n\n"
             f"{length_guidance}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
@@ -398,13 +407,14 @@ class GeminiLLM:
         for img in images:
             contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
 
+        chat_temp = getattr(self.settings, "gemini_chat_temperature", _TEMP_CHAT)
         temperature = (
             skill_temperature
             if skill_temperature is not None
-            else (_TEMP_SKILL_DEFAULT if has_skill_mode else _TEMP_CHAT)
+            else (_TEMP_SKILL_DEFAULT if has_skill_mode else chat_temp)
         )
         config_kwargs: dict[str, Any] = {
-            "system_instruction": self.settings.system_prompt,
+            "system_instruction": system_instruction_override.strip() or self.settings.system_prompt,
             "temperature": temperature,
             "max_output_tokens": max_tokens,
         }
@@ -715,3 +725,46 @@ class GeminiLLM:
             )
             logger.error("联网查梗失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return tpl.render("online_lookup_error", query=query, bot_name=self.settings.bot_name)
+
+    async def generate_structured_json(
+        self,
+        *,
+        prompt: str,
+        response_schema: dict[str, Any],
+        operation: str = "后台结构化任务",
+        temperature: float | None = None,
+        max_output_tokens: int = 800,
+        session_id: str = "",
+    ) -> Any:
+        """通用后台原生 Structured Outputs 调用（使用 bg_model 与原生 response_schema）。"""
+        model_id = self.settings.bg_model
+        temp = self.settings.gemini_bg_temperature if temperature is None else float(temperature)
+        config_kwargs: dict[str, Any] = {
+            "temperature": temp,
+            "max_output_tokens": max_output_tokens,
+            "response_mime_type": "application/json",
+            "response_schema": response_schema,
+        }
+        thinking_budget = int(getattr(self.settings, "gemini_bg_thinking_budget", 0) or 0)
+        if thinking_budget > 0 and hasattr(types, "ThinkingConfig"):
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+
+        try:
+            response = await self._get_client().aio.models.generate_content(
+                model=model_id,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+            raw = self._extract_text(response)
+            if not raw:
+                return None
+            return json.loads(raw)
+        except Exception as exc:
+            ev = self._report_error(
+                operation=operation,
+                model=model_id,
+                exc=exc,
+                session_id=session_id,
+            )
+            logger.warning("%s失败 [%s] %s: %s", operation, ev.error_id, ev.category, ev.summary)
+            return None

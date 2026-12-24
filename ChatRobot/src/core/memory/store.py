@@ -8,16 +8,20 @@ from typing import Sequence
 from core.identifiers import SessionId, UserId
 from core.memory.asset_store import AssetRepository
 from core.memory.database import SQLiteDatabase
+from core.memory.interest_store import InterestRepository
 from core.memory.message_store import MessageRepository
 from core.memory.models import (
+    InterestItem,
     OwnerMemory,
     StoredMeme,
     StoredMessage,
+    TimelineEvent,
     UserProfile,
     UserRelation,
 )
 from core.memory.owner_store import OwnerMemoryRepository
 from core.memory.profile_store import ProfileRepository
+from core.memory.timeline_store import TimelineRepository
 
 
 class MemoryStore:
@@ -34,6 +38,8 @@ class MemoryStore:
         self.profiles = ProfileRepository(self.db)
         self.assets = AssetRepository(self.db)
         self.owners = OwnerMemoryRepository(self.db)
+        self.timeline = TimelineRepository(self.db)
+        self.interests = InterestRepository(self.db)
 
     def close(self) -> None:
         self.db.close()

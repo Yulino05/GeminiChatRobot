@@ -8,6 +8,7 @@ import sqlite3
 import threading
 
 from core.identifiers import normalize_session_id, normalize_user_id
+from core.memory.migrations import apply_migrations, get_schema_version
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +340,12 @@ class SQLiteDatabase:
                 self._migrate_v1_to_v2()
             else:
                 self.conn.executescript(_V2_SCHEMA_SQL)
+            apply_migrations(self.conn)
+
+    @property
+    def schema_version(self) -> int:
+        with self.lock:
+            return get_schema_version(self.conn)
 
     def close(self) -> None:
         with self.lock:

@@ -27,6 +27,10 @@ ENV_PATH: Path = BASE_DIR / ".env"
 DATA_DIR: Path = BASE_DIR / "data"
 # 热加载提示词、词典与规则配置目录
 PROMPTS_DIR: Path = BASE_DIR / "prompts"
+# MUAI 纯声明式预设蓝图目录
+PRESETS_DIR: Path = BASE_DIR / "presets"
+# MUAI 运行期生命实例目录（默认加入 .gitignore）
+INSTANCES_DIR: Path = BASE_DIR / "instances"
 # 本地表情包图库目录
 STICKERS_DIR: Path = BASE_DIR / "emojy"
 # 本地攻略知识库文档目录（支持 .md / .txt / .pdf）
@@ -43,10 +47,23 @@ PERSONA_PATH: Path = PROMPTS_DIR / "persona.md"
 SUMMARY_PROMPT_PATH: Path = PROMPTS_DIR / "summary_prompt.md"
 # LLM 对话控制、结构化提炼与兜底台词热加载模板路径
 LLM_PROMPTS_PATH: Path = PROMPTS_DIR / "llm_prompts.md"
+# MUAI Phase 1 动静分离对话模板路径
+DIALOGUE_CUE_TEMPLATE_PATH: Path = PROMPTS_DIR / "dialogue_cue_template.md"
+# MUAI Phase 2 兴趣演化提示词路径
+INTEREST_PROMPT_PATH: Path = PROMPTS_DIR / "interest_prompt.md"
+# MUAI Phase 3 夜间反思与周度漂移检查提示词路径
+REFLECTION_PROMPT_PATH: Path = PROMPTS_DIR / "reflection_prompt.md"
+DRIFT_CHECK_PROMPT_PATH: Path = PROMPTS_DIR / "drift_check_prompt.md"
+# MUAI Phase 4 主动分享评估提示词路径
+PROACTIVE_PROMPT_PATH: Path = PROMPTS_DIR / "proactive_prompt.md"
+# MUAI Phase 5 自我知识维护提示词路径
+KNOWLEDGE_PROMPT_PATH: Path = PROMPTS_DIR / "knowledge_prompt.md"
 # 可插拔技能提示词与配置目录
 SKILL_PROMPTS_DIR: Path = PROMPTS_DIR / "skills"
 # 星际公民攻略技能提示词配置路径
 STAR_CITIZEN_SKILL_PATH: Path = SKILL_PROMPTS_DIR / "star_citizen_guide.md"
+# MUAI Phase 6（预留）视频理解技能提示词路径
+VIDEO_WATCHER_PROMPT_PATH: Path = SKILL_PROMPTS_DIR / "video_watcher.md"
 # 二次元口癖彩蛋池热加载文本路径
 CATCHPHRASES_PATH: Path = PROMPTS_DIR / "catchphrases.txt"
 # 全局热梗/谐音/黑话词典热加载文本路径
@@ -291,6 +308,13 @@ class Settings:
     persona_path: Path = PERSONA_PATH
     summary_prompt_path: Path = SUMMARY_PROMPT_PATH
     llm_prompts_path: Path = LLM_PROMPTS_PATH
+    dialogue_cue_template_path: Path = DIALOGUE_CUE_TEMPLATE_PATH
+    interest_prompt_path: Path = INTEREST_PROMPT_PATH
+    reflection_prompt_path: Path = REFLECTION_PROMPT_PATH
+    drift_check_prompt_path: Path = DRIFT_CHECK_PROMPT_PATH
+    proactive_prompt_path: Path = PROACTIVE_PROMPT_PATH
+    knowledge_prompt_path: Path = KNOWLEDGE_PROMPT_PATH
+    video_watcher_prompt_path: Path = VIDEO_WATCHER_PROMPT_PATH
     skill_prompts_dir: Path = SKILL_PROMPTS_DIR
     star_citizen_skill_path: Path = STAR_CITIZEN_SKILL_PATH
     catchphrases_path: Path = CATCHPHRASES_PATH
@@ -301,16 +325,26 @@ class Settings:
     stickers_dir: Path = STICKERS_DIR
     knowledge_dir: Path = KNOWLEDGE_DIR
     logs_dir: Path = LOGS_DIR
+    presets_dir: Path = PRESETS_DIR
+    instances_dir: Path = INSTANCES_DIR
+
+    # MUAI 实例配置（为空时保持 v0.3.1 单实例兼容模式）
+    active_instance_id: str = ""
 
     # NapCat OneBot v11（连接参数，修改后需重启）
     napcat_ws_url: str = "ws://127.0.0.1:3001"
     napcat_access_token: str = ""
 
-    # Gemini API
+    # Gemini API（主对话与后台任务双档路由）
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_bg_model: str = ""
     gemini_summary_model: str = ""
     gemini_embedding_model: str = "gemini-embedding-001"
+    gemini_chat_temperature: float = 0.85
+    gemini_bg_temperature: float = 0.3
+    gemini_thinking_budget: int = 0
+    gemini_bg_thinking_budget: int = 0
 
     # 机器人身份与权限
     bot_name: str = "及其猫"
@@ -392,12 +426,40 @@ class Settings:
             self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
 
         # 以下为可安全热重载的运行时参数
+        self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", "").strip()
         self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
         self.gemini_model = env.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        self.gemini_bg_model = env.get("GEMINI_BG_MODEL", "").strip()
         self.gemini_summary_model = env.get("GEMINI_SUMMARY_MODEL", "").strip()
         self.gemini_embedding_model = (
             env.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
             or "gemini-embedding-001"
+        )
+        self.gemini_chat_temperature = _safe_float(
+            env.get("GEMINI_CHAT_TEMPERATURE", ""),
+            fallback=self.gemini_chat_temperature,
+            field_name="GEMINI_CHAT_TEMPERATURE",
+            min_val=0.0,
+            max_val=2.0,
+        )
+        self.gemini_bg_temperature = _safe_float(
+            env.get("GEMINI_BG_TEMPERATURE", ""),
+            fallback=self.gemini_bg_temperature,
+            field_name="GEMINI_BG_TEMPERATURE",
+            min_val=0.0,
+            max_val=2.0,
+        )
+        self.gemini_thinking_budget = _safe_int(
+            env.get("GEMINI_THINKING_BUDGET", ""),
+            fallback=self.gemini_thinking_budget,
+            field_name="GEMINI_THINKING_BUDGET",
+            min_val=0,
+        )
+        self.gemini_bg_thinking_budget = _safe_int(
+            env.get("GEMINI_BG_THINKING_BUDGET", ""),
+            fallback=self.gemini_bg_thinking_budget,
+            field_name="GEMINI_BG_THINKING_BUDGET",
+            min_val=0,
         )
 
         self.bot_name = env.get("BOT_NAME", "及其喵").strip() or "及其喵"
@@ -405,7 +467,9 @@ class Settings:
         self.command_prefix = env.get("COMMAND_PREFIX", "暮暮").strip()
         self.allowed_groups = _parse_group_session_set(env.get("ALLOWED_GROUPS", ""))
         self.allowed_private_users = _parse_user_id_set(env.get("ALLOWED_PRIVATE_USERS", ""))
-        self.owner_users = _parse_user_id_set(env.get("OWNER_QQ", ""))
+        self.owner_users = _parse_user_id_set(env.get("OWNER_QQ", "")) | _parse_user_id_set(
+            env.get("OWNER_IDS", "")
+        )
         self.admin_users = _parse_user_id_set(env.get("ADMIN_USERS", "")) | self.owner_users
 
         self.context_limit = _safe_int(
@@ -651,6 +715,23 @@ class Settings:
     @property
     def summary_model(self) -> str:
         return self.gemini_summary_model or self.gemini_model
+
+    @property
+    def bg_model(self) -> str:
+        """MUAI 后台任务（兴趣/反思/漂移/主动/知识维护）模型，未配置时回退主模型。"""
+        return self.gemini_bg_model or self.gemini_model
+
+    @property
+    def owner_ids(self) -> set[UserId]:
+        """跨平台主人 ID 集合别名（与 owner_users 同源）。"""
+        return self.owner_users
+
+    @property
+    def active_instance_dir(self) -> Path | None:
+        """当前激活的 MUAI 实例目录；未设置 ACTIVE_INSTANCE_ID 时返回 None。"""
+        if not self.active_instance_id:
+            return None
+        return self.instances_dir / self.active_instance_id
 
     def validate(self) -> list[str]:
         warnings: list[str] = []

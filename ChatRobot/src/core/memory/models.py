@@ -28,6 +28,16 @@ MAX_OWNER_MEM_CATEGORY_CHARS: int = 12
 MAX_OWNER_MEM_CONTENT_CHARS: int = 160
 # 主人纪念日月日字段（MM-DD）的固定最大长度
 MAX_OWNER_MEM_MMDD_CHARS: int = 5
+# 自我时间线第一人称摘要的最大存储字符数
+MAX_TIMELINE_SUMMARY_CHARS: int = 240
+# 自我时间线情绪标签与来源字段的最大存储字符数
+MAX_TIMELINE_TAG_CHARS: int = 32
+# 兴趣主题名的最大存储字符数
+MAX_INTEREST_TOPIC_CHARS: int = 40
+# 兴趣来源缘由的最大存储字符数（不含隐私原话）
+MAX_INTEREST_ORIGIN_NOTE_CHARS: int = 120
+# 兴趣第一人称看法最大存储字符数
+MAX_INTEREST_STANCE_NOTE_CHARS: int = 30
 
 
 def resolve_session_key(
@@ -117,4 +127,28 @@ class OwnerMemory:
     event_mmdd: str
     expires_at: int | None
     created_at: int
+    updated_at: int
+
+
+@dataclass
+class TimelineEvent:
+    id: int
+    timestamp: int
+    sanitized_source_platform: str
+    event_type: str
+    first_person_summary: str
+    source_ref_id: str
+    mood_tag: str
+    shared_at: int = 0
+    created_at: int = 0
+
+
+@dataclass
+class InterestItem:
+    topic: str
+    score: float
+    origin_type: str
+    origin_note: str
+    stance_note: str
+    last_mentioned_ts: int
     updated_at: int
