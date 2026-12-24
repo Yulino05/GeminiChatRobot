@@ -209,6 +209,7 @@ class ResponseGateDecision:
     threshold_multiplier: float
     reason: str
     bypassed_for_command: bool = False
+    cooldown_multiplier: float = 1.0  # 钳制于 [0.5, 3.0]，供 GroupCooldown / DynamicInterjectionTracker 使用
 
 
 class StateEngine:
@@ -488,6 +489,7 @@ class StateEngine:
                 should_respond=False,
                 threshold_multiplier=0.0,
                 reason="public_sleep_block",
+                cooldown_multiplier=3.0,
             )
 
         # 低精力或休眠期：owner_dm_leniency 不生效
@@ -497,11 +499,13 @@ class StateEngine:
                     should_respond=True,
                     threshold_multiplier=0.2,
                     reason="low_energy_brief_reply",
+                    cooldown_multiplier=2.5,
                 )
             return ResponseGateDecision(
                 should_respond=False,
                 threshold_multiplier=0.05,
                 reason="low_energy_suppressed",
+                cooldown_multiplier=3.0,
             )
 
         # 低社交电量：普通群聊大幅抑制；主人私聊被动回复按 owner_dm_leniency 放宽
@@ -509,36 +513,43 @@ class StateEngine:
             if signal.is_owner_dm:
                 leniency = _clamp(self.knobs.owner_dm_leniency, 0.0, 1.0)
                 mult = _clamp(0.45 + 0.55 * leniency, 0.45, 1.0)
+                cd_mult = _clamp(1.6 - 0.6 * leniency, 0.5, 3.0)
                 return ResponseGateDecision(
                     should_respond=True,
                     threshold_multiplier=mult,
                     reason="owner_dm_social_leniency",
+                    cooldown_multiplier=cd_mult,
                 )
             if signal.is_direct_call:
                 return ResponseGateDecision(
                     should_respond=True,
                     threshold_multiplier=0.45,
                     reason="low_social_direct_call",
+                    cooldown_multiplier=1.8,
                 )
             # 群聊非直呼：平滑曲线 + 轻度抖动抑制
             ratio = _clamp(state.social_battery / 35.0, 0.0, 1.0)
             base_prob = 0.05 + 0.25 * (ratio ** 1.5)
             jitter = self._rng.uniform(-0.04, 0.04)
             eff_prob = _clamp(base_prob + jitter, 0.02, 0.35)
+            cd_mult = _clamp(2.8 - 1.2 * ratio, 0.5, 3.0)
             return ResponseGateDecision(
                 should_respond=self._rng.random() < eff_prob,
                 threshold_multiplier=eff_prob,
                 reason="low_social_group_suppressed",
+                cooldown_multiplier=cd_mult,
             )
 
-        # 常规状态：按能量与社交电量输出平滑倍率
+        # 常规状态：按能量与社交电量输出平滑倍率，冷却倍率严格钳制在 [0.5, 3.0]
         energy_factor = _clamp(state.energy / 70.0, 0.5, 1.1)
         social_factor = _clamp(state.social_battery / 70.0, 0.5, 1.1)
         mult = _clamp(energy_factor * social_factor, 0.45, 1.2)
+        cd_mult = _clamp(1.0 / max(0.35, mult), 0.5, 3.0)
         return ResponseGateDecision(
             should_respond=True,
             threshold_multiplier=mult,
             reason="normal",
+            cooldown_multiplier=cd_mult,
         )
 
     def merge_slots(self, signal: PhysicalSignal, state: GlobalStateSnapshot | None = None) -> StateSlots:
@@ -568,11 +579,17 @@ class StateEngine:
         else:
             relation = "group_normal"
 
-        # 3. reciprocity
+        # 3. reciprocity（owner_signal_note 仅在 relation == "owner_dm" 时生效，过期后惰性清除）
+        if st.owner_signal_note and st.owner_signal_expires_ts > 0 and signal.now_ts >= st.owner_signal_expires_ts:
+            st.owner_signal_note = None
+            st.owner_signal_expires_ts = 0
+            st.updated_at = int(signal.now_ts)
+            self.save_state(st)
+
         has_active_signal = bool(st.owner_signal_note) and (
             st.owner_signal_expires_ts == 0 or signal.now_ts < st.owner_signal_expires_ts
         )
-        if has_active_signal and not signal.is_public_channel and rel_len <= 0.75:
+        if has_active_signal and relation == "owner_dm" and rel_len <= 0.75:
             reciprocity = "quiet_heavy"
         elif signal.is_reply_or_followup or signal.burst_count >= 2 or rel_len >= 1.4 or punct >= 0.1:
             reciprocity = "warm"

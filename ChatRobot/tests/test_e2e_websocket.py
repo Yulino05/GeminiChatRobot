@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 from typing import Any
@@ -20,7 +22,8 @@ import tests  # noqa: F401
 from actions import AI_ACTION_TOOL_NAME
 from adapters.napcat import NapCatAdapter
 from core.brain import BotBrain
-from core.config import Settings
+from core.config import PRESETS_DIR, Settings
+from core.instance_manager import InstanceManager
 from core.llm import ChatReplyResult, ToolCallRequest
 
 
@@ -132,11 +135,14 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                     encoding="utf-8",
                 )
 
+                instances_dir = tmp / "instances"
+                sealed = InstanceManager(PRESETS_DIR, instances_dir).seal("jiqimao_v1", "jiqimao_main")
                 cfg = Settings(
                     env_path=env_file,
                     db_path=tmp / "Memory_e2e.db",
                     knowledge_db_path=tmp / "Knowledge_e2e.db",
-                    persona_path=prompts_dir / "persona.md",
+                    instances_dir=instances_dir,
+                    active_instance_id="jiqimao_main",
                     summary_prompt_path=prompts_dir / "summary_prompt.md",
                     catchphrases_path=prompts_dir / "catchphrases.txt",
                     memes_path=prompts_dir / "memes.txt",
@@ -372,6 +378,7 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                         pass
                     await adapter.close()
                     await brain.shutdown()
+                    os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
 
 
 if __name__ == "__main__":

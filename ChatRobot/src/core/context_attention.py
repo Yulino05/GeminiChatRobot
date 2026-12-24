@@ -72,6 +72,7 @@ _SAME_USER_BOOST_WINDOW_SECONDS: float = 60.0
 class AttentionKeywordRule:
     keywords: list[str]
     weight: float = 0.30
+    source: str = "manual"
 
 
 @dataclass

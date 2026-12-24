@@ -60,6 +60,9 @@ _ADMIN_CMDS: tuple[str, ...] = (
     "/记录更新",
     "/状态",
     "/status",
+    "/详细状态",
+    "/status_detail",
+    "/fullstatus",
 )
 
 
@@ -106,6 +109,8 @@ class CommandHandler:
         send_text: Callable[..., Awaitable[int | None]],
         get_runtime_stats: Callable[[], tuple[int, int]],
         on_reply_increment: Callable[[], None],
+        state_engine: Any = None,
+        instance_id: str = "",
     ) -> None:
         self.cfg = cfg
         self.memory = memory
@@ -124,6 +129,8 @@ class CommandHandler:
         self._send_text = send_text
         self._get_runtime_stats = get_runtime_stats
         self._on_reply_increment = on_reply_increment
+        self._state_engine = state_engine
+        self._instance_id = instance_id
 
     def _is_owner(self, user_id: UserId) -> bool:
         return normalize_user_id(user_id) in self.cfg.owner_users
@@ -226,6 +233,7 @@ class CommandHandler:
                 f"{pfx}/静音",
                 f"{pfx}/恢复",
                 f"{pfx}/状态",
+                f"{pfx}/详细状态",
                 f"{pfx}/清空上下文",
                 f"{pfx}/忘记",
                 f"{pfx}/忘关系",
@@ -688,15 +696,62 @@ class CommandHandler:
                 return True
 
         if cmd in {"/状态", "/status"}:
-            await self._handle_status(ctx)
+            await self._handle_status(ctx, pfx)
+            return True
+
+        if cmd in {"/详细状态", "/status_detail", "/fullstatus"}:
+            await self._handle_detailed_status(ctx)
             return True
 
         return False
 
-    async def _handle_status(self, ctx: CommandContext) -> None:
+    def _format_interjection_line(self, ctx: CommandContext) -> str:
+        if ctx.is_private:
+            return "- 插话概率：私聊直复模式"
+        base_p = self.cfg.get_reply_probability(ctx.session_id)
+        cur_p, _, cur_mode = self.interjection.compute_effective_probability(
+            group_id=ctx.session_id,
+            base_probability=base_p,
+            is_owner=False,
+            idle_multiplier=self.cfg.idle_reply_multiplier,
+            owner_multiplier=self.cfg.owner_reply_multiplier,
+            streak_multiplier=self.cfg.streak_reply_multiplier,
+            active_window=self.cfg.active_chat_window_seconds,
+            max_ambient_streak=self.cfg.max_consecutive_ambient_replies,
+        )
+        return (
+            f"- 插话概率：基础 {base_p:.0%} / 当前 {cur_p:.0%}（{cur_mode}）"
+            f" / 冷却：{self.cfg.get_group_cooldown(ctx.session_id):.1f}s"
+        )
+
+    async def _handle_status(self, ctx: CommandContext, pfx: str = "") -> None:
         reply_count, cache_hit_count = self._get_runtime_stats()
         msg_count = self.memory.count_session_messages(ctx.session_id)
         cache_count = self.memory.count_image_cache()
+
+        if self._state_engine is not None:
+            st = self._state_engine.get_state()
+            mood_line = (
+                f"- 当前情绪：{st.activity_mode}"
+                f"（情绪 {st.mood:.0f} / 精力 {st.energy:.0f} / 社交电量 {st.social_battery:.0f}）"
+            )
+        else:
+            mood_line = "- 当前情绪：未初始化"
+
+        lines = [
+            f"【{self.cfg.bot_name} 运行状态】",
+            f"- 当前版本：{self.changelog.get_current_version_label()}",
+            f"- 模型：{self.cfg.gemini_model}（话量：{self.cfg.reply_verbosity}）",
+            mood_line,
+            f"- 本会话记录：{msg_count} 条",
+            f"- 本次启动累计回复：{reply_count} 次",
+            f"- 识图缓存：{cache_count} 张（本次启动命中 {cache_hit_count} 次）",
+            self._format_interjection_line(ctx),
+            f"（发送 {pfx}/详细状态 查看完整面板）",
+        ]
+        await self._reply(ctx, "\n".join(lines))
+
+    async def _handle_detailed_status(self, ctx: CommandContext) -> None:
         sticker_count = len(self.stickers.list_available_categories())
         catchphrase_count = len(self.catchphrases.load_entries())
         meme_count = len(self.memes.load_global_rules()) + len(self.memory.get_session_memes(ctx.session_id))
@@ -713,12 +768,10 @@ class CommandHandler:
             err_line += f" | 最近：{last_ev.timestamp} {last_ev.category}"
 
         lines = [
-            f"【{self.cfg.bot_name} 运行状态】",
+            f"【{self.cfg.bot_name} 详细运行状态】",
             f"- 当前会话：{ctx.session_id}（{muted_text}）",
-            f"- 当前版本：{self.changelog.get_current_version_label()}",
-            f"- 模型：{self.cfg.gemini_model}（话量：{self.cfg.reply_verbosity}）",
+            f"- MUAI 实例：{self._instance_id or 'default'}",
             err_line,
-            f"- 本会话已存记录：{msg_count} 条",
             (
                 f"- 主人深层记忆：{'开' if self.cfg.enable_owner_memory else '关'}"
                 f"（有效 {owner_mem_count} 条 / 每 {self.cfg.owner_memory_sync_interval} 条私聊同步）"
@@ -727,7 +780,6 @@ class CommandHandler:
             f"- 表情包库存：{sticker_count} 张（发图概率 {self.cfg.sticker_reply_probability:.0%}）",
             f"- 二次元口癖池：{catchphrase_count} 条（触发概率 {self.cfg.catchphrase_probability:.0%}）",
             f"- 热梗/黑话词典：{meme_count} 条",
-            f"- 识图缓存：{cache_count} 张（本次启动命中 {cache_hit_count} 次）",
             (
                 f"- 拟人交互：分段连发({'开' if self.cfg.split_reply_bubbles else '关'}/最多{self.cfg.max_reply_bubbles}条)"
                 f" | 自主[PASS]({'开' if self.cfg.allow_ambient_pass else '关'})"
@@ -739,21 +791,10 @@ class CommandHandler:
                 f"- 互动工具：{', '.join(self.actions.list_tool_names())}"
                 f"（AI 自然语言调用：{'开' if self.cfg.enable_ai_action_tools else '关'}）"
             ),
-            f"- 本次启动累计回复：{reply_count} 次",
         ]
-        if not ctx.is_private:
-            base_p = self.cfg.get_reply_probability(ctx.session_id)
-            cur_p, _, cur_mode = self.interjection.compute_effective_probability(
-                group_id=ctx.session_id,
-                base_probability=base_p,
-                is_owner=False,
-                idle_multiplier=self.cfg.idle_reply_multiplier,
-                owner_multiplier=self.cfg.owner_reply_multiplier,
-                streak_multiplier=self.cfg.streak_reply_multiplier,
-                active_window=self.cfg.active_chat_window_seconds,
-                max_ambient_streak=self.cfg.max_consecutive_ambient_replies,
-            )
-            lines.append(
-                f"- 本群插话：基础 {base_p:.0%} / 当前 {cur_p:.0%}（{cur_mode}） / 冷却：{self.cfg.get_group_cooldown(ctx.session_id):.1f}s"
-            )
+        if self._state_engine is not None:
+            st = self._state_engine.get_state()
+            # 群聊严格隐藏 owner_signal_note 等私密字段，仅主人私聊可见
+            if ctx.is_private and self._is_owner(ctx.user_id) and st.owner_signal_note:
+                lines.append(f"- 近期反思线索（仅私聊可见）：{st.owner_signal_note}")
         await self._reply(ctx, "\n".join(lines))

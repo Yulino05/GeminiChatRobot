@@ -209,14 +209,15 @@ class TestMuaiPhase346(unittest.TestCase):
                     timestamp=now_day - 1800,
                 )
 
-                # 2. 禁推通道 / 公开渠道 / 超时窗口 / 休眠时段 / 低社交电量 / 低精力 均拦截
-                for label, caps, last_chat, hour, energy, social, expected_reason in [
-                    ("no_proactive", AdapterCapabilities(supports_proactive=False), now_day - 600, 15, 80.0, 80.0, "adapter_no_proactive"),
-                    ("public", AdapterCapabilities(supports_proactive=True, is_public_channel=True), now_day - 600, 15, 80.0, 80.0, "public_channel_blocked"),
-                    ("window_expired", good_caps, now_day - 30 * 3600, 15, 80.0, 80.0, "proactive_window_expired"),
-                    ("sleep_hour", good_caps, now_day - 600, 3, 80.0, 80.0, "sleep_hours_blocked"),
-                    ("low_energy", good_caps, now_day - 600, 15, 20.0, 80.0, "low_energy_blocked"),
-                    ("low_social", good_caps, now_day - 600, 15, 80.0, 20.0, "low_social_battery_blocked"),
+                # 2. 禁推通道 / 公开渠道 / 超时窗口 / 静音与休眠时段 / 低社交电量 / 低精力 均拦截
+                for label, caps, last_chat, hour, energy, social, is_muted, expected_reason in [
+                    ("no_proactive", AdapterCapabilities(supports_proactive=False), now_day - 600, 15, 80.0, 80.0, False, "adapter_no_proactive"),
+                    ("public", AdapterCapabilities(supports_proactive=True, is_public_channel=True), now_day - 600, 15, 80.0, 80.0, False, "public_channel_blocked"),
+                    ("window_expired", good_caps, now_day - 30 * 3600, 15, 80.0, 80.0, False, "proactive_window_expired"),
+                    ("session_muted", good_caps, now_day - 600, 15, 80.0, 80.0, True, "session_muted_blocked"),
+                    ("sleep_hour", good_caps, now_day - 600, 3, 80.0, 80.0, False, "sleep_hours_blocked"),
+                    ("low_energy", good_caps, now_day - 600, 15, 20.0, 80.0, False, "low_energy_blocked"),
+                    ("low_social", good_caps, now_day - 600, 15, 80.0, 20.0, False, "low_social_battery_blocked"),
                 ]:
                     st = engine.get_state()
                     st.energy = energy
@@ -229,6 +230,7 @@ class TestMuaiPhase346(unittest.TestCase):
                         now_ts=now_day,
                         last_chat_ts=last_chat,
                         local_hour=hour,
+                        is_muted=is_muted,
                     )
                     self.assertFalse(ok, f"{label} 应被拦截")
                     self.assertEqual(reason, expected_reason)

@@ -33,10 +33,16 @@ from core.identifiers import (
     UserId,
     extract_platform,
     extract_raw_id,
+    is_owner_dm,
+    make_dm_session_id_for_user,
     normalize_session_id,
     normalize_user_id,
 )
+from core.instance_manager import InstanceManager, SealedSnapshot
+from core.interests import InterestService
 from core.knowledge import KnowledgeBase
+from core.knowledge_maintainer import KnowledgeMaintainer
+from core.lifecycle import LifecycleScheduler, ProactiveDecision
 from core.llm import ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import PreparedImage, download_and_prepare_images
@@ -44,6 +50,8 @@ from core.memory import MemoryStore, StoredMessage
 from core.owner_memory import OwnerMemoryService
 from core.profile_growth import ProfileGrowthService
 from core.protocol import IncomingMessage, PlatformAdapter
+from core.reflection import ReflectionService
+from core.state import DialogueCueRenderer, PhysicalSignal, StateEngine
 from core.tools import (
     DynamicInterjectionTracker,
     GroupCooldown,
@@ -118,13 +126,66 @@ class _TriggerDecision:
     eff_prob: float = 0.0
 
 
+class InstanceNotReadyError(RuntimeError):
+    """目标 MUAI 实例尚未封存或迁移，禁止静默退回旧库或空库。"""
+
+
 class BotBrain:
-    """跨平台共用大脑，统一管理 LLM、记忆层、可插拔技能、注意力、主人记忆与互动工具。"""
+    """跨平台共用大脑（MUAI v2 唯一主路径），统一管理实例状态、记忆、技能、注意力与互动工具。"""
 
     def __init__(self, cfg: Settings) -> None:
         self.cfg = cfg
-        self.memory = MemoryStore(cfg.db_path)
+        self.active_instance_id: str = cfg.resolve_active_instance_id()
+        self.instance_manager = InstanceManager(cfg.presets_dir, cfg.instances_dir)
+        snapshot_path = cfg.instances_dir / self.active_instance_id / "id_snapshot.md"
+        if not snapshot_path.is_file():
+            raise InstanceNotReadyError(
+                f"MUAI 实例 `{self.active_instance_id}` 尚未封存（缺少 {snapshot_path}）。\n"
+                "请先通过 InstanceManager.seal() 从 presets/ 封存实例后再启动。"
+            )
+        # 强制校验 SHA-256 指纹：篡改立即抛 SnapshotTamperedError
+        self.sealed_snapshot: SealedSnapshot = self.instance_manager.verify_snapshot(
+            self.active_instance_id
+        )
+        self.instance_dir: Path = self.sealed_snapshot.instance_dir
+        self.memory = MemoryStore(self.instance_dir / "Memory.db")
         self.llm = GeminiLLM(cfg)
+        self.dialogue_renderer = DialogueCueRenderer(cfg.dialogue_cue_template_path)
+        self.fixed_system_prefix: str = self.dialogue_renderer.render_fixed_prefix(
+            self.sealed_snapshot.preset
+        )
+        self.state_engine = StateEngine(
+            self.memory.db,
+            knobs=self.sealed_snapshot.preset.knobs,
+            cue_overrides=self.sealed_snapshot.preset.cue_overrides,
+        )
+        self.interest_service = InterestService(
+            self.memory.interests,
+            self.sealed_snapshot.preset,
+            cfg.interest_prompt_path,
+            llm_caller=self._make_bg_structured_caller("兴趣演化"),
+        )
+        self.reflection_service = ReflectionService(
+            state_engine=self.state_engine,
+            timeline=self.memory.timeline,
+            interests=self.memory.interests,
+            preset=self.sealed_snapshot.preset,
+            reflection_prompt_path=cfg.reflection_prompt_path,
+            drift_prompt_path=cfg.drift_check_prompt_path,
+            llm_caller=self._make_bg_structured_caller("夜间反思与漂移检查"),
+        )
+        self.lifecycle_scheduler = LifecycleScheduler(
+            state_engine=self.state_engine,
+            timeline=self.memory.timeline,
+            preset=self.sealed_snapshot.preset,
+            prompt_path=cfg.proactive_prompt_path,
+            llm_caller=self._make_bg_structured_caller("主动分享评估"),
+        )
+        self.knowledge_maintainer = KnowledgeMaintainer(
+            self.instance_dir,
+            cfg.knowledge_prompt_path,
+            persona_name=self.sealed_snapshot.preset.display_name,
+        )
         self.cooldown = GroupCooldown(
             normal_seconds=cfg.group_cooldown_seconds,
             at_seconds=cfg.at_cooldown_seconds,
@@ -212,7 +273,87 @@ class BotBrain:
             send_text=self._noop_send_text,
             get_runtime_stats=lambda: (self._reply_count, self._cache_hit_count),
             on_reply_increment=self._inc_reply_count,
+            state_engine=self.state_engine,
+            instance_id=self.active_instance_id,
         )
+
+    def _make_bg_structured_caller(self, operation: str):
+        async def _call(prompt: str, schema: dict[str, Any]) -> Any:
+            return await self.llm.generate_structured_json(
+                prompt=prompt,
+                response_schema=schema,
+                operation=operation,
+            )
+
+        return _call
+
+    def _compute_interest_hit_score(self, text: str) -> float:
+        lowered = (text or "").lower()
+        if not lowered:
+            return 0.0
+        best = 0.0
+        for item in self.memory.interests.list_interests(limit=50, min_score=60.0):
+            if item.topic and item.topic.lower() in lowered:
+                best = max(best, item.score)
+        return best
+
+    def _build_physical_signal(
+        self,
+        *,
+        session_id: SessionId,
+        user_id: UserId,
+        text: str,
+        now_ts: int,
+        adapter: PlatformAdapter,
+        burst_count: int = 1,
+        has_images: bool = False,
+        is_reply_or_followup: bool = False,
+        is_direct_call: bool = False,
+        is_command: bool = False,
+    ) -> PhysicalSignal:
+        return PhysicalSignal(
+            session_id=session_id,
+            user_id=user_id,
+            text=text,
+            now_ts=now_ts,
+            burst_count=burst_count,
+            image_or_sticker_ratio=(1.0 if has_images and not (text or "").strip() else (0.5 if has_images else 0.0)),
+            is_reply_or_followup=is_reply_or_followup,
+            interest_hit_score=self._compute_interest_hit_score(text),
+            is_owner_dm=is_owner_dm(session_id, self.cfg.owner_users),
+            is_public_channel=bool(adapter.capabilities.is_public_channel),
+            is_direct_call=is_direct_call,
+            is_command=is_command,
+        )
+
+    async def run_proactive_tick(
+        self,
+        *,
+        now_ts: int | None = None,
+        local_hour: int | None = None,
+        min_interval_seconds: int = 3600,
+    ) -> list[ProactiveDecision]:
+        """Phase 4 主动分享调度入口：统一通过 `self._adapters` 派发并校验全部 7 项硬门禁。"""
+        results: list[ProactiveDecision] = []
+        for owner_uid in sorted(self.cfg.owner_users):
+            plat = extract_platform(owner_uid, default="qq")
+            adapter = self._adapters.get(plat) or self._adapters.get("qq")
+            if adapter is None:
+                continue
+            dm_session_id = make_dm_session_id_for_user(owner_uid, default_platform=plat)
+            recent = self.memory.get_recent_messages(dm_session_id, limit=1)
+            last_chat_ts = recent[-1].created_at if recent else 0
+            decision = await self.lifecycle_scheduler.evaluate_and_maybe_send(
+                adapter=adapter,
+                target_session_id=dm_session_id,
+                last_chat_ts=last_chat_ts,
+                now_ts=now_ts,
+                local_hour=local_hour,
+                min_interval_seconds=min_interval_seconds,
+                is_muted=(dm_session_id in self._muted_sessions),
+            )
+            results.append(decision)
+        return results
 
     def register_adapter(self, adapter: PlatformAdapter) -> None:
         """注册平台外设实例（供后台异常告警等主动私聊通知路由使用）。"""
@@ -584,6 +725,7 @@ class BotBrain:
         self,
         *,
         msg: IncomingMessage,
+        adapter: PlatformAdapter,
         meme_hits: list[Any],
         meme_auto_trigger: bool,
         is_direct_signal: bool,
@@ -592,6 +734,24 @@ class BotBrain:
     ) -> _TriggerDecision:
         attn_score: float | None = None
         eff_prob = 0.0
+
+        signal = self._build_physical_signal(
+            session_id=msg.session_id,
+            user_id=msg.user_id,
+            text=msg.text,
+            now_ts=msg.created_at,
+            adapter=adapter,
+            has_images=bool(msg.image_urls),
+            is_reply_or_followup=is_reply_to_bot,
+            is_direct_call=is_direct_signal,
+        )
+        state_gate = self.state_engine.evaluate_response_gate(signal)
+        if not state_gate.should_respond and not is_direct_signal and not meme_auto_trigger:
+            return _TriggerDecision(
+                should_queue=False,
+                is_direct=False,
+                debounce_delay=debounce_delay,
+            )
 
         if meme_auto_trigger:
             trigger = self.cooldown.can_reply(msg.session_id, is_direct=True)
@@ -609,6 +769,10 @@ class BotBrain:
                 active_window=self.cfg.active_chat_window_seconds,
                 max_ambient_streak=self.cfg.max_consecutive_ambient_replies,
             )
+            # 上游状态机调制：对概率与冷却缩放施加钳制（冷却倍率限定 [0.5, 3.0]）
+            eff_prob = max(0.0, min(1.0, eff_prob * state_gate.threshold_multiplier))
+            cd_scale = max(0.5, min(3.0, cd_scale * state_gate.cooldown_multiplier))
+
             if self.cfg.enable_attention_activation and base_prob > 0 and not is_direct_signal:
                 in_win, streak = self.interjection.get_streak_state(
                     msg.session_id, self.cfg.active_chat_window_seconds
@@ -624,6 +788,9 @@ class BotBrain:
                     recent_bot_texts = [
                         m.content for m in recent_msgs if m.role == "assistant" and m.content
                     ][-_RECENT_BOT_TEXTS_LIMIT:]
+                merged_kw_rules = self.interest_service.merge_with_attention_rules(
+                    self.attention_keywords.load_rules()
+                )
                 act = self.attention.evaluate_activation(
                     text=msg.text,
                     has_images=bool(msg.image_urls),
@@ -635,7 +802,7 @@ class BotBrain:
                     in_active_window=in_win,
                     ambient_streak=streak,
                     max_ambient_streak=self.cfg.max_consecutive_ambient_replies,
-                    keyword_rules=self.attention_keywords.load_rules(),
+                    keyword_rules=merged_kw_rules,
                     recent_bot_texts=recent_bot_texts,
                     meme_hits_count=len(meme_hits),
                     wake_threshold=self.cfg.attention_wake_threshold,
@@ -643,7 +810,7 @@ class BotBrain:
                     seconds_since_bot_reply=secs_since_reply,
                 )
                 eff_prob = act.effective_probability
-                cd_scale = act.cooldown_scale
+                cd_scale = max(0.5, min(3.0, act.cooldown_scale * state_gate.cooldown_multiplier))
                 interject_mode = act.mode_label
                 attn_score = act.score
 
@@ -748,6 +915,16 @@ class BotBrain:
                 self._caption_message_background(row_id, msg.image_urls, session_id=msg.session_id)
             )
         self.growth.maybe_schedule(msg.session_id)
+        self.state_engine.observe_signal(
+            self._build_physical_signal(
+                session_id=msg.session_id,
+                user_id=msg.user_id,
+                text=msg.text,
+                now_ts=msg.created_at,
+                adapter=adapter,
+                has_images=bool(msg.image_urls),
+            )
+        )
         if msg.session_id in self._muted_sessions:
             return
 
@@ -799,6 +976,7 @@ class BotBrain:
 
         decision = self._decide_group_trigger(
             msg=msg,
+            adapter=adapter,
             meme_hits=meme_hits,
             meme_auto_trigger=meme_auto_trigger,
             is_direct_signal=is_direct_signal,
@@ -894,6 +1072,19 @@ class BotBrain:
             )
         self.growth.maybe_schedule(session_id)
         self.owner_memory.maybe_schedule_from_private(session_id, msg.user_id, msg.text)
+        self.state_engine.observe_signal(
+            self._build_physical_signal(
+                session_id=session_id,
+                user_id=msg.user_id,
+                text=msg.text,
+                now_ts=msg.created_at,
+                adapter=adapter,
+                has_images=bool(msg.image_urls),
+                is_direct_call=True,
+            )
+        )
+        if is_owner_dm(session_id, self.cfg.owner_users):
+            self.lifecycle_scheduler.on_user_reply(msg.created_at)
 
         if session_id in self._muted_sessions:
             return
@@ -1301,12 +1492,16 @@ class BotBrain:
                     session_id, list(active_uids), limit=_GROUP_RELATIONS_LIMIT
                 )
             )
-            owner_memory_context = self._build_owner_memory_context(
-                session_id=session_id,
-                dm_peer_user_id=last_item.user_id,
-                is_private=is_private,
-                active_uids=active_uids,
-                query_text=query_text,
+            owner_memory_context = (
+                ""
+                if adapter.capabilities.is_public_channel
+                else self._build_owner_memory_context(
+                    session_id=session_id,
+                    dm_peer_user_id=last_item.user_id,
+                    is_private=is_private,
+                    active_uids=active_uids,
+                    query_text=query_text,
+                )
             )
 
             skill_injection = await self.skills.enrich_chat(
@@ -1326,6 +1521,47 @@ class BotBrain:
                 session_memes=self.memory.get_session_memes(session_id),
             )
             meme_context = self.memes.format_matches_for_prompt(meme_hits)
+            # 合并 Phase 5 自我知识库中的 memes（尊重 deprecated 标记并按标题去重）
+            auto_memes = self.knowledge_maintainer.search(
+                query_text,
+                limit=3,
+                include_deprecated=False,
+                category="memes",
+            )
+            if auto_memes:
+                existing_kw_lower = {
+                    (getattr(m, "keyword", "") or "").strip().lower() for m in meme_hits
+                }
+                extra_lines = [
+                    f"- {note.title}：{note.content[:120]}"
+                    for note in auto_memes
+                    if note.title.strip().lower() not in existing_kw_lower
+                ]
+                if extra_lines:
+                    meme_context = (
+                        f"{meme_context}\n" + "\n".join(extra_lines)
+                        if meme_context
+                        else "\n".join(extra_lines)
+                    )
+
+            burst_signal = self._build_physical_signal(
+                session_id=session_id,
+                user_id=last_item.user_id,
+                text=summary.current_content,
+                now_ts=int(time.time()),
+                adapter=adapter,
+                burst_count=len(items),
+                has_images=bool(prepared_images),
+                is_reply_or_followup=is_followup,
+                is_direct_call=is_direct,
+            )
+            tone_cue = self.state_engine.synthesize_tone_cue(burst_signal)
+            recent_timeline = self.memory.timeline.get_recent_events(limit=4)
+            dynamic_tail_cue = self.dialogue_renderer.render_dynamic_tail(
+                tone_cue,
+                recent_timeline,
+                is_public_channel=bool(adapter.capabilities.is_public_channel),
+            )
             changelog_context = (
                 self.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
                 if (is_direct and self.changelog.is_update_query(query_text))
@@ -1376,6 +1612,8 @@ class BotBrain:
                 attention_context_block=attention_context_block,
                 owner_memory_context=owner_memory_context,
                 changelog_context=changelog_context,
+                system_instruction_override=self.fixed_system_prefix,
+                dynamic_tail_cue=dynamic_tail_cue,
                 function_declarations=ai_tool_decls,
                 session_id=session_id,
             )

@@ -84,6 +84,7 @@ class LifecycleScheduler:
         prompt_path: Path | str,
         llm_caller: StructuredCaller | None = None,
         rng: random.Random | None = None,
+        error_cooldown_seconds: int = 300,
     ) -> None:
         self.state_engine = state_engine
         self.timeline = timeline
@@ -91,6 +92,8 @@ class LifecycleScheduler:
         self.prompt_path = Path(prompt_path)
         self._llm_caller = llm_caller
         self._rng = rng or random.Random()
+        self._error_cooldown_seconds = max(0, int(error_cooldown_seconds))
+        self._last_error_ts: int = 0
 
     def compute_next_interval_seconds(self) -> int:
         """计算下一次主动评估间隔：白天 1–2 小时 + 随机抖动；连续被忽略达阈值显著退避。"""
@@ -118,8 +121,9 @@ class LifecycleScheduler:
         now_ts: int,
         last_chat_ts: int,
         local_hour: int | None = None,
+        is_muted: bool = False,
     ) -> tuple[bool, str, list[TimelineEvent]]:
-        """执行主动分享前的全部本地 0 Token 硬门禁（对 owner_dm 一律不放宽）。"""
+        """执行主动分享前的全部 7 项本地 0 Token 硬门禁（对 owner_dm 一律不放宽）。"""
         if not capabilities.supports_proactive:
             return False, "adapter_no_proactive", []
         if capabilities.is_public_channel:
@@ -133,8 +137,8 @@ class LifecycleScheduler:
         hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(now_ts).hour
         st = self.state_engine.get_state()
 
-        if is_in_sleep_hours(hour, self.preset.knobs.sleep_hours) or st.activity_mode == "休眠":
-            return False, "sleep_hours_blocked", []
+        if is_muted or is_in_sleep_hours(hour, self.preset.knobs.sleep_hours) or st.activity_mode == "休眠":
+            return False, "session_muted_blocked" if is_muted else "sleep_hours_blocked", []
         if st.energy <= 30.0:
             return False, "low_energy_blocked", []
         if st.social_battery <= 35.0:
@@ -189,10 +193,14 @@ class LifecycleScheduler:
         now_ts: int | None = None,
         local_hour: int | None = None,
         min_interval_seconds: int = 3600,
+        is_muted: bool = False,
     ) -> ProactiveDecision:
-        """执行单次主动分享评估（离线长恢复先推进衰减，且单次调用最多评估 1 次）。"""
+        """执行单次主动分享评估（离线长恢复先推进衰减，且单次调用最多评估 1 次；异常不脏写业务状态）。"""
         ts = int(now_ts if now_ts is not None else time.time())
         hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(ts).hour
+
+        if self._last_error_ts > 0 and (ts - self._last_error_ts) < self._error_cooldown_seconds:
+            return ProactiveDecision(sent=False, blocked_reason="error_backoff")
 
         # 离线恢复先推进状态衰减
         st = self.state_engine.advance_time(ts, local_hour=hour)
@@ -210,18 +218,13 @@ class LifecycleScheduler:
             now_ts=ts,
             last_chat_ts=last_chat_ts,
             local_hour=hour,
+            is_muted=is_muted,
         )
         if not ok:
             return ProactiveDecision(sent=False, blocked_reason=reason)
 
         if self._llm_caller is None:
             return ProactiveDecision(sent=False, blocked_reason="no_llm_caller")
-
-        # 记录本次评估时间戳（确保离线 12 小时恢复后绝不连续补发）
-        st = self.state_engine.get_state()
-        st.last_proactive_ts = ts
-        st.updated_at = ts
-        self.state_engine.save_state(st)
 
         cue = self.state_engine.synthesize_tone_cue(
             PhysicalSignal(
@@ -243,9 +246,21 @@ class LifecycleScheduler:
             materials=materials,
         )
 
-        raw = await self._llm_caller(prompt, PROACTIVE_SCHEMA)
+        try:
+            raw = await self._llm_caller(prompt, PROACTIVE_SCHEMA)
+        except Exception as exc:
+            self._last_error_ts = ts
+            logger.warning("主动分享评估 LLM 调用异常，已静默降级且不脏写状态: %s", exc)
+            return ProactiveDecision(sent=False, blocked_reason="llm_error", llm_called=True)
         if not isinstance(raw, dict):
+            self._last_error_ts = ts
             return ProactiveDecision(sent=False, blocked_reason="malformed_llm_output", llm_called=True)
+
+        # 仅在 LLM 正常返回后记录本次评估时间戳（确保离线 12h 恢复单次评估，且异常不脏写）
+        st = self.state_engine.get_state()
+        st.last_proactive_ts = ts
+        st.updated_at = ts
+        self.state_engine.save_state(st)
 
         hook_quality = str(raw.get("hook_quality") or "none").strip().lower()
         should_send = bool(raw.get("should_send") is True)

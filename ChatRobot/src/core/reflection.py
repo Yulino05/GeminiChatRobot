@@ -123,6 +123,7 @@ class ReflectionService:
         reflection_prompt_path: Path | str,
         drift_prompt_path: Path | str,
         llm_caller: StructuredCaller | None = None,
+        error_cooldown_seconds: int = 300,
     ) -> None:
         self.state_engine = state_engine
         self.timeline = timeline
@@ -131,6 +132,8 @@ class ReflectionService:
         self.reflection_prompt_path = Path(reflection_prompt_path)
         self.drift_prompt_path = Path(drift_prompt_path)
         self._llm_caller = llm_caller
+        self._error_cooldown_seconds = max(0, int(error_cooldown_seconds))
+        self._last_error_ts: int = 0
 
     def _innate_traits_summary(self) -> str:
         knobs = self.preset.knobs
@@ -204,6 +207,8 @@ class ReflectionService:
 
         if self._llm_caller is None:
             return None
+        if self._last_error_ts > 0 and (ts - self._last_error_ts) < self._error_cooldown_seconds:
+            return None
 
         record_lines: list[str] = []
         source_refs: list[str] = []
@@ -214,8 +219,14 @@ class ReflectionService:
             record_lines.append(f"- [summary_{idx}] {summary[:160]}")
 
         prompt = self.render_reflection_prompt("\n".join(record_lines))
-        raw = await self._llm_caller(prompt, REFLECTION_SCHEMA)
+        try:
+            raw = await self._llm_caller(prompt, REFLECTION_SCHEMA)
+        except Exception as exc:
+            self._last_error_ts = ts
+            logger.warning("夜间反思调用异常，已静默降级且不标记当日完成: %s", exc)
+            return None
         if not isinstance(raw, dict):
+            self._last_error_ts = ts
             return None
 
         raw_shift = raw.get("tomorrow_mood_shift", 0)
@@ -284,11 +295,19 @@ class ReflectionService:
             st.updated_at = ts
             self.state_engine.save_state(st)
             return None
+        if self._last_error_ts > 0 and (ts - self._last_error_ts) < self._error_cooldown_seconds:
+            return None
 
         diaries_text = "\n".join(f"- {d.first_person_summary}" for d in diaries)
         prompt = self.render_drift_prompt(diaries_text)
-        raw = await self._llm_caller(prompt, DRIFT_CHECK_SCHEMA)
+        try:
+            raw = await self._llm_caller(prompt, DRIFT_CHECK_SCHEMA)
+        except Exception as exc:
+            self._last_error_ts = ts
+            logger.warning("周度漂移检查调用异常，已静默降级且不标记完成: %s", exc)
+            return None
         if not isinstance(raw, dict):
+            self._last_error_ts = ts
             return None
 
         has_drift = bool(raw.get("has_drift") is True)

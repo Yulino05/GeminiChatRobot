@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
+import stat
 import tempfile
 from typing import Any
 import unittest
@@ -21,7 +23,8 @@ from actions import (
 from adapters import IncomingMessage, NapCatAdapter, PlatformAdapter
 from core.brain import BotBrain
 from core.commands import CommandContext, CommandHandler
-from core.config import Settings
+from core.config import PRESETS_DIR, Settings
+from core.instance_manager import InstanceManager
 from core.memory import MemoryStore
 from core.profile_growth import ProfileGrowthService
 from core.tools import StickerManager
@@ -146,11 +149,15 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
             )
             ad_cl = ad_root / "changelog.md"
             ad_cl.write_text("## v0.2.0 | 2026-12-24 | 大脑与外设解耦\n- 支持多平台外设接入\n", encoding="utf-8")
+            ad_instances = ad_root / "instances"
+            sealed = InstanceManager(PRESETS_DIR, ad_instances).seal("jiqimao_v1", "jiqimao_main")
             ad_cfg = Settings(
                 env_path=ad_env,
                 db_path=ad_root / "Memory.db",
                 knowledge_db_path=ad_root / "Knowledge.db",
                 changelog_path=ad_cl,
+                instances_dir=ad_instances,
+                active_instance_id="jiqimao_main",
             )
             brain = BotBrain(ad_cfg)
             sent_out: list[tuple[str, str, bool]] = []
@@ -237,6 +244,7 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("v0.2.0", sent_out[0][1])
             finally:
                 await brain.shutdown()
+                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
 
 
 if __name__ == "__main__":

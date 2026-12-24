@@ -48,11 +48,14 @@ class InterestService:
         prompt_path: Path | str,
         *,
         llm_caller: StructuredCaller | None = None,
+        error_cooldown_seconds: int = 300,
     ) -> None:
         self.store = store
         self.preset = preset
         self.prompt_path = Path(prompt_path)
         self._llm_caller = llm_caller
+        self._error_cooldown_seconds = max(0, int(error_cooldown_seconds))
+        self._last_error_ts: int = 0
 
     def _format_curiosity_tendency(self) -> str:
         knobs = self.preset.knobs
@@ -155,12 +158,23 @@ class InterestService:
         *,
         now_ts: int | None = None,
     ) -> list[InterestItem]:
-        """调用后台结构化模型评估兴趣变化并安全落库。"""
+        """调用后台结构化模型评估兴趣变化并安全落库（异常静默降级 + 短冷却，不脏写）。"""
         if not (recent_materials or "").strip() or self._llm_caller is None:
             return []
+        ts = int(now_ts if now_ts is not None else time.time())
+        if self._last_error_ts > 0 and (ts - self._last_error_ts) < self._error_cooldown_seconds:
+            return []
         prompt = self.render_prompt(recent_materials)
-        raw_result = await self._llm_caller(prompt, INTEREST_RESPONSE_SCHEMA)
-        return self.apply_llm_updates(raw_result, now_ts=now_ts)
+        try:
+            raw_result = await self._llm_caller(prompt, INTEREST_RESPONSE_SCHEMA)
+        except Exception as exc:
+            self._last_error_ts = ts
+            logger.warning("后台兴趣演化调用异常，已静默降级: %s", exc)
+            return []
+        if raw_result is None:
+            self._last_error_ts = ts
+            return []
+        return self.apply_llm_updates(raw_result, now_ts=ts)
 
     def decay_stale_interests(
         self,
@@ -198,9 +212,15 @@ class InterestService:
             key = topic.strip().lower()
             if not key or key in existing_keywords:
                 continue
-            # 将兴趣权重映射到 AttentionKeywordRule 的有效区间 [0.25, 0.55]
+            # 将兴趣权重映射到 AttentionKeywordRule 的有效区间 [0.25, 0.55] 并打上 source="interest" 标记
             mapped_weight = round(max(0.25, min(0.55, raw_weight * 0.55)), 3)
-            result.append(AttentionKeywordRule(keywords=[topic], weight=mapped_weight))
+            result.append(
+                AttentionKeywordRule(
+                    keywords=[topic],
+                    weight=mapped_weight,
+                    source="interest",
+                )
+            )
             existing_keywords.add(key)
         return result
 

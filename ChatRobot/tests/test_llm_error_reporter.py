@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 from typing import Any
@@ -15,7 +17,8 @@ import websockets
 import tests  # noqa: F401
 from adapters.napcat import NapCatAdapter
 from core.brain import BotBrain
-from core.config import Settings
+from core.config import PRESETS_DIR, Settings
+from core.instance_manager import InstanceManager
 from core.llm_error_reporter import (
     LLMErrorEvent,
     LLMErrorReporter,
@@ -203,11 +206,14 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                     ),
                     encoding="utf-8",
                 )
+                instances_dir = tmp / "instances"
+                sealed = InstanceManager(PRESETS_DIR, instances_dir).seal("jiqimao_v1", "jiqimao_main")
                 cfg = Settings(
                     env_path=env_file,
                     db_path=tmp / "Memory.db",
                     knowledge_db_path=tmp / "Knowledge.db",
-                    persona_path=prompts_dir / "persona.md",
+                    instances_dir=instances_dir,
+                    active_instance_id="jiqimao_main",
                     summary_prompt_path=prompts_dir / "summary_prompt.md",
                     changelog_path=prompts_dir / "changelog.md",
                     stickers_dir=tmp / "emojy",
@@ -273,6 +279,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                         pass
                     await adapter.close()
                     await brain.shutdown()
+                    os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
 
 
 if __name__ == "__main__":

@@ -328,8 +328,8 @@ class Settings:
     presets_dir: Path = PRESETS_DIR
     instances_dir: Path = INSTANCES_DIR
 
-    # MUAI 实例配置（为空时保持 v0.3.1 单实例兼容模式）
-    active_instance_id: str = ""
+    # MUAI 实例配置（默认 "jiqimao_main"；若为空且 instances/ 下仅有 1 个已封存实例则自动选用）
+    active_instance_id: str = "jiqimao_main"
 
     # NapCat OneBot v11（连接参数，修改后需重启）
     napcat_ws_url: str = "ws://127.0.0.1:3001"
@@ -426,7 +426,7 @@ class Settings:
             self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
 
         # 以下为可安全热重载的运行时参数
-        self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", "").strip()
+        self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", "jiqimao_main").strip()
         self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
         self.gemini_model = env.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         self.gemini_bg_model = env.get("GEMINI_BG_MODEL", "").strip()
@@ -726,12 +726,25 @@ class Settings:
         """跨平台主人 ID 集合别名（与 owner_users 同源）。"""
         return self.owner_users
 
+    def resolve_active_instance_id(self) -> str:
+        """解析当前激活的 MUAI 实例 ID（未指定且 instances/ 下仅有 1 个已封存实例时自动选用，否则默认 jiqimao_main）。"""
+        explicit = (self.active_instance_id or "").strip()
+        if explicit:
+            return explicit
+        if self.instances_dir.is_dir():
+            sealed_dirs = sorted(
+                child.name
+                for child in self.instances_dir.iterdir()
+                if child.is_dir() and (child / "id_snapshot.md").is_file()
+            )
+            if len(sealed_dirs) == 1:
+                return sealed_dirs[0]
+        return "jiqimao_main"
+
     @property
-    def active_instance_dir(self) -> Path | None:
-        """当前激活的 MUAI 实例目录；未设置 ACTIVE_INSTANCE_ID 时返回 None。"""
-        if not self.active_instance_id:
-            return None
-        return self.instances_dir / self.active_instance_id
+    def active_instance_dir(self) -> Path:
+        """当前激活的 MUAI 实例目录（唯一主路径）。"""
+        return self.instances_dir / self.resolve_active_instance_id()
 
     def validate(self) -> list[str]:
         warnings: list[str] = []
