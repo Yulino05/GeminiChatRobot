@@ -140,7 +140,10 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as ad_tmp:
             ad_root = Path(ad_tmp)
             ad_env = ad_root / ".env"
-            ad_env.write_text("BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\n", encoding="utf-8")
+            ad_env.write_text(
+                "BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\nALLOWED_GROUPS=bilibili:group:room_90001\n",
+                encoding="utf-8",
+            )
             ad_cl = ad_root / "changelog.md"
             ad_cl.write_text("## v0.2.0 | 2026-12-24 | 大脑与外设解耦\n- 支持多平台外设接入\n", encoding="utf-8")
             ad_cfg = Settings(
@@ -181,6 +184,40 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
 
             try:
                 self.assertEqual(brain.http_client.headers.get("User-Agent"), "JiqimiaoBot/0.2.0")
+                adapter = _MockBilibiliAdapter()
+
+                # 1) 未在白名单中的非 QQ 群聊与私聊必须默认拒绝
+                unlisted_group = IncomingMessage(
+                    platform="bilibili",
+                    session_id="bilibili:group:room_unlisted",
+                    target_id="room_unlisted",
+                    user_id="bilibili:user:uid_50001",
+                    self_id="bilibili:user:bot_99999",
+                    message_id=1000,
+                    nickname="未授权观众",
+                    text="暮暮 /更新日志",
+                    display_content="暮暮 /更新日志",
+                    is_private=False,
+                    is_at_bot=True,
+                )
+                unlisted_dm = IncomingMessage(
+                    platform="bilibili",
+                    session_id="bilibili:dm:uid_50001",
+                    target_id="uid_50001",
+                    user_id="bilibili:user:uid_50001",
+                    self_id="bilibili:user:bot_99999",
+                    message_id=1002,
+                    nickname="未授权私聊",
+                    text="/更新日志",
+                    display_content="/更新日志",
+                    is_private=True,
+                    is_at_bot=True,
+                )
+                await brain.handle_incoming(unlisted_group, adapter)
+                await brain.handle_incoming(unlisted_dm, adapter)
+                self.assertEqual(sent_out, [])
+
+                # 2) 已加入白名单的非 QQ 群聊正常放行
                 msg = IncomingMessage(
                     platform="bilibili",
                     session_id="bilibili:group:room_90001",
@@ -194,7 +231,7 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
                     is_private=False,
                     is_at_bot=True,
                 )
-                await brain.handle_incoming(msg, _MockBilibiliAdapter())
+                await brain.handle_incoming(msg, adapter)
                 self.assertEqual(len(sent_out), 1)
                 self.assertEqual(sent_out[0][0], "room_90001")
                 self.assertIn("v0.2.0", sent_out[0][1])

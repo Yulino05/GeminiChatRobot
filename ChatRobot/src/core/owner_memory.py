@@ -212,7 +212,7 @@ class OwnerMemoryService:
                 session_id=sid,
             )
 
-            # 如果本批私聊里主人明确提到保密字眼，对未显式放行的条目额外兜底为私密
+            # 若本批私聊中主人出现任何保密/私密提示词，整批提取结果一律强制标记为仅限私聊（fail-closed）
             batch_has_secret_cue = any(
                 any(cue in (m.content or "") for cue in _SECRET_GUARD_CUES)
                 for m in user_msgs
@@ -230,11 +230,18 @@ class OwnerMemoryService:
                 if not event_mmdd and category == "纪念日":
                     event_mmdd = extract_mmdd_from_text(content, now_ts=now)
 
-                raw_share = item.get("share_in_group", True)
-                share_in_group = bool(raw_share) if isinstance(raw_share, bool) else (
-                    str(raw_share).strip().lower() not in {"false", "0", "no"}
-                )
-                if batch_has_secret_cue and any(cue in content for cue in _SECRET_GUARD_CUES):
+                # 默认私密（False）：仅当模型显式返回 True/true/1/yes 且无保密触发词时才允许跨群共享
+                raw_share = item.get("share_in_group", False)
+                if isinstance(raw_share, bool):
+                    share_in_group = raw_share
+                elif isinstance(raw_share, (int, float)):
+                    share_in_group = raw_share == 1
+                elif isinstance(raw_share, str):
+                    share_in_group = raw_share.strip().lower() in {"true", "1", "yes"}
+                else:
+                    share_in_group = False
+
+                if batch_has_secret_cue or any(cue in content for cue in _SECRET_GUARD_CUES):
                     share_in_group = False
 
                 expires_at: int | None = None

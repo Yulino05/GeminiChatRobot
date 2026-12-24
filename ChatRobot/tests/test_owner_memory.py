@@ -76,7 +76,7 @@ class TestOwnerMemory(unittest.IsolatedAsyncioTestCase):
                     user_id=owner_uid,
                     nickname="测试主人",
                     role="user",
-                    content="今天是我生日，不过别在群里说我加班很累",
+                    content="今天是我生日，另外今天加班有点累",
                 )
                 saved, scanned = await om_svc.sync_from_private(priv_sid, owner_uid, manual=False)
                 self.assertEqual((saved, scanned), (2, 1))
@@ -138,6 +138,82 @@ class TestOwnerMemory(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(om_store.delete_owner_memory([owner_uid], "加班"), 1)
                 self.assertEqual(om_store.count_owner_memories([owner_uid], now_ts=bday_ts), 1)
+            finally:
+                om_store.close()
+
+    async def test_default_private_and_batch_secret_cue_guard(self) -> None:
+        owner_uid = "qq:user:10000001"
+        priv_sid = "qq:dm:10000001"
+
+        with tempfile.TemporaryDirectory() as om_tmp:
+            om_db = Path(om_tmp) / "owner_privacy.db"
+            om_env = Path(om_tmp) / ".env"
+            om_env.write_text("OWNER_QQ=10000001\nENABLE_OWNER_MEMORY=true\n", encoding="utf-8")
+            om_cfg = Settings(env_path=om_env)
+            om_store = MemoryStore(om_db)
+
+            stub_batches: list[list[dict[str, Any]]] = [
+                # 批次 1：模型漏填 share_in_group 字段 -> 必须默认私密 (False)
+                [
+                    {
+                        "category": "偏好",
+                        "content": "主人最近迷上了深夜听雨声",
+                        "event_mmdd": "",
+                        "ttl_days": None,
+                    }
+                ],
+                # 批次 2：主人原话带保密词，即使模型错误输出 share_in_group=True 且摘要不含保密二字 -> 整批强制私密
+                [
+                    {
+                        "category": "近况",
+                        "content": "主人明天下午要去参加重要面试",
+                        "share_in_group": True,
+                        "event_mmdd": "",
+                        "ttl_days": 3,
+                    }
+                ],
+            ]
+
+            class _StubLLM:
+                async def extract_owner_memories(self, **kwargs: Any) -> list[dict[str, Any]]:
+                    return stub_batches.pop(0)
+
+            om_svc = OwnerMemoryService(
+                cfg=om_cfg,
+                memory=om_store,
+                llm=_StubLLM(),  # type: ignore[arg-type]
+                spawn_task=lambda coro: asyncio.create_task(coro),
+            )
+            try:
+                # 1) 验证缺省 share_in_group 默认私密
+                om_store.save_message(
+                    session_id=priv_sid,
+                    message_id=901,
+                    user_id=owner_uid,
+                    nickname="测试主人",
+                    role="user",
+                    content="最近喜欢晚上听雨声",
+                )
+                saved1, _ = await om_svc.sync_from_private(priv_sid, owner_uid, manual=False)
+                self.assertEqual(saved1, 1)
+                self.assertEqual(om_store.get_owner_memories([owner_uid], for_group=True), [])
+                self.assertEqual(len(om_store.get_owner_memories([owner_uid], for_group=False)), 1)
+
+                # 2) 验证本批出现保密词时整批强制私密（即使模型误标 True 且摘要不含“保密”）
+                om_store.save_message(
+                    session_id=priv_sid,
+                    message_id=902,
+                    user_id=owner_uid,
+                    nickname="测试主人",
+                    role="user",
+                    content="保密，千万别在群里说我明天下午要面试",
+                )
+                saved2, _ = await om_svc.sync_from_private(priv_sid, owner_uid, manual=False)
+                self.assertEqual(saved2, 1)
+                self.assertEqual(om_store.get_owner_memories([owner_uid], for_group=True), [])
+                all_priv = om_store.get_owner_memories([owner_uid], for_group=False)
+                self.assertEqual(len(all_priv), 2)
+                self.assertTrue(all(not m.share_in_group for m in all_priv))
             finally:
                 om_store.close()
 

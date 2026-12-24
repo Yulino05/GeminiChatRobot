@@ -4,6 +4,10 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.3.1 | 2026-12-24 | 安全与隐私加固：全平台白名单默认拒绝与主人记忆默认私密
+- 修复 brain.py 白名单仅对 QQ 平台生效的缺陷，改为所有平台群聊与私聊默认拒绝（Fail-Closed）
+- 加固 owner_memory.py 主人深层记忆隐私策略：缺省默认仅限私聊，且单批私聊出现保密词时整批强制私密
+
 ## v0.3.0 | 2026-12-24 | 模块化架构升级、技能系统、命名空间 ID 与 LLM 报错私聊告警
 - 将单元测试拆分为 ChatRobot/tests/ 模块化套件（16 个模块 / 39 个用例），同时兼容 unittest、pytest 与原 test_local.py 入口
 - 外置 llm.py 猫娘语气与任务提示词至 prompts/llm_prompts.md（热加载），并将星际公民攻略抽离为可插拔 skills/ 技能与 prompts/skills/star_citizen_guide.md

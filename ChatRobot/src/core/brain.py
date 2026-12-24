@@ -689,14 +689,15 @@ class BotBrain:
         )
 
     async def _handle_group_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
-        if msg.platform == "qq" and msg.session_id not in self.cfg.allowed_groups:
+        if msg.session_id not in self.cfg.allowed_groups:
             if msg.session_id not in self._seen_unallowed_groups:
                 self._seen_unallowed_groups.add(msg.session_id)
+                hint_id = msg.target_id if msg.platform == "qq" else msg.session_id
                 logger.info(
-                    "收到未在白名单中的群消息 session=%s (发送者: %s)，如需启用请将 %s 加入 .env 的 ALLOWED_GROUPS",
+                    "收到未在白名单中的群消息 session=%s (发送者: %s)，已默认拒绝；如需启用请将 %s 加入 .env 的 ALLOWED_GROUPS",
                     msg.session_id,
                     msg.nickname,
-                    msg.target_id,
+                    hint_id,
                 )
             return
 
@@ -838,14 +839,15 @@ class BotBrain:
         )
 
     async def _handle_private_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
-        if msg.platform == "qq" and msg.user_id not in self.cfg.allowed_private_users:
+        if msg.user_id not in self.cfg.allowed_private_users:
             if msg.user_id not in self._seen_unallowed_users:
                 self._seen_unallowed_users.add(msg.user_id)
+                hint_id = msg.target_id if msg.platform == "qq" else msg.user_id
                 logger.info(
-                    "收到未在私聊白名单中的消息 user_id=%s (%s)，如需允许私聊请将 %s 加入 .env 的 ALLOWED_PRIVATE_USERS",
+                    "收到未在私聊白名单中的消息 user_id=%s (%s)，已默认拒绝；如需允许私聊请将 %s 加入 .env 的 ALLOWED_PRIVATE_USERS",
                     msg.user_id,
                     msg.nickname,
-                    msg.target_id,
+                    hint_id,
                 )
             return
 
