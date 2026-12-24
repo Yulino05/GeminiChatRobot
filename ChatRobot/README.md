@@ -62,7 +62,7 @@ ChatRobot/
 ├── knowledge/                  # 共享攻略知识库文档（.md/.txt/.pdf）
 ├── runtime/                    # 运行时锁与共享向量索引（bot.lock、knowledge.db）
 ├── logs/                       # 运行日志（bot.log 按天轮转；llm_errors.log / .jsonl 独立归档报错）
-├── tools/                      # 本地调试 CLI（test_local.py：模拟群聊 / 假 NapCat 联调）
+├── tools/                      # 本地调试 CLI（dev_cli.py：模拟群聊 / 假 NapCat 联调）
 ├── tests/                      # 模块化离线单元测试与端到端联调套件（64 用例，兼容 unittest / pytest）
 └── src/                        # 「大脑 (core) + 外设 (adapters) + 技能 (skills) + 工具 (actions)」解耦架构
     ├── main.py                 # 启动入口：单实例锁 + 组装 BotBrain + 启动所选外设
@@ -182,9 +182,9 @@ ADMIN_USERS=你的QQ号
 ```bash
 # 1. 运行全部模块化离线单元与端到端测试（无需 API Key、无需 NapCat）
 python -m unittest discover -s tests -v
-python tools/test_local.py unit
+python tools/dev_cli.py unit
 # 仅跑单个测试模块：
-python tools/test_local.py unit test_memory.py
+python tools/dev_cli.py unit test_memory.py
 
 # 2. 查看/录入版本更新日志（热生效，无需重启机器人）
 python src/core/changelog_tool.py list 5
@@ -192,10 +192,10 @@ python src/core/changelog_tool.py add "本次更新主题" "要点1" "要点2"
 python src/core/changelog_tool.py from-git --title "本次代码同步"
 
 # 3. 终端模拟群聊（需配置 GEMINI_API_KEY，可测试人设、本地图片识别与 /总结）
-python tools/test_local.py chat
+python tools/dev_cli.py chat
 
 # 4. 启动本地假 NapCat 服务器（配合另一个终端运行 python src/main.py 做端到端联调）
-python tools/test_local.py mock-napcat 100001
+python tools/dev_cli.py mock-napcat 100001
 ```
 
 ---
