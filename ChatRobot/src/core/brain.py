@@ -751,6 +751,12 @@ class BotBrain:
             is_direct_call=is_direct_signal,
         )
         state_gate = self.state_engine.evaluate_response_gate(signal)
+        if state_gate.reason == "low_battery_rest_period":
+            return _TriggerDecision(
+                should_queue=False,
+                is_direct=False,
+                debounce_delay=debounce_delay,
+            )
         if not state_gate.should_respond and not is_direct_signal and not meme_auto_trigger:
             return _TriggerDecision(
                 should_queue=False,
@@ -920,16 +926,6 @@ class BotBrain:
                 self._caption_message_background(row_id, msg.image_urls, session_id=msg.session_id)
             )
         self.growth.maybe_schedule(msg.session_id)
-        self.state_engine.observe_signal(
-            self._build_physical_signal(
-                session_id=msg.session_id,
-                user_id=msg.user_id,
-                text=msg.text,
-                now_ts=msg.created_at,
-                adapter=adapter,
-                has_images=bool(msg.image_urls),
-            )
-        )
         if msg.session_id in self._muted_sessions:
             return
 
@@ -938,6 +934,19 @@ class BotBrain:
         called_by_name = any(alias and alias in msg.text for alias in self.cfg.bot_aliases)
         is_reply_to_bot = self._is_reply_to_bot(msg.session_id, msg.reply_message_id, msg.self_id)
         is_direct_signal = msg.is_at_bot or called_by_name or meme_auto_trigger or is_reply_to_bot
+        # 仅被直呼时视为实际互动（扣精力并刷新 last_active_ts）；路过围观不扣精力、不打断白天静默恢复
+        self.state_engine.observe_signal(
+            self._build_physical_signal(
+                session_id=msg.session_id,
+                user_id=msg.user_id,
+                text=msg.text,
+                now_ts=msg.created_at,
+                adapter=adapter,
+                has_images=bool(msg.image_urls),
+                is_direct_call=is_direct_signal,
+            ),
+            engaged=is_direct_signal,
+        )
         is_followup = self.interjection.is_in_active_window(
             msg.session_id, self.cfg.active_chat_window_seconds
         )
@@ -1560,6 +1569,9 @@ class BotBrain:
                 is_reply_or_followup=is_followup,
                 is_direct_call=is_direct,
             )
+            # 非直呼群聊真正触发插话回复时，结算一次实际互动精力消耗并刷新 last_active_ts
+            if not is_direct and not is_private:
+                self.state_engine.observe_signal(burst_signal, engaged=True)
             tone_cue = self.state_engine.synthesize_tone_cue(burst_signal)
             recent_timeline = self.memory.timeline.get_recent_events(limit=4)
             dynamic_tail_cue = self.dialogue_renderer.render_dynamic_tail(

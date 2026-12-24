@@ -10,6 +10,7 @@ import unittest
 
 from core.config import DIALOGUE_CUE_TEMPLATE_PATH, PERSONAS_DIR
 from core.memory import MemoryStore
+from core.persona.state import MAX_GLOBAL_WINDOW_ENERGY_DELTA
 from core.persona import (
     MAX_GROUP_WINDOW_MOOD_DELTA,
     MAX_GROUP_WINDOW_SOCIAL_DELTA,
@@ -26,7 +27,7 @@ _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
 _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
 
 
-class TestMuaiPhase1(unittest.TestCase):
+class TestStateAndTimeline(unittest.TestCase):
     def _make_engine(self, tmp_dir: str, seed: int = 42) -> tuple[MemoryStore, StateEngine]:
         store = MemoryStore(Path(tmp_dir) / "memory.db")
         mgr = InstanceManager(PERSONAS_DIR, Path(tmp_dir) / "instances")
@@ -281,6 +282,153 @@ class TestMuaiPhase1(unittest.TestCase):
 
                 between = store.timeline.get_events_between(1_700_000_050, 1_700_000_150)
                 self.assertEqual([e.id for e in between], [ev1])
+            finally:
+                store.close()
+
+    def test_passby_does_not_drain_energy_and_global_window_clamps_multi_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, engine = self._make_engine(td)
+            try:
+                base_ts = 1_700_000_000
+                st = engine.get_state()
+                st.energy = 32.0  # 处于偏低犯困边缘
+                st.social_battery = 20.0
+                st.last_active_ts = base_ts
+                st.updated_at = base_ts
+                engine.save_state(st)
+
+                # 1) 路过围观消息（engaged=False）每隔 2 分钟刷一次，持续 12 分钟：
+                # 不扣精力、不扣社交电量、不刷新 last_active_ts，且不会因频繁调用重复计息
+                for i in range(1, 7):
+                    engine.observe_signal(
+                        PhysicalSignal(
+                            session_id=f"qq:group:{100000 + i}",
+                            user_id=f"qq:user:{20000 + i}",
+                            text="路过水群闲聊一句",
+                            now_ts=base_ts + i * 120,
+                            local_hour=15,
+                        ),
+                        engaged=False,
+                    )
+                after_passby = engine.get_state()
+                self.assertEqual(after_passby.last_active_ts, base_ts)
+                # 12 分钟内仅前 5 分钟后（约 8 分钟）按 ~5/h 回血，增量应合理（约 +0.7），绝不重复计息飙升
+                self.assertGreater(after_passby.energy, 32.0)
+                self.assertLess(after_passby.energy, 34.0)
+                self.assertGreater(after_passby.social_battery, 20.0)
+                self.assertLess(after_passby.social_battery, 30.0)
+
+                # 2) 5 个活跃群同时触发实际互动（engaged=True），20 分钟内全局精力消耗不得超过 MAX_GLOBAL_WINDOW_ENERGY_DELTA
+                start_energy = after_passby.energy
+                t_active = base_ts + 2000
+                for g_idx in range(5):
+                    for m_idx in range(15):
+                        engine.observe_signal(
+                            PhysicalSignal(
+                                session_id=f"qq:group:{300000 + g_idx}",
+                                user_id=f"qq:user:{40000 + m_idx}",
+                                text="直呼聊天测试",
+                                now_ts=t_active + g_idx * 10 + m_idx * 3,
+                                local_hour=15,
+                                burst_count=4,
+                                is_direct_call=True,
+                            ),
+                            engaged=True,
+                        )
+                after_multi = engine.get_state()
+                self.assertLessEqual(
+                    start_energy - after_multi.energy,
+                    MAX_GLOBAL_WINDOW_ENERGY_DELTA + 0.5,
+                )
+            finally:
+                store.close()
+
+    def test_low_battery_probabilistic_rest_period(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, engine = self._make_engine(td, seed=1)
+            try:
+                base_ts = 1_700_000_000
+                st = engine.get_state()
+                st.energy = 80.0
+                st.social_battery = 10.0  # 低社交电量，触发概率约 57%
+                st.activity_mode = "摸鱼"
+                engine.save_state(st)
+
+                # 连续抽样直到命中低电量静默休整期
+                entered = False
+                for step in range(20):
+                    gate = engine.evaluate_response_gate(
+                        PhysicalSignal(
+                            session_id="qq:group:100001",
+                            user_id="qq:user:20001",
+                            text="在吗在吗",
+                            now_ts=base_ts + step,
+                            local_hour=15,
+                            is_direct_call=True,
+                        )
+                    )
+                    if gate.reason == "low_battery_rest_period":
+                        entered = True
+                        self.assertFalse(gate.should_respond)
+                        break
+                self.assertTrue(entered, "低电量下应概率触发静默休整期")
+
+                # 休整期内普通群聊持续拦截，但斜杠命令与主人私聊仍放行
+                during_ts = engine._low_battery_rest_until_ts - 60
+                grp_during = engine.evaluate_response_gate(
+                    PhysicalSignal(
+                        session_id="qq:group:100001",
+                        user_id="qq:user:20001",
+                        text="再叫一声",
+                        now_ts=during_ts,
+                        local_hour=15,
+                        is_direct_call=True,
+                    )
+                )
+                self.assertFalse(grp_during.should_respond)
+                self.assertEqual(grp_during.reason, "low_battery_rest_period")
+
+                cmd_during = engine.evaluate_response_gate(
+                    PhysicalSignal(
+                        session_id="qq:group:100001",
+                        user_id="qq:user:10001",
+                        text="/状态",
+                        now_ts=during_ts,
+                        local_hour=15,
+                        is_command=True,
+                    )
+                )
+                self.assertTrue(cmd_during.should_respond)
+                self.assertTrue(cmd_during.bypassed_for_command)
+
+                owner_during = engine.evaluate_response_gate(
+                    PhysicalSignal(
+                        session_id="qq:dm:10001",
+                        user_id="qq:user:10001",
+                        text="主人私聊",
+                        now_ts=during_ts,
+                        local_hour=15,
+                        is_owner_dm=True,
+                    )
+                )
+                self.assertTrue(owner_during.should_respond)
+
+                # 休整期结束后（电量恢复）自动解除静默
+                after_ts = engine._low_battery_rest_until_ts + 10
+                st.social_battery = 75.0
+                st.activity_mode = "活跃"
+                engine.save_state(st)
+                grp_after = engine.evaluate_response_gate(
+                    PhysicalSignal(
+                        session_id="qq:group:100001",
+                        user_id="qq:user:20001",
+                        text="缓过来了吗",
+                        now_ts=after_ts,
+                        local_hour=15,
+                    )
+                )
+                self.assertTrue(grp_after.should_respond)
+                self.assertEqual(grp_after.reason, "normal")
             finally:
                 store.close()
 

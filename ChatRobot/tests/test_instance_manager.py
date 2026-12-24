@@ -26,7 +26,7 @@ _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
 _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
 
 
-class TestMuaiPhase0(unittest.TestCase):
+class TestInstanceManager(unittest.TestCase):
     def test_jiqimao_preset_preview_and_lint_rules(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             instances_dir = Path(td) / "instances"

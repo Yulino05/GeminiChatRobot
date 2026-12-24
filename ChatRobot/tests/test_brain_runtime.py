@@ -59,7 +59,7 @@ class _CaptureAdapter(PlatformAdapter):
         return len(self.sent_texts)
 
 
-class TestMuaiCutover(unittest.TestCase):
+class TestBrainRuntime(unittest.TestCase):
     def test_brain_fail_fast_missing_or_tampered_instance(self) -> None:
         td = tempfile.mkdtemp(prefix="muai_failfast_")
         try:

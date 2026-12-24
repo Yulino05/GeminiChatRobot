@@ -9,7 +9,7 @@ import unittest
 from PIL import Image
 
 import tests  # noqa: F401
-from core.pacing import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
+from core.content_assets import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
 
 
 class TestContentAssets(unittest.TestCase):

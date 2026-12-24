@@ -24,11 +24,10 @@ from adapters import IncomingMessage, NapCatAdapter, PlatformAdapter
 from core.brain import BotBrain
 from core.commands import CommandContext, CommandHandler
 from core.config import PERSONAS_DIR, Settings
+from core.content_assets import StickerManager
 from core.memory import MemoryStore
-from core.pacing import StickerManager
 from core.persona import InstanceManager
 from core.profile_growth import ProfileGrowthService
-from core.pacing import StickerManager
 from main import SingleInstanceLock
 
 

@@ -30,11 +30,11 @@ DEFAULT_LLM_TEMPLATES: dict[str, str] = {
     "summary_fallback": "这段记录暂时没总结出来~",
     "summary_error_fallback": "生成聊天总结时出了点小状况，请稍后再试一下~",
     "online_lookup_prompt": (
-        "对方正在{chat_scene}里让你联网查一下这个梗或热点：「{query}」。\n"
-        "请先通过搜索确认它最新的出处、含义和常见用法，然后以「{bot_name}」的人设口吻，用 2~4 句话简洁解释清楚。"
+        "对方正在{chat_scene}里让你联网搜索：「{query}」。\n"
+        "请先通过搜索核实最新、可靠的信息，然后以「{bot_name}」的自然口语风格，用 2~5 句简洁清晰的话给出重点结论（不确定时如实说明，不要堆砌裸链接）。"
     ),
-    "online_lookup_empty": "网上暂时没搜到关于「{query}」的可靠解释呢~",
-    "online_lookup_error": "联网查询时连接超时了，稍后再试试吧~",
+    "online_lookup_empty": "网上暂时没搜到关于「{query}」的靠谱信息呢，换个关键词试试吧~",
+    "online_lookup_error": "联网搜索时连接超时了，稍后再试试吧~",
     "profile_extract_prompt": (
         "请根据下面聊天记录，增量提炼成员性格/喜好与成员关系。\n\n"
         "【已有性格档案】\n{old_profiles}\n\n"

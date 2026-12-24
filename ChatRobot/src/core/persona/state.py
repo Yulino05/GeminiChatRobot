@@ -32,8 +32,15 @@ GROUP_WINDOW_SECONDS: int = 1200
 MAX_GROUP_WINDOW_MOOD_DELTA: float = 10.0
 MAX_GROUP_WINDOW_SOCIAL_DELTA: float = 15.0
 MAX_GROUP_WINDOW_ENERGY_DELTA: float = 10.0
+# 全局（跨所有群叠加）在单个 20 分钟时间窗内的累计最大拉扯封顶（防止多活跃群瞬间抽干精力）
+MAX_GLOBAL_WINDOW_MOOD_DELTA: float = 15.0
+MAX_GLOBAL_WINDOW_SOCIAL_DELTA: float = 22.0
+MAX_GLOBAL_WINDOW_ENERGY_DELTA: float = 14.0
 # 单条态势短句最大字符数红线
 MAX_TONE_CUE_CHARS: int = 40
+# 低电量概率静默休整期时长范围（秒，5–15 分钟，恰好配合 5 分钟白天静默回血）
+LOW_BATTERY_REST_MIN_SECONDS: int = 300
+LOW_BATTERY_REST_MAX_SECONDS: int = 900
 # 公开只读渠道允许输出的张力档位白名单
 PUBLIC_ALLOWED_CUE_LEVELS: frozenset[str] = frozenset({"P3", "P5", "P7"})
 
@@ -229,6 +236,10 @@ class StateEngine:
         self._rng = rng or random.Random()
         # 单群时间窗累计器：session_id -> deque[(ts, mood_delta, social_delta, energy_delta)]
         self._group_windows: dict[SessionId, deque[tuple[int, float, float, float]]] = {}
+        # 全局时间窗累计器（防多群叠加抽干精力）
+        self._global_window: deque[tuple[int, float, float, float]] = deque()
+        # 低电量概率静默休整期截止时间戳（0 表示未处于休整期）
+        self._low_battery_rest_until_ts: int = 0
         self._ensure_row()
 
     def _ensure_row(self) -> None:
@@ -317,22 +328,29 @@ class StateEngine:
         *,
         local_hour: int | None = None,
         persist: bool = True,
+        update_last_active: bool = True,
     ) -> GlobalStateSnapshot:
-        """按经过时间推进指数回弹、静默恢复与休眠恢复（偏离基线越远回弹越快）。"""
+        """按经过时间推进指数回弹、静默恢复与休眠恢复（以 updated_at 为增量结算时钟，杜绝重复计息）。"""
         state = self.get_state()
         hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(now_ts).hour
 
-        if state.last_active_ts > 0 and now_ts > state.last_active_ts:
-            elapsed_sec = float(now_ts - state.last_active_ts)
-            elapsed_hours = elapsed_sec / 3600.0
+        anchor_ts = (
+            state.updated_at
+            if (state.updated_at > 0 and state.updated_at <= now_ts and state.updated_at >= state.last_active_ts)
+            else state.last_active_ts
+        )
+        if anchor_ts > 0 and now_ts > anchor_ts:
+            step_sec = float(now_ts - anchor_ts)
+            step_hours = step_sec / 3600.0
+            idle_sec = float(now_ts - state.last_active_ts) if state.last_active_ts > 0 else step_sec
 
             # 情绪向 (mood_baseline + tomorrow_mood_bias) 指数回弹，半衰期 ~2h
             target_mood = _clamp(self.knobs.mood_baseline + state.tomorrow_mood_bias, 0.0, 100.0)
-            mood_decay = math.pow(0.5, elapsed_sec / MOOD_REBOUND_HALF_LIFE_SECONDS)
+            mood_decay = math.pow(0.5, step_sec / MOOD_REBOUND_HALF_LIFE_SECONDS)
             state.mood = _clamp(target_mood + (state.mood - target_mood) * mood_decay, 0.0, 100.0)
 
-            # 社交电量静默回弹（目标 85）
-            social_decay = math.pow(0.5, elapsed_sec / SOCIAL_REBOUND_HALF_LIFE_SECONDS)
+            # 社交电量指数回弹（目标 85，半衰期 ~2h）
+            social_decay = math.pow(0.5, step_sec / SOCIAL_REBOUND_HALF_LIFE_SECONDS)
             target_social = 85.0
             state.social_battery = _clamp(
                 target_social + (state.social_battery - target_social) * social_decay,
@@ -340,16 +358,16 @@ class StateEngine:
                 100.0,
             )
 
-            # 精力恢复：休眠时段快速恢复，白天静默超过 5 分钟缓慢恢复
+            # 精力恢复：休眠时段快速恢复（+18/h），白天距上次实际互动静默 >= 5 分钟缓慢恢复（+5/h，上限 90）
             if is_in_sleep_hours(hour, self.knobs.sleep_hours):
                 state.energy = _clamp(
-                    state.energy + elapsed_hours * 18.0 * self.knobs.energy_recover_rate,
+                    state.energy + step_hours * 18.0 * self.knobs.energy_recover_rate,
                     0.0,
                     100.0,
                 )
-            elif elapsed_sec >= 300.0:
+            elif idle_sec >= 300.0:
                 state.energy = _clamp(
-                    min(90.0, state.energy + elapsed_hours * 5.0 * self.knobs.energy_recover_rate),
+                    min(90.0, state.energy + step_hours * 5.0 * self.knobs.energy_recover_rate),
                     0.0,
                     100.0,
                 )
@@ -365,7 +383,8 @@ class StateEngine:
             hour,
             self.knobs.sleep_hours,
         )
-        state.last_active_ts = max(state.last_active_ts, int(now_ts))
+        if update_last_active:
+            state.last_active_ts = max(state.last_active_ts, int(now_ts))
         state.updated_at = int(now_ts)
         if persist:
             self.save_state(state)
@@ -401,10 +420,55 @@ class StateEngine:
             bucket.append((now_ts, eff_mood, eff_social, eff_energy))
         return eff_mood, eff_social, eff_energy
 
-    def observe_signal(self, signal: PhysicalSignal) -> GlobalStateSnapshot:
-        """纯本地 0 Token 物理启发采集与状态结算（仅更新水位，不记录跨会话诱因文本）。"""
+    def _clamp_global_window_deltas(
+        self,
+        now_ts: int,
+        mood_delta: float,
+        social_delta: float,
+        energy_delta: float,
+    ) -> tuple[float, float, float]:
+        """护栏 1b：全局 20 分钟滚动时间窗累计封顶，防止多活跃群叠加瞬间抽干精力。"""
+        cutoff = now_ts - GROUP_WINDOW_SECONDS
+        while self._global_window and self._global_window[0][0] < cutoff:
+            self._global_window.popleft()
+
+        used_mood = sum(abs(item[1]) for item in self._global_window)
+        used_social = sum(abs(item[2]) for item in self._global_window)
+        used_energy = sum(abs(item[3]) for item in self._global_window)
+
+        rem_mood = max(0.0, MAX_GLOBAL_WINDOW_MOOD_DELTA - used_mood)
+        rem_social = max(0.0, MAX_GLOBAL_WINDOW_SOCIAL_DELTA - used_social)
+        rem_energy = max(0.0, MAX_GLOBAL_WINDOW_ENERGY_DELTA - used_energy)
+
+        eff_mood = _clamp(mood_delta, -rem_mood, rem_mood)
+        eff_social = _clamp(social_delta, -rem_social, rem_social)
+        eff_energy = _clamp(energy_delta, -rem_energy, rem_energy)
+
+        if eff_mood != 0.0 or eff_social != 0.0 or eff_energy != 0.0:
+            self._global_window.append((now_ts, eff_mood, eff_social, eff_energy))
+        return eff_mood, eff_social, eff_energy
+
+    def observe_signal(
+        self,
+        signal: PhysicalSignal,
+        *,
+        engaged: bool = True,
+    ) -> GlobalStateSnapshot:
+        """纯本地 0 Token 物理启发采集与状态结算（仅更新水位，不记录跨会话诱因文本）。
+
+        Args:
+            signal: 当前会话的物理启发信号。
+            engaged: 是否为实际互动（被直呼、私聊或真正准备回复）。
+                     为 False（群聊路过围观）时不扣精力、不刷新 `last_active_ts`，
+                     避免打断白天的静默恢复。
+        """
         hour = signal.resolved_hour()
-        state = self.advance_time(signal.now_ts, local_hour=hour, persist=False)
+        state = self.advance_time(
+            signal.now_ts,
+            local_hour=hour,
+            persist=False,
+            update_last_active=engaged,
+        )
 
         rel_len = signal.relative_length_ratio()
         punct = signal.punctuation_density()
@@ -431,22 +495,32 @@ class StateEngine:
 
         mood_delta = _clamp(raw_mood_delta * self.knobs.mood_sensitivity, -3.5, 3.5)
 
-        # 2. 社交电量与精力微步长消耗
-        social_drain = 0.8 + 0.35 * min(4, max(0, signal.burst_count - 1))
-        if signal.is_owner_dm:
-            social_drain *= 0.45
-        social_delta = -social_drain
+        # 2. 社交电量与精力微步长消耗（路过围观不扣精力与社交电量）
+        if engaged:
+            social_drain = 0.8 + 0.35 * min(4, max(0, signal.burst_count - 1))
+            if signal.is_owner_dm:
+                social_drain *= 0.45
+            social_delta = -social_drain
 
-        energy_drain = (0.45 + 0.15 * min(3, max(0, signal.burst_count - 1))) * self.knobs.energy_drain_rate
-        if is_in_sleep_hours(hour, self.knobs.sleep_hours):
-            energy_drain *= 1.4
-        energy_delta = -energy_drain
+            energy_drain = (0.45 + 0.15 * min(3, max(0, signal.burst_count - 1))) * self.knobs.energy_drain_rate
+            if is_in_sleep_hours(hour, self.knobs.sleep_hours):
+                energy_drain *= 1.4
+            energy_delta = -energy_drain
+        else:
+            social_delta = 0.0
+            energy_delta = 0.0
 
-        # 3. 护栏 1：群聊施加单群时间窗累计限幅
+        # 3. 护栏 1：群聊施加单群时间窗累计限幅 + 全局时间窗累计封顶
         is_group = (not signal.is_owner_dm) and (not is_private_session_id(signal.session_id))
         if is_group:
             mood_delta, social_delta, energy_delta = self._clamp_group_window_deltas(
                 signal.session_id,
+                signal.now_ts,
+                mood_delta,
+                social_delta,
+                energy_delta,
+            )
+            mood_delta, social_delta, energy_delta = self._clamp_global_window_deltas(
                 signal.now_ts,
                 mood_delta,
                 social_delta,
@@ -462,7 +536,8 @@ class StateEngine:
             hour,
             self.knobs.sleep_hours,
         )
-        state.last_active_ts = int(signal.now_ts)
+        if engaged:
+            state.last_active_ts = int(signal.now_ts)
         state.updated_at = int(signal.now_ts)
         self.save_state(state)
         return state
@@ -491,6 +566,34 @@ class StateEngine:
                 reason="public_sleep_block",
                 cooldown_multiplier=3.0,
             )
+
+        # 低电量概率静默休整期（普通群聊生效，主人私聊与指令不受拦截；到期自动解除）
+        if not signal.is_owner_dm and not signal.is_public_channel:
+            if self._low_battery_rest_until_ts > 0:
+                if signal.now_ts < self._low_battery_rest_until_ts:
+                    return ResponseGateDecision(
+                        should_respond=False,
+                        threshold_multiplier=0.0,
+                        reason="low_battery_rest_period",
+                        cooldown_multiplier=3.0,
+                    )
+                self._low_battery_rest_until_ts = 0
+
+            min_battery = min(state.social_battery, state.energy)
+            if min_battery <= 35.0:
+                rest_prob = _clamp(0.25 + 0.45 * (1.0 - min_battery / 35.0), 0.25, 0.70)
+                if self._rng.random() < rest_prob:
+                    rest_sec = self._rng.randint(
+                        LOW_BATTERY_REST_MIN_SECONDS,
+                        LOW_BATTERY_REST_MAX_SECONDS,
+                    )
+                    self._low_battery_rest_until_ts = int(signal.now_ts) + rest_sec
+                    return ResponseGateDecision(
+                        should_respond=False,
+                        threshold_multiplier=0.0,
+                        reason="low_battery_rest_period",
+                        cooldown_multiplier=3.0,
+                    )
 
         # 低精力或休眠期：owner_dm_leniency 不生效
         if low_energy:

@@ -18,7 +18,7 @@ _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
 _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
 
 
-class TestMuaiPhase5(unittest.TestCase):
+class TestKnowledgeMaintainer(unittest.TestCase):
     def test_prompt_lint_rules(self) -> None:
         raw_tpl = KNOWLEDGE_PROMPT_PATH.read_text(encoding="utf-8")
         self.assertIsNone(_FORBIDDEN_PSYCH_RE.search(raw_tpl))

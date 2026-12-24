@@ -49,8 +49,8 @@ _SUMMARY_MAX_OUTPUT_TOKENS: int = 1200
 _PROFILE_EXTRACT_MAX_OUTPUT_TOKENS: int = 700
 # 后台提炼主人深层记忆 JSON 输出 Token 上限
 _OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS: int = 600
-# 联网查梗回答输出 Token 上限
-_ONLINE_MEME_MAX_OUTPUT_TOKENS: int = 500
+# 联网搜索回答输出 Token 上限
+_ONLINE_SEARCH_MAX_OUTPUT_TOKENS: int = 650
 # 本地知识库默认语义向量维度
 _DEFAULT_EMBED_DIM: int = 768
 
@@ -681,7 +681,7 @@ class GeminiLLM:
             logger.warning("后台提炼主人深层记忆失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return []
 
-    async def lookup_meme_online(
+    async def search_online(
         self,
         *,
         query: str,
@@ -689,7 +689,7 @@ class GeminiLLM:
         is_private: bool = False,
         session_id: str = "",
     ) -> str:
-        """使用 Gemini 原生 Google Search 联网查询最新网络热梗或热点。"""
+        """使用 Gemini 原生 Google Search 联网搜索通用信息、热点或热梗。"""
         tpl = self._templates()
         sections = [f"【当前时间】\n{format_current_time()}"]
         if speaker_card:
@@ -710,7 +710,7 @@ class GeminiLLM:
                 config=types.GenerateContentConfig(
                     system_instruction=self.settings.system_prompt,
                     temperature=_TEMP_ONLINE_LOOKUP,
-                    max_output_tokens=_ONLINE_MEME_MAX_OUTPUT_TOKENS,
+                    max_output_tokens=_ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
                     tools=[types.Tool(google_search=types.GoogleSearch())],
                 ),
             )
@@ -718,13 +718,29 @@ class GeminiLLM:
             return text or tpl.render("online_lookup_empty", query=query, bot_name=self.settings.bot_name)
         except Exception as exc:
             ev = self._report_error(
-                operation=f"联网查梗({query[:24]})",
+                operation=f"联网搜索({query[:24]})",
                 model=self.settings.gemini_model,
                 exc=exc,
                 session_id=session_id,
             )
-            logger.error("联网查梗失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            logger.error("联网搜索失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return tpl.render("online_lookup_error", query=query, bot_name=self.settings.bot_name)
+
+    async def lookup_meme_online(
+        self,
+        *,
+        query: str,
+        speaker_card: str = "",
+        is_private: bool = False,
+        session_id: str = "",
+    ) -> str:
+        """向下兼容别名：委托 `search_online()` 执行通用联网搜索。"""
+        return await self.search_online(
+            query=query,
+            speaker_card=speaker_card,
+            is_private=is_private,
+            session_id=session_id,
+        )
 
     async def generate_structured_json(
         self,

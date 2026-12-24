@@ -216,7 +216,7 @@ class CommandHandler:
             lines = [
                 f"喵~ 我是{self.cfg.bot_name}！私聊里直接发消息就行（指令可写 {pfx}/xxx 或直接 /xxx）：",
                 "1. 直接文字、发图片/表情包，或引用消息和我聊",
-                f"2. {skill_part}{pfx}/查梗 <词> — 联网查热梗",
+                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索",
                 f"3. {pfx}/总结 [数量/时间] — 总结私聊记录（如 {pfx}/总结、{pfx}/总结 今天）",
                 f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 备注 | {pfx}/看档案 | {pfx}/更新日志",
             ]
@@ -224,7 +224,7 @@ class CommandHandler:
             lines = [
                 f"喵~ 我是{self.cfg.bot_name}！群内指令请加前缀「{self.cfg.command_prefix}」（或 @我）：",
                 "1. 直接 @我 或叫我名字，就能陪你聊天、看图、接热梗、使用已装技能、自然语言点名互动",
-                f"2. {skill_part}{pfx}/查梗 <词> — 联网查最新热梗 | {pfx}/更新日志 — 查看最近更新",
+                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/更新日志 — 查看最近更新",
                 f"3. {pfx}/总结 [数量/时间] — 总结群聊内容（如 {pfx}/总结、{pfx}/总结 100、{pfx}/总结 今天）",
                 f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 [@群友] 备注 | {pfx}/关系 @A @B 关系 | {pfx}/看档案",
             ]
@@ -435,13 +435,13 @@ class CommandHandler:
             await self._reply(ctx, "\n".join(lines_out))
             return True
 
-        for web_prefix in ("/查梗", "/搜", "/联网查"):
+        for web_prefix in ("/搜索", "/联网搜索", "/搜", "/联网查", "/查梗"):
             if cmd == web_prefix or cmd.startswith(web_prefix + " "):
                 query = cmd[len(web_prefix) :].strip()
                 if not query:
-                    await self._reply(ctx, f"用法：{pfx}/查梗 <网络热梗或热点>，例如：{pfx}/查梗 哈基米")
+                    await self._reply(ctx, f"用法：{pfx}/搜索 <问题或关键词>，例如：{pfx}/搜索 今天北京天气")
                     return True
-                answer = await self.llm.lookup_meme_online(
+                answer = await self.llm.search_online(
                     query=query,
                     speaker_card=self._build_single_speaker_card(ctx, is_admin),
                     is_private=ctx.is_private,
@@ -730,7 +730,7 @@ class CommandHandler:
         cache_count = self.memory.count_image_cache()
 
         if self._state_engine is not None:
-            st = self._state_engine.get_state()
+            st = self._state_engine.advance_time(int(time.time()), update_last_active=False)
             mood_line = (
                 f"- 当前情绪：{st.activity_mode}"
                 f"（情绪 {st.mood:.0f} / 精力 {st.energy:.0f} / 社交电量 {st.social_battery:.0f}）"

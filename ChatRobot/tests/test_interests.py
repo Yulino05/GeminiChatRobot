@@ -19,7 +19,7 @@ _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
 _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
 
 
-class TestMuaiPhase2(unittest.TestCase):
+class TestInterests(unittest.TestCase):
     def _make_service(self, td: str, mock_result: object = None) -> tuple[MemoryStore, InterestService]:
         store = MemoryStore(Path(td) / "memory.db")
         mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")

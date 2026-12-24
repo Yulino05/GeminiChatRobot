@@ -58,7 +58,7 @@ class _StubAdapter(PlatformAdapter):
         return len(self.sent_messages)
 
 
-class TestMuaiPhase346(unittest.TestCase):
+class TestReflectionAndLifecycle(unittest.TestCase):
     def test_phase3_4_6_prompt_lint_rules(self) -> None:
         for path in (
             REFLECTION_PROMPT_PATH,
