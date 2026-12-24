@@ -13,6 +13,7 @@ from google.genai import types
 
 from actions.base import ActionContext, ActionTool
 from core.content_assets import StickerManager
+from core.identifiers import UserId, normalize_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -131,11 +132,11 @@ class KeywordStickerAction(ActionTool):
                         ),
                         "target_qq": types.Schema(
                             type=types.Type.STRING,
-                            description="被 @ 的目标群友 QQ 号（纯数字，从当前消息、历史记录或身份卡的 QQ:xxx 中提取；若不确定可填对方昵称或留空）",
+                            description="被 @ 的目标成员用户 ID（如 `qq:user:123456` 或纯数字，从身份卡/历史记录中提取；不确定时可填对方昵称或留空）",
                         ),
                         "comment": types.Schema(
                             type=types.Type.STRING,
-                            description="可选，发在表情包前的一句极简猫娘口语吐槽（不超过 18 字；只想直接甩表情包时留空）",
+                            description="可选，发在表情包前的一句极简口语吐槽（不超过 18 字；只想直接甩表情包时留空）",
                         ),
                     },
                     required=["action_name"],
@@ -146,22 +147,24 @@ class KeywordStickerAction(ActionTool):
     def supports_ai_tool(self, func_name: str) -> bool:
         return func_name == AI_ACTION_TOOL_NAME
 
-    def _resolve_target_uids(self, raw_target: Any, ctx: ActionContext) -> list[int]:
+    def _resolve_target_uids(self, raw_target: Any, ctx: ActionContext) -> list[UserId]:
         if ctx.is_private:
             return []
+        resolver = ctx.resolve_nickname_to_user_id or ctx.resolve_nickname_to_qq
         if raw_target is not None:
             raw_str = str(raw_target).strip()
             if raw_str.startswith("@"):
                 raw_str = raw_str[1:].strip()
-            if raw_str.isdigit():
-                uid = int(raw_str)
-                if uid != ctx.self_id:
+            if raw_str and (":" in raw_str or raw_str.isdigit()):
+                uid = normalize_user_id(raw_str, default_platform=ctx.platform)
+                if uid and uid != ctx.self_id:
                     return [uid]
-            elif raw_str and ctx.resolve_nickname_to_qq is not None:
-                resolved = ctx.resolve_nickname_to_qq(ctx.session_id, raw_str)
-                if resolved is not None and resolved != ctx.self_id:
-                    return [resolved]
-        # 兜底：若用户本次消息本身 @ 了其他群友，自动沿用
+            elif raw_str and resolver is not None:
+                resolved = resolver(ctx.session_id, raw_str)
+                if resolved is not None:
+                    norm_res = normalize_user_id(resolved, default_platform=ctx.platform)
+                    if norm_res and norm_res != ctx.self_id:
+                        return [norm_res]
         return [uid for uid in dict.fromkeys(ctx.at_user_ids) if uid != ctx.self_id]
 
     async def execute_ai_tool(
@@ -208,7 +211,7 @@ class KeywordStickerAction(ActionTool):
         sticker_path: Path,
         action_label: str,
         comment: str,
-        target_at_uids: Sequence[int],
+        target_at_uids: Sequence[UserId],
     ) -> bool:
         if ctx.is_muted is not None and ctx.is_muted(ctx.session_id):
             return False
@@ -245,9 +248,8 @@ class KeywordStickerAction(ActionTool):
             ctx.save_assistant_message(ctx.session_id, sent_msg_id, ctx.self_id, saved_text)
 
         logger.info(
-            "[%s %d] 自然语言互动工具: 「%s」%s -> %s",
-            "私聊" if ctx.is_private else "群",
-            ctx.target_id,
+            "[%s] 自然语言互动工具: 「%s」%s -> %s",
+            ctx.session_id,
             action_label,
             f" @{list(target_at_uids)}" if target_at_uids else "",
             sticker_path.name,

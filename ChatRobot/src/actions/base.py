@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Awaitable, Callable, Sequence
+import logging
+from typing import Any, Awaitable, Callable
 
 from google.genai import types
+
+from core.identifiers import (
+    SessionId,
+    UserId,
+    extract_platform,
+    extract_raw_id,
+    make_session_id,
+    make_user_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -17,13 +25,14 @@ logger = logging.getLogger(__name__)
 class ActionContext:
     """互动工具执行上下文（通过回调注入运行时能力，与主程序解耦）。"""
 
-    session_id: int
-    target_id: int
-    user_id: int
-    self_id: int
+    session_id: SessionId
+    target_id: str
+    user_id: UserId
+    self_id: UserId
     text: str
     is_private: bool
-    at_user_ids: list[int] = field(default_factory=list)
+    platform: str = ""
+    at_user_ids: list[UserId] = field(default_factory=list)
     is_at_bot: bool = False
     has_images: bool = False
     has_pending_burst: bool = False
@@ -35,14 +44,27 @@ class ActionContext:
     repeat_plus_one_probability: float = 0.0
     send_text: Callable[..., Awaitable[int | None]] | None = None
     send_image: Callable[..., Awaitable[int | None]] | None = None
-    get_session_lock: Callable[[int], asyncio.Lock] | None = None
-    is_muted: Callable[[int], bool] | None = None
-    can_reply: Callable[[int, bool], bool] | None = None
-    mark_cooldown: Callable[[int], None] | None = None
-    record_reply_sent: Callable[[int, bool], None] | None = None
-    save_assistant_message: Callable[[int, int | None, int, str], None] | None = None
-    resolve_nickname_to_qq: Callable[[int, str], int | None] | None = None
+    get_session_lock: Callable[[SessionId], asyncio.Lock] | None = None
+    is_muted: Callable[[SessionId], bool] | None = None
+    can_reply: Callable[[SessionId, bool], bool] | None = None
+    mark_cooldown: Callable[[SessionId], None] | None = None
+    record_reply_sent: Callable[[SessionId, bool], None] | None = None
+    save_assistant_message: Callable[[SessionId, int | None, UserId, str], None] | None = None
+    resolve_nickname_to_user_id: Callable[[SessionId, str], UserId | None] | None = None
+    # 兼容旧版回调字段名
+    resolve_nickname_to_qq: Callable[[SessionId, str], UserId | None] | None = None
     spawn_task: Callable[[Awaitable[Any]], Any] | None = None
+
+    def __post_init__(self) -> None:
+        plat = self.platform or extract_platform(self.session_id, default="qq")
+        self.platform = plat
+        self.session_id = make_session_id(plat, self.session_id, is_private=self.is_private)
+        self.target_id = extract_raw_id(self.target_id) if str(self.target_id) else extract_raw_id(self.session_id)
+        self.user_id = make_user_id(plat, self.user_id)
+        self.self_id = make_user_id(plat, self.self_id)
+        self.at_user_ids = [make_user_id(plat, u) for u in self.at_user_ids]
+        if self.resolve_nickname_to_user_id is None and self.resolve_nickname_to_qq is not None:
+            self.resolve_nickname_to_user_id = self.resolve_nickname_to_qq
 
 
 class ActionTool:
@@ -51,13 +73,12 @@ class ActionTool:
     name: str = "unnamed_action"
 
     def try_handle(self, ctx: ActionContext) -> bool:
-        """本地拦截钩子，已处理则返回 True。"""
         return False
 
-    def on_bot_replied(self, session_id: int) -> None:
+    def on_bot_replied(self, session_id: SessionId) -> None:
         """机器人通过其他路径发言后的回调。"""
 
-    def reset_session(self, session_id: int) -> None:
+    def reset_session(self, session_id: SessionId) -> None:
         """会话静音或清空上下文时重置内部状态。"""
 
     def get_ai_tool_declarations(self) -> list[types.FunctionDeclaration]:
@@ -98,14 +119,14 @@ class ActionRegistry:
                 logger.exception("本地互动工具 %s 执行异常: %s", tool.name, exc)
         return False
 
-    def notify_bot_replied(self, session_id: int) -> None:
+    def notify_bot_replied(self, session_id: SessionId) -> None:
         for tool in self._tools:
             try:
                 tool.on_bot_replied(session_id)
             except Exception as exc:
                 logger.warning("通知工具 %s 机器人已回复失败: %s", tool.name, exc)
 
-    def reset_session(self, session_id: int) -> None:
+    def reset_session(self, session_id: SessionId) -> None:
         for tool in self._tools:
             try:
                 tool.reset_session(session_id)

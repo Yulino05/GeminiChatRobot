@@ -9,6 +9,8 @@ import random
 import re
 from typing import Any, Sequence
 
+from core.identifiers import SessionId, normalize_session_id
+
 # 支持自动扫描入库的本地表情包图片文件扩展名集合
 _STICKER_EXTENSIONS: set[str] = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 # 提取回复末尾表情包标签的正则（兼容 [表情:xxx]、[发了表情包:xxx] 及裸 [表情包]）
@@ -49,7 +51,7 @@ class StickerManager:
         self.stickers_dir = Path(stickers_dir)
         self.recent_cooldown = max(0, recent_cooldown)
         self._last_picked: dict[str, Path] = {}
-        self._recent_labels: dict[int, deque[str]] = {}
+        self._recent_labels: dict[SessionId, deque[str]] = {}
 
     def scan_catalog(self) -> tuple[dict[str, list[Path]], dict[str, str]]:
         """返回 (主标签 -> 图片路径列表, 别名 -> 主标签)。"""
@@ -88,26 +90,28 @@ class StickerManager:
         categories, _ = self.scan_catalog()
         return list(categories.keys())
 
-    def get_shuffled_candidates(self, session_id: int) -> list[str]:
+    def get_shuffled_candidates(self, session_id: SessionId | int) -> list[str]:
         """返回打乱顺序且排除了本会话最近刚用过标签的候选列表。"""
+        sid = normalize_session_id(session_id)
         all_labels = self.list_available_categories()
         if not all_labels:
             return []
-        recent = set(self._recent_labels.get(session_id, ()))
+        recent = set(self._recent_labels.get(sid, ()))
         candidates = [label for label in all_labels if label not in recent]
         if not candidates:
             candidates = list(all_labels)
         random.shuffle(candidates)
         return candidates
 
-    def mark_used(self, session_id: int, label: str) -> None:
+    def mark_used(self, session_id: SessionId | int, label: str) -> None:
         """记录某会话刚刚发过的表情包标签，近期内避免重复选中。"""
         if self.recent_cooldown <= 0 or not label:
             return
-        history = self._recent_labels.get(session_id)
+        sid = normalize_session_id(session_id)
+        history = self._recent_labels.get(sid)
         if history is None:
             history = deque(maxlen=self.recent_cooldown)
-            self._recent_labels[session_id] = history
+            self._recent_labels[sid] = history
         history.append(label)
 
     def resolve_label(self, raw_label: str) -> str | None:
@@ -180,7 +184,7 @@ class CatchphraseManager:
     def __init__(self, file_path: Path | str, recent_cooldown: int = 5) -> None:
         self.file_path = Path(file_path)
         self.recent_cooldown = max(0, recent_cooldown)
-        self._recent_by_session: dict[int, deque[str]] = {}
+        self._recent_by_session: dict[SessionId, deque[str]] = {}
 
     def load_entries(self) -> list[CatchphraseEntry]:
         if not self.file_path.is_file():
@@ -204,22 +208,23 @@ class CatchphraseManager:
                 entries.append(CatchphraseEntry(phrase=line))
         return entries
 
-    def roll_catchphrase(self, session_id: int, probability: float) -> CatchphraseEntry | None:
+    def roll_catchphrase(self, session_id: SessionId | int, probability: float) -> CatchphraseEntry | None:
         if probability <= 0:
             return None
         entries = self.load_entries()
         if not entries or random.random() >= probability:
             return None
 
-        recent = set(self._recent_by_session.get(session_id, ()))
+        sid = normalize_session_id(session_id)
+        recent = set(self._recent_by_session.get(sid, ()))
         candidates = [e for e in entries if e.phrase not in recent] or entries
         choice = random.choice(candidates)
 
         if self.recent_cooldown > 0:
-            history = self._recent_by_session.get(session_id)
+            history = self._recent_by_session.get(sid)
             if history is None:
                 history = deque(maxlen=self.recent_cooldown)
-                self._recent_by_session[session_id] = history
+                self._recent_by_session[sid] = history
             history.append(choice.phrase)
         return choice
 

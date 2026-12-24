@@ -20,6 +20,7 @@ from adapters.napcat_parser import (
 )
 from core.brain import BotBrain
 from core.config import Settings
+from core.identifiers import SessionId, UserId, extract_raw_id
 from core.media import encode_file_to_base64
 
 logger = logging.getLogger("jiqimiao.adapter.napcat")
@@ -50,6 +51,7 @@ class NapCatAdapter(PlatformAdapter):
         self._ws: Any = None
         self._pending_echoes: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
+        self.brain.register_adapter(self)
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -111,11 +113,14 @@ class NapCatAdapter(PlatformAdapter):
     async def send_text(
         self,
         *,
-        target_id: int,
+        target_id: str | int,
         text: str,
         is_private: bool,
         reply_message_id: int | None = None,
     ) -> int | None:
+        raw_target_str = extract_raw_id(target_id)
+        onebot_target: int | str = int(raw_target_str) if raw_target_str.isdigit() else raw_target_str
+
         segments: list[dict[str, Any]] = []
         if reply_message_id is not None:
             segments.append({"type": "reply", "data": {"id": str(reply_message_id)}})
@@ -123,7 +128,7 @@ class NapCatAdapter(PlatformAdapter):
 
         action = "send_private_msg" if is_private else "send_group_msg"
         id_key = "user_id" if is_private else "group_id"
-        resp = await self.call_api(action, {id_key: target_id, "message": segments})
+        resp = await self.call_api(action, {id_key: onebot_target, "message": segments})
         if resp and resp.get("status") == "ok":
             data = resp.get("data") or {}
             msg_id = data.get("message_id")
@@ -132,7 +137,7 @@ class NapCatAdapter(PlatformAdapter):
             "发送%s消息失败 (%s=%s): %s",
             "私聊" if is_private else "群",
             id_key,
-            target_id,
+            onebot_target,
             resp,
         )
         return None
@@ -140,10 +145,10 @@ class NapCatAdapter(PlatformAdapter):
     async def send_image(
         self,
         *,
-        target_id: int,
+        target_id: str | int,
         image_path: Path,
         is_private: bool,
-        at_user_ids: Sequence[int] = (),
+        at_user_ids: Sequence[UserId | int] = (),
     ) -> int | None:
         try:
             b64 = await asyncio.to_thread(encode_file_to_base64, image_path)
@@ -151,16 +156,19 @@ class NapCatAdapter(PlatformAdapter):
             logger.warning("读取表情包失败 (%s): %s", image_path, exc)
             return None
 
+        raw_target_str = extract_raw_id(target_id)
+        onebot_target: int | str = int(raw_target_str) if raw_target_str.isdigit() else raw_target_str
+
         segments: list[dict[str, Any]] = []
         if not is_private and at_user_ids:
             for uid in at_user_ids:
-                segments.append({"type": "at", "data": {"qq": str(uid)}})
+                segments.append({"type": "at", "data": {"qq": extract_raw_id(uid)}})
             segments.append({"type": "text", "data": {"text": " "}})
         segments.append({"type": "image", "data": {"file": f"base64://{b64}"}})
 
         action = "send_private_msg" if is_private else "send_group_msg"
         id_key = "user_id" if is_private else "group_id"
-        resp = await self.call_api(action, {id_key: target_id, "message": segments})
+        resp = await self.call_api(action, {id_key: onebot_target, "message": segments})
         if resp and resp.get("status") == "ok":
             data = resp.get("data") or {}
             msg_id = data.get("message_id")
@@ -169,7 +177,7 @@ class NapCatAdapter(PlatformAdapter):
             "发送%s表情包失败 (%s=%s, file=%s): %s",
             "私聊" if is_private else "群",
             id_key,
-            target_id,
+            onebot_target,
             image_path.name,
             resp,
         )
@@ -178,19 +186,21 @@ class NapCatAdapter(PlatformAdapter):
     async def fetch_quoted_message(
         self,
         *,
-        session_id: int,
+        session_id: SessionId,
         reply_message_id: int,
-        self_id: int,
+        self_id: UserId | int,
     ) -> tuple[str, list[str]]:
         resp = await self.call_api("get_msg", {"message_id": reply_message_id})
         if not resp or resp.get("status") != "ok":
             return "", []
+        raw_self = extract_raw_id(self_id)
+        self_qq = int(raw_self) if raw_self.isdigit() else 0
         data = resp.get("data") or {}
         sender = data.get("sender") or {}
         q_nick = str(sender.get("card") or sender.get("nickname") or "对方")
         _, q_display, q_imgs, _, _, _ = parse_segments(
             data.get("message"),
-            self_id=self_id,
+            self_id=self_qq,
             raw_message=str(data.get("raw_message", "")),
         )
         return (f"{q_nick}: {q_display}" if q_display else ""), q_imgs
@@ -244,6 +254,11 @@ class NapCatAdapter(PlatformAdapter):
                             raw = raw.decode("utf-8", errors="ignore")
                         await self._handle_ws_payload(raw)
             except asyncio.CancelledError:
+                self._ws = None
+                for fut in list(self._pending_echoes.values()):
+                    if not fut.done():
+                        fut.cancel()
+                self._pending_echoes.clear()
                 break
             except Exception as exc:
                 logger.warning("与 NapCat 的连接断开 (%s)，%.0f 秒后重连...", exc, backoff)
@@ -256,6 +271,11 @@ class NapCatAdapter(PlatformAdapter):
                 backoff = min(backoff * 2, _RECONNECT_MAX_BACKOFF_SECONDS)
 
     async def close(self) -> None:
+        self._ws = None
+        for fut in list(self._pending_echoes.values()):
+            if not fut.done():
+                fut.cancel()
+        self._pending_echoes.clear()
         for task in list(self._dispatch_tasks):
             task.cancel()
         if self._dispatch_tasks:

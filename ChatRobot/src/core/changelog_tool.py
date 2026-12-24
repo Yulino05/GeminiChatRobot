@@ -4,7 +4,7 @@
   1. 查看最近更新记录：
      python ChatRobot/src/core/changelog_tool.py list 5
 
-  2. 手动记录一次新更新（自动递增小版本号并写入 prompts/changelog.md，机器人热生效）：
+  2. 手动记录一次新更新（自动递增小版本号并写入仓库根目录 CHANGELOG.md，机器人热生效）：
      python ChatRobot/src/core/changelog_tool.py add "新增xxx能力" "支持了A" "优化了B"
 
   3. 从最近 Git 提交 / 工作区改动快速生成一条更新记录：
@@ -23,7 +23,7 @@ import sys
 from typing import Sequence
 
 # === 更新日志模板、意图识别与 Git 同步常数 ===
-# 新建 prompts/changelog.md 时写入的文件头注释说明
+# 新建 CHANGELOG.md 时写入的文件头注释说明
 _DEFAULT_HEADER: str = (
     "# 及其猫（暮暮）版本更新日志\n"
     "# 说明：\n"
@@ -151,6 +151,15 @@ def format_entry_markdown(entry: ChangelogEntry) -> str:
     return "\n".join(lines)
 
 
+def _infer_repo_root(changelog_path: Path) -> Path:
+    """从更新日志所在目录向上探测 Git 仓库根目录。"""
+    resolved = changelog_path.resolve()
+    for parent in (resolved.parent, *resolved.parents):
+        if (parent / ".git").exists():
+            return parent
+    return resolved.parent
+
+
 class ChangelogManager:
     """热读取、检索与追加维护机器人版本更新日志。"""
 
@@ -160,12 +169,12 @@ class ChangelogManager:
         repo_root: Path | str | None = None,
     ) -> None:
         self.changelog_path = Path(changelog_path)
-        self.repo_root = Path(repo_root) if repo_root is not None else self.changelog_path.parent.parent.parent
+        self.repo_root = Path(repo_root) if repo_root is not None else _infer_repo_root(self.changelog_path)
         self._cached_sig: tuple[int, int] | None = None
         self._cached_entries: list[ChangelogEntry] = []
 
     def load_entries(self) -> list[ChangelogEntry]:
-        """热读取 prompts/changelog.md，文件变更时自动刷新缓存。"""
+        """热读取版本更新日志（默认仓库根目录 CHANGELOG.md），文件变更时自动刷新缓存。"""
         if not self.changelog_path.is_file():
             self._cached_sig = None
             self._cached_entries = []
@@ -228,7 +237,7 @@ class ChangelogManager:
         if not entries:
             return ""
         lines: list[str] = [
-            "【你最近的版本更新日志（这是你真实经历的功能升级记录；回答关于更新/新功能/版本问题时请据此用自然猫娘口吻简洁介绍，不要编造未记录的功能）】"
+            "【你最近的版本更新日志（这是你真实经历的功能升级记录；回答关于更新/新功能/版本问题时请据此按当前人设口吻自然简洁介绍，不要编造未记录的功能）】"
         ]
         for idx, e in enumerate(entries):
             badge = " ★最新" if idx == 0 else ""
@@ -360,7 +369,7 @@ class ChangelogManager:
         max_commits: int = 5,
         include_working_tree: bool = True,
     ) -> ChangelogEntry | None:
-        """从 Git 提交或当前工作区改动自动生成一条更新记录并写入 prompts/changelog.md。"""
+        """从 Git 提交或当前工作区改动自动生成一条更新记录并写入更新日志文件。"""
         commits, changed_files = self.capture_git_updates(max_commits=max_commits)
         existing_raw = self.changelog_path.read_text(encoding="utf-8") if self.changelog_path.is_file() else ""
 
@@ -383,7 +392,7 @@ class ChangelogManager:
 
 
 def _default_changelog_path() -> Path:
-    return Path(__file__).resolve().parent.parent.parent / "prompts" / "changelog.md"
+    return Path(__file__).resolve().parent.parent.parent.parent / "CHANGELOG.md"
 
 
 def get_current_version(
@@ -408,7 +417,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--file",
         default=str(_default_changelog_path()),
-        help="更新日志文件路径（默认 ChatRobot/prompts/changelog.md）",
+        help="更新日志文件路径（默认仓库根目录 CHANGELOG.md）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

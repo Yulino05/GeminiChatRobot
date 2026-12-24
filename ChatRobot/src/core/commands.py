@@ -1,4 +1,4 @@
-"""群聊与私聊斜杠指令路由器（独立解耦模块，按功能分组维护）。"""
+"""群聊与私聊斜杠指令路由器（跨平台命名空间 ID + 可插拔技能分发）。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from actions import ActionRegistry
 from core.changelog_tool import ChangelogManager
 from core.config import Settings
 from core.content_assets import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
-from core.knowledge import KnowledgeBase
+from core.identifiers import (
+    SessionId,
+    UserId,
+    make_dm_session_id_for_user,
+    normalize_session_id,
+    normalize_user_id,
+)
 from core.llm import GeminiLLM
 from core.memory import MemoryStore
 from core.owner_memory import (
@@ -23,6 +29,7 @@ from core.owner_memory import (
 )
 from core.profile_growth import ProfileGrowthService
 from core.tools import DynamicInterjectionTracker, MessageDebouncer, extract_command_text
+from skills import SkillCommandContext, SkillRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +55,6 @@ _ADMIN_CMDS: tuple[str, ...] = (
     "/忘梗",
     "/提炼档案",
     "/成长",
-    "/更新知识库",
-    "/重载知识库",
     "/记更新",
     "/写更新",
     "/记录更新",
@@ -60,17 +65,24 @@ _ADMIN_CMDS: tuple[str, ...] = (
 
 @dataclass
 class CommandContext:
-    session_id: int
-    target_id: int
-    user_id: int
-    self_id: int
+    session_id: SessionId
+    target_id: str
+    user_id: UserId
+    self_id: UserId
     message_id: int | None
     nickname: str
     text: str
-    at_user_ids: list[int]
+    at_user_ids: list[UserId]
     is_private: bool
     is_at_bot: bool = False
     send_text: Callable[..., Awaitable[int | None]] | None = None
+
+    def __post_init__(self) -> None:
+        self.session_id = normalize_session_id(self.session_id, is_private=self.is_private)
+        self.target_id = str(self.target_id)
+        self.user_id = normalize_user_id(self.user_id)
+        self.self_id = normalize_user_id(self.self_id)
+        self.at_user_ids = [normalize_user_id(u) for u in self.at_user_ids]
 
 
 class CommandHandler:
@@ -80,7 +92,7 @@ class CommandHandler:
         cfg: Settings,
         memory: MemoryStore,
         llm: GeminiLLM,
-        kb: KnowledgeBase,
+        skills: SkillRegistry,
         stickers: StickerManager,
         catchphrases: CatchphraseManager,
         memes: MemeManager,
@@ -90,7 +102,7 @@ class CommandHandler:
         growth: ProfileGrowthService,
         owner_memory: OwnerMemoryService,
         changelog: ChangelogManager,
-        muted_sessions: set[int],
+        muted_sessions: set[SessionId],
         send_text: Callable[..., Awaitable[int | None]],
         get_runtime_stats: Callable[[], tuple[int, int]],
         on_reply_increment: Callable[[], None],
@@ -98,7 +110,7 @@ class CommandHandler:
         self.cfg = cfg
         self.memory = memory
         self.llm = llm
-        self.kb = kb
+        self.skills = skills
         self.stickers = stickers
         self.catchphrases = catchphrases
         self.memes = memes
@@ -113,11 +125,12 @@ class CommandHandler:
         self._get_runtime_stats = get_runtime_stats
         self._on_reply_increment = on_reply_increment
 
-    def _is_owner(self, user_id: int) -> bool:
-        return user_id in self.cfg.owner_users
+    def _is_owner(self, user_id: UserId) -> bool:
+        return normalize_user_id(user_id) in self.cfg.owner_users
 
-    def _is_admin(self, user_id: int) -> bool:
-        return user_id in self.cfg.admin_users or user_id in self.cfg.owner_users
+    def _is_admin(self, user_id: UserId) -> bool:
+        uid = normalize_user_id(user_id)
+        return uid in self.cfg.admin_users or uid in self.cfg.owner_users
 
     def _build_single_speaker_card(self, ctx: CommandContext, is_admin: bool) -> str:
         profile = self.memory.get_user_profile(ctx.session_id, ctx.user_id)
@@ -127,7 +140,7 @@ class CommandHandler:
             if self._is_owner(ctx.user_id)
             else ("管理员" if is_admin else ("好友" if ctx.is_private else "群友"))
         )
-        return f"- 昵称：{ctx.nickname} | QQ：{ctx.user_id} | 身份：{role_label} | 备注：{memo}"
+        return f"- 昵称：{ctx.nickname} | ID：{ctx.user_id} | 身份：{role_label} | 备注：{memo}"
 
     async def _reply(self, ctx: CommandContext, text: str) -> int | None:
         sender = ctx.send_text or self._send_text
@@ -155,8 +168,24 @@ class CommandHandler:
             return True
         if await self._handle_changelog_query(ctx, cmd):
             return True
-        if await self._handle_kb_query(ctx, cmd, pfx, is_admin):
+
+        skill_ctx = SkillCommandContext(
+            session_id=ctx.session_id,
+            target_id=ctx.target_id,
+            user_id=ctx.user_id,
+            self_id=ctx.self_id,
+            message_id=ctx.message_id,
+            nickname=ctx.nickname,
+            is_private=ctx.is_private,
+            is_admin=is_admin,
+            command_prefix=self.cfg.command_prefix,
+            speaker_card=self._build_single_speaker_card(ctx, is_admin),
+            reply=lambda text: self._reply(ctx, text),
+            on_reply_increment=self._on_reply_increment,
+        )
+        if await self.skills.dispatch_command(cmd, skill_ctx):
             return True
+
         if await self._handle_summary(ctx, cmd):
             return True
         if await self._handle_profile_commands(ctx, cmd):
@@ -172,26 +201,40 @@ class CommandHandler:
     async def _handle_help(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
         if cmd not in {"/帮助", "/help", "/菜单"}:
             return False
+
+        skill_hints = self.skills.collect_help_hints(pfx)
+        skill_part = f"{' | '.join(skill_hints)} | " if skill_hints else ""
+
         if ctx.is_private:
             lines = [
                 f"喵~ 我是{self.cfg.bot_name}！私聊里直接发消息就行（指令可写 {pfx}/xxx 或直接 /xxx）：",
                 "1. 直接文字、发图片/表情包，或引用消息和我聊",
-                f"2. {pfx}/查攻略 <问题> — 检索星际公民攻略；{pfx}/查梗 <词> — 联网查热梗",
+                f"2. {skill_part}{pfx}/查梗 <词> — 联网查热梗",
                 f"3. {pfx}/总结 [数量/时间] — 总结私聊记录（如 {pfx}/总结、{pfx}/总结 今天）",
                 f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 备注 | {pfx}/看档案 | {pfx}/更新日志",
             ]
         else:
             lines = [
                 f"喵~ 我是{self.cfg.bot_name}！群内指令请加前缀「{self.cfg.command_prefix}」（或 @我）：",
-                "1. 直接 @我 或叫我名字，就能陪你聊天、看图、接热梗、问星际公民攻略、自然语言点名互动",
-                f"2. {pfx}/查攻略 <问题> — 查星际公民攻略 | {pfx}/查梗 <词> — 联网查最新热梗 | {pfx}/更新日志 — 查看最近更新",
+                "1. 直接 @我 或叫我名字，就能陪你聊天、看图、接热梗、使用已装技能、自然语言点名互动",
+                f"2. {skill_part}{pfx}/查梗 <词> — 联网查最新热梗 | {pfx}/更新日志 — 查看最近更新",
                 f"3. {pfx}/总结 [数量/时间] — 总结群聊内容（如 {pfx}/总结、{pfx}/总结 100、{pfx}/总结 今天）",
                 f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 [@群友] 备注 | {pfx}/关系 @A @B 关系 | {pfx}/看档案",
             ]
         if is_admin:
-            lines.append(
-                f"【管理员指令】{pfx}/静音、{pfx}/恢复、{pfx}/状态、{pfx}/清空上下文、{pfx}/忘记、{pfx}/忘关系、{pfx}/忘梗、{pfx}/提炼档案、{pfx}/更新知识库、{pfx}/记更新"
-            )
+            admin_cmds = [
+                f"{pfx}/静音",
+                f"{pfx}/恢复",
+                f"{pfx}/状态",
+                f"{pfx}/清空上下文",
+                f"{pfx}/忘记",
+                f"{pfx}/忘关系",
+                f"{pfx}/忘梗",
+                f"{pfx}/提炼档案",
+                *self.skills.collect_admin_commands(pfx),
+                f"{pfx}/记更新",
+            ]
+            lines.append(f"【管理员指令】{'、'.join(admin_cmds)}")
         if self._is_owner(ctx.user_id):
             lines.append(
                 f"【主人深层记忆】{pfx}/记主人 [私密] <内容>、{pfx}/看主人记忆、{pfx}/忘主人记忆 <ID/词>、{pfx}/同步主人记忆"
@@ -213,58 +256,6 @@ class CommandHandler:
         if arg.isdigit():
             limit = max(1, min(12, int(arg)))
         await self._reply(ctx, self.changelog.format_for_command(limit=limit))
-        return True
-
-    async def _handle_kb_query(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
-        matched_prefix = ""
-        for kb_prefix in ("/查攻略", "/攻略", "/查资料", "/知识库"):
-            if cmd == kb_prefix or cmd.startswith(kb_prefix + " "):
-                matched_prefix = kb_prefix
-                break
-        if not matched_prefix:
-            return False
-
-        query = cmd[len(matched_prefix) :].strip()
-        if not query:
-            await self._reply(ctx, f"用法：{pfx}/查攻略 <星际公民问题>，例如：{pfx}/查攻略 秃鹫号打捞怎么卖货")
-            return True
-
-        _, total_chunks = self.kb.get_stats()
-        if total_chunks == 0:
-            await self._reply(
-                ctx,
-                f"知识库里还是空的呢~ 请管理员先把星际公民攻略放进 knowledge 文件夹再发 {pfx}/更新知识库 喵！",
-            )
-            return True
-
-        hits = await self.kb.search(query, top_k=4, min_score=0.45)
-        kb_text = self.kb.format_chunks_for_prompt(hits)
-        if not kb_text:
-            await self._reply(ctx, f"翻遍了星际公民攻略库也没找到「{query}」相关内容捏，可以换个关键词再问我~")
-            return True
-
-        answer = await self.llm.chat_reply(
-            recent_messages=[],
-            current_sender=f"{ctx.nickname}(QQ:{ctx.user_id})",
-            current_content=query,
-            speaker_cards=self._build_single_speaker_card(ctx, is_admin),
-            knowledge_context=kb_text,
-            is_knowledge_query=True,
-            is_direct=True,
-            is_private=ctx.is_private,
-        )
-        clean_answer, _ = extract_sticker_tag(answer, [], sticker_manager=self.stickers)
-        final_text = clean_answer or answer
-        sent_id = await self._reply(ctx, final_text)
-        self._on_reply_increment()
-        self.memory.save_message(
-            group_id=ctx.session_id,
-            message_id=sent_id,
-            user_id=ctx.self_id,
-            nickname=self.cfg.bot_name,
-            role="assistant",
-            content=final_text,
-        )
         return True
 
     async def _handle_summary(self, ctx: CommandContext, cmd: str) -> bool:
@@ -295,17 +286,18 @@ class CommandHandler:
             messages=messages,
             scope_label=scope_label,
             is_private=ctx.is_private,
+            session_id=ctx.session_id,
         )
         if messages:
             self.memory.save_summary(
-                group_id=ctx.session_id,
+                session_id=ctx.session_id,
                 start_time=messages[0].created_at,
                 end_time=messages[-1].created_at,
                 summary_text=summary,
             )
         sent_id = await self._reply(ctx, summary)
         self.memory.save_message(
-            group_id=ctx.session_id,
+            session_id=ctx.session_id,
             message_id=sent_id,
             user_id=ctx.self_id,
             nickname=self.cfg.bot_name,
@@ -334,7 +326,7 @@ class CommandHandler:
                     target_nick = existing.nickname
 
             self.memory.upsert_user_profile(
-                group_id=ctx.session_id,
+                session_id=ctx.session_id,
                 user_id=target_uid,
                 nickname=target_nick,
                 memo=arg,
@@ -358,13 +350,13 @@ class CommandHandler:
 
             self.memory.upsert_relation(ctx.session_id, user_a, user_b, desc)
             nicks = self.memory.get_known_nicknames(ctx.session_id, [user_a, user_b])
-            na, nb = nicks.get(user_a, str(user_a)), nicks.get(user_b, str(user_b))
+            na, nb = nicks.get(user_a, user_a), nicks.get(user_b, user_b)
             await self._reply(ctx, f"关系记下啦喵~ 「{na} ↔ {nb}」：{desc}")
             return True
 
         if cmd in {"/看档案", "/档案", "/看关系"}:
-            profiles = self.memory.get_group_profiles(ctx.session_id, limit=15)
-            relations = [] if ctx.is_private else self.memory.get_group_relations(ctx.session_id, limit=15)
+            profiles = self.memory.get_session_profiles(ctx.session_id, limit=15)
+            relations = [] if ctx.is_private else self.memory.get_session_relations(ctx.session_id, limit=15)
             if not profiles and not relations:
                 await self._reply(
                     ctx,
@@ -380,7 +372,7 @@ class CommandHandler:
                         bits.append(f"性格：{p.traits}")
                     if p.memo:
                         bits.append(f"备注：{p.memo}")
-                    sections.append(f"- {p.nickname}(QQ:{p.user_id})：{' | '.join(bits)}")
+                    sections.append(f"- {p.nickname}(ID:{p.user_id})：{' | '.join(bits)}")
             if relations:
                 sections.append("▼ 成员关系：")
                 for r in relations:
@@ -445,6 +437,7 @@ class CommandHandler:
                     query=query,
                     speaker_card=self._build_single_speaker_card(ctx, is_admin),
                     is_private=ctx.is_private,
+                    session_id=ctx.session_id,
                 )
                 clean_answer, _ = extract_sticker_tag(answer, [], sticker_manager=self.stickers)
                 await self._reply(ctx, clean_answer or answer)
@@ -488,7 +481,11 @@ class CommandHandler:
             )
             scope_tag = "跨群共享" if share_in_group else "仅限私聊"
             date_tip = f" | 纪念日：{event_mmdd}" if event_mmdd else ""
-            priv_tip = "（提示：私密条目以后直接私聊我记更稳妥哦~）" if (not share_in_group and not ctx.is_private) else ""
+            priv_tip = (
+                "（提示：私密条目以后直接私聊我记更稳妥哦~）"
+                if (not share_in_group and not ctx.is_private)
+                else ""
+            )
             await self._reply(
                 ctx,
                 f"牢记在心啦主人喵~ #{mem_id} [{category}]（{scope_tag}{date_tip}）：{raw_arg}{priv_tip}",
@@ -551,8 +548,9 @@ class CommandHandler:
 
         if cmd == "/同步主人记忆":
             await self._reply(ctx, "收到主人！正在翻看我们的私聊记录提炼最新深层记忆...")
+            dm_session_id = make_dm_session_id_for_user(ctx.user_id)
             saved, scanned = await self.owner_memory.sync_from_private(
-                -ctx.user_id,
+                dm_session_id,
                 ctx.user_id,
                 manual=True,
             )
@@ -583,13 +581,13 @@ class CommandHandler:
             self.interjection.reset_group(ctx.session_id)
             self.actions.reset_session(ctx.session_id)
             await self._reply(ctx, f"好哒，我先乖乖闭麦潜水啦（管理员发 {pfx}/恢复 就能叫醒我）~")
-            logger.info("管理员 %d 已静音会话 %d", ctx.user_id, ctx.session_id)
+            logger.info("管理员 %s 已静音会话 %s", ctx.user_id, ctx.session_id)
             return True
 
         if cmd in {"/恢复", "/说话"}:
             self._muted_sessions.discard(ctx.session_id)
             await self._reply(ctx, "咻——我回来啦！随时待命喵~")
-            logger.info("管理员 %d 已恢复会话 %d", ctx.user_id, ctx.session_id)
+            logger.info("管理员 %s 已恢复会话 %s", ctx.user_id, ctx.session_id)
             return True
 
         if cmd in {"/清空上下文", "/清空记忆"}:
@@ -601,16 +599,16 @@ class CommandHandler:
                 ctx,
                 f"已清空当前会话的 {deleted} 条历史记录，我们可以重新开聊啦（长期印象和表情包缓存已保留）~",
             )
-            logger.info("管理员 %d 清空会话 %d 共 %d 条消息", ctx.user_id, ctx.session_id, deleted)
+            logger.info("管理员 %s 清空会话 %s 共 %d 条消息", ctx.user_id, ctx.session_id, deleted)
             return True
 
         if cmd.startswith("/忘记"):
             target_uid = ctx.at_user_ids[0] if (not ctx.is_private and ctx.at_user_ids) else ctx.user_id
             removed = self.memory.delete_user_profile_memo(ctx.session_id, target_uid)
             msg = (
-                f"已忘记 QQ({target_uid}) 的性格与备注档案啦~"
+                f"已忘记 ({target_uid}) 的性格与备注档案啦~"
                 if removed
-                else f"小本本里本来就没有 QQ({target_uid}) 的档案呢~"
+                else f"小本本里本来就没有 ({target_uid}) 的档案呢~"
             )
             await self._reply(ctx, msg)
             return True
@@ -659,17 +657,6 @@ class CommandHandler:
             await self._reply(ctx, reply_msg)
             return True
 
-        if cmd in {"/更新知识库", "/重载知识库"}:
-            await self._reply(ctx, "收到！正在扫描 knowledge 目录并增量更新星际公民攻略索引...")
-            stats = await self.kb.sync_index()
-            await self._reply(
-                ctx,
-                f"攻略知识库同步完成啦喵~ "
-                f"本次新增/更新 {stats.updated_files} 个文档，清理 {stats.removed_files} 个旧文档；"
-                f"当前共 {stats.total_files} 个文档、{stats.total_chunks} 条知识片段。",
-            )
-            return True
-
         for log_prefix in ("/记更新", "/写更新", "/记录更新"):
             if cmd == log_prefix or cmd.startswith(log_prefix + " "):
                 raw_body = cmd[len(log_prefix) :].strip()
@@ -713,20 +700,30 @@ class CommandHandler:
         sticker_count = len(self.stickers.list_available_categories())
         catchphrase_count = len(self.catchphrases.load_entries())
         meme_count = len(self.memes.load_global_rules()) + len(self.memory.get_session_memes(ctx.session_id))
-        kb_files, kb_chunks = self.kb.get_stats()
         owner_mem_count = self.memory.count_owner_memories(list(self.cfg.owner_users))
         muted_text = "已静音" if ctx.session_id in self._muted_sessions else "正常对话中"
+        err_reporter = self.llm.error_reporter
+        err_notify_flag = "开" if self.cfg.llm_error_notify_owner else "关"
+        err_line = (
+            f"- LLM 异常监控：累计 {err_reporter.total_errors} 次"
+            f"（主人私聊告警：{err_notify_flag} | 归档：logs/llm_errors.log）"
+        )
+        if err_reporter.last_event is not None:
+            last_ev = err_reporter.last_event
+            err_line += f" | 最近：{last_ev.timestamp} {last_ev.category}"
+
         lines = [
             f"【{self.cfg.bot_name} 运行状态】",
-            f"- 当前状态：{muted_text}",
+            f"- 当前会话：{ctx.session_id}（{muted_text}）",
             f"- 当前版本：{self.changelog.get_current_version_label()}",
             f"- 模型：{self.cfg.gemini_model}（话量：{self.cfg.reply_verbosity}）",
+            err_line,
             f"- 本会话已存记录：{msg_count} 条",
             (
                 f"- 主人深层记忆：{'开' if self.cfg.enable_owner_memory else '关'}"
                 f"（有效 {owner_mem_count} 条 / 每 {self.cfg.owner_memory_sync_interval} 条私聊同步）"
             ),
-            f"- 星际公民攻略库：{kb_files} 个文档 / {kb_chunks} 条片段（自动检索：{'开' if self.cfg.kb_auto_search else '关'}）",
+            *self.skills.collect_status_lines(),
             f"- 表情包库存：{sticker_count} 张（发图概率 {self.cfg.sticker_reply_probability:.0%}）",
             f"- 二次元口癖池：{catchphrase_count} 条（触发概率 {self.cfg.catchphrase_probability:.0%}）",
             f"- 热梗/黑话词典：{meme_count} 条",
@@ -745,9 +742,9 @@ class CommandHandler:
             f"- 本次启动累计回复：{reply_count} 次",
         ]
         if not ctx.is_private:
-            base_p = self.cfg.get_reply_probability(ctx.target_id)
+            base_p = self.cfg.get_reply_probability(ctx.session_id)
             cur_p, _, cur_mode = self.interjection.compute_effective_probability(
-                group_id=ctx.target_id,
+                group_id=ctx.session_id,
                 base_probability=base_p,
                 is_owner=False,
                 idle_multiplier=self.cfg.idle_reply_multiplier,
@@ -757,6 +754,6 @@ class CommandHandler:
                 max_ambient_streak=self.cfg.max_consecutive_ambient_replies,
             )
             lines.append(
-                f"- 本群插话：基础 {base_p:.0%} / 当前 {cur_p:.0%}（{cur_mode}） / 冷却：{self.cfg.get_group_cooldown(ctx.target_id):.1f}s"
+                f"- 本群插话：基础 {base_p:.0%} / 当前 {cur_p:.0%}（{cur_mode}） / 冷却：{self.cfg.get_group_cooldown(ctx.session_id):.1f}s"
             )
         await self._reply(ctx, "\n".join(lines))

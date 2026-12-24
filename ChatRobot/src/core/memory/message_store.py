@@ -1,0 +1,257 @@
+"""聊天消息流水、总结历史与成长水位线子仓库 (MessageRepository)。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+
+from core.identifiers import SessionId, UserId
+from core.memory.database import BaseRepository
+from core.memory.models import StoredMessage, resolve_session_key, resolve_user_key
+
+
+class MessageRepository(BaseRepository):
+    """负责会话聊天流水、识图描述回填、聊天总结与消息水位线读写。"""
+
+    @staticmethod
+    def _row_to_message(row: sqlite3.Row) -> StoredMessage:
+        try:
+            urls = json.loads(row["image_urls"]) if row["image_urls"] else []
+            if not isinstance(urls, list):
+                urls = []
+        except json.JSONDecodeError:
+            urls = []
+        return StoredMessage(
+            id=int(row["id"]),
+            session_id=str(row["session_id"]),
+            message_id=int(row["message_id"]) if row["message_id"] is not None else None,
+            user_id=str(row["user_id"]),
+            nickname=str(row["nickname"]),
+            role=str(row["role"]),
+            content=str(row["content"]),
+            image_urls=[str(u) for u in urls],
+            image_caption=str(row["image_caption"] or ""),
+            created_at=int(row["created_at"]),
+        )
+
+    def save_message(
+        self,
+        *,
+        session_id: SessionId | int | None = None,
+        group_id: SessionId | int | None = None,
+        user_id: UserId | int,
+        nickname: str,
+        role: str,
+        content: str,
+        message_id: int | None = None,
+        image_urls: list[str] | None = None,
+        image_caption: str = "",
+        created_at: int | None = None,
+    ) -> int:
+        sid = resolve_session_key(session_id, group_id)
+        uid = resolve_user_key(user_id)
+        ts = created_at if created_at is not None else int(time.time())
+        urls_json = json.dumps(image_urls or [], ensure_ascii=False)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO messages (
+                    session_id, message_id, user_id, nickname, role,
+                    content, image_urls, image_caption, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    message_id,
+                    uid,
+                    nickname,
+                    role,
+                    content,
+                    urls_json,
+                    image_caption,
+                    ts,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def update_image_caption(self, row_id: int, caption: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE messages SET image_caption = ? WHERE id = ?",
+                (caption.strip(), row_id),
+            )
+
+    def get_recent_messages(
+        self,
+        session_id: SessionId | int,
+        limit: int = 25,
+        max_age_seconds: int | None = None,
+    ) -> list[StoredMessage]:
+        sid = resolve_session_key(session_id)
+        with self._lock:
+            if max_age_seconds is not None and max_age_seconds > 0:
+                cutoff = int(time.time()) - int(max_age_seconds)
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE session_id = ? AND created_at >= ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (sid, cutoff, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE session_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (sid, limit),
+                ).fetchall()
+        return [self._row_to_message(row) for row in reversed(rows)]
+
+    def get_messages_after_id(
+        self,
+        session_id: SessionId | int,
+        after_id: int,
+        limit: int = 120,
+    ) -> list[StoredMessage]:
+        sid = resolve_session_key(session_id)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE session_id = ? AND id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (sid, after_id, limit),
+            ).fetchall()
+        return [self._row_to_message(row) for row in rows]
+
+    def count_user_messages_after(self, session_id: SessionId | int, after_id: int) -> int:
+        sid = resolve_session_key(session_id)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM messages
+                WHERE session_id = ? AND id > ? AND role = 'user'
+                """,
+                (sid, after_id),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_last_growth_msg_id(self, session_id: SessionId | int) -> int:
+        sid = resolve_session_key(session_id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_growth_msg_id FROM session_meta WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+        return int(row["last_growth_msg_id"]) if row else 0
+
+    def set_last_growth_msg_id(self, session_id: SessionId | int, msg_row_id: int) -> None:
+        sid = resolve_session_key(session_id)
+        ts = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO session_meta (session_id, last_growth_msg_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    last_growth_msg_id = excluded.last_growth_msg_id,
+                    updated_at = excluded.updated_at
+                """,
+                (sid, int(msg_row_id), ts),
+            )
+
+    def get_messages_since(
+        self,
+        session_id: SessionId | int,
+        since_ts: int,
+        limit: int = 300,
+    ) -> list[StoredMessage]:
+        sid = resolve_session_key(session_id)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE session_id = ? AND created_at >= ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (sid, since_ts, limit),
+            ).fetchall()
+        return [self._row_to_message(row) for row in reversed(rows)]
+
+    def get_message_by_platform_id(
+        self,
+        session_id: SessionId | int,
+        message_id: int,
+    ) -> StoredMessage | None:
+        sid = resolve_session_key(session_id)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE session_id = ? AND message_id = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (sid, message_id),
+            ).fetchone()
+        return self._row_to_message(row) if row else None
+
+    def save_summary(
+        self,
+        session_id: SessionId | int | None = None,
+        start_time: int = 0,
+        end_time: int = 0,
+        summary_text: str = "",
+        *,
+        group_id: SessionId | int | None = None,
+    ) -> int:
+        sid = resolve_session_key(session_id, group_id)
+        ts = int(time.time())
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO summaries (session_id, start_time, end_time, summary_text, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (sid, start_time, end_time, summary_text, ts),
+            )
+            return int(cursor.lastrowid)
+
+    def clear_session_messages(self, session_id: SessionId | int) -> int:
+        """清空指定会话的聊天流水并重置成长水位线（保留成员长期印象与图片缓存）。"""
+        sid = resolve_session_key(session_id)
+        ts = int(time.time())
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM messages WHERE session_id = ?",
+                (sid,),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO session_meta (session_id, last_growth_msg_id, updated_at)
+                VALUES (?, 0, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    last_growth_msg_id = 0,
+                    updated_at = excluded.updated_at
+                """,
+                (sid, ts),
+            )
+            return int(cursor.rowcount)
+
+    def count_session_messages(self, session_id: SessionId | int) -> int:
+        sid = resolve_session_key(session_id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0

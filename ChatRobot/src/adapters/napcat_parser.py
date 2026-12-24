@@ -7,6 +7,7 @@ import re
 import time
 from typing import Any
 
+from core.identifiers import SessionId, make_session_id, make_user_id
 from core.protocol import IncomingMessage
 
 # === OneBot v11 CQ 码兼容解析正则常数 ===
@@ -35,20 +36,24 @@ class ParsedGroupMessage:
     reply_message_id: int | None = None
     created_at: int = field(default_factory=lambda: int(time.time()))
 
+    @property
+    def session_id(self) -> SessionId:
+        return make_session_id("qq", self.group_id, is_private=False)
+
     def to_incoming(self) -> IncomingMessage:
         return IncomingMessage(
             platform="qq",
-            session_id=self.group_id,
-            target_id=self.group_id,
-            user_id=self.user_id,
-            self_id=self.self_id,
+            session_id=self.session_id,
+            target_id=str(self.group_id),
+            user_id=make_user_id("qq", self.user_id),
+            self_id=make_user_id("qq", self.self_id),
             message_id=self.message_id,
             nickname=self.nickname,
             text=self.text,
             display_content=self.display_content,
             is_private=False,
             image_urls=list(self.image_urls),
-            at_user_ids=list(self.at_user_ids),
+            at_user_ids=[make_user_id("qq", uid) for uid in self.at_user_ids],
             is_at_bot=self.is_at_bot,
             reply_message_id=self.reply_message_id,
             created_at=self.created_at,
@@ -68,17 +73,17 @@ class ParsedPrivateMessage:
     created_at: int = field(default_factory=lambda: int(time.time()))
 
     @property
-    def session_id(self) -> int:
-        """私聊在 Memory.db 中使用负数会话 ID，与正数群号彻底隔离。"""
-        return -self.user_id
+    def session_id(self) -> SessionId:
+        """私聊统一使用带平台命名空间的会话键 `qq:dm:<user_id>`。"""
+        return make_session_id("qq", self.user_id, is_private=True)
 
     def to_incoming(self) -> IncomingMessage:
         return IncomingMessage(
             platform="qq",
             session_id=self.session_id,
-            target_id=self.user_id,
-            user_id=self.user_id,
-            self_id=self.self_id,
+            target_id=str(self.user_id),
+            user_id=make_user_id("qq", self.user_id),
+            self_id=make_user_id("qq", self.self_id),
             message_id=self.message_id,
             nickname=self.nickname,
             text=self.text,

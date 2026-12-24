@@ -1,0 +1,55 @@
+""".env 配置解析（兼容纯数字与命名空间 ID）、热重载与非法配置容错回退单元测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+import tests  # noqa: F401
+from core.config import Settings
+
+
+class TestConfigHotReload(unittest.TestCase):
+    def test_env_hot_reload_and_namespaced_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_env = Path(tmpdir) / ".env"
+            tmp_env.write_text(
+                "BOT_NAME=及其喵\nALLOWED_GROUPS=111\nRANDOM_REPLY_PROBABILITY=0.05\nCONTEXT_LIMIT=20\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=tmp_env)
+            self.assertEqual(cfg.allowed_groups, {"qq:group:111"})
+            self.assertEqual(cfg.context_limit, 20)
+            self.assertFalse(cfg.reload_if_changed())
+
+            time.sleep(0.05)
+            tmp_env.write_text(
+                "BOT_NAME=新糖糖\nALLOWED_GROUPS=111,bilibili:group:90001\nALLOWED_PRIVATE_USERS=888，discord:user:alice\n"
+                "RANDOM_REPLY_PROBABILITY=0.15\n"
+                "GROUP_REPLY_PROBABILITIES=111：0.02，bilibili:group:90001:0\nGROUP_COOLDOWN_SECONDS=10\n"
+                "DIRECT_COOLDOWN_SECONDS=3.5\nREPLY_DELAY_SECONDS=1.5~4.0\n"
+                "GROUP_COOLDOWNS=qq:group:111：3，222:30\nCONTEXT_LIMIT=abc\nAUTO_CAPTION_IMAGES=true\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.bot_name, "新糖糖")
+            self.assertEqual(cfg.allowed_groups, {"qq:group:111", "bilibili:group:90001"})
+            self.assertEqual(cfg.allowed_private_users, {"qq:user:888", "discord:user:alice"})
+            self.assertEqual(cfg.at_cooldown_seconds, 3.5)
+            self.assertEqual(cfg.reply_delay_range, (1.5, 4.0))
+            self.assertAlmostEqual(cfg.random_reply_probability, 0.15)
+            self.assertAlmostEqual(cfg.get_reply_probability("qq:group:111"), 0.02)
+            self.assertEqual(cfg.get_reply_probability("bilibili:group:90001"), 0.0)
+            self.assertAlmostEqual(cfg.get_reply_probability("qq:group:333"), 0.15)
+            self.assertEqual(cfg.get_group_cooldown("qq:group:111"), 3.0)
+            self.assertEqual(cfg.get_group_cooldown("qq:group:222"), 30.0)
+            self.assertEqual(cfg.get_group_cooldown("qq:group:333"), 10.0)
+            self.assertEqual(cfg.context_limit, 20)
+            self.assertTrue(cfg.auto_caption_images)
+            self.assertFalse(cfg.reload_if_changed())
+
+
+if __name__ == "__main__":
+    unittest.main()

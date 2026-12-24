@@ -7,11 +7,20 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core.identifiers import (
+    SessionId,
+    UserId,
+    normalize_session_id,
+    normalize_user_id,
+)
+
 logger = logging.getLogger(__name__)
 
 # === 项目目录与配置文件路径常数 ===
 # ChatRobot 项目根目录（src/core/config.py 向上三级）
 BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
+# 仓库根目录（ChatRobot 文件夹外一级）
+REPO_ROOT: Path = BASE_DIR.parent
 # 运行时热修环境变量文件路径
 ENV_PATH: Path = BASE_DIR / ".env"
 # 运行时持久化数据目录（存放 SQLite 数据库与进程锁）
@@ -26,12 +35,18 @@ KNOWLEDGE_DIR: Path = BASE_DIR / "knowledge"
 LOGS_DIR: Path = BASE_DIR / "logs"
 # 聊天流水、群友档案与主人深层记忆 SQLite 数据库路径
 DB_PATH: Path = DATA_DIR / "Memory.db"
-# 星际公民攻略 RAG 向量索引 SQLite 数据库路径
+# 本地技能攻略 RAG 向量索引 SQLite 数据库路径
 KNOWLEDGE_DB_PATH: Path = DATA_DIR / "Knowledge.db"
 # 机器人人设与说话风格热加载文档路径
 PERSONA_PATH: Path = PROMPTS_DIR / "persona.md"
 # `/总结` 专用提示词热加载文档路径
 SUMMARY_PROMPT_PATH: Path = PROMPTS_DIR / "summary_prompt.md"
+# LLM 对话控制、结构化提炼与兜底台词热加载模板路径
+LLM_PROMPTS_PATH: Path = PROMPTS_DIR / "llm_prompts.md"
+# 可插拔技能提示词与配置目录
+SKILL_PROMPTS_DIR: Path = PROMPTS_DIR / "skills"
+# 星际公民攻略技能提示词配置路径
+STAR_CITIZEN_SKILL_PATH: Path = SKILL_PROMPTS_DIR / "star_citizen_guide.md"
 # 二次元口癖彩蛋池热加载文本路径
 CATCHPHRASES_PATH: Path = PROMPTS_DIR / "catchphrases.txt"
 # 全局热梗/谐音/黑话词典热加载文本路径
@@ -40,8 +55,8 @@ MEMES_PATH: Path = PROMPTS_DIR / "memes.txt"
 KEYWORD_STICKERS_PATH: Path = PROMPTS_DIR / "keyword_stickers.txt"
 # 0 Token 注意力关键词唤醒词表与权重配置路径
 ATTENTION_KEYWORDS_PATH: Path = PROMPTS_DIR / "attention_keywords.txt"
-# 版本更新日志热加载 Markdown 路径
-CHANGELOG_PATH: Path = PROMPTS_DIR / "changelog.md"
+# 版本更新日志热加载 Markdown 路径（位于 ChatRobot 文件夹外的仓库根目录 CHANGELOG.md）
+CHANGELOG_PATH: Path = REPO_ROOT / "CHANGELOG.md"
 
 # 启动时的系统环境变量快照，用于 .env 注释/删除某项时回退到系统值而非残留旧值
 _INITIAL_OS_ENV: dict[str, str] = dict(os.environ)
@@ -94,11 +109,29 @@ def _split_list(raw: str) -> list[str]:
     return [item.strip() for item in normalized.split(",") if item.strip()]
 
 
-def _parse_int_set(raw: str) -> set[int]:
-    result: set[int] = set()
+def _parse_group_session_set(raw: str) -> set[SessionId]:
+    """解析群聊白名单（兼容纯数字 QQ 群号 `100001` 与完整命名空间 `qq:group:100001`）。"""
+    result: set[SessionId] = set()
     for item in _split_list(raw):
-        if item.isdigit():
-            result.add(int(item))
+        if ":" in item or item.isdigit():
+            norm = normalize_session_id(item, is_private=False)
+            if norm:
+                result.add(norm)
+        else:
+            logger.warning(".env 中群会话项 %r 格式无效，已忽略", item)
+    return result
+
+
+def _parse_user_id_set(raw: str) -> set[UserId]:
+    """解析用户白名单/管理员集合（兼容纯数字 QQ 号 `12345` 与完整命名空间 `qq:user:12345`）。"""
+    result: set[UserId] = set()
+    for item in _split_list(raw):
+        if ":" in item or item.isdigit():
+            norm = normalize_user_id(item)
+            if norm:
+                result.add(norm)
+        else:
+            logger.warning(".env 中用户 ID 项 %r 格式无效，已忽略", item)
     return result
 
 
@@ -166,24 +199,24 @@ def _parse_group_float_map(
     field_name: str,
     min_val: float = 0.0,
     max_val: float | None = None,
-) -> dict[int, float]:
-    """解析按群配置的浮点映射，格式如 `群号:数值,群号2:数值2`（兼容中文冒号和逗号）。"""
-    result: dict[int, float] = {}
+) -> dict[SessionId, float]:
+    """解析按群配置的浮点映射，兼容 `100001:0.05` 与 `qq:group:100001:0.05`。"""
+    result: dict[SessionId, float] = {}
     for item in _split_list(raw):
         normalized = item.replace("：", ":")
         if ":" not in normalized:
             logger.warning(".env 中 %s 项 %r 缺少冒号，已忽略", field_name, item)
             continue
-        gid_str, val_str = normalized.split(":", 1)
+        gid_str, val_str = normalized.rsplit(":", 1)
         gid_str, val_str = gid_str.strip(), val_str.strip()
-        if not gid_str.isdigit():
-            logger.warning(".env 中 %s 群号 %r 无效，已忽略", field_name, gid_str)
+        if not gid_str or (":" not in gid_str and not gid_str.isdigit()):
+            logger.warning(".env 中 %s 群标识 %r 无效，已忽略", field_name, gid_str)
             continue
         try:
             val = max(min_val, float(val_str))
             if max_val is not None:
                 val = min(max_val, val)
-            result[int(gid_str)] = val
+            result[normalize_session_id(gid_str, is_private=False)] = val
         except ValueError:
             logger.warning(".env 中 %s 数值 %r 无效，已忽略", field_name, val_str)
     return result
@@ -257,6 +290,9 @@ class Settings:
     knowledge_db_path: Path = KNOWLEDGE_DB_PATH
     persona_path: Path = PERSONA_PATH
     summary_prompt_path: Path = SUMMARY_PROMPT_PATH
+    llm_prompts_path: Path = LLM_PROMPTS_PATH
+    skill_prompts_dir: Path = SKILL_PROMPTS_DIR
+    star_citizen_skill_path: Path = STAR_CITIZEN_SKILL_PATH
     catchphrases_path: Path = CATCHPHRASES_PATH
     memes_path: Path = MEMES_PATH
     keyword_stickers_path: Path = KEYWORD_STICKERS_PATH
@@ -280,10 +316,10 @@ class Settings:
     bot_name: str = "及其猫"
     bot_aliases: list[str] = field(default_factory=lambda: ["及其猫", "暮暮"])
     command_prefix: str = "暮暮"
-    allowed_groups: set[int] = field(default_factory=set)
-    allowed_private_users: set[int] = field(default_factory=set)
-    owner_users: set[int] = field(default_factory=set)
-    admin_users: set[int] = field(default_factory=set)
+    allowed_groups: set[SessionId] = field(default_factory=set)
+    allowed_private_users: set[UserId] = field(default_factory=set)
+    owner_users: set[UserId] = field(default_factory=set)
+    admin_users: set[UserId] = field(default_factory=set)
 
     # 上下文、节奏与风控
     context_limit: int = 25
@@ -292,14 +328,14 @@ class Settings:
     enable_attention_activation: bool = True
     attention_wake_threshold: float = 0.72
     group_cooldown_seconds: float = 5.0
-    group_cooldowns: dict[int, float] = field(default_factory=dict)
+    group_cooldowns: dict[SessionId, float] = field(default_factory=dict)
     at_cooldown_seconds: float = 2.0
     reply_delay_range: tuple[float, float] = (1.0, 2.5)
     followup_delay_range: tuple[float, float] = (1.0, 2.5)
     message_debounce_seconds: float = 1.8
     followup_debounce_seconds: float = 2.0
     random_reply_probability: float = 0.05
-    group_reply_probabilities: dict[int, float] = field(default_factory=dict)
+    group_reply_probabilities: dict[SessionId, float] = field(default_factory=dict)
     idle_reply_multiplier: float = 0.5
     owner_reply_multiplier: float = 2.5
     streak_reply_multiplier: float = 2.0
@@ -321,6 +357,8 @@ class Settings:
     owner_memory_sync_interval: int = 6
     max_images_per_request: int = 3
     auto_caption_images: bool = False
+    llm_error_notify_owner: bool = True
+    llm_error_notify_cooldown_seconds: float = 60.0
 
     # 内部记录 .env 上次修改时间
     _env_mtime_ns: int = field(default=-1, init=False, repr=False)
@@ -365,10 +403,10 @@ class Settings:
         self.bot_name = env.get("BOT_NAME", "及其喵").strip() or "及其喵"
         self.bot_aliases = _parse_str_list(env.get("BOT_ALIASES", "及其喵,糖糖"), ["及其喵", "糖糖"])
         self.command_prefix = env.get("COMMAND_PREFIX", "暮暮").strip()
-        self.allowed_groups = _parse_int_set(env.get("ALLOWED_GROUPS", ""))
-        self.allowed_private_users = _parse_int_set(env.get("ALLOWED_PRIVATE_USERS", ""))
-        self.owner_users = _parse_int_set(env.get("OWNER_QQ", ""))
-        self.admin_users = _parse_int_set(env.get("ADMIN_USERS", "")) | self.owner_users
+        self.allowed_groups = _parse_group_session_set(env.get("ALLOWED_GROUPS", ""))
+        self.allowed_private_users = _parse_user_id_set(env.get("ALLOWED_PRIVATE_USERS", ""))
+        self.owner_users = _parse_user_id_set(env.get("OWNER_QQ", ""))
+        self.admin_users = _parse_user_id_set(env.get("ADMIN_USERS", "")) | self.owner_users
 
         self.context_limit = _safe_int(
             env.get("CONTEXT_LIMIT", ""),
@@ -545,6 +583,17 @@ class Settings:
             min_val=2,
         )
         self.auto_caption_images = _parse_bool(env.get("AUTO_CAPTION_IMAGES", ""), default=False)
+        self.llm_error_notify_owner = _parse_bool(
+            env.get("LLM_ERROR_NOTIFY_OWNER", ""),
+            default=True,
+        )
+        self.llm_error_notify_cooldown_seconds = _safe_float(
+            env.get("LLM_ERROR_NOTIFY_COOLDOWN_SECONDS", ""),
+            fallback=self.llm_error_notify_cooldown_seconds,
+            field_name="LLM_ERROR_NOTIFY_COOLDOWN_SECONDS",
+            min_val=0.0,
+            max_val=3600.0,
+        )
 
         self._env_mtime_ns = mtime_ns
         if not quiet:
@@ -568,13 +617,15 @@ class Settings:
             )
         return True
 
-    def get_reply_probability(self, group_id: int) -> float:
-        """获取指定群的随机插话概率（优先使用分群配置，未配置则用全局默认）。"""
-        return self.group_reply_probabilities.get(group_id, self.random_reply_probability)
+    def get_reply_probability(self, session_id: SessionId | int) -> float:
+        """获取指定群会话的随机插话概率（优先使用分群配置，未配置则用全局默认）。"""
+        key = normalize_session_id(session_id, is_private=False)
+        return self.group_reply_probabilities.get(key, self.random_reply_probability)
 
-    def get_group_cooldown(self, group_id: int) -> float:
-        """获取指定群的非 @ 发言冷却时间（秒）。"""
-        return self.group_cooldowns.get(group_id, self.group_cooldown_seconds)
+    def get_group_cooldown(self, session_id: SessionId | int) -> float:
+        """获取指定群会话的非 @ 发言冷却时间（秒）。"""
+        key = normalize_session_id(session_id, is_private=False)
+        return self.group_cooldowns.get(key, self.group_cooldown_seconds)
 
     @staticmethod
     def _read_prompt_file(path: Path, fallback: str) -> str:

@@ -9,6 +9,7 @@ import re
 import time
 from typing import Sequence
 
+from core.identifiers import UserId, normalize_user_id
 from core.media import format_timestamp
 from core.memory import StoredMessage
 
@@ -247,10 +248,10 @@ class ContextAttentionEngine:
         self,
         *,
         candidates: Sequence[StoredMessage],
-        current_user_ids: set[int],
-        mentioned_user_ids: set[int] = frozenset(),  # type: ignore[assignment]
+        current_user_ids: set[UserId | int],
+        mentioned_user_ids: set[UserId | int] = frozenset(),  # type: ignore[assignment]
         quoted_message_ids: set[int] = frozenset(),  # type: ignore[assignment]
-        owner_user_ids: set[int] = frozenset(),  # type: ignore[assignment]
+        owner_user_ids: set[UserId | int] = frozenset(),  # type: ignore[assignment]
         current_text: str = "",
         is_direct: bool = True,
         is_private: bool = False,
@@ -258,6 +259,9 @@ class ContextAttentionEngine:
         max_context_limit: int = 25,
         now_ts: int | None = None,
     ) -> AttentionContextResult:
+        norm_current_uids = {normalize_user_id(u) for u in current_user_ids}
+        norm_mentioned_uids = {normalize_user_id(u) for u in mentioned_user_ids}
+        norm_owner_uids = {normalize_user_id(u) for u in owner_user_ids}
         focus_budget, bg_budget = compute_context_budget(
             max_context_limit=max_context_limit,
             is_direct=is_direct,
@@ -292,13 +296,14 @@ class ContextAttentionEngine:
             score = recency_score
 
             # 2. 对话线程与人物亲和度（最高 0.45）
+            msg_uid = normalize_user_id(msg.user_id)
             if msg.message_id is not None and msg.message_id in quoted_message_ids:
                 score += 0.48
                 reasons.append("被引用")
-            if msg.user_id in current_user_ids:
+            if msg_uid in norm_current_uids:
                 score += 0.26
                 reasons.append("同说话人")
-            elif msg.user_id in mentioned_user_ids:
+            elif msg_uid in norm_mentioned_uids:
                 score += 0.24
                 reasons.append("被@对象")
             elif msg.role == "assistant":
@@ -334,7 +339,7 @@ class ContextAttentionEngine:
                     score += 0.04
 
             # 5. 主人近期发言温和提权（+0.08）
-            if msg.user_id in owner_user_ids and age_sec <= _OWNER_RECENCY_WINDOW_SECONDS:
+            if msg_uid in norm_owner_uids and age_sec <= _OWNER_RECENCY_WINDOW_SECONDS:
                 score += 0.08
                 reasons.append("主人发言")
 
@@ -390,7 +395,7 @@ class ContextAttentionEngine:
         if msg.image_caption:
             cap = msg.image_caption[:40] + "..." if (compact and len(msg.image_caption) > 40) else msg.image_caption
             text = f"{text}（图：{cap}）" if compact else f"{text}（图片/表情包内容：{cap}）"
-        speaker = f"{msg.nickname}(QQ:{msg.user_id})" if msg.role == "user" else msg.nickname
+        speaker = f"{msg.nickname}(ID:{msg.user_id})" if msg.role == "user" else msg.nickname
         return f"[{ts}] {speaker}: {text}"
 
     @classmethod

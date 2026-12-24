@@ -19,6 +19,12 @@ from core.content_assets import (
     StickerManager,
     extract_sticker_tag,
 )
+from core.identifiers import (
+    SessionId,
+    UserId,
+    normalize_session_id,
+    normalize_user_id,
+)
 from core.media import (
     MAX_IMAGE_BYTES,
     MAX_IMAGE_EDGE,
@@ -45,28 +51,38 @@ _BUBBLE_TYPING_MAX_SECONDS: float = 2.4
 
 
 class GroupCooldown:
-    """按群维护发言冷却，防止刷屏和触发 QQ 风控（支持按群单独覆盖冷却时长）。"""
+    """按会话维护发言冷却，防止刷屏和触发平台风控（支持按群单独覆盖冷却时长）。"""
 
     def __init__(
         self,
         normal_seconds: float = 5.0,
         at_seconds: float = 1.5,
-        per_group_seconds: dict[int, float] | None = None,
+        per_group_seconds: dict[SessionId | int, float] | None = None,
     ) -> None:
         self.normal_seconds = normal_seconds
         self.at_seconds = at_seconds
-        self.per_group_seconds: dict[int, float] = dict(per_group_seconds or {})
-        self._last_reply_ts: dict[int, float] = {}
+        self.per_group_seconds: dict[SessionId, float] = {
+            normalize_session_id(k): float(v)
+            for k, v in (per_group_seconds or {}).items()
+        }
+        self._last_reply_ts: dict[SessionId, float] = {}
+
+    def _lookup_group_limit(self, sid: SessionId) -> float:
+        if sid in self.per_group_seconds:
+            return self.per_group_seconds[sid]
+        normalized = {normalize_session_id(k): float(v) for k, v in self.per_group_seconds.items()}
+        return normalized.get(sid, self.normal_seconds)
 
     def _compute_limit(
         self,
-        group_id: int,
+        group_id: SessionId | int,
         is_direct: bool,
         cooldown_scale: float = 1.0,
     ) -> float:
         if is_direct:
             return self.at_seconds
-        base_limit = self.per_group_seconds.get(group_id, self.normal_seconds)
+        sid = normalize_session_id(group_id)
+        base_limit = self._lookup_group_limit(sid)
         if base_limit <= 0:
             return 0.0
         scaled = base_limit * max(_MIN_COOLDOWN_SCALE, cooldown_scale)
@@ -74,96 +90,98 @@ class GroupCooldown:
 
     def remaining_seconds(
         self,
-        group_id: int,
+        group_id: SessionId | int,
         is_direct: bool,
         cooldown_scale: float = 1.0,
     ) -> float:
         """返回距离冷却结束还剩多少秒（已过冷却则返回 0.0）。"""
-        last = self._last_reply_ts.get(group_id, 0.0)
+        sid = normalize_session_id(group_id)
+        last = self._last_reply_ts.get(sid, 0.0)
         if last <= 0:
             return 0.0
-        limit = self._compute_limit(group_id, is_direct=is_direct, cooldown_scale=cooldown_scale)
+        limit = self._compute_limit(sid, is_direct=is_direct, cooldown_scale=cooldown_scale)
         return max(0.0, limit - (time.monotonic() - last))
 
     def can_reply(
         self,
-        group_id: int,
+        group_id: SessionId | int,
         is_direct: bool,
         cooldown_scale: float = 1.0,
     ) -> bool:
         return self.remaining_seconds(group_id, is_direct=is_direct, cooldown_scale=cooldown_scale) <= 0.0
 
-    def mark_replied(self, group_id: int) -> None:
-        self._last_reply_ts[group_id] = time.monotonic()
+    def mark_replied(self, group_id: SessionId | int) -> None:
+        self._last_reply_ts[normalize_session_id(group_id)] = time.monotonic()
 
 
 class DynamicInterjectionTracker:
-    """动态插话热度追踪器：
-
-    - 检测到主人发言时：临时大幅提高插话概率并适度缩短冷却；
-    - 机器人刚发言/连续发言（活跃窗口内且未达连说上限）时：临时提高插话概率保持对话连贯；
-    - 其余普通时间：按降频倍率降低插话概率，保持克制不刷屏。
-    """
+    """动态插话热度追踪器。"""
 
     def __init__(self) -> None:
-        self._last_bot_reply_ts: dict[int, float] = {}
-        self._ambient_streak: dict[int, int] = {}
-        self._last_replied_users: dict[int, set[int]] = {}
+        self._last_bot_reply_ts: dict[SessionId, float] = {}
+        self._ambient_streak: dict[SessionId, int] = {}
+        self._last_replied_users: dict[SessionId, set[UserId]] = {}
 
     def record_bot_reply(
         self,
-        group_id: int,
+        group_id: SessionId | int,
         *,
         is_direct: bool,
         active_window: float,
-        replied_user_ids: Sequence[int] = (),
+        replied_user_ids: Sequence[UserId | int] = (),
     ) -> None:
+        sid = normalize_session_id(group_id)
         now = time.monotonic()
-        last = self._last_bot_reply_ts.get(group_id, 0.0)
+        last = self._last_bot_reply_ts.get(sid, 0.0)
         in_window = last > 0 and (now - last) <= active_window
-        self._last_bot_reply_ts[group_id] = now
+        self._last_bot_reply_ts[sid] = now
         if replied_user_ids:
-            self._last_replied_users[group_id] = {int(uid) for uid in replied_user_ids}
+            self._last_replied_users[sid] = {normalize_user_id(uid) for uid in replied_user_ids}
         if is_direct:
-            self._ambient_streak[group_id] = 0
+            self._ambient_streak[sid] = 0
         else:
-            self._ambient_streak[group_id] = (self._ambient_streak.get(group_id, 0) + 1) if in_window else 1
+            self._ambient_streak[sid] = (self._ambient_streak.get(sid, 0) + 1) if in_window else 1
 
-    def reset_group(self, group_id: int) -> None:
-        self._last_bot_reply_ts.pop(group_id, None)
-        self._ambient_streak.pop(group_id, None)
-        self._last_replied_users.pop(group_id, None)
+    def reset_group(self, group_id: SessionId | int) -> None:
+        sid = normalize_session_id(group_id)
+        self._last_bot_reply_ts.pop(sid, None)
+        self._ambient_streak.pop(sid, None)
+        self._last_replied_users.pop(sid, None)
 
-    def is_in_active_window(self, group_id: int, active_window: float) -> bool:
+    def is_in_active_window(self, group_id: SessionId | int, active_window: float) -> bool:
         """判断当前会话是否处于机器人刚发言后的「热聊追问窗口」内。"""
-        last = self._last_bot_reply_ts.get(group_id, 0.0)
+        sid = normalize_session_id(group_id)
+        last = self._last_bot_reply_ts.get(sid, 0.0)
         return last > 0 and (time.monotonic() - last) <= max(0.0, active_window)
 
-    def get_streak_state(self, group_id: int, active_window: float) -> tuple[bool, int]:
+    def get_streak_state(self, group_id: SessionId | int, active_window: float) -> tuple[bool, int]:
         """返回 (是否处于热聊窗口内, 当前连续主动插话次数)。"""
-        in_window = self.is_in_active_window(group_id, active_window)
-        streak = self._ambient_streak.get(group_id, 0) if in_window else 0
+        sid = normalize_session_id(group_id)
+        in_window = self.is_in_active_window(sid, active_window)
+        streak = self._ambient_streak.get(sid, 0) if in_window else 0
         return in_window, streak
 
     def get_reply_affinity(
         self,
-        group_id: int,
-        user_id: int,
+        group_id: SessionId | int,
+        user_id: UserId | int,
         active_window: float,
     ) -> tuple[bool, float | None]:
         """判断发言者是否是机器人刚刚在活跃窗口内回复过的对象，并返回距上次回复秒数。"""
-        last = self._last_bot_reply_ts.get(group_id, 0.0)
+        sid = normalize_session_id(group_id)
+        uid = normalize_user_id(user_id)
+        last = self._last_bot_reply_ts.get(sid, 0.0)
         if last <= 0:
             return False, None
         elapsed = max(0.0, time.monotonic() - last)
         if elapsed > max(0.0, active_window):
             return False, None
-        return (int(user_id) in self._last_replied_users.get(group_id, set())), elapsed
+        return (uid in self._last_replied_users.get(sid, set())), elapsed
 
     def compute_effective_probability(
         self,
         *,
-        group_id: int,
+        group_id: SessionId | int,
         base_probability: float,
         is_owner: bool,
         idle_multiplier: float = 0.5,
@@ -172,18 +190,15 @@ class DynamicInterjectionTracker:
         active_window: float = 90.0,
         max_ambient_streak: int = 4,
     ) -> tuple[float, float, str]:
-        """计算当前群本次消息的动态插话概率与冷却缩放。
-
-        Returns:
-            (effective_probability, cooldown_scale, mode_label)
-        """
+        """计算当前会话本次消息的动态插话概率与冷却缩放。"""
         if base_probability <= 0:
             return 0.0, 1.0, "关闭"
 
+        sid = normalize_session_id(group_id)
         now = time.monotonic()
-        last = self._last_bot_reply_ts.get(group_id, 0.0)
+        last = self._last_bot_reply_ts.get(sid, 0.0)
         in_active_window = last > 0 and (now - last) <= active_window
-        streak = self._ambient_streak.get(group_id, 0) if in_active_window else 0
+        streak = self._ambient_streak.get(sid, 0) if in_active_window else 0
         streak_boost_allowed = in_active_window and (streak < max_ambient_streak)
 
         if is_owner and streak_boost_allowed:
@@ -306,63 +321,65 @@ class MessageDebouncer(Generic[T]):
     def __init__(
         self,
         *,
-        on_flush: Callable[[int, list[T]], Awaitable[None]],
+        on_flush: Callable[[SessionId, list[T]], Awaitable[None]],
         get_delay: Callable[[], float],
         max_items: int = 5,
     ) -> None:
         self._on_flush = on_flush
         self._get_delay = get_delay
         self._max_items = max(1, max_items)
-        self._buffers: dict[int, list[T]] = {}
-        self._first_ts: dict[int, float] = {}
-        self._timers: dict[int, asyncio.Task[Any]] = {}
+        self._buffers: dict[SessionId, list[T]] = {}
+        self._first_ts: dict[SessionId, float] = {}
+        self._timers: dict[SessionId, asyncio.Task[Any]] = {}
         self._flush_tasks: set[asyncio.Task[Any]] = set()
 
-    def has_pending(self, session_id: int) -> bool:
-        return bool(self._buffers.get(session_id))
+    def has_pending(self, session_id: SessionId | int) -> bool:
+        return bool(self._buffers.get(normalize_session_id(session_id)))
 
-    def peek_items(self, session_id: int) -> list[T]:
-        return list(self._buffers.get(session_id, ()))
+    def peek_items(self, session_id: SessionId | int) -> list[T]:
+        return list(self._buffers.get(normalize_session_id(session_id), ()))
 
-    def clear_session(self, session_id: int) -> None:
+    def clear_session(self, session_id: SessionId | int) -> None:
         """取消并清空指定会话尚未触发的连发缓冲（用于 /清空上下文 与 /静音）。"""
-        timer = self._timers.pop(session_id, None)
+        sid = normalize_session_id(session_id)
+        timer = self._timers.pop(sid, None)
         if timer is not None and not timer.done():
             timer.cancel()
-        self._buffers.pop(session_id, None)
-        self._first_ts.pop(session_id, None)
+        self._buffers.pop(sid, None)
+        self._first_ts.pop(sid, None)
 
     def push(
         self,
-        session_id: int,
+        session_id: SessionId | int,
         item: T,
         *,
         delay_override: float | None = None,
     ) -> None:
+        sid = normalize_session_id(session_id)
         raw_delay = self._get_delay() if delay_override is None else delay_override
         delay = max(0.0, float(raw_delay))
-        buf = self._buffers.setdefault(session_id, [])
+        buf = self._buffers.setdefault(sid, [])
         now = time.monotonic()
         if not buf:
-            self._first_ts[session_id] = now
+            self._first_ts[sid] = now
         buf.append(item)
 
-        old_timer = self._timers.pop(session_id, None)
+        old_timer = self._timers.pop(sid, None)
         if old_timer is not None and not old_timer.done():
             old_timer.cancel()
 
         max_wait = max(delay * 3.0, 5.0)
-        elapsed = now - self._first_ts.get(session_id, now)
+        elapsed = now - self._first_ts.get(sid, now)
 
         if delay <= 0.0 or len(buf) >= self._max_items or elapsed >= max_wait:
-            self._trigger_flush_now(session_id)
+            self._trigger_flush_now(sid)
             return
 
         remaining_cap = max(0.05, max_wait - elapsed)
         wait_time = min(delay, remaining_cap)
-        self._timers[session_id] = asyncio.create_task(self._wait_and_flush(session_id, wait_time))
+        self._timers[sid] = asyncio.create_task(self._wait_and_flush(sid, wait_time))
 
-    async def _wait_and_flush(self, session_id: int, wait_time: float) -> None:
+    async def _wait_and_flush(self, session_id: SessionId, wait_time: float) -> None:
         try:
             await asyncio.sleep(wait_time)
         except asyncio.CancelledError:
@@ -370,7 +387,7 @@ class MessageDebouncer(Generic[T]):
         self._timers.pop(session_id, None)
         self._trigger_flush_now(session_id)
 
-    def _trigger_flush_now(self, session_id: int) -> None:
+    def _trigger_flush_now(self, session_id: SessionId) -> None:
         items = self._buffers.pop(session_id, None)
         self._first_ts.pop(session_id, None)
         if not items:
@@ -379,13 +396,13 @@ class MessageDebouncer(Generic[T]):
         self._flush_tasks.add(task)
         task.add_done_callback(self._flush_tasks.discard)
 
-    async def _run_flush(self, session_id: int, items: list[T]) -> None:
+    async def _run_flush(self, session_id: SessionId, items: list[T]) -> None:
         try:
             await self._on_flush(session_id, items)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("合并消息回调执行失败 (session=%d): %s", session_id, exc)
+            logger.exception("合并消息回调执行失败 (session=%s): %s", session_id, exc)
 
     async def cancel_all(self) -> None:
         for timer in list(self._timers.values()):

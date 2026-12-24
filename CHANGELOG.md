@@ -4,6 +4,13 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.3.0 | 2026-12-24 | 模块化架构升级、技能系统、命名空间 ID 与 LLM 报错私聊告警
+- 将单元测试拆分为 ChatRobot/tests/ 模块化套件（16 个模块 / 39 个用例），同时兼容 unittest、pytest 与原 test_local.py 入口
+- 外置 llm.py 猫娘语气与任务提示词至 prompts/llm_prompts.md（热加载），并将星际公民攻略抽离为可插拔 skills/ 技能与 prompts/skills/star_citizen_guide.md
+- 拆分 MemoryStore 为 core/memory/ 四大领域子仓库（消息/档案关系/资产缓存/主人记忆），并全链路统一跨平台命名空间字符串 ID（qq:group:* / qq:dm:* / qq:user:*，含旧库自动备份与无损迁移）
+- 新增 LLM 报错诊断分类、API Key 强脱敏、logs/llm_errors.log(.jsonl) 归档及主人 QQ 私聊冷却合并告警，并在 /状态 中展示监控摘要
+- 将版本更新日志移至仓库根目录 CHANGELOG.md，作为全项目动态版本号唯一真相源
+
 ## v0.2.1 | 2026-12-24 | 代码工程规范化与常数文档完善（Python 3.9）
 - 拆分 core/brain.py 的 _flush_burst 与群消息触发评估为多个短小单职责子方法
 - 补充开源 LICENSE 与面向 Python 3.9 的 pyproject.toml 工程配置

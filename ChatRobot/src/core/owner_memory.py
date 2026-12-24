@@ -10,6 +10,13 @@ import time
 from typing import Any, Callable, Sequence
 
 from core.config import Settings
+from core.identifiers import (
+    SessionId,
+    UserId,
+    make_dm_session_id_for_user,
+    normalize_session_id,
+    normalize_user_id,
+)
 from core.llm import GeminiLLM
 from core.memory import MemoryStore
 from core.tools import format_current_time
@@ -131,38 +138,40 @@ class OwnerMemoryService:
         self.memory = memory
         self.llm = llm
         self._spawn_task = spawn_task
-        self._running_owners: set[int] = set()
-        self._scheduled_delayed: set[int] = set()
+        self._running_owners: set[UserId] = set()
+        self._scheduled_delayed: set[UserId] = set()
 
     def maybe_schedule_from_private(
         self,
-        session_id: int,
-        owner_id: int,
+        session_id: SessionId | int,
+        owner_id: UserId | int,
         latest_text: str,
     ) -> None:
         """主人私聊发言后检查是否需要立即或按周期提炼全局深层记忆。"""
         if not self.cfg.enable_owner_memory:
             return
-        if owner_id not in self.cfg.owner_users or session_id != -owner_id:
+        sid = normalize_session_id(session_id)
+        oid = normalize_user_id(owner_id)
+        if oid not in self.cfg.owner_users or sid != make_dm_session_id_for_user(oid):
             return
-        if owner_id in self._running_owners:
+        if oid in self._running_owners:
             return
 
         clean = (latest_text or "").strip()
         if clean and any(cue in clean for cue in _IMMEDIATE_MEMORY_CUES):
-            if owner_id not in self._scheduled_delayed:
-                self._scheduled_delayed.add(owner_id)
+            if oid not in self._scheduled_delayed:
+                self._scheduled_delayed.add(oid)
                 self._spawn_task(
-                    self._delayed_sync(session_id, owner_id, delay=_IMMEDIATE_SYNC_DELAY_SECONDS)
+                    self._delayed_sync(sid, oid, delay=_IMMEDIATE_SYNC_DELAY_SECONDS)
                 )
             return
 
-        last_id = self.memory.get_last_owner_mem_msg_id(session_id)
-        pending_cnt = self.memory.count_user_messages_after(session_id, last_id)
+        last_id = self.memory.get_last_owner_mem_msg_id(sid)
+        pending_cnt = self.memory.count_user_messages_after(sid, last_id)
         if pending_cnt >= self.cfg.owner_memory_sync_interval:
-            self._spawn_task(self.sync_from_private(session_id, owner_id, manual=False))
+            self._spawn_task(self.sync_from_private(sid, oid, manual=False))
 
-    async def _delayed_sync(self, session_id: int, owner_id: int, delay: float = 1.8) -> None:
+    async def _delayed_sync(self, session_id: SessionId, owner_id: UserId, delay: float = 1.8) -> None:
         try:
             await asyncio.sleep(delay)
             await self.sync_from_private(session_id, owner_id, manual=False)
@@ -171,33 +180,36 @@ class OwnerMemoryService:
 
     async def sync_from_private(
         self,
-        session_id: int,
-        owner_id: int,
+        session_id: SessionId | int,
+        owner_id: UserId | int,
         *,
         manual: bool = False,
     ) -> tuple[int, int]:
         """扫描主人私聊新消息并提炼为结构化深层记忆，返回 (写入条数, 扫描的主人消息数)。"""
-        if owner_id in self._running_owners:
+        sid = normalize_session_id(session_id)
+        oid = normalize_user_id(owner_id)
+        if oid in self._running_owners:
             return (0, 0)
-        self._running_owners.add(owner_id)
+        self._running_owners.add(oid)
         try:
-            last_id = self.memory.get_last_owner_mem_msg_id(session_id)
-            messages = self.memory.get_messages_after_id(session_id, last_id, limit=40)
+            last_id = self.memory.get_last_owner_mem_msg_id(sid)
+            messages = self.memory.get_messages_after_id(sid, last_id, limit=40)
             if not messages and manual:
-                messages = self.memory.get_recent_messages(session_id, limit=20)
+                messages = self.memory.get_recent_messages(sid, limit=20)
             if not messages:
                 return (0, 0)
 
             user_msgs = [m for m in messages if m.role == "user"]
             if not user_msgs:
-                self.memory.set_last_owner_mem_msg_id(session_id, max(m.id for m in messages))
+                self.memory.set_last_owner_mem_msg_id(sid, max(m.id for m in messages))
                 return (0, 0)
 
-            existing = self.memory.get_owner_memories([owner_id], for_group=False, limit=30)
+            existing = self.memory.get_owner_memories([oid], for_group=False, limit=30)
             extracted = await self.llm.extract_owner_memories(
                 messages=messages,
                 existing_memories=existing,
                 current_time_str=format_current_time(),
+                session_id=sid,
             )
 
             # 如果本批私聊里主人明确提到保密字眼，对未显式放行的条目额外兜底为私密
@@ -236,7 +248,7 @@ class OwnerMemoryService:
                         expires_at = None
 
                 mem_id = self.memory.upsert_owner_memory(
-                    owner_id=owner_id,
+                    owner_id=oid,
                     category=category,
                     content=content,
                     share_in_group=share_in_group,
@@ -246,21 +258,21 @@ class OwnerMemoryService:
                 if mem_id > 0:
                     saved += 1
 
-            self.memory.set_last_owner_mem_msg_id(session_id, max(m.id for m in messages))
+            self.memory.set_last_owner_mem_msg_id(sid, max(m.id for m in messages))
             if saved > 0:
                 logger.info(
-                    "主人深层记忆同步完成 (owner=%d, 扫描=%d条私聊 -> 写入/更新=%d条记忆)",
-                    owner_id,
+                    "主人深层记忆同步完成 (owner=%s, 扫描=%d条私聊 -> 写入/更新=%d条记忆)",
+                    oid,
                     len(user_msgs),
                     saved,
                 )
             return (saved, len(user_msgs))
         finally:
-            self._running_owners.discard(owner_id)
+            self._running_owners.discard(oid)
 
     def build_prompt_context(
         self,
-        owner_ids: Sequence[int],
+        owner_ids: Sequence[UserId | int],
         *,
         is_private: bool,
         owner_present: bool,

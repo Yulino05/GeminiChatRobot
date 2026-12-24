@@ -43,33 +43,48 @@ ChatRobot/
 ├── prompts/                    # 全部支持热修改（无需重启）
 │   ├── persona.md              # 机器人人设与说话风格
 │   ├── summary_prompt.md       # /总结 专用提示词
+│   ├── llm_prompts.md          # 对话控制、档案提炼与人设兜底台词模板（脱离代码硬编码）
+│   ├── skills/                 # 可插拔技能提示词与命令配置
+│   │   └── star_citizen_guide.md # 星际公民攻略技能提示词配置
 │   ├── catchphrases.txt        # 二次元口癖彩蛋池
 │   ├── memes.txt               # 全局热梗/谐音/黑话词典
 │   ├── attention_keywords.txt  # 0 Token 注意力唤醒兴趣词表与权重
-│   ├── changelog.md            # 版本更新日志（热读取，机器人感知每次更新）
 │   └── keyword_stickers.txt    # AI 自然语言互动表情包工具配置
 ├── emojy/                      # 本地表情包图库（命名如 01_元气招手_😄.png）
 ├── knowledge/                  # 星际公民攻略知识库文档（.md/.txt/.pdf）
 ├── data/                       # 运行时持久化数据（Memory.db、Knowledge.db、bot.lock）
-├── logs/                       # 按天轮转运行日志（bot.log，保留 7 天）
-└── src/                        # 采用「大脑 (core) + 外设 (adapters) + 工具 (actions)」解耦架构
+├── logs/                       # 运行日志（bot.log 按天轮转；llm_errors.log / .jsonl 独立归档报错）
+├── tests/                      # 按模块拆分的离线单元测试与端到端联调套件（兼容 unittest / pytest）
+└── src/                        # 采用「大脑 (core) + 外设 (adapters) + 技能 (skills) + 工具 (actions)」解耦架构
     ├── main.py                 # 启动入口：单实例锁 + 组装 BotBrain + 启动所选外设
-    ├── test_local.py           # 离线单元测试 / 终端模拟群聊 / 假 NapCat 联调
-    ├── core/                   # 【大脑】全平台共用（绝不依赖 QQ/NapCat/B站等具体协议）
+    ├── test_local.py           # 本地测试套件入口 / 终端模拟群聊 / 假 NapCat 联调
+    ├── core/                   # 【大脑】全平台通用（零平台协议依赖、零特定游戏/人设硬编码）
     │   ├── brain.py            # 大脑总控 BotBrain：统一消息事件处理与思考/回复编排
+    │   ├── identifiers.py      # 跨平台命名空间 ID 规范化（如 qq:group:100001 / qq:dm:12345 / qq:user:20001）
     │   ├── protocol.py         # 跨平台统一消息模型 (IncomingMessage) 与外设抽象接口 (PlatformAdapter)
     │   ├── config.py           # .env 解析、容错保护与热重载
+    │   ├── prompt_templates.py # 分段式 Markdown 提示词模板热读取器
     │   ├── llm.py              # Gemini 多模态对话、Function Calling、看图与查梗
-    │   ├── memory.py           # SQLite 记忆层（会话隔离 + 主人全局深层记忆）
-    │   ├── knowledge.py        # 本地 RAG 切分、增量索引与混合检索
+    │   ├── llm_error_reporter.py # LLM 报错诊断分类、Key 脱敏、logs 归档与主人 QQ 私聊告警
+    │   ├── memory/             # 模块化 SQLite 记忆层（旧版整型库自动备份并无损迁移）
+    │   │   ├── store.py        # MemoryStore 统一门面
+    │   │   ├── database.py     # 连接管理、WAL 建表与旧版表结构自动迁移
+    │   │   ├── message_store.py # MessageRepository：聊天流水、总结与水位线
+    │   │   ├── profile_store.py # ProfileRepository：按会话隔离的性格备注与成员关系
+    │   │   ├── asset_store.py  # AssetRepository：SHA256 识图缓存与会话热梗
+    │   │   └── owner_store.py  # OwnerMemoryRepository：主人全局深层记忆胶囊
+    │   ├── knowledge.py        # 通用本地 RAG 切分、增量索引与混合检索引擎
     │   ├── context_attention.py # 0 Token 五维上下文注意力分层 + 关键词唤醒
     │   ├── owner_memory.py     # 主人全局深层记忆提炼与隐私分级跨群同步
     │   ├── profile_growth.py   # 后台成员性格与关系增量成长服务
     │   ├── content_assets.py   # 表情包目录扫描、口癖池与热梗词典管理
-    │   ├── changelog_tool.py   # 版本更新日志热读、意图感知与 CLI/Git 同步工具
+    │   ├── changelog_tool.py   # 版本更新日志热读、动态版本号与 CLI/Git 同步工具
     │   ├── commands.py         # 平台无关斜杠指令路由器
     │   ├── media.py            # 时间格式化、图片透明底转码与动图抽帧拼接
     │   └── tools.py            # 冷却、动态插话、话量、连发合并、多气泡拆分
+    ├── skills/                 # 【可插拔领域技能】封装领域知识库、专属指令与上下文增强
+    │   ├── base.py             # BaseSkill / SkillRegistry / SkillPromptInjection
+    │   └── star_citizen_guide.py # 星际公民本地 RAG 攻略技能
     ├── adapters/               # 【外设】只负责平台协议收发，新平台加文件即可、大脑不动
     │   ├── base.py             # 外设基类导出与新平台接入说明
     │   ├── napcat.py           # QQ NapCat OneBot v11 WebSocket 外设适配器
@@ -142,7 +157,7 @@ ADMIN_USERS=你的QQ号
 | `暮暮 /忘梗 <关键词>` | 删除本会话通过 `/学梗` 添加的词条 |
 | `暮暮 /提炼档案` | 手动触发一次增量性格与关系提炼 |
 | `暮暮 /更新知识库` | 重新扫描 `knowledge/` 目录并增量更新向量索引 |
-| `暮暮 /记更新 <主题> \| <要点1> ; <要点2>` | 直接录入一条新版本更新记录到 `prompts/changelog.md`（自动递增版本并热生效） |
+| `暮暮 /记更新 <主题> \| <要点1> ; <要点2>` | 直接录入一条新版本更新记录到根目录 `CHANGELOG.md`（自动递增版本并热生效） |
 
 ### 主人深层记忆指令（仅 `OWNER_QQ` 本人可用）
 | 指令 | 说明 |
@@ -159,18 +174,21 @@ ADMIN_USERS=你的QQ号
 在 `ChatRobot/` 目录下运行：
 
 ```bash
-# 1. 运行全部 12 项离线单元测试（无需 API Key、无需 NapCat）
+# 1. 运行全部模块化离线单元与端到端测试（无需 API Key、无需 NapCat，支持三种方式）
+python -m unittest discover -s tests -v
 python src/test_local.py unit
+# 仅跑单个测试模块（例如记忆层或端到端联调）：
+python src/test_local.py unit test_memory.py
 
 # 2. 查看/录入版本更新日志（热生效，无需重启机器人）
 python src/core/changelog_tool.py list 5
 python src/core/changelog_tool.py add "本次更新主题" "要点1" "要点2"
 python src/core/changelog_tool.py from-git --title "本次代码同步"
 
-# 2. 终端模拟群聊（需配置 GEMINI_API_KEY，可测试人设、本地图片识别与 /总结）
+# 3. 终端模拟群聊（需配置 GEMINI_API_KEY，可测试人设、本地图片识别与 /总结）
 python src/test_local.py chat
 
-# 3. 启动本地假 NapCat 服务器（配合另一个终端运行 python src/main.py 做端到端联调）
+# 4. 启动本地假 NapCat 服务器（配合另一个终端运行 python src/main.py 做端到端联调）
 python src/test_local.py mock-napcat 100001
 ```
 
@@ -179,5 +197,5 @@ python src/test_local.py mock-napcat 100001
 ## 常见问题
 
 - **提示「检测到已有另一个实例正在运行」**：说明已有机器人窗口在运行，系统自动阻止双开以防重复回复；如需重启，请先在旧窗口按 `Ctrl+C` 退出后再启动。
-- **如何排查运行问题**：查看 `logs/bot.log`（自动按天轮转，保留最近 7 天）。
+- **如何排查运行问题**：常规流水查看 `logs/bot.log`（按天轮转保留 7 天）；模型调用报错会自动通过 QQ 私聊通知 `OWNER_QQ`，并将完整诊断分类与脱敏堆栈归档至 `logs/llm_errors.log`（及结构化索引 `logs/llm_errors.jsonl`）。
 - **如何新增自然语言互动表情包**：直接编辑 `prompts/keyword_stickers.txt` 新增一行 `动作名 | 表情编号 | 给AI看的触发场景说明`，保存即热生效。

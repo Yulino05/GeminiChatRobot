@@ -1,4 +1,4 @@
-"""本地轻量 RAG 知识库（面向星际公民攻略：支持 .md / .txt / .pdf、增量向量索引与混合检索）。"""
+"""本地轻量 RAG 知识库引擎（支持 .md / .txt / .pdf、增量向量索引与混合检索，供知识型技能调用）。"""
 
 from __future__ import annotations
 

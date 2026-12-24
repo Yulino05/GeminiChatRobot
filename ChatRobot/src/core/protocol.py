@@ -7,31 +7,48 @@ from pathlib import Path
 import time
 from typing import Sequence
 
+from core.identifiers import (
+    SessionId,
+    UserId,
+    extract_raw_id,
+    make_session_id,
+    make_user_id,
+)
+
 
 @dataclass
 class IncomingMessage:
-    """跨平台统一入站消息模型（所有外设把各自平台事件转换成此结构交给大脑）。"""
+    """跨平台统一入站消息模型（session_id 与 user_id 统一采用平台命名空间字符串）。"""
 
     platform: str
-    session_id: int
-    target_id: int
-    user_id: int
-    self_id: int
+    session_id: SessionId
+    target_id: str
+    user_id: UserId
+    self_id: UserId
     message_id: int | None
     nickname: str
     text: str
     display_content: str
     is_private: bool = False
     image_urls: list[str] = field(default_factory=list)
-    at_user_ids: list[int] = field(default_factory=list)
+    at_user_ids: list[UserId] = field(default_factory=list)
     is_at_bot: bool = False
     reply_message_id: int | None = None
     created_at: int = field(default_factory=lambda: int(time.time()))
 
+    def __post_init__(self) -> None:
+        plat = (self.platform or "qq").strip().lower() or "qq"
+        self.platform = plat
+        self.session_id = make_session_id(plat, self.session_id, is_private=self.is_private)
+        self.target_id = extract_raw_id(self.target_id) if self.target_id != "" else extract_raw_id(self.session_id)
+        self.user_id = make_user_id(plat, self.user_id)
+        self.self_id = make_user_id(plat, self.self_id)
+        self.at_user_ids = [make_user_id(plat, uid) for uid in self.at_user_ids]
+
     @property
-    def group_id(self) -> int:
-        """群聊场景别名（与既有触发判断接口兼容）。"""
-        return self.target_id
+    def group_id(self) -> SessionId:
+        """群聊/会话键别名（与触发判断、冷却追踪接口统一使用命名空间 SessionId）。"""
+        return self.session_id
 
 
 class PlatformAdapter:
@@ -42,7 +59,7 @@ class PlatformAdapter:
     async def send_text(
         self,
         *,
-        target_id: int,
+        target_id: str,
         text: str,
         is_private: bool,
         reply_message_id: int | None = None,
@@ -52,19 +69,19 @@ class PlatformAdapter:
     async def send_image(
         self,
         *,
-        target_id: int,
+        target_id: str,
         image_path: Path,
         is_private: bool,
-        at_user_ids: Sequence[int] = (),
+        at_user_ids: Sequence[UserId] = (),
     ) -> int | None:
         raise NotImplementedError
 
     async def fetch_quoted_message(
         self,
         *,
-        session_id: int,
+        session_id: SessionId,
         reply_message_id: int,
-        self_id: int,
+        self_id: UserId,
     ) -> tuple[str, list[str]]:
         """可选：从平台拉取本地库未命中的被引用消息，返回 (展示文本, 图片URL列表)。"""
         return "", []

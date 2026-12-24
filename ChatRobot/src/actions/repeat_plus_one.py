@@ -9,6 +9,7 @@ import random
 import time
 
 from actions.base import ActionContext, ActionTool
+from core.identifiers import SessionId, UserId, normalize_session_id, normalize_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -28,14 +29,14 @@ _REPEAT_IGNORED_PREFIXES: tuple[str, ...] = (
 @dataclass
 class _RepeatGroupState:
     last_text: str = ""
-    streak_users: set[int] = field(default_factory=set)
+    streak_users: set[UserId] = field(default_factory=set)
     last_ts: float = 0.0
     last_repeated_text: str = ""
     last_repeated_ts: float = 0.0
 
 
 class RepeatDetector:
-    """按群追踪连续相同短句并执行冷却防重复。"""
+    """按会话追踪连续相同短句并执行冷却防重复。"""
 
     def __init__(
         self,
@@ -47,16 +48,16 @@ class RepeatDetector:
         self.window_seconds = window_seconds
         self.same_text_cooldown_seconds = same_text_cooldown_seconds
         self.max_text_length = max_text_length
-        self._states: dict[int, _RepeatGroupState] = {}
+        self._states: dict[SessionId, _RepeatGroupState] = {}
 
-    def break_streak(self, group_id: int) -> None:
-        state = self._states.get(group_id)
+    def break_streak(self, group_id: SessionId | int) -> None:
+        state = self._states.get(normalize_session_id(group_id))
         if state is not None:
             state.last_text = ""
             state.streak_users.clear()
 
-    def reset_group(self, group_id: int) -> None:
-        self._states.pop(group_id, None)
+    def reset_group(self, group_id: SessionId | int) -> None:
+        self._states.pop(normalize_session_id(group_id), None)
 
     def _is_repeatable(self, text: str) -> bool:
         if not text or len(text) > self.max_text_length or "\n" in text or "\r" in text:
@@ -70,28 +71,31 @@ class RepeatDetector:
     def observe_and_should_repeat(
         self,
         *,
-        group_id: int,
-        user_id: int,
+        group_id: SessionId | int | None = None,
+        session_id: SessionId | int | None = None,
+        user_id: UserId | int,
         text: str,
         probability: float,
     ) -> str | None:
+        sid = normalize_session_id(session_id if session_id is not None else (group_id or ""))
+        uid = normalize_user_id(user_id)
         cleaned = (text or "").strip()
         if not self._is_repeatable(cleaned):
-            self.break_streak(group_id)
+            self.break_streak(sid)
             return None
 
         now = time.monotonic()
-        state = self._states.get(group_id)
+        state = self._states.get(sid)
         if state is None:
             state = _RepeatGroupState()
-            self._states[group_id] = state
+            self._states[sid] = state
 
         if state.last_text == cleaned and (now - state.last_ts) <= self.window_seconds:
-            state.streak_users.add(user_id)
+            state.streak_users.add(uid)
             state.last_ts = now
         else:
             state.last_text = cleaned
-            state.streak_users = {user_id}
+            state.streak_users = {uid}
             state.last_ts = now
             return None
 
@@ -154,10 +158,10 @@ class RepeatPlusOneAction(ActionTool):
             asyncio.create_task(coro)
         return True
 
-    def on_bot_replied(self, session_id: int) -> None:
+    def on_bot_replied(self, session_id: SessionId | int) -> None:
         self.detector.break_streak(session_id)
 
-    def reset_session(self, session_id: int) -> None:
+    def reset_session(self, session_id: SessionId | int) -> None:
         self.detector.reset_group(session_id)
 
     async def _send_repeat(self, ctx: ActionContext, text: str) -> None:
@@ -182,7 +186,7 @@ class RepeatPlusOneAction(ActionTool):
                 ctx.record_reply_sent(ctx.session_id, False)
             if ctx.save_assistant_message is not None:
                 ctx.save_assistant_message(ctx.session_id, sent_msg_id, ctx.self_id, text)
-            logger.info("[群 %d] +1 跟风复读 (0 Token): %s", ctx.target_id, text)
+            logger.info("[%s] +1 跟风复读 (0 Token): %s", ctx.session_id, text)
 
         if ctx.get_session_lock is not None:
             async with ctx.get_session_lock(ctx.session_id):

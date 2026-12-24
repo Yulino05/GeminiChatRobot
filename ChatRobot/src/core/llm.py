@@ -1,4 +1,7 @@
-"""Gemini 多模态对话、图片/表情包理解与群聊文字总结封装。"""
+"""Gemini 多模态对话、图片/表情包理解、结构化档案提炼与聊天总结通用封装。
+
+所有人设语气词、任务提示词与兜底台词均由 `prompts/` 热加载，本模块不包含特定人设或特定游戏领域硬编码。
+"""
 
 from __future__ import annotations
 
@@ -11,7 +14,9 @@ from google import genai
 from google.genai import types
 
 from core.config import Settings
+from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
 from core.memory import OwnerMemory, StoredMessage, UserProfile, UserRelation
+from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
 from core.tools import (
     PreparedImage,
     format_current_time,
@@ -22,18 +27,18 @@ from core.tools import (
 logger = logging.getLogger(__name__)
 
 # === Gemini 生成温度与输出 Token 上限常数 ===
-# 日常闲聊采样温度（略高以保持自然活泼的猫娘口语变化）
+# 日常闲聊默认采样温度
 _TEMP_CHAT: float = 0.85
-# 攻略知识库问答采样温度（偏低以减少数值与流程幻觉）
-_TEMP_KNOWLEDGE: float = 0.6
-# 聊天总结采样温度（兼顾准确性与活泼收尾）
+# 技能知识问答默认采样温度（偏低以减少事实与数值幻觉）
+_TEMP_SKILL_DEFAULT: float = 0.6
+# 聊天总结采样温度
 _TEMP_SUMMARY: float = 0.5
 # 联网查梗采样温度（优先忠实搜索结果）
 _TEMP_ONLINE_LOOKUP: float = 0.4
 # 后台图片描述与结构化 JSON 提炼采样温度（要求客观稳定）
 _TEMP_STRUCTURED: float = 0.2
-# 攻略问答场景最小输出 Token 上限
-_KB_MIN_MAX_OUTPUT_TOKENS: int = 600
+# 技能知识问答场景默认最小输出 Token 上限
+_SKILL_MIN_MAX_OUTPUT_TOKENS: int = 600
 # 版本更新介绍场景最小输出 Token 上限
 _CHANGELOG_MIN_MAX_OUTPUT_TOKENS: int = 450
 # 后台图片极简描述输出 Token 上限
@@ -63,10 +68,47 @@ class ChatReplyResult:
 
 
 class GeminiLLM:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        error_reporter: LLMErrorReporter | None = None,
+    ) -> None:
         self.settings = settings
+        self.templates = PromptTemplateManager(
+            settings.llm_prompts_path,
+            defaults=DEFAULT_LLM_TEMPLATES,
+        )
+        self.error_reporter = error_reporter or LLMErrorReporter(
+            logs_dir=settings.logs_dir,
+            get_api_key=lambda: self.settings.gemini_api_key,
+            is_notify_enabled=lambda: self.settings.llm_error_notify_owner,
+            get_notify_cooldown=lambda: self.settings.llm_error_notify_cooldown_seconds,
+        )
         self._client: genai.Client | None = None
         self._client_api_key: str = ""
+
+    def _report_error(
+        self,
+        *,
+        operation: str,
+        model: str,
+        exc: BaseException,
+        session_id: str = "",
+    ) -> LLMErrorEvent:
+        return self.error_reporter.report_error(
+            operation=operation,
+            model=model,
+            exc=exc,
+            session_id=session_id,
+        )
+
+    def _templates(self) -> PromptTemplateManager:
+        if self.templates.file_path != self.settings.llm_prompts_path:
+            self.templates = PromptTemplateManager(
+                self.settings.llm_prompts_path,
+                defaults=DEFAULT_LLM_TEMPLATES,
+            )
+        return self.templates
 
     def _get_client(self) -> genai.Client:
         key = self.settings.gemini_api_key
@@ -79,7 +121,7 @@ class GeminiLLM:
 
     @staticmethod
     def _extract_text(response: types.GenerateContentResponse) -> str:
-        """从响应中安全提取纯文本（忽略 thought_signature 与 function_call 分片，避免 SDK 刷屏警告）。"""
+        """从响应中安全提取纯文本（忽略 thought_signature 与 function_call 分片）。"""
         parts_text: list[str] = []
         candidates = getattr(response, "candidates", None) or []
         if candidates:
@@ -119,7 +161,7 @@ class GeminiLLM:
             if msg.image_caption:
                 text = f"{text}（图片/表情包内容：{msg.image_caption}）"
             speaker = (
-                f"{msg.nickname}(QQ:{msg.user_id})"
+                f"{msg.nickname}(ID:{msg.user_id})"
                 if msg.role == "user"
                 else msg.nickname
             )
@@ -138,7 +180,7 @@ class GeminiLLM:
             if p.memo:
                 parts.append(f"备注：{p.memo}")
             if parts:
-                lines.append(f"- {p.nickname}(QQ:{p.user_id})：{'；'.join(parts)}")
+                lines.append(f"- {p.nickname}(ID:{p.user_id})：{'；'.join(parts)}")
         return "\n".join(lines)
 
     @staticmethod
@@ -146,7 +188,7 @@ class GeminiLLM:
         if not relations:
             return ""
         return "\n".join(
-            f"- {r.nick_a}(QQ:{r.user_a}) ↔ {r.nick_b}(QQ:{r.user_b})：{r.relation}"
+            f"- {r.nick_a}(ID:{r.user_a}) ↔ {r.nick_b}(ID:{r.user_b})：{r.relation}"
             for r in relations
             if r.relation
         )
@@ -158,6 +200,10 @@ class GeminiLLM:
         current_sender: str,
         current_content: str,
         speaker_cards: str = "",
+        skill_context: str = "",
+        skill_guidance: str = "",
+        skill_temperature: float | None = None,
+        skill_min_output_tokens: int = 0,
         knowledge_context: str = "",
         meme_context: str = "",
         is_knowledge_query: bool = False,
@@ -172,6 +218,7 @@ class GeminiLLM:
         catchphrase_hint: str = "",
         owner_memory_context: str = "",
         changelog_context: str = "",
+        session_id: str = "",
     ) -> str:
         """兼容纯文本调用入口：返回生成的回复文本。"""
         result = await self.chat_reply_with_tools(
@@ -179,6 +226,10 @@ class GeminiLLM:
             current_sender=current_sender,
             current_content=current_content,
             speaker_cards=speaker_cards,
+            skill_context=skill_context,
+            skill_guidance=skill_guidance,
+            skill_temperature=skill_temperature,
+            skill_min_output_tokens=skill_min_output_tokens,
             knowledge_context=knowledge_context,
             meme_context=meme_context,
             is_knowledge_query=is_knowledge_query,
@@ -194,6 +245,7 @@ class GeminiLLM:
             owner_memory_context=owner_memory_context,
             changelog_context=changelog_context,
             function_declarations=(),
+            session_id=session_id,
         )
         return result.text
 
@@ -204,6 +256,10 @@ class GeminiLLM:
         current_sender: str,
         current_content: str,
         speaker_cards: str = "",
+        skill_context: str = "",
+        skill_guidance: str = "",
+        skill_temperature: float | None = None,
+        skill_min_output_tokens: int = 0,
         knowledge_context: str = "",
         meme_context: str = "",
         is_knowledge_query: bool = False,
@@ -220,8 +276,10 @@ class GeminiLLM:
         owner_memory_context: str = "",
         changelog_context: str = "",
         function_declarations: Sequence[types.FunctionDeclaration] = (),
+        session_id: str = "",
     ) -> ChatReplyResult:
-        """结合上下文、对话对象身份卡片、在场成员性格与关系、印象和附带图片/表情包，生成回复。"""
+        """结合上下文、身份卡片、成员档案、技能注入上下文与多模态图片生成回复。"""
+        tpl = self._templates()
         prompt_sections: list[str] = [f"【当前时间】\n{format_current_time()}"]
 
         if owner_memory_context:
@@ -248,13 +306,18 @@ class GeminiLLM:
             prompt_sections.append(f"【当前消息引用的原消息】\n{quoted_context}")
 
         if speaker_cards:
-            prompt_sections.append(f"【当前对话对象（请根据 QQ 号准确区分是谁，不要把不同人混为一谈）】\n{speaker_cards}")
-
-        if knowledge_context:
             prompt_sections.append(
-                "【参考星际公民攻略知识库（请优先依据以下资料准确回答，资料没写到的不要乱编数值）】\n"
-                f"{knowledge_context}"
+                f"【当前对话对象（请根据用户 ID 准确区分是谁，不要把不同人混为一谈）】\n{speaker_cards}"
             )
+
+        effective_skill_block = skill_context or (
+            f"【参考知识库资料（请优先依据以下资料准确回答，资料未提及的不要编造）】\n{knowledge_context}"
+            if knowledge_context
+            else ""
+        )
+        has_skill_mode = bool(effective_skill_block or is_knowledge_query or skill_guidance)
+        if effective_skill_block:
+            prompt_sections.append(effective_skill_block)
 
         if meme_context:
             prompt_sections.append(
@@ -271,63 +334,60 @@ class GeminiLLM:
             trigger_hint = f"群友「{current_sender}」正在直接和你搭话（或提到了你）"
         else:
             trigger_hint = f"群友「{current_sender}」在群里发了消息，你决定自然地插一句嘴互动"
+
         image_hint = (
             f"\n本次附带了 {len(images)} 张图片或表情包（若是多格横向拼接图，代表动图表情包的连续关键帧），请结合图里的画面、文字和情绪来接话。"
             if images
             else ""
         )
+
         length_profile = resolve_reply_length_profile(
             verbosity=self.settings.reply_verbosity,
             text=current_content,
             is_direct=is_direct,
             has_images=bool(images),
         )
-        length_guidance = length_profile.guidance
+        custom_length = tpl.get(f"length_{length_profile.mode}")
+        length_guidance = custom_length or length_profile.guidance
         max_tokens = length_profile.max_output_tokens
-        if knowledge_context or is_knowledge_query:
-            length_guidance = (
-                "【字数控制：攻略问答】群友正在问星际公民攻略，请把关键步骤、位置或数值讲清楚"
-                "（简洁有条理，约 2~5 句话，保持猫娘口语化不要太死板）。"
+
+        if has_skill_mode:
+            if skill_guidance:
+                length_guidance = skill_guidance
+            max_tokens = max(
+                max_tokens,
+                skill_min_output_tokens or _SKILL_MIN_MAX_OUTPUT_TOKENS,
             )
-            max_tokens = max(max_tokens, _KB_MIN_MAX_OUTPUT_TOKENS)
         elif changelog_context:
-            length_guidance = (
-                "【字数控制：介绍近期更新】对方在问你最近更新了什么或有哪些新功能，"
-                "请依据上面的更新日志重点挑最新 1~3 个亮点，用俏皮自然的猫娘口语简洁讲清楚（2~4 句话）。"
-            )
+            length_guidance = tpl.get("changelog_guidance")
             max_tokens = max(max_tokens, _CHANGELOG_MIN_MAX_OUTPUT_TOKENS)
 
         sticker_hint = ""
         if available_stickers:
             cats = "、".join(available_stickers)
-            sticker_only_note = (
-                "如果此刻只甩一张表情包比打字更合适，也可以直接**只输出** `[表情:标签名]` 不打字；"
-                if not (knowledge_context or is_knowledge_query)
-                else ""
+            sticker_only_note = "" if has_skill_mode else tpl.get("sticker_only_note")
+            rendered_sticker = tpl.render(
+                "sticker_hint",
+                categories=cats,
+                sticker_only_note=sticker_only_note,
             )
-            sticker_hint = (
-                f"\n【可选表情包】你手头有这些情绪的表情包：{cats}。"
-                "请优先挑一个最贴合此刻细微情绪的具体标签，在回复最末尾另附 `[表情:标签名]`"
-                f"（例如 `[表情:偷笑吃瓜]`，标签名必须严格从上面列表里选一个；{sticker_only_note}确实不需要配图才不加）。"
-            )
+            sticker_hint = f"\n{rendered_sticker}" if rendered_sticker else ""
+
         bubble_hint = ""
-        if self.settings.split_reply_bubbles and not (knowledge_context or is_knowledge_query):
-            bubble_hint = (
-                "\n【QQ 气泡习惯】像真人发 QQ 一样自然说话；如果想表达 2~3 个短想法，"
-                "直接用换行分段（每段一句简短口语，句尾不必加句号）。"
-            )
+        if self.settings.split_reply_bubbles and not has_skill_mode:
+            raw_bubble = tpl.get("bubble_hint")
+            bubble_hint = f"\n{raw_bubble}" if raw_bubble else ""
+
         pass_hint = ""
-        if allow_pass and not (knowledge_context or is_knowledge_query):
-            pass_hint = (
-                "\n【可选择不说话】如果看完上下文觉得群友正在聊私事/正经事，或者此刻插嘴很尴尬、"
-                "没必要接话，可以只回复 `[PASS]`（不要带任何其他文字），表示默默看一眼不打扰。"
-            )
+        if allow_pass and not has_skill_mode:
+            raw_pass = tpl.get("pass_hint")
+            pass_hint = f"\n{raw_pass}" if raw_pass else ""
+
         catchphrase_block = ""
         if catchphrase_hint:
-            catchphrase_block = (
-                f"\n【本轮小彩蛋口癖】如果和当前语境自然顺口，可以顺手融入一次口癖 {catchphrase_hint}；"
-                "若和当前话题完全不搭，则不要生硬硬塞。"
-            )
+            rendered_cp = tpl.render("catchphrase_hint", catchphrase=catchphrase_hint)
+            catchphrase_block = f"\n{rendered_cp}" if rendered_cp else ""
+
         prompt_sections.append(
             f"【当前触发消息】\n{trigger_hint}：\n{current_sender}: {current_content}{image_hint}\n\n"
             f"{length_guidance}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
@@ -338,12 +398,17 @@ class GeminiLLM:
         for img in images:
             contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
 
+        temperature = (
+            skill_temperature
+            if skill_temperature is not None
+            else (_TEMP_SKILL_DEFAULT if has_skill_mode else _TEMP_CHAT)
+        )
         config_kwargs: dict[str, Any] = {
             "system_instruction": self.settings.system_prompt,
-            "temperature": _TEMP_KNOWLEDGE if (knowledge_context or is_knowledge_query) else _TEMP_CHAT,
+            "temperature": temperature,
             "max_output_tokens": max_tokens,
         }
-        if function_declarations and not (knowledge_context or is_knowledge_query):
+        if function_declarations and not has_skill_mode:
             config_kwargs["tools"] = [types.Tool(function_declarations=list(function_declarations))]
 
         try:
@@ -355,21 +420,33 @@ class GeminiLLM:
             tool_calls = self._extract_function_calls(response)
             reply = self._extract_text(response)
             if not reply and not tool_calls:
-                return ChatReplyResult(text="呜喵，刚刚脑子突然短路了一下，再说一遍好不好嘛~")
+                return ChatReplyResult(
+                    text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
+                )
             return ChatReplyResult(text=reply, tool_calls=tool_calls)
         except Exception as exc:
-            logger.exception("调用 Gemini 对话接口失败: %s", exc)
+            ev = self._report_error(
+                operation="对话回复",
+                model=self.settings.gemini_model,
+                exc=exc,
+                session_id=session_id,
+            )
+            logger.error("调用 Gemini 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return ChatReplyResult(
-                text=f"喵呜…{self.settings.bot_name}信号好像掉线了一秒，稍后再戳我试试吧~"
+                text=tpl.render("reply_error_fallback", bot_name=self.settings.bot_name)
             )
 
-    async def describe_images(self, images: Sequence[PreparedImage]) -> str:
-        """为群友发送的图片/表情包生成极简客观描述，存入 Memory.db 供后续总结使用。"""
+    async def describe_images(
+        self,
+        images: Sequence[PreparedImage],
+        *,
+        session_id: str = "",
+    ) -> str:
+        """为聊天中的图片/表情包生成极简客观描述，存入 Memory.db 供后续总结使用。"""
         if not images:
             return ""
-        contents: list[types.Part | str] = [
-            "请用一句极简中文（30字以内）概括这些群聊图片或表情包的画面、文字和情绪，不要多余解释。"
-        ]
+        tpl = self._templates()
+        contents: list[types.Part | str] = [tpl.get("image_caption_prompt")]
         for img in images:
             contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
 
@@ -384,7 +461,13 @@ class GeminiLLM:
             )
             return self._extract_text(response)
         except Exception as exc:
-            logger.warning("后台图片描述生成失败: %s", exc)
+            ev = self._report_error(
+                operation="后台图片描述",
+                model=self.settings.gemini_model,
+                exc=exc,
+                session_id=session_id,
+            )
+            logger.warning("后台图片描述生成失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return ""
 
     async def summarize_chat(
@@ -393,13 +476,19 @@ class GeminiLLM:
         messages: Sequence[StoredMessage],
         scope_label: str,
         is_private: bool = False,
+        session_id: str = "",
     ) -> str:
         """分析并总结指定区间的群聊或私聊记录。"""
+        tpl = self._templates()
         if not messages:
-            return f"喵？{scope_label}里还没有存到聊天记录呢，先多唠两句吧~"
+            return tpl.render(
+                "summary_empty_reply",
+                scope_label=scope_label,
+                bot_name=self.settings.bot_name,
+            )
 
         transcript = self._format_history(messages)
-        chat_type = "一对一私聊" if is_private else "QQ 群聊"
+        chat_type = "一对一私聊" if is_private else "群聊"
         prompt = (
             f"当前时间：{format_current_time()}\n"
             f"以下是【{scope_label}】的{chat_type}记录（共 {len(messages)} 条）：\n\n"
@@ -418,10 +507,16 @@ class GeminiLLM:
                 ),
             )
             result = self._extract_text(response)
-            return result or f"呜喵，这段记录太神秘了，{self.settings.bot_name}一时没总结出来~"
+            return result or tpl.render("summary_fallback", bot_name=self.settings.bot_name)
         except Exception as exc:
-            logger.exception("调用 Gemini 聊天总结接口失败: %s", exc)
-            return "喵呜…生成聊天总结时出了点小状况，请稍后再试一下~"
+            ev = self._report_error(
+                operation="聊天记录总结",
+                model=self.settings.summary_model,
+                exc=exc,
+                session_id=session_id,
+            )
+            logger.error("调用 Gemini 聊天总结接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            return tpl.render("summary_error_fallback", bot_name=self.settings.bot_name)
 
     async def embed_texts(
         self,
@@ -430,7 +525,7 @@ class GeminiLLM:
         task_type: str = "RETRIEVAL_DOCUMENT",
         output_dim: int = _DEFAULT_EMBED_DIM,
     ) -> list[list[float]] | None:
-        """批量生成文本语义向量，供本地知识库 RAG 检索使用。"""
+        """批量生成文本语义向量，供知识库技能 RAG 检索使用。"""
         if not texts:
             return []
         try:
@@ -446,7 +541,17 @@ class GeminiLLM:
             vectors = [list(emb.values) for emb in embeddings if getattr(emb, "values", None)]
             return vectors if len(vectors) == len(texts) else None
         except Exception as exc:
-            logger.warning("调用 Gemini Embedding 失败，将回退到关键词检索: %s", exc)
+            ev = self._report_error(
+                operation="知识库向量化(Embedding)",
+                model=self.settings.gemini_embedding_model,
+                exc=exc,
+            )
+            logger.warning(
+                "调用 Gemini Embedding 失败，回退关键词检索 [%s] %s: %s",
+                ev.error_id,
+                ev.category,
+                ev.summary,
+            )
             return None
 
     async def extract_profiles_and_relations(
@@ -455,6 +560,7 @@ class GeminiLLM:
         messages: Sequence[StoredMessage],
         existing_profiles: Sequence[UserProfile],
         existing_relations: Sequence[UserRelation],
+        session_id: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
         """从近期群聊中低频提炼确定性高的成员性格/喜好与成员间关系（返回严格 JSON）。"""
         if not messages:
@@ -464,22 +570,11 @@ class GeminiLLM:
         old_profiles = self._format_profiles(existing_profiles) or "（暂无）"
         old_relations = self._format_relations(existing_relations) or "（暂无）"
 
-        prompt = (
-            "你是一个群聊关系与性格档案整理助手。请根据下面一段 QQ 群聊记录，增量提炼成员的性格/喜好与成员间关系。\n\n"
-            "【已有性格档案】\n"
-            f"{old_profiles}\n\n"
-            "【已有成员关系】\n"
-            f"{old_relations}\n\n"
-            "【近期群聊记录】\n"
-            f"{transcript}\n\n"
-            "【严格要求】\n"
-            "1. 只提炼证据充分、反复体现或明确说出的性格、兴趣、游戏偏好（如星际公民爱开什么船/玩法）与真实关系；一次性随口玩笑不要写进档案。\n"
-            "2. 对已有档案的人，把新特点与旧特点合并精炼成简短中文短语（每人 traits 最多 45 字，用顿号分隔，不编造）。\n"
-            "3. 每条 relation 控制在 25 字以内（例如「经常一起打捞翻车的搭档」「爱互怼的亲友」），只填确实互动明显的两人。\n"
-            "4. user_id / user_a / user_b 必须是上面聊天记录里真实出现过的纯数字 QQ 号，绝不可编造。\n"
-            "5. 若某人或某对关系没有新发现，不必输出。严格输出如下 JSON：\n"
-            '{"profiles": [{"user_id": 123456, "traits": "性格与喜好短语"}], '
-            '"relations": [{"user_a": 123456, "user_b": 654321, "relation": "一句话关系"}]}'
+        prompt = self._templates().render(
+            "profile_extract_prompt",
+            old_profiles=old_profiles,
+            old_relations=old_relations,
+            transcript=transcript,
         )
 
         try:
@@ -495,7 +590,6 @@ class GeminiLLM:
             raw_text = self._extract_text(response)
             if not raw_text:
                 return {"profiles": [], "relations": []}
-            # 容错：剥离可能的 ```json ... ``` 包裹
             cleaned = raw_text.strip()
             if cleaned.startswith("```"):
                 cleaned = cleaned.strip("`").lstrip("json").strip()
@@ -506,7 +600,13 @@ class GeminiLLM:
             relations = data.get("relations") if isinstance(data.get("relations"), list) else []
             return {"profiles": profiles, "relations": relations}
         except Exception as exc:
-            logger.warning("后台提炼群友性格与关系失败: %s", exc)
+            ev = self._report_error(
+                operation="群友性格与关系提炼",
+                model=self.settings.gemini_model,
+                exc=exc,
+                session_id=session_id,
+            )
+            logger.warning("后台提炼群友性格与关系失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return {"profiles": [], "relations": []}
 
     async def extract_owner_memories(
@@ -515,8 +615,9 @@ class GeminiLLM:
         messages: Sequence[StoredMessage],
         existing_memories: Sequence[OwnerMemory],
         current_time_str: str,
+        session_id: str = "",
     ) -> list[dict[str, Any]]:
-        """从主人私聊中提炼高价值深层记忆胶囊（生日/纪念日/偏好/近况/约定），自动分级私密性。"""
+        """从主人私聊中提炼高价值深层记忆胶囊，自动分级私密性。"""
         if not messages:
             return []
 
@@ -531,25 +632,11 @@ class GeminiLLM:
         else:
             old_block = "（暂无）"
 
-        prompt = (
-            "你是主人的贴心长期记忆整理助手。请从下面一段【主人与机器人的私聊记录】中，"
-            "提炼出值得跨群长期记住的「主人重要事实胶囊」。\n\n"
-            f"【当前时间】\n{current_time_str}\n\n"
-            f"【已记住的主人深层记忆】\n{old_block}\n\n"
-            f"【最近私聊记录】\n{transcript}\n\n"
-            "【严格提取规则】\n"
-            "1. 只提炼主人明确说出的重要事实：生日/纪念日、长期喜好/雷点/称呼习惯、近期重要状态（如生病/出差/考试/放假/旅游）、或交代机器人的约定；\n"
-            "   普通寒暄、随口调侃、一次性闲聊不要提炼！若没有值得新记住的内容，返回空列表。\n"
-            "2. 相对日期必须结合【当前时间】换算为具体日期！例如当前是 2026-12-23，主人说「今天是我生日」→ "
-            'category="纪念日", content="12月23日是主人的生日", event_mmdd="12-23", ttl_days=null。\n'
-            "3. 严格做好隐私分级（share_in_group）：\n"
-            "   - true（可同步到亲友群）：生日/纪念日、公开兴趣爱好、称呼偏好、可以大方聊的近况（如放假/打游戏/旅游）；\n"
-            "   - false（仅限私聊，绝不可在群里泄露）：情绪倾诉/私密吐槽、健康隐私、感情/工作秘密、住址/手机号/账号，或主人说「别告诉别人/保密/私下说」。\n"
-            "4. 时效设置（ttl_days）：生日、偏好、长期约定填 null（永久有效）；短期近况（如今天感冒、这周出差、明天考试）填 3~14 之间的合理天数。\n"
-            "5. 与已有记忆完全重复的不要重复输出；每条 content 控制在 40 字以内，客观清晰。\n"
-            "严格输出如下 JSON：\n"
-            '{"memories": [{"category": "纪念日", "content": "12月23日是主人的生日", '
-            '"share_in_group": true, "event_mmdd": "12-23", "ttl_days": null}]}'
+        prompt = self._templates().render(
+            "owner_memory_extract_prompt",
+            current_time_str=current_time_str,
+            old_block=old_block,
+            transcript=transcript,
         )
 
         try:
@@ -575,7 +662,13 @@ class GeminiLLM:
                 return [item for item in data if isinstance(item, dict)]
             return []
         except Exception as exc:
-            logger.warning("后台提炼主人深层记忆失败: %s", exc)
+            ev = self._report_error(
+                operation="主人深层记忆提炼",
+                model=self.settings.gemini_model,
+                exc=exc,
+                session_id=session_id,
+            )
+            logger.warning("后台提炼主人深层记忆失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return []
 
     async def lookup_meme_online(
@@ -584,16 +677,21 @@ class GeminiLLM:
         query: str,
         speaker_card: str = "",
         is_private: bool = False,
+        session_id: str = "",
     ) -> str:
-        """使用 Gemini 原生 Google Search 联网查询最新网络热梗/热点，并用猫娘口吻简洁科普。"""
+        """使用 Gemini 原生 Google Search 联网查询最新网络热梗或热点。"""
+        tpl = self._templates()
         sections = [f"【当前时间】\n{format_current_time()}"]
         if speaker_card:
             sections.append(f"【当前提问对象】\n{speaker_card}")
-        chat_scene = "私聊" if is_private else "QQ 群聊"
+        chat_scene = "私聊" if is_private else "群聊"
         sections.append(
-            f"群友正在{chat_scene}里让你联网查一下这个梗或热点：「{query}」。\n"
-            "请先通过搜索确认它最新的出处、含义和常见用法，然后以「"
-            f"{self.settings.bot_name}」的自然猫娘口吻，用 2~4 句简洁易懂的话解释清楚（不要太死板，也不要堆砌链接）。"
+            tpl.render(
+                "online_lookup_prompt",
+                chat_scene=chat_scene,
+                query=query,
+                bot_name=self.settings.bot_name,
+            )
         )
         try:
             response = await self._get_client().aio.models.generate_content(
@@ -607,7 +705,13 @@ class GeminiLLM:
                 ),
             )
             text = self._extract_text(response)
-            return text or f"呜喵，网上没搜到关于「{query}」的靠谱解释呢，是不是你们自己造的新梗呀？"
+            return text or tpl.render("online_lookup_empty", query=query, bot_name=self.settings.bot_name)
         except Exception as exc:
-            logger.exception("联网查梗失败 (%s): %s", query, exc)
-            return "喵呜…联网查梗时信号飘去星云外了，稍后再试试吧~"
+            ev = self._report_error(
+                operation=f"联网查梗({query[:24]})",
+                model=self.settings.gemini_model,
+                exc=exc,
+                session_id=session_id,
+            )
+            logger.error("联网查梗失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            return tpl.render("online_lookup_error", query=query, bot_name=self.settings.bot_name)
