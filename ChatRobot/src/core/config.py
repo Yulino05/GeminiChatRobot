@@ -377,6 +377,15 @@ class Settings:
     profile_growth_interval: int = 50
     enable_owner_memory: bool = True
     owner_memory_sync_interval: int = 6
+    enable_auto_learning_loop: bool = True
+    learning_tick_seconds: float = 600.0
+    enable_interest_evolution: bool = True
+    interest_evolution_interval_messages: int = 25
+    enable_daily_reflection: bool = True
+    reflection_trigger_hour: int = 3
+    enable_weekly_drift_check: bool = True
+    enable_self_knowledge_maintenance: bool = True
+    self_knowledge_interval_messages: int = 40
     max_images_per_request: int = 3
     auto_caption_images: bool = False
     llm_error_notify_owner: bool = True
@@ -633,6 +642,54 @@ class Settings:
             fallback=self.owner_memory_sync_interval,
             field_name="OWNER_MEMORY_SYNC_INTERVAL",
             min_val=2,
+        )
+        self.enable_auto_learning_loop = _parse_bool(
+            env.get("ENABLE_AUTO_LEARNING_LOOP", ""),
+            default=True,
+        )
+        self.learning_tick_seconds = _safe_float(
+            env.get("LEARNING_TICK_SECONDS", ""),
+            fallback=self.learning_tick_seconds,
+            field_name="LEARNING_TICK_SECONDS",
+            min_val=60.0,
+            max_val=86400.0,
+        )
+        self.enable_interest_evolution = _parse_bool(
+            env.get("ENABLE_INTEREST_EVOLUTION", ""),
+            default=True,
+        )
+        self.interest_evolution_interval_messages = _safe_int(
+            env.get("INTEREST_EVOLUTION_INTERVAL_MESSAGES", ""),
+            fallback=self.interest_evolution_interval_messages,
+            field_name="INTEREST_EVOLUTION_INTERVAL_MESSAGES",
+            min_val=5,
+        )
+        self.enable_daily_reflection = _parse_bool(
+            env.get("ENABLE_DAILY_REFLECTION", ""),
+            default=True,
+        )
+        self.reflection_trigger_hour = min(
+            23,
+            _safe_int(
+                env.get("REFLECTION_TRIGGER_HOUR", ""),
+                fallback=self.reflection_trigger_hour,
+                field_name="REFLECTION_TRIGGER_HOUR",
+                min_val=0,
+            ),
+        )
+        self.enable_weekly_drift_check = _parse_bool(
+            env.get("ENABLE_WEEKLY_DRIFT_CHECK", ""),
+            default=True,
+        )
+        self.enable_self_knowledge_maintenance = _parse_bool(
+            env.get("ENABLE_SELF_KNOWLEDGE_MAINTENANCE", ""),
+            default=True,
+        )
+        self.self_knowledge_interval_messages = _safe_int(
+            env.get("SELF_KNOWLEDGE_INTERVAL_MESSAGES", ""),
+            fallback=self.self_knowledge_interval_messages,
+            field_name="SELF_KNOWLEDGE_INTERVAL_MESSAGES",
+            min_val=10,
         )
         self.auto_caption_images = _parse_bool(env.get("AUTO_CAPTION_IMAGES", ""), default=False)
         self.llm_error_notify_owner = _parse_bool(

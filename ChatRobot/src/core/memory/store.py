@@ -93,8 +93,18 @@ class MemoryStore:
     ) -> list[StoredMessage]:
         return self.messages.get_messages_after_id(session_id, after_id=after_id, limit=limit)
 
-    def count_user_messages_after(self, session_id: SessionId | int, after_id: int) -> int:
-        return self.messages.count_user_messages_after(session_id, after_id)
+    def count_user_messages_after(
+        self,
+        session_id: SessionId | int,
+        after_id: int,
+        *,
+        exclude_empty_media: bool = False,
+    ) -> int:
+        return self.messages.count_user_messages_after(
+            session_id,
+            after_id,
+            exclude_empty_media=exclude_empty_media,
+        )
 
     def get_last_growth_msg_id(self, session_id: SessionId | int) -> int:
         return self.messages.get_last_growth_msg_id(session_id)
@@ -147,6 +157,20 @@ class MemoryStore:
 
     def count_session_messages(self, session_id: SessionId | int) -> int:
         return self.messages.count_session_messages(session_id)
+
+    def get_recent_group_messages_since(
+        self,
+        since_ts: int,
+        limit: int = 80,
+    ) -> list[StoredMessage]:
+        return self.messages.get_recent_group_messages_since(since_ts=since_ts, limit=limit)
+
+    def get_recent_group_summaries_since(
+        self,
+        since_ts: int,
+        limit: int = 10,
+    ) -> list[str]:
+        return self.messages.get_recent_group_summaries_since(since_ts=since_ts, limit=limit)
 
     # === 2. 成员档案、关系与昵称查找（委托 ProfileRepository） ===
     def upsert_user_profile(

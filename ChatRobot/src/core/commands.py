@@ -63,6 +63,9 @@ _ADMIN_CMDS: tuple[str, ...] = (
     "/详细状态",
     "/status_detail",
     "/fullstatus",
+    "/猫薄荷",
+    "/恢复精力",
+    "/回血",
 )
 
 
@@ -234,6 +237,7 @@ class CommandHandler:
                 f"{pfx}/恢复",
                 f"{pfx}/状态",
                 f"{pfx}/详细状态",
+                f"{pfx}/猫薄荷",
                 f"{pfx}/清空上下文",
                 f"{pfx}/忘记",
                 f"{pfx}/忘关系",
@@ -419,7 +423,7 @@ class CommandHandler:
             global_rules = self.memes.load_global_rules()
             session_rules = self.memory.get_session_memes(ctx.session_id, limit=30)
             if not global_rules and not session_rules:
-                await self._reply(ctx, f"词典还是空的呢~ 可以用 {pfx}/学梗 教我新梗，或者编辑 prompts/memes.txt！")
+                await self._reply(ctx, f"词典还是空的呢~ 可以用 {pfx}/学梗 教我新梗，或者编辑 prompts/lexicon/memes.txt！")
                 return True
             lines_out = ["【热梗与黑话词典】"]
             if session_rules:
@@ -428,7 +432,7 @@ class CommandHandler:
                     flag = "[自动触发]" if sm.auto_trigger else "[静默]"
                     lines_out.append(f"- {sm.keyword} {flag}：{sm.meaning}")
             if global_rules:
-                lines_out.append("▼ 全局词典 (prompts/memes.txt)：")
+                lines_out.append("▼ 全局词典 (prompts/lexicon/memes.txt)：")
                 for gr in global_rules[:15]:
                     flag = "[自动触发]" if gr.auto_trigger else "[静默]"
                     lines_out.append(f"- {'/'.join(gr.keywords)} {flag}：{gr.meaning}")
@@ -644,7 +648,7 @@ class CommandHandler:
                 ctx,
                 f"已忘记本会话的热梗「{kw}」啦~"
                 if removed
-                else f"本会话词典里没找到「{kw}」呢（全局词典请直接编辑 prompts/memes.txt）~",
+                else f"本会话词典里没找到「{kw}」呢（全局词典请直接编辑 prompts/lexicon/memes.txt）~",
             )
             return True
 
@@ -701,6 +705,18 @@ class CommandHandler:
 
         if cmd in {"/详细状态", "/status_detail", "/fullstatus"}:
             await self._handle_detailed_status(ctx)
+            return True
+
+        if cmd in {"/猫薄荷", "/恢复精力", "/回血"}:
+            if self._state_engine is None:
+                await self._reply(ctx, "当前未启用状态机，已经精神满满啦喵~")
+                return True
+            st = self._state_engine.boost_with_catnip()
+            await self._reply(
+                ctx,
+                f"吸了一大口猫薄荷——呜喵！！瞬间满血复活啦✨ "
+                f"（精力 {st.energy:.0f}/100 | 社交电量 {st.social_battery:.0f}/100 | 心情 {st.mood:.0f}/100 | 模式：{st.activity_mode}）",
+            )
             return True
 
         return False

@@ -336,6 +336,215 @@ class TestBrainRuntime(unittest.TestCase):
             _clear_readonly(Path(td))
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_four_long_term_learning_modules_enabled(self) -> None:
+        td = tempfile.mkdtemp()
+        try:
+            tmp = Path(td)
+            instances_dir = tmp / "instances"
+            mgr = InstanceManager(PERSONAS_DIR, instances_dir)
+            mgr.seal("jiqimao", "jiqimao_main")
+
+            cfg = Settings(
+                env_path=tmp / ".env",
+                instances_dir=instances_dir,
+            )
+            cfg.active_instance_id = "jiqimao_main"
+            cfg.allowed_groups = {"qq:group:100001"}
+            cfg.allowed_private_users = {"qq:user:10001"}
+            cfg.owner_users = {"qq:user:10001"}
+            cfg.admin_users = {"qq:user:10001"}
+            cfg.enable_auto_learning_loop = True
+            cfg.interest_evolution_interval_messages = 5
+            cfg.self_knowledge_interval_messages = 5
+            cfg.reflection_trigger_hour = 3
+            cfg.random_reply_probability = 0.0
+            cfg.reply_delay_range = (0.0, 0.0)
+            cfg.followup_delay_range = (0.0, 0.0)
+            cfg.message_debounce_seconds = 0.02
+            cfg.followup_debounce_seconds = 0.02
+
+            async def _run() -> None:
+                brain = BotBrain(cfg)
+                adapter = _CaptureAdapter()
+                try:
+                    await brain.start_background_services()
+                    self.assertIsNotNone(brain._learning_loop_task)
+                    self.assertFalse(brain._learning_loop_task.done())
+
+                    run_ts = int(datetime(2026, 12, 25, 3, 30).timestamp())
+                    # 写入一条 10 天前未提及的旧兴趣用于验证 7 天衰减
+                    brain.memory.interests.upsert_interest(
+                        topic="冷门旧话题",
+                        score=70.0,
+                        origin_type="group_chat",
+                        last_mentioned_ts=run_ts - 10 * 86400,
+                        updated_at=run_ts - 10 * 86400,
+                    )
+                    # 写入一条私聊秘密消息，验证绝不会流入群聊长期学习素材
+                    brain.memory.save_message(
+                        session_id="qq:dm:10001",
+                        user_id="qq:user:10001",
+                        nickname="主人",
+                        role="user",
+                        content="这是私密银行卡密码绝不外传",
+                        created_at=run_ts - 600,
+                    )
+                    # 写入 5 条有效群聊消息达到兴趣与自我知识库触发阈值
+                    for i in range(5):
+                        await brain.handle_incoming(
+                            IncomingMessage(
+                                platform="qq",
+                                session_id="qq:group:100001",
+                                target_id="100001",
+                                user_id="qq:user:20001",
+                                self_id="qq:user:999999",
+                                message_id=9000 + i,
+                                nickname="群友甲",
+                                text=f"大家最近都在玩机械键盘客制化第{i + 1}期",
+                                display_content=f"大家最近都在玩机械键盘客制化第{i + 1}期",
+                                is_private=False,
+                                created_at=run_ts - 300 + i * 10,
+                            ),
+                            adapter,
+                        )
+
+                    seen_prompts: list[str] = []
+
+                    async def _stub_structured(
+                        *,
+                        prompt: str,
+                        response_schema: dict[str, Any],
+                        operation: str = "",
+                        **kwargs: Any,
+                    ) -> Any:
+                        seen_prompts.append(prompt)
+                        if operation == "兴趣演化":
+                            return [
+                                {
+                                    "topic": "机械键盘",
+                                    "delta": 10,
+                                    "origin_type": "group_chat",
+                                    "origin_note": "群里聊客制化",
+                                    "stance_note": "听起来挺有意思",
+                                }
+                            ]
+                        if operation == "夜间反思与漂移检查":
+                            if "has_drift" in response_schema.get("properties", {}):
+                                return {
+                                    "has_drift": True,
+                                    "drift_tag": "over_eager",
+                                    "drift_note": "偶尔回复偏长，注意克制",
+                                }
+                            return {
+                                "owner_signal": None,
+                                "tomorrow_mood_shift": 1,
+                                "diary": "今天听大家聊机械键盘挺有意思的。",
+                                "tomorrow_hook": "顺便看看轴体科普",
+                            }
+                        if operation == "自我知识库维护":
+                            return {
+                                "reason_tag": "shared_memory",
+                                "action": "create",
+                                "category": "shared_events",
+                                "title": "群友热聊机械键盘",
+                                "content": "大家一起聊了机械键盘客制化。",
+                                "replace_target": None,
+                            }
+                        return None
+
+                    brain.llm.generate_structured_json = _stub_structured  # type: ignore[method-assign]
+
+                    res = await brain.run_learning_tick(now_ts=run_ts)
+                    self.assertGreaterEqual(res["interests_decayed"], 1)
+                    self.assertEqual(res["interests_updated"], 1)
+                    self.assertTrue(res["reflection_ran"])
+                    self.assertTrue(res["drift_checked"])
+                    self.assertEqual(res["knowledge_notes_written"], 1)
+                    self.assertTrue(res["snapshot_created"])
+
+                    # 隐私红线验证：私聊内容绝不能出现在任何后台学习 Prompt 中
+                    self.assertTrue(seen_prompts)
+                    for p in seen_prompts:
+                        self.assertNotIn("私密银行卡密码", p)
+                    # 快照与笔记确实落盘，且群聊自动归档可信度为 medium（不越权覆盖 high）
+                    notes = brain.knowledge_maintainer.load_all_notes()
+                    self.assertGreaterEqual(len(notes), 1)
+                    self.assertEqual(notes[0].source_trust, "medium")
+                    self.assertGreaterEqual(len(brain.knowledge_maintainer.list_snapshots()), 1)
+
+                    # 验证 LLM 失败时学习计数不被提前清零
+                    brain._interest_pending_msgs["qq:group:100001"] = 5
+                    brain._knowledge_pending_msgs["qq:group:100001"] = 5
+
+                    async def _fail_structured(**kwargs: Any) -> Any:
+                        raise RuntimeError("503 mock failure")
+
+                    brain.llm.generate_structured_json = _fail_structured  # type: ignore[method-assign]
+                    await brain.run_learning_tick(now_ts=run_ts + 600)
+                    self.assertEqual(brain._interest_pending_msgs["qq:group:100001"], 5)
+                    self.assertEqual(brain._knowledge_pending_msgs["qq:group:100001"], 5)
+
+                    # 管理员 /猫薄荷 快速恢复精力并解除低电量休整期（普通群友被拦截）
+                    st_low = brain.state_engine.get_state()
+                    st_low.energy = 12.0
+                    st_low.social_battery = 15.0
+                    st_low.mood = 50.0
+                    st_low.activity_mode = "休眠"
+                    brain.state_engine.save_state(st_low)
+                    brain.state_engine._low_battery_rest_until_ts = run_ts + 600
+
+                    # 普通群友调用应被拒
+                    await brain.handle_incoming(
+                        IncomingMessage(
+                            platform="qq",
+                            session_id="qq:group:100001",
+                            target_id="100001",
+                            user_id="qq:user:20001",
+                            self_id="qq:user:999999",
+                            message_id=9100,
+                            nickname="群友甲",
+                            text="暮暮 /猫薄荷",
+                            display_content="暮暮 /猫薄荷",
+                            is_private=False,
+                            created_at=run_ts + 10,
+                        ),
+                        adapter,
+                    )
+                    self.assertLess(brain.state_engine.get_state().energy, 20.0)
+
+                    # 管理员调用应瞬间满血并清除休整期
+                    await brain.handle_incoming(
+                        IncomingMessage(
+                            platform="qq",
+                            session_id="qq:group:100001",
+                            target_id="100001",
+                            user_id="qq:user:10001",
+                            self_id="qq:user:999999",
+                            message_id=9101,
+                            nickname="主人",
+                            text="暮暮 /猫薄荷",
+                            display_content="暮暮 /猫薄荷",
+                            is_private=False,
+                            created_at=run_ts + 20,
+                        ),
+                        adapter,
+                    )
+                    st_after = brain.state_engine.get_state()
+                    self.assertEqual(st_after.energy, 100.0)
+                    self.assertEqual(st_after.social_battery, 100.0)
+                    self.assertGreaterEqual(st_after.mood, 59.0)
+                    self.assertEqual(st_after.activity_mode, "活跃")
+                    self.assertEqual(brain.state_engine._low_battery_rest_until_ts, 0)
+                    self.assertIn("猫薄荷", adapter.sent_texts[-1][1])
+                finally:
+                    await brain.shutdown()
+                    self.assertTrue(brain._learning_loop_task is None or brain._learning_loop_task.done())
+
+            asyncio.run(_run())
+        finally:
+            _clear_readonly(Path(td))
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,6 +84,12 @@ _CHANGELOG_PROMPT_LIMIT: int = 4
 _GROUP_RELATIONS_LIMIT: int = 10
 _STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
 _LOG_REPLY_PREVIEW_CHARS: int = 80
+_LEARNING_INITIAL_DELAY_SECONDS: float = 60.0
+_LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
+_LEARNING_SNIPPET_MAX_MESSAGES: int = 25
+_LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
+)
 
 
 @dataclass
@@ -245,6 +251,12 @@ class BotBrain:
         self._seen_event_msg_set: set[tuple[SessionId, int]] = set()
         self._reply_count: int = 0
         self._cache_hit_count: int = 0
+        self._interest_pending_msgs: dict[SessionId, int] = {}
+        self._knowledge_pending_msgs: dict[SessionId, int] = {}
+        self._last_interest_decay_ts: int = 0
+        self._last_snapshot_ts: int = 0
+        self._learning_tick_lock: asyncio.Lock | None = None
+        self._learning_loop_task: asyncio.Task[Any] | None = None
 
         self.llm.error_reporter.set_notify_callback(self._notify_owners_on_llm_error)
 
@@ -703,10 +715,235 @@ class BotBrain:
         )
 
     async def start_background_services(self) -> None:
-        """校验配置并异步启动全部已注册技能的后台初始化任务。"""
+        """校验配置、启动技能后台初始化，并挂载 MUAI 四个长期学习模块的后台定时循环。"""
         for warn in self.cfg.validate():
             logger.warning(warn)
         self._spawn_task(self.skills.startup_all())
+        if self.cfg.enable_auto_learning_loop and (
+            self._learning_loop_task is None or self._learning_loop_task.done()
+        ):
+            self._learning_loop_task = self._spawn_task(self._learning_loop())
+            logger.info(
+                "已启动 MUAI 长期学习后台循环（心跳间隔=%.0fs，兴趣=%s，夜间反思=%s@%02d:00，周度漂移=%s，自我知识库=%s）",
+                self.cfg.learning_tick_seconds,
+                self.cfg.enable_interest_evolution,
+                self.cfg.enable_daily_reflection,
+                self.cfg.reflection_trigger_hour,
+                self.cfg.enable_weekly_drift_check,
+                self.cfg.enable_self_knowledge_maintenance,
+            )
+
+    @staticmethod
+    def _format_desensitized_group_snippet(
+        messages: Sequence[StoredMessage],
+        *,
+        max_lines: int = _LEARNING_SNIPPET_MAX_MESSAGES,
+    ) -> str:
+        """将群聊消息整理为脱敏文本片段（去群号/去用户 ID/滤空图占位，供后台学习安全使用）。"""
+        lines: list[str] = []
+        for m in messages:
+            text = (m.content or "").strip()
+            if m.image_caption:
+                text = f"{text}（图：{m.image_caption}）" if text else f"（图：{m.image_caption}）"
+            if text in _LEARNING_MEDIA_PLACEHOLDERS:
+                continue
+            speaker = "我" if m.role == "assistant" else "群友"
+            lines.append(f"{speaker}: {text[:160]}")
+        return "\n".join(lines[-max(1, int(max_lines)) :])
+
+    def _record_group_learning_activity(
+        self,
+        session_id: SessionId,
+        display_content: str,
+    ) -> None:
+        """记录有效群聊消息增量（仅限群聊，绝不纳入私聊原话）。"""
+        if (display_content or "").strip() in _LEARNING_MEDIA_PLACEHOLDERS:
+            return
+        self._interest_pending_msgs[session_id] = (
+            self._interest_pending_msgs.get(session_id, 0) + 1
+        )
+        self._knowledge_pending_msgs[session_id] = (
+            self._knowledge_pending_msgs.get(session_id, 0) + 1
+        )
+
+    async def run_learning_tick(self, now_ts: int | None = None) -> dict[str, Any]:
+        """执行一轮 MUAI 四大长期学习模块调度（静默写库与日志，异常隔离不中断主循环）。"""
+        ts = int(now_ts if now_ts is not None else time.time())
+        summary: dict[str, Any] = {
+            "interests_decayed": 0,
+            "interests_updated": 0,
+            "reflection_ran": False,
+            "drift_checked": False,
+            "knowledge_notes_written": 0,
+            "snapshot_created": False,
+        }
+        if self._learning_tick_lock is None:
+            self._learning_tick_lock = asyncio.Lock()
+        async with self._learning_tick_lock:
+            # 1. 可培养兴趣演化 + 7 天静默遗忘衰减
+            if self.cfg.enable_interest_evolution:
+                if (ts - self._last_interest_decay_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS:
+                    try:
+                        decayed = self.interest_service.decay_stale_interests(ts)
+                        self._last_interest_decay_ts = ts
+                        summary["interests_decayed"] = decayed
+                        if decayed > 0:
+                            logger.info("长期学习[兴趣衰减] 已衰减 %d 条 7 天未提及兴趣", decayed)
+                    except Exception as exc:
+                        logger.warning("长期学习[兴趣衰减] 异常: %s", exc)
+
+                threshold = self.cfg.interest_evolution_interval_messages
+                ready_sids = [
+                    sid for sid, cnt in list(self._interest_pending_msgs.items()) if cnt >= threshold
+                ]
+                for sid in ready_sids:
+                    recent = self.memory.get_recent_messages(sid, limit=_LEARNING_SNIPPET_MAX_MESSAGES)
+                    snippet = self._format_desensitized_group_snippet(recent)
+                    if not snippet:
+                        self._interest_pending_msgs[sid] = 0
+                        continue
+                    prev_err_ts = self.interest_service._last_error_ts
+                    if (
+                        prev_err_ts > 0
+                        and (ts - prev_err_ts) < self.interest_service._error_cooldown_seconds
+                    ):
+                        continue
+                    try:
+                        updated = await self.interest_service.evaluate_and_update(
+                            snippet,
+                            now_ts=ts,
+                        )
+                        if self.interest_service._last_error_ts == prev_err_ts:
+                            self._interest_pending_msgs[sid] = 0
+                        summary["interests_updated"] += len(updated)
+                        if updated:
+                            logger.info(
+                                "长期学习[兴趣演化] 会话 %s 更新 %d 条兴趣: %s",
+                                sid,
+                                len(updated),
+                                "、".join(f"{it.topic}({it.score:.0f})" for it in updated),
+                            )
+                    except Exception as exc:
+                        logger.warning("长期学习[兴趣演化] 会话 %s 异常: %s", sid, exc)
+
+            # 2. 夜间反思与慢语义校准（零事件当日 0 Token 跳过；严禁读取私聊原话）
+            if self.cfg.enable_daily_reflection:
+                try:
+                    since_ts = ts - _LEARNING_DAILY_INTERVAL_SECONDS
+                    today_summaries = self.memory.get_recent_group_summaries_since(
+                        since_ts=since_ts,
+                        limit=6,
+                    )
+                    if not today_summaries:
+                        day_group_msgs = self.memory.get_recent_group_messages_since(
+                            since_ts=since_ts,
+                            limit=30,
+                        )
+                        fallback_snippet = self._format_desensitized_group_snippet(
+                            day_group_msgs,
+                            max_lines=12,
+                        )
+                        if fallback_snippet:
+                            today_summaries = [fallback_snippet]
+                    refl = await self.reflection_service.run_daily_reflection(
+                        now_ts=ts,
+                        today_summaries=today_summaries,
+                        trigger_hour=self.cfg.reflection_trigger_hour,
+                    )
+                    if refl is not None:
+                        summary["reflection_ran"] = True
+                        logger.info(
+                            "长期学习[夜间反思] 已生成日记 (event_id=%d, mood_shift=%+d)",
+                            refl.timeline_event_id,
+                            refl.tomorrow_mood_shift,
+                        )
+                except Exception as exc:
+                    logger.warning("长期学习[夜间反思] 异常: %s", exc)
+
+            # 3. 独立周度风格漂移检查（每 7 天对照 id_snapshot.md，严禁修改快照）
+            if self.cfg.enable_weekly_drift_check:
+                try:
+                    drift = await self.reflection_service.run_weekly_drift_check(now_ts=ts)
+                    if drift is not None:
+                        summary["drift_checked"] = True
+                        logger.info(
+                            "长期学习[周度漂移检查] 完成 (has_drift=%s, tag=%s)",
+                            drift.has_drift,
+                            drift.drift_tag,
+                        )
+                except Exception as exc:
+                    logger.warning("长期学习[周度漂移检查] 异常: %s", exc)
+
+            # 4. 实例自我知识库自动归档（prepare->validate->commit）与定期 zip 快照
+            if self.cfg.enable_self_knowledge_maintenance:
+                kb_threshold = self.cfg.self_knowledge_interval_messages
+                ready_kb_sids = [
+                    sid
+                    for sid, cnt in list(self._knowledge_pending_msgs.items())
+                    if cnt >= kb_threshold
+                ]
+                kb_caller = self._make_bg_structured_caller("自我知识库维护")
+                for sid in ready_kb_sids:
+                    recent = self.memory.get_recent_messages(sid, limit=_LEARNING_SNIPPET_MAX_MESSAGES)
+                    snippet = self._format_desensitized_group_snippet(recent)
+                    if not snippet:
+                        self._knowledge_pending_msgs[sid] = 0
+                        continue
+                    err_before = self.llm.error_reporter.total_errors
+                    try:
+                        decision, note = await self.knowledge_maintainer.process_candidate(
+                            raw_content=snippet,
+                            source_trust="medium",
+                            source_ref=f"group_batch:{ts}",
+                            llm_caller=kb_caller,
+                            now_ts=ts,
+                        )
+                        if (
+                            self.llm.error_reporter.total_errors == err_before
+                            and decision.rejected_reason != "empty_or_malformed_proposal"
+                        ):
+                            self._knowledge_pending_msgs[sid] = 0
+                        if note is not None:
+                            summary["knowledge_notes_written"] += 1
+                            logger.info(
+                                "长期学习[自我知识库] %s 笔记 %s (%s)",
+                                decision.action,
+                                note.id,
+                                note.title,
+                            )
+                    except Exception as exc:
+                        logger.warning("长期学习[自我知识库] 会话 %s 异常: %s", sid, exc)
+
+                if (summary["reflection_ran"] or summary["knowledge_notes_written"] > 0) and (
+                    (ts - self._last_snapshot_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS
+                ):
+                    try:
+                        snap = self.knowledge_maintainer.create_snapshot(now_ts=ts)
+                        self._last_snapshot_ts = ts
+                        summary["snapshot_created"] = True
+                        logger.info(
+                            "长期学习[实例快照] 已创建备份 %s (%d bytes)",
+                            snap.snapshot_id,
+                            snap.size_bytes,
+                        )
+                    except Exception as exc:
+                        logger.warning("长期学习[实例快照] 备份失败: %s", exc)
+
+        return summary
+
+    async def _learning_loop(self) -> None:
+        """后台常驻长期学习调度循环（支持 .env 热开关与优雅取消退出）。"""
+        try:
+            await asyncio.sleep(_LEARNING_INITIAL_DELAY_SECONDS)
+            while True:
+                if self.cfg.reload_if_changed():
+                    self._sync_reloaded_config()
+                if self.cfg.enable_auto_learning_loop:
+                    await self.run_learning_tick()
+                await asyncio.sleep(max(60.0, float(self.cfg.learning_tick_seconds)))
+        except asyncio.CancelledError:
+            logger.debug("MUAI 长期学习后台循环已安全停止。")
+            raise
 
     async def handle_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
         """全平台统一入站消息入口。"""
@@ -926,6 +1163,7 @@ class BotBrain:
                 self._caption_message_background(row_id, msg.image_urls, session_id=msg.session_id)
             )
         self.growth.maybe_schedule(msg.session_id)
+        self._record_group_learning_activity(msg.session_id, display_content)
         if msg.session_id in self._muted_sessions:
             return
 

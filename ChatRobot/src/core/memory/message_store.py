@@ -132,13 +132,25 @@ class MessageRepository(BaseRepository):
             ).fetchall()
         return [self._row_to_message(row) for row in rows]
 
-    def count_user_messages_after(self, session_id: SessionId | int, after_id: int) -> int:
+    def count_user_messages_after(
+        self,
+        session_id: SessionId | int,
+        after_id: int,
+        *,
+        exclude_empty_media: bool = False,
+    ) -> int:
         sid = resolve_session_key(session_id)
+        extra_clause = (
+            " AND (TRIM(image_caption) != '' OR TRIM(content) NOT IN "
+            "('', '[图片/表情包]', '[大表情]', '[QQ小黄脸]', '（发了一张表情包）', '[非文本消息]'))"
+            if exclude_empty_media
+            else ""
+        )
         with self._lock:
             row = self._conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS cnt FROM messages
-                WHERE session_id = ? AND id > ? AND role = 'user'
+                WHERE session_id = ? AND id > ? AND role = 'user'{extra_clause}
                 """,
                 (sid, after_id),
             ).fetchone()
@@ -255,3 +267,39 @@ class MessageRepository(BaseRepository):
                 (sid,),
             ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    def get_recent_group_messages_since(
+        self,
+        since_ts: int,
+        limit: int = 80,
+    ) -> list[StoredMessage]:
+        """仅查询近期群聊消息（严格排除私聊 `:dm:`，避免私密原话流入反思/自我学习）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE session_id LIKE '%:group:%' AND created_at >= ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(since_ts), max(1, int(limit))),
+            ).fetchall()
+        return [self._row_to_message(row) for row in reversed(rows)]
+
+    def get_recent_group_summaries_since(
+        self,
+        since_ts: int,
+        limit: int = 10,
+    ) -> list[str]:
+        """仅查询近期群聊总结文本（排除私聊），供夜间反思安全引用。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT summary_text FROM summaries
+                WHERE session_id LIKE '%:group:%' AND created_at >= ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (int(since_ts), max(1, int(limit))),
+            ).fetchall()
+        return [str(r["summary_text"]).strip() for r in rows if str(r["summary_text"] or "").strip()]

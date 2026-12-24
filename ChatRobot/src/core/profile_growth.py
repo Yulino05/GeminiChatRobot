@@ -23,6 +23,17 @@ logger = logging.getLogger(__name__)
 _MIN_MANUAL_GROWTH_MESSAGES: int = 3
 _MIN_AUTO_GROWTH_MESSAGES: int = 8
 _MIN_GROWTH_FETCH_LIMIT: int = 120
+_MEDIA_ONLY_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
+)
+
+
+def _is_meaningful_message(msg: Any) -> bool:
+    """过滤无识图描述的纯图片/表情包占位消息，避免稀释群友有效发言。"""
+    if (getattr(msg, "image_caption", "") or "").strip():
+        return True
+    content = (getattr(msg, "content", "") or "").strip()
+    return content not in _MEDIA_ONLY_PLACEHOLDERS
 
 
 class ProfileGrowthService:
@@ -46,7 +57,11 @@ class ProfileGrowthService:
         if not self.cfg.auto_profile_growth or sid in self._running_sessions:
             return
         last_id = self.memory.get_last_growth_msg_id(sid)
-        pending_user_msgs = self.memory.count_user_messages_after(sid, last_id)
+        pending_user_msgs = self.memory.count_user_messages_after(
+            sid,
+            last_id,
+            exclude_empty_media=True,
+        )
         if pending_user_msgs >= self.cfg.profile_growth_interval:
             self._spawn_task(
                 self.grow_session(
@@ -79,7 +94,8 @@ class ProfileGrowthService:
                 after_id=last_id,
                 limit=fetch_limit,
             )
-            user_msgs = [m for m in messages if m.role == "user"]
+            meaningful_messages = [m for m in messages if _is_meaningful_message(m)]
+            user_msgs = [m for m in meaningful_messages if m.role == "user"]
             min_needed = _MIN_MANUAL_GROWTH_MESSAGES if manual else _MIN_AUTO_GROWTH_MESSAGES
             if len(user_msgs) < min_needed:
                 return 0, 0, len(user_msgs)
@@ -94,7 +110,7 @@ class ProfileGrowthService:
             existing_relations = self.memory.get_relations_for_users(sid, list(allowed_uids))
 
             extracted = await self.llm.extract_profiles_and_relations(
-                messages=messages,
+                messages=meaningful_messages,
                 existing_profiles=existing_profiles,
                 existing_relations=existing_relations,
                 session_id=sid,

@@ -283,6 +283,21 @@ class StateEngine:
             updated_at=int(row["updated_at"] or 0),
         )
 
+    def boost_with_catnip(self, now_ts: int | None = None) -> GlobalStateSnapshot:
+        """管理员投喂猫薄荷：瞬间回满精力与社交电量、微幅提振心情并解除低电量休整期。"""
+        ts = int(now_ts if now_ts is not None else time.time())
+        hour = datetime.fromtimestamp(ts).hour
+        state = self.advance_time(ts, local_hour=hour, persist=False, update_last_active=False)
+        state.energy = 100.0
+        state.social_battery = 100.0
+        state.mood = _clamp(state.mood + 10.0, 0.0, 100.0)
+        state.activity_mode = "活跃"
+        state.last_active_ts = ts
+        state.updated_at = ts
+        self._low_battery_rest_until_ts = 0
+        self.save_state(state)
+        return state
+
     def save_state(self, state: GlobalStateSnapshot) -> None:
         with self._db.lock, self._db.conn:
             self._db.conn.execute(
