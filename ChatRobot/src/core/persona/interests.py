@@ -8,9 +8,9 @@ import time
 from typing import Any, Awaitable, Callable, Sequence
 
 from core.context_attention import AttentionKeywordRule
-from core.instance_manager import PresetData
 from core.memory.interest_store import VALID_ORIGIN_TYPES, InterestRepository
 from core.memory.models import InterestItem
+from core.persona.instance_manager import PresetData
 
 logger = logging.getLogger(__name__)
 

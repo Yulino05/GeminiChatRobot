@@ -4,6 +4,7 @@
 *.key
 
 # === 运行时数据库、锁文件与日志 ===
+**/runtime/
 **/data/*.db
 **/data/*.db-wal
 **/data/*.db-shm

@@ -20,11 +20,11 @@ import time
 from typing import Any, Awaitable, Callable
 
 from core.identifiers import SessionId, extract_raw_id
-from core.instance_manager import PresetData
 from core.memory.models import TimelineEvent
 from core.memory.timeline_store import TimelineRepository
+from core.persona.instance_manager import PresetData
+from core.persona.state import PhysicalSignal, StateEngine, is_in_sleep_hours
 from core.protocol import AdapterCapabilities, PlatformAdapter
-from core.state import PhysicalSignal, StateEngine, is_in_sleep_hours
 
 logger = logging.getLogger(__name__)
 

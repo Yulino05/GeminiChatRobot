@@ -7,7 +7,7 @@ import unittest
 import tests  # noqa: F401
 from actions import RepeatDetector
 from adapters import parse_group_message_event
-from core.tools import (
+from core.pacing import (
     DynamicInterjectionTracker,
     GroupCooldown,
     clean_human_bubble_text,

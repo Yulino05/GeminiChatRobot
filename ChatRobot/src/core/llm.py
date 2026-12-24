@@ -17,7 +17,7 @@ from core.config import Settings
 from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
 from core.memory import OwnerMemory, StoredMessage, UserProfile, UserRelation
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
-from core.tools import (
+from core.pacing import (
     PreparedImage,
     format_current_time,
     format_timestamp,

@@ -6,7 +6,7 @@ import asyncio
 import unittest
 
 import tests  # noqa: F401
-from core.tools import MessageDebouncer
+from core.pacing import MessageDebouncer
 
 
 class TestMessageDebouncer(unittest.IsolatedAsyncioTestCase):

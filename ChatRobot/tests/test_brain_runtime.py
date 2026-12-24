@@ -13,13 +13,16 @@ import unittest
 from typing import Any
 
 from core.brain import BotBrain, InstanceNotReadyError
-from core.config import PRESETS_DIR, Settings
+from core.config import PERSONAS_DIR, Settings
 from core.context_attention import AttentionKeywordRule
-from core.instance_manager import InstanceManager, SnapshotTamperedError
-from core.lifecycle import PROACTIVE_SCHEMA
 from core.llm import ChatReplyResult
+from core.persona import (
+    PROACTIVE_SCHEMA,
+    InstanceManager,
+    PhysicalSignal,
+    SnapshotTamperedError,
+)
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
-from core.state import PhysicalSignal
 
 
 def _clear_readonly(root: Path) -> None:
@@ -76,7 +79,7 @@ class TestMuaiCutover(unittest.TestCase):
             self.assertIn("尚未封存", str(ctx.exception))
 
             # 篡改 id_snapshot.md 时抛 SnapshotTamperedError
-            sealed = InstanceManager(PRESETS_DIR, instances_dir).seal("jiqimao_v1", "jiqimao_main")
+            sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
             os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
             sealed.snapshot_path.write_text(
                 sealed.snapshot_path.read_text(encoding="utf-8").replace("猫娘伙伴", "篡改角色"),
@@ -116,12 +119,12 @@ class TestMuaiCutover(unittest.TestCase):
                 encoding="utf-8",
             )
             instances_dir = root / "instances"
-            InstanceManager(PRESETS_DIR, instances_dir).seal("jiqimao_v1", "jiqimao_main")
+            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
             cfg = Settings(
                 env_path=env_file,
                 instances_dir=instances_dir,
                 active_instance_id="jiqimao_main",
-                knowledge_db_path=root / "Knowledge.db",
+                knowledge_db_path=root / "knowledge.db",
                 logs_dir=root / "logs",
             )
             brain = BotBrain(cfg)

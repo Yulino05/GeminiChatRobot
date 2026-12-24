@@ -22,9 +22,9 @@ import tests  # noqa: F401
 from actions import AI_ACTION_TOOL_NAME
 from adapters.napcat import NapCatAdapter
 from core.brain import BotBrain
-from core.config import PRESETS_DIR, Settings
-from core.instance_manager import InstanceManager
+from core.config import PERSONAS_DIR, Settings
 from core.llm import ChatReplyResult, ToolCallRequest
+from core.persona import InstanceManager
 
 
 class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
@@ -38,7 +38,7 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
             self_id = 999999
 
             # 构建完全自包含的临时测试资产，避免依赖外部运行时状态
-            stickers_dir = tmp / "emojy"
+            stickers_dir = tmp / "stickers"
             stickers_dir.mkdir()
             Image.new("RGB", (48, 48), (255, 210, 80)).save(stickers_dir / "01_元气招手_😄.png", format="PNG")
             Image.new("RGB", (48, 48), (255, 70, 70)).save(stickers_dir / "24_气到消音_🤬.png", format="PNG")
@@ -136,11 +136,10 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                 )
 
                 instances_dir = tmp / "instances"
-                sealed = InstanceManager(PRESETS_DIR, instances_dir).seal("jiqimao_v1", "jiqimao_main")
+                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
                 cfg = Settings(
                     env_path=env_file,
-                    db_path=tmp / "Memory_e2e.db",
-                    knowledge_db_path=tmp / "Knowledge_e2e.db",
+                    knowledge_db_path=tmp / "knowledge_e2e.db",
                     instances_dir=instances_dir,
                     active_instance_id="jiqimao_main",
                     summary_prompt_path=prompts_dir / "summary_prompt.md",

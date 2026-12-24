@@ -1,0 +1,73 @@
+"""人格与生命实例核心子包：预设/快照封存、全局状态机、兴趣演化、夜间反思与主动调度。"""
+
+from core.persona.instance_manager import (
+    InstanceManager,
+    InstanceManagerError,
+    PresetData,
+    PresetKnobs,
+    SealedSnapshot,
+    SnapshotTamperedError,
+    parse_preset_sections,
+    parse_preset_text,
+)
+from core.persona.interests import INTEREST_RESPONSE_SCHEMA, InterestService
+from core.persona.lifecycle import PROACTIVE_SCHEMA, LifecycleScheduler, ProactiveDecision, strip_markdown
+from core.persona.reflection import (
+    DRIFT_CHECK_SCHEMA,
+    REFLECTION_SCHEMA,
+    DriftCheckResult,
+    ReflectionResult,
+    ReflectionService,
+    should_run_drift_check,
+    should_run_reflection,
+)
+from core.persona.state import (
+    DEFAULT_CUE_POOL,
+    MAX_GROUP_WINDOW_MOOD_DELTA,
+    MAX_GROUP_WINDOW_SOCIAL_DELTA,
+    PUBLIC_ALLOWED_CUE_LEVELS,
+    DialogueCueRenderer,
+    GlobalStateSnapshot,
+    PhysicalSignal,
+    ResponseGateDecision,
+    StateEngine,
+    StateSlots,
+    ToneCueResult,
+    is_in_sleep_hours,
+)
+
+__all__ = [
+    "DEFAULT_CUE_POOL",
+    "DRIFT_CHECK_SCHEMA",
+    "DialogueCueRenderer",
+    "DriftCheckResult",
+    "GlobalStateSnapshot",
+    "INTEREST_RESPONSE_SCHEMA",
+    "InstanceManager",
+    "InstanceManagerError",
+    "InterestService",
+    "LifecycleScheduler",
+    "MAX_GROUP_WINDOW_MOOD_DELTA",
+    "MAX_GROUP_WINDOW_SOCIAL_DELTA",
+    "PROACTIVE_SCHEMA",
+    "PUBLIC_ALLOWED_CUE_LEVELS",
+    "PhysicalSignal",
+    "PresetData",
+    "PresetKnobs",
+    "ProactiveDecision",
+    "REFLECTION_SCHEMA",
+    "ReflectionResult",
+    "ReflectionService",
+    "ResponseGateDecision",
+    "SealedSnapshot",
+    "SnapshotTamperedError",
+    "StateEngine",
+    "StateSlots",
+    "ToneCueResult",
+    "is_in_sleep_hours",
+    "parse_preset_sections",
+    "parse_preset_text",
+    "should_run_drift_check",
+    "should_run_reflection",
+    "strip_markdown",
+]

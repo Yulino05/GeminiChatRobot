@@ -8,9 +8,9 @@ import re
 import tempfile
 import unittest
 
-from core.config import KNOWLEDGE_PROMPT_PATH, PRESETS_DIR
-from core.instance_manager import InstanceManager
-from core.knowledge_maintainer import KNOWLEDGE_SCHEMA, KnowledgeMaintainer
+from core.config import KNOWLEDGE_PROMPT_PATH, PERSONAS_DIR
+from core.knowledge import KNOWLEDGE_SCHEMA, KnowledgeMaintainer
+from core.persona import InstanceManager
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -158,8 +158,8 @@ class TestMuaiPhase5(unittest.TestCase):
     def test_snapshot_restore_rotation_and_id_snapshot_protection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            mgr = InstanceManager(PRESETS_DIR, root / "instances")
-            sealed = mgr.seal("jiqimao_v1", "jiqimao_snap_test")
+            mgr = InstanceManager(PERSONAS_DIR, root / "instances")
+            sealed = mgr.seal("jiqimao", "jiqimao_snap_test")
             km = KnowledgeMaintainer(sealed.instance_dir, KNOWLEDGE_PROMPT_PATH, persona_name="及其猫")
 
             # 创建初始笔记并打快照 1

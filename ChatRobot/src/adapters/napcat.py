@@ -23,7 +23,7 @@ from core.config import Settings
 from core.identifiers import SessionId, UserId, extract_raw_id
 from core.media import encode_file_to_base64
 
-logger = logging.getLogger("jiqimiao.adapter.napcat")
+logger = logging.getLogger("jiqimao.adapter.napcat")
 
 # === NapCat WebSocket 连接与重连常数 ===
 # WebSocket 心跳保活发送间隔（秒）

@@ -553,10 +553,10 @@ class KnowledgeMaintainer:
                             arcname = file_path.relative_to(self.instance_dir).as_posix()
                             zf.write(file_path, arcname=arcname)
 
-                db_path = self.instance_dir / "Memory.db"
+                db_path = self.instance_dir / "memory.db"
                 if db_path.is_file():
                     with tempfile.TemporaryDirectory() as td:
-                        bak_db = Path(td) / "Memory.db"
+                        bak_db = Path(td) / "memory.db"
                         src_conn = sqlite3.connect(str(db_path))
                         try:
                             dst_conn = sqlite3.connect(str(bak_db))
@@ -566,7 +566,7 @@ class KnowledgeMaintainer:
                                 dst_conn.close()
                         finally:
                             src_conn.close()
-                        zf.write(bak_db, arcname="Memory.db")
+                        zf.write(bak_db, arcname="memory.db")
             os.replace(str(tmp_zip), str(zip_path))
         except Exception:
             try:

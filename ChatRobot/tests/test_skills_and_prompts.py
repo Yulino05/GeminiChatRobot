@@ -62,13 +62,12 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
 
             cfg = Settings(
                 env_path=env_file,
-                db_path=root / "Memory.db",
-                knowledge_db_path=root / "Knowledge.db",
+                knowledge_db_path=root / "knowledge.db",
                 knowledge_dir=kb_dir,
                 star_citizen_skill_path=skill_prompt,
-                stickers_dir=root / "emojy",
+                stickers_dir=root / "stickers",
             )
-            memory = MemoryStore(cfg.db_path)
+            memory = MemoryStore(root / "memory.db")
             llm = GeminiLLM(cfg)
 
             captured_llm_kwargs: list[dict] = []

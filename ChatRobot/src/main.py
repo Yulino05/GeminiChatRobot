@@ -54,7 +54,7 @@ def _setup_logging(logs_dir: Path) -> logging.Logger:
             stream_handler.stream.write(f"初始化文件日志失败，将仅输出到控制台: {exc}\n")
 
         root_logger.setLevel(logging.INFO)
-    return logging.getLogger("jiqimiao")
+    return logging.getLogger("jiqimao")
 
 
 logger = _setup_logging(settings.logs_dir)
@@ -132,8 +132,8 @@ class SingleInstanceLock:
 
 async def main() -> None:
     lock = SingleInstanceLock(
-        lock_path=settings.db_path.parent / "bot.lock",
-        pid_path=settings.db_path.parent / "bot.pid",
+        lock_path=settings.runtime_dir / "bot.lock",
+        pid_path=settings.runtime_dir / "bot.pid",
     )
     if not lock.acquire():
         old_pid = lock.read_existing_pid()

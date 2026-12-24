@@ -13,12 +13,12 @@ from typing import Any
 import unittest
 
 import websockets
+from core.persona import InstanceManager
 
 import tests  # noqa: F401
 from adapters.napcat import NapCatAdapter
 from core.brain import BotBrain
-from core.config import PRESETS_DIR, Settings
-from core.instance_manager import InstanceManager
+from core.config import PERSONAS_DIR, Settings
 from core.llm_error_reporter import (
     LLMErrorEvent,
     LLMErrorReporter,
@@ -140,7 +140,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
             (prompts_dir / "persona.md").write_text("你是及其猫。", encoding="utf-8")
             (prompts_dir / "summary_prompt.md").write_text("请总结。", encoding="utf-8")
             (prompts_dir / "changelog.md").write_text("## v0.2.1 | 2026-12-24 | 测试\n- 测试\n", encoding="utf-8")
-            (tmp / "emojy").mkdir()
+            (tmp / "stickers").mkdir()
             (tmp / "knowledge").mkdir()
             logs_dir = tmp / "logs"
 
@@ -207,16 +207,15 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                     encoding="utf-8",
                 )
                 instances_dir = tmp / "instances"
-                sealed = InstanceManager(PRESETS_DIR, instances_dir).seal("jiqimao_v1", "jiqimao_main")
+                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
                 cfg = Settings(
                     env_path=env_file,
-                    db_path=tmp / "Memory.db",
-                    knowledge_db_path=tmp / "Knowledge.db",
+                    knowledge_db_path=tmp / "knowledge.db",
                     instances_dir=instances_dir,
                     active_instance_id="jiqimao_main",
                     summary_prompt_path=prompts_dir / "summary_prompt.md",
                     changelog_path=prompts_dir / "changelog.md",
-                    stickers_dir=tmp / "emojy",
+                    stickers_dir=tmp / "stickers",
                     knowledge_dir=tmp / "knowledge",
                     logs_dir=logs_dir,
                 )

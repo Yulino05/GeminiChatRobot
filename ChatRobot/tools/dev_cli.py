@@ -24,9 +24,15 @@ import time
 from typing import Any
 import unittest
 
+_TOOLS_DIR = Path(__file__).resolve().parent
+_CHATROBOT_ROOT = _TOOLS_DIR.parent
+_SRC_DIR = _CHATROBOT_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
 from core.config import BASE_DIR, settings
 from core.memory import MemoryStore
-from core.tools import PreparedImage, _process_image_sync
+from core.pacing import PreparedImage, _process_image_sync
 
 
 # === 1. 模块化离线单元与端到端测试套件执行入口 ===
@@ -58,13 +64,13 @@ async def run_interactive_chat() -> None:
         print("错误：请先在根目录创建 .env 并填入有效的 GEMINI_API_KEY。")
         return
 
-    test_db_path = BASE_DIR / "data" / "Memory_test.db"
+    test_db_path = BASE_DIR / "runtime" / "memory_test.db"
     store = MemoryStore(test_db_path)
     llm = GeminiLLM(settings)
     session_id = "qq:group:100001"
 
     print("=" * 60)
-    print(f"及其喵本地群聊模拟器（测试库: {test_db_path.name}，不影响正式 Memory.db）")
+    print(f"及其猫本地群聊模拟器（测试库: {test_db_path.name}，不影响正式 memory.db）")
     print("使用说明：")
     print("  - 直接输入文字：默认以「测试群友」身份和及其喵对话")
     print("  - 切换发言人：  小明: 晚上吃什么")

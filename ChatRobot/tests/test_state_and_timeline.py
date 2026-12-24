@@ -8,14 +8,14 @@ import re
 import tempfile
 import unittest
 
-from core.config import DIALOGUE_CUE_TEMPLATE_PATH, PRESETS_DIR
-from core.instance_manager import InstanceManager
+from core.config import DIALOGUE_CUE_TEMPLATE_PATH, PERSONAS_DIR
 from core.memory import MemoryStore
-from core.state import (
+from core.persona import (
     MAX_GROUP_WINDOW_MOOD_DELTA,
     MAX_GROUP_WINDOW_SOCIAL_DELTA,
     PUBLIC_ALLOWED_CUE_LEVELS,
     DialogueCueRenderer,
+    InstanceManager,
     PhysicalSignal,
     StateEngine,
 )
@@ -28,9 +28,9 @@ _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
 
 class TestMuaiPhase1(unittest.TestCase):
     def _make_engine(self, tmp_dir: str, seed: int = 42) -> tuple[MemoryStore, StateEngine]:
-        store = MemoryStore(Path(tmp_dir) / "Memory.db")
-        mgr = InstanceManager(PRESETS_DIR, Path(tmp_dir) / "instances")
-        preset = mgr.preview("jiqimao_v1")
+        store = MemoryStore(Path(tmp_dir) / "memory.db")
+        mgr = InstanceManager(PERSONAS_DIR, Path(tmp_dir) / "instances")
+        preset = mgr.preview("jiqimao")
         engine = StateEngine(
             store.db,
             knobs=preset.knobs,
@@ -241,8 +241,8 @@ class TestMuaiPhase1(unittest.TestCase):
         self.assertIsNone(_FORBIDDEN_HARDCODED_NAMES_RE.search(raw_tpl))
 
         with tempfile.TemporaryDirectory() as td:
-            mgr = InstanceManager(PRESETS_DIR, Path(td) / "instances")
-            preset = mgr.preview("jiqimao_v1")
+            mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")
+            preset = mgr.preview("jiqimao")
             renderer = DialogueCueRenderer(DIALOGUE_CUE_TEMPLATE_PATH)
 
             prefix_1 = renderer.render_fixed_prefix(preset)
@@ -254,7 +254,7 @@ class TestMuaiPhase1(unittest.TestCase):
 
     def test_timeline_repository_crud_and_shared_tracking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            store = MemoryStore(Path(td) / "Memory.db")
+            store = MemoryStore(Path(td) / "memory.db")
             try:
                 ev1 = store.timeline.add_event(
                     event_type="chat_highlight",

@@ -13,22 +13,24 @@ import unittest
 from actions.bili_search import BiliSearchAction, BiliSearchResult
 from core.config import (
     DRIFT_CHECK_PROMPT_PATH,
-    PRESETS_DIR,
+    PERSONAS_DIR,
     PROACTIVE_PROMPT_PATH,
     REFLECTION_PROMPT_PATH,
     VIDEO_WATCHER_PROMPT_PATH,
 )
-from core.instance_manager import InstanceManager
-from core.lifecycle import PROACTIVE_SCHEMA, LifecycleScheduler, strip_markdown
 from core.memory import MemoryStore
-from core.protocol import AdapterCapabilities, PlatformAdapter
-from core.reflection import (
+from core.persona import (
     DRIFT_CHECK_SCHEMA,
+    PROACTIVE_SCHEMA,
     REFLECTION_SCHEMA,
+    InstanceManager,
+    LifecycleScheduler,
     ReflectionService,
+    StateEngine,
     should_run_reflection,
+    strip_markdown,
 )
-from core.state import StateEngine
+from core.protocol import AdapterCapabilities, PlatformAdapter
 from skills.video_watcher import VideoReport, VideoWatcherSkill
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
@@ -73,9 +75,9 @@ class TestMuaiPhase346(unittest.TestCase):
     def test_phase3_reflection_zero_token_skip_catchup_and_drift_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            mgr = InstanceManager(PRESETS_DIR, root / "instances")
-            sealed = mgr.seal("jiqimao_v1", "jiqimao_p3")
-            store = MemoryStore(sealed.instance_dir / "Memory.db")
+            mgr = InstanceManager(PERSONAS_DIR, root / "instances")
+            sealed = mgr.seal("jiqimao", "jiqimao_p3")
+            store = MemoryStore(sealed.instance_dir / "memory.db")
             try:
                 engine = StateEngine(
                     store.db,
@@ -153,9 +155,9 @@ class TestMuaiPhase346(unittest.TestCase):
 
     def test_phase4_proactive_hard_gates_double_check_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            store = MemoryStore(Path(td) / "Memory.db")
-            mgr = InstanceManager(PRESETS_DIR, Path(td) / "instances")
-            preset = mgr.preview("jiqimao_v1")
+            store = MemoryStore(Path(td) / "memory.db")
+            mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")
+            preset = mgr.preview("jiqimao")
             try:
                 engine = StateEngine(
                     store.db,

@@ -23,57 +23,46 @@ BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
 REPO_ROOT: Path = BASE_DIR.parent
 # 运行时热修环境变量文件路径
 ENV_PATH: Path = BASE_DIR / ".env"
-# 运行时持久化数据目录（存放 SQLite 数据库与进程锁）
-DATA_DIR: Path = BASE_DIR / "data"
-# 热加载提示词、词典与规则配置目录
+# 运行时状态与锁文件目录（存放进程锁与共享攻略向量索引）
+RUNTIME_DIR: Path = BASE_DIR / "runtime"
+# 热加载提示词、词典与规则配置目录（按 chat/background/lexicon/skills 分层）
 PROMPTS_DIR: Path = BASE_DIR / "prompts"
-# MUAI 纯声明式预设蓝图目录
-PRESETS_DIR: Path = BASE_DIR / "presets"
+# MUAI 纯声明式人设蓝图目录（personas/<name>/persona.md）
+PERSONAS_DIR: Path = BASE_DIR / "personas"
 # MUAI 运行期生命实例目录（默认加入 .gitignore）
 INSTANCES_DIR: Path = BASE_DIR / "instances"
 # 本地表情包图库目录
-STICKERS_DIR: Path = BASE_DIR / "emojy"
-# 本地攻略知识库文档目录（支持 .md / .txt / .pdf）
+STICKERS_DIR: Path = BASE_DIR / "stickers"
+# 本地共享攻略知识库文档目录（支持 .md / .txt / .pdf）
 KNOWLEDGE_DIR: Path = BASE_DIR / "knowledge"
 # 按天轮转运行日志输出目录
 LOGS_DIR: Path = BASE_DIR / "logs"
-# 聊天流水、群友档案与主人深层记忆 SQLite 数据库路径
-DB_PATH: Path = DATA_DIR / "Memory.db"
-# 本地技能攻略 RAG 向量索引 SQLite 数据库路径
-KNOWLEDGE_DB_PATH: Path = DATA_DIR / "Knowledge.db"
-# 机器人人设与说话风格热加载文档路径
-PERSONA_PATH: Path = PROMPTS_DIR / "persona.md"
-# `/总结` 专用提示词热加载文档路径
-SUMMARY_PROMPT_PATH: Path = PROMPTS_DIR / "summary_prompt.md"
-# LLM 对话控制、结构化提炼与兜底台词热加载模板路径
-LLM_PROMPTS_PATH: Path = PROMPTS_DIR / "llm_prompts.md"
-# MUAI Phase 1 动静分离对话模板路径
-DIALOGUE_CUE_TEMPLATE_PATH: Path = PROMPTS_DIR / "dialogue_cue_template.md"
-# MUAI Phase 2 兴趣演化提示词路径
-INTEREST_PROMPT_PATH: Path = PROMPTS_DIR / "interest_prompt.md"
-# MUAI Phase 3 夜间反思与周度漂移检查提示词路径
-REFLECTION_PROMPT_PATH: Path = PROMPTS_DIR / "reflection_prompt.md"
-DRIFT_CHECK_PROMPT_PATH: Path = PROMPTS_DIR / "drift_check_prompt.md"
-# MUAI Phase 4 主动分享评估提示词路径
-PROACTIVE_PROMPT_PATH: Path = PROMPTS_DIR / "proactive_prompt.md"
-# MUAI Phase 5 自我知识维护提示词路径
-KNOWLEDGE_PROMPT_PATH: Path = PROMPTS_DIR / "knowledge_prompt.md"
+# 本地共享技能攻略 RAG 向量索引 SQLite 数据库路径
+KNOWLEDGE_DB_PATH: Path = RUNTIME_DIR / "knowledge.db"
+# 对话层提示词目录与模板
+CHAT_PROMPTS_DIR: Path = PROMPTS_DIR / "chat"
+LLM_PROMPTS_PATH: Path = CHAT_PROMPTS_DIR / "llm_prompts.md"
+DIALOGUE_CUE_TEMPLATE_PATH: Path = CHAT_PROMPTS_DIR / "dialogue_cue_template.md"
+# 后台任务提示词目录与模板
+BACKGROUND_PROMPTS_DIR: Path = PROMPTS_DIR / "background"
+SUMMARY_PROMPT_PATH: Path = BACKGROUND_PROMPTS_DIR / "summary_prompt.md"
+INTEREST_PROMPT_PATH: Path = BACKGROUND_PROMPTS_DIR / "interest_prompt.md"
+REFLECTION_PROMPT_PATH: Path = BACKGROUND_PROMPTS_DIR / "reflection_prompt.md"
+DRIFT_CHECK_PROMPT_PATH: Path = BACKGROUND_PROMPTS_DIR / "drift_check_prompt.md"
+PROACTIVE_PROMPT_PATH: Path = BACKGROUND_PROMPTS_DIR / "proactive_prompt.md"
+KNOWLEDGE_PROMPT_PATH: Path = BACKGROUND_PROMPTS_DIR / "knowledge_prompt.md"
+# 词典与唤醒规则目录
+LEXICON_DIR: Path = PROMPTS_DIR / "lexicon"
+CATCHPHRASES_PATH: Path = LEXICON_DIR / "catchphrases.txt"
+MEMES_PATH: Path = LEXICON_DIR / "memes.txt"
+KEYWORD_STICKERS_PATH: Path = LEXICON_DIR / "keyword_stickers.txt"
+ATTENTION_KEYWORDS_PATH: Path = LEXICON_DIR / "attention_keywords.txt"
 # 可插拔技能提示词与配置目录
 SKILL_PROMPTS_DIR: Path = PROMPTS_DIR / "skills"
-# 星际公民攻略技能提示词配置路径
 STAR_CITIZEN_SKILL_PATH: Path = SKILL_PROMPTS_DIR / "star_citizen_guide.md"
-# MUAI Phase 6（预留）视频理解技能提示词路径
 VIDEO_WATCHER_PROMPT_PATH: Path = SKILL_PROMPTS_DIR / "video_watcher.md"
-# 二次元口癖彩蛋池热加载文本路径
-CATCHPHRASES_PATH: Path = PROMPTS_DIR / "catchphrases.txt"
-# 全局热梗/谐音/黑话词典热加载文本路径
-MEMES_PATH: Path = PROMPTS_DIR / "memes.txt"
-# AI Function Calling 自然语言互动表情包规则表路径
-KEYWORD_STICKERS_PATH: Path = PROMPTS_DIR / "keyword_stickers.txt"
-# 0 Token 注意力关键词唤醒词表与权重配置路径
-ATTENTION_KEYWORDS_PATH: Path = PROMPTS_DIR / "attention_keywords.txt"
-# 版本更新日志热加载 Markdown 路径（位于 ChatRobot 文件夹外的仓库根目录 CHANGELOG.md）
-CHANGELOG_PATH: Path = REPO_ROOT / "CHANGELOG.md"
+# 版本更新日志热加载 Markdown 路径（位于仓库 docs/CHANGELOG.md）
+CHANGELOG_PATH: Path = REPO_ROOT / "docs" / "CHANGELOG.md"
 
 # 启动时的系统环境变量快照，用于 .env 注释/删除某项时回退到系统值而非残留旧值
 _INITIAL_OS_ENV: dict[str, str] = dict(os.environ)
@@ -303,9 +292,8 @@ class Settings:
 
     # 文件路径
     env_path: Path = ENV_PATH
-    db_path: Path = DB_PATH
+    runtime_dir: Path = RUNTIME_DIR
     knowledge_db_path: Path = KNOWLEDGE_DB_PATH
-    persona_path: Path = PERSONA_PATH
     summary_prompt_path: Path = SUMMARY_PROMPT_PATH
     llm_prompts_path: Path = LLM_PROMPTS_PATH
     dialogue_cue_template_path: Path = DIALOGUE_CUE_TEMPLATE_PATH
@@ -325,7 +313,7 @@ class Settings:
     stickers_dir: Path = STICKERS_DIR
     knowledge_dir: Path = KNOWLEDGE_DIR
     logs_dir: Path = LOGS_DIR
-    presets_dir: Path = PRESETS_DIR
+    personas_dir: Path = PERSONAS_DIR
     instances_dir: Path = INSTANCES_DIR
 
     # MUAI 实例配置（默认 "jiqimao_main"；若为空且 instances/ 下仅有 1 个已封存实例则自动选用）
@@ -703,9 +691,28 @@ class Settings:
         return fallback
 
     @property
+    def active_memory_db_path(self) -> Path:
+        """当前激活实例的主记忆库路径（`instances/<active_id>/memory.db`）。"""
+        return self.active_instance_dir / "memory.db"
+
+    @property
     def system_prompt(self) -> str:
-        """实时读取 prompts/persona.md，修改后无需重启机器人即可生效。"""
-        return self._read_prompt_file(self.persona_path, DEFAULT_SYSTEM_PROMPT)
+        """从当前激活实例的只读 `id_snapshot.md` 渲染固定系统前缀（确保 /查梗 等路径与主对话人设一致）。"""
+        snapshot_path = self.active_instance_dir / "id_snapshot.md"
+        if snapshot_path.is_file():
+            try:
+                from core.persona.instance_manager import InstanceManager
+                from core.persona.state import DialogueCueRenderer
+
+                sealed = InstanceManager(self.personas_dir, self.instances_dir).verify_snapshot(
+                    self.resolve_active_instance_id()
+                )
+                return DialogueCueRenderer(self.dialogue_cue_template_path).render_fixed_prefix(
+                    sealed.preset
+                )
+            except Exception as exc:
+                logger.warning("从实例快照渲染 system_prompt 失败，将回退内置默认: %s", exc)
+        return DEFAULT_SYSTEM_PROMPT
 
     @property
     def summary_prompt(self) -> str:

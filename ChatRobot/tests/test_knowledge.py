@@ -31,7 +31,7 @@ class TestKnowledgeBase(unittest.IsolatedAsyncioTestCase):
             (kb_dir / "sc_salvage.md").write_text(_SAMPLE_MD, encoding="utf-8")
             kb = KnowledgeBase(
                 knowledge_dir=kb_dir,
-                db_path=Path(tmpdir) / "Knowledge.db",
+                db_path=Path(tmpdir) / "knowledge.db",
                 embed_fn=None,
             )
             try:

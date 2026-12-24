@@ -1,10 +1,13 @@
 .env
+runtime/
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.bak
 data/*.lock
 data/*.pid
+instances/*
+!instances/.gitkeep
 logs/
 .venv/
 __pycache__/

@@ -1,6 +1,6 @@
 ---
-preset_id: jiqimao_v1
-version: "1.0.0"
+persona_id: jiqimao
+version: "v0.4.0"
 display_name: "及其猫"
 aliases:
   - "暮暮"

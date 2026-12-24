@@ -28,7 +28,7 @@ from core.owner_memory import (
     infer_owner_memory_category,
 )
 from core.profile_growth import ProfileGrowthService
-from core.tools import DynamicInterjectionTracker, MessageDebouncer, extract_command_text
+from core.pacing import DynamicInterjectionTracker, MessageDebouncer, extract_command_text
 from skills import SkillCommandContext, SkillRegistry
 
 logger = logging.getLogger(__name__)

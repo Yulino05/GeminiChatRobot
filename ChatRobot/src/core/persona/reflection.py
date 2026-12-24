@@ -16,10 +16,10 @@ from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable, Sequence
 
-from core.instance_manager import PresetData
 from core.memory.interest_store import InterestRepository
 from core.memory.timeline_store import TimelineRepository
-from core.state import StateEngine
+from core.persona.instance_manager import PresetData
+from core.persona.state import StateEngine
 
 logger = logging.getLogger(__name__)
 

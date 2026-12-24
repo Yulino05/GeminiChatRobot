@@ -8,11 +8,10 @@ import re
 import tempfile
 import unittest
 
-from core.config import INTEREST_PROMPT_PATH, PRESETS_DIR
+from core.config import INTEREST_PROMPT_PATH, PERSONAS_DIR
 from core.context_attention import AttentionKeywordRule
-from core.instance_manager import InstanceManager
-from core.interests import INTEREST_RESPONSE_SCHEMA, InterestService
 from core.memory import MemoryStore
+from core.persona import INTEREST_RESPONSE_SCHEMA, InstanceManager, InterestService
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -22,9 +21,9 @@ _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
 
 class TestMuaiPhase2(unittest.TestCase):
     def _make_service(self, td: str, mock_result: object = None) -> tuple[MemoryStore, InterestService]:
-        store = MemoryStore(Path(td) / "Memory.db")
-        mgr = InstanceManager(PRESETS_DIR, Path(td) / "instances")
-        preset = mgr.preview("jiqimao_v1")
+        store = MemoryStore(Path(td) / "memory.db")
+        mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")
+        preset = mgr.preview("jiqimao")
 
         async def _fake_llm(prompt: str, schema: dict) -> object:
             self.assertEqual(schema, INTEREST_RESPONSE_SCHEMA)

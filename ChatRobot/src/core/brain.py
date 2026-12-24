@@ -38,21 +38,13 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from core.instance_manager import InstanceManager, SealedSnapshot
-from core.interests import InterestService
-from core.knowledge import KnowledgeBase
-from core.knowledge_maintainer import KnowledgeMaintainer
-from core.lifecycle import LifecycleScheduler, ProactiveDecision
+from core.knowledge import KnowledgeBase, KnowledgeMaintainer
 from core.llm import ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import PreparedImage, download_and_prepare_images
 from core.memory import MemoryStore, StoredMessage
 from core.owner_memory import OwnerMemoryService
-from core.profile_growth import ProfileGrowthService
-from core.protocol import IncomingMessage, PlatformAdapter
-from core.reflection import ReflectionService
-from core.state import DialogueCueRenderer, PhysicalSignal, StateEngine
-from core.tools import (
+from core.pacing import (
     DynamicInterjectionTracker,
     GroupCooldown,
     MessageDebouncer,
@@ -61,9 +53,22 @@ from core.tools import (
     should_trigger_reply,
     split_human_bubbles,
 )
+from core.persona import (
+    DialogueCueRenderer,
+    InstanceManager,
+    InterestService,
+    LifecycleScheduler,
+    PhysicalSignal,
+    ProactiveDecision,
+    ReflectionService,
+    SealedSnapshot,
+    StateEngine,
+)
+from core.profile_growth import ProfileGrowthService
+from core.protocol import IncomingMessage, PlatformAdapter
 from skills import SkillPromptInjection, SkillRegistry, StarCitizenGuideSkill
 
-logger = logging.getLogger("jiqimiao.brain")
+logger = logging.getLogger("jiqimao.brain")
 
 # === 运行时缓存、检索与拟人交互常数 ===
 _MAX_BURST_ITEMS: int = 5
@@ -136,19 +141,19 @@ class BotBrain:
     def __init__(self, cfg: Settings) -> None:
         self.cfg = cfg
         self.active_instance_id: str = cfg.resolve_active_instance_id()
-        self.instance_manager = InstanceManager(cfg.presets_dir, cfg.instances_dir)
+        self.instance_manager = InstanceManager(cfg.personas_dir, cfg.instances_dir)
         snapshot_path = cfg.instances_dir / self.active_instance_id / "id_snapshot.md"
         if not snapshot_path.is_file():
             raise InstanceNotReadyError(
                 f"MUAI 实例 `{self.active_instance_id}` 尚未封存（缺少 {snapshot_path}）。\n"
-                "请先通过 InstanceManager.seal() 从 presets/ 封存实例后再启动。"
+                "请先通过 InstanceManager.seal() 从 personas/ 封存实例后再启动。"
             )
         # 强制校验 SHA-256 指纹：篡改立即抛 SnapshotTamperedError
         self.sealed_snapshot: SealedSnapshot = self.instance_manager.verify_snapshot(
             self.active_instance_id
         )
         self.instance_dir: Path = self.sealed_snapshot.instance_dir
-        self.memory = MemoryStore(self.instance_dir / "Memory.db")
+        self.memory = MemoryStore(self.instance_dir / "memory.db")
         self.llm = GeminiLLM(cfg)
         self.dialogue_renderer = DialogueCueRenderer(cfg.dialogue_cue_template_path)
         self.fixed_system_prefix: str = self.dialogue_renderer.render_fixed_prefix(
@@ -223,7 +228,7 @@ class BotBrain:
             max_items=_MAX_BURST_ITEMS,
         )
         self.http_client = httpx.AsyncClient(
-            headers={"User-Agent": f"JiqimiaoBot/{self.changelog.get_current_version()}"},
+            headers={"User-Agent": f"JiqimaoBot/{self.changelog.get_current_version()}"},
             timeout=_HTTP_TIMEOUT_SECONDS,
         )
 
@@ -1657,4 +1662,4 @@ class BotBrain:
         await self.http_client.aclose()
         await self.skills.shutdown_all()
         self.memory.close()
-        logger.info("%s 大脑已安全关闭，Memory.db 已保存。", self.cfg.bot_name)
+        logger.info("%s 大脑已安全关闭，memory.db 已保存。", self.cfg.bot_name)

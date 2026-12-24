@@ -10,7 +10,7 @@ import unittest
 from PIL import Image
 
 import tests  # noqa: F401
-from core.tools import _process_image_sync, encode_file_to_base64
+from core.pacing import _process_image_sync, encode_file_to_base64
 
 
 class TestMediaProcessing(unittest.TestCase):

@@ -18,9 +18,9 @@ import time
 from typing import Sequence
 
 from core.identifiers import SessionId, UserId, is_private_session_id
-from core.instance_manager import PresetData, PresetKnobs
 from core.memory.database import SQLiteDatabase
 from core.memory.models import TimelineEvent
+from core.persona.instance_manager import PresetData, PresetKnobs
 
 # === 状态机与护栏常数 ===
 # 情绪与社交电量向基线回弹的半衰期（秒，约 2 小时，落于 1–3 小时区间）

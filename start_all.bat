@@ -34,10 +34,10 @@ echo.
 echo [2/2] 正在启动机器人版本目录: "%ROBOT_DIR%"
 echo.
 
-if not exist "%ROBOT_DIR%\start_robot.bat" (
-    echo [错误] 找不到机器人启动脚本: "%ROBOT_DIR%\start_robot.bat"
+if not exist "%ROBOT_DIR%\start.bat" (
+    echo [错误] 找不到机器人启动脚本: "%ROBOT_DIR%\start.bat"
     pause
     exit /b 1
 )
 
-call "%ROBOT_DIR%\start_robot.bat"
+call "%ROBOT_DIR%\start.bat"

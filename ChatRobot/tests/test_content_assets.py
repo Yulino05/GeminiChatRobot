@@ -9,13 +9,13 @@ import unittest
 from PIL import Image
 
 import tests  # noqa: F401
-from core.tools import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
+from core.pacing import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
 
 
 class TestContentAssets(unittest.TestCase):
     def test_sticker_manager_and_tag_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            s_dir = Path(tmpdir) / "emojy"
+            s_dir = Path(tmpdir) / "stickers"
             (s_dir / "开心").mkdir(parents=True)
             (s_dir / "空目录").mkdir(parents=True)
             img_a = s_dir / "开心" / "happy1.png"

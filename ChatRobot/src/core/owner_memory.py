@@ -19,7 +19,7 @@ from core.identifiers import (
 )
 from core.llm import GeminiLLM
 from core.memory import MemoryStore
-from core.tools import format_current_time
+from core.pacing import format_current_time
 
 logger = logging.getLogger(__name__)
 

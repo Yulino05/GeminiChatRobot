@@ -179,14 +179,14 @@ def parse_preset_text(raw_text: str, *, source_path: Path | None = None) -> Pres
     if not isinstance(meta, dict):
         raise InstanceManagerError("预设 YAML frontmatter 顶层必须为键值映射")
 
-    preset_id = str(meta.get("preset_id", "")).strip()
+    preset_id = str(meta.get("persona_id") or meta.get("preset_id") or "").strip()
     display_name = str(meta.get("display_name", "")).strip()
     if not preset_id:
-        raise InstanceManagerError("预设 frontmatter 缺少必填字段 preset_id")
+        raise InstanceManagerError("人设 frontmatter 缺少必填字段 persona_id（或兼容字段 preset_id）")
     if not display_name:
-        raise InstanceManagerError("预设 frontmatter 缺少必填字段 display_name")
+        raise InstanceManagerError("人设 frontmatter 缺少必填字段 display_name")
 
-    version = str(meta.get("version", "1.0.0")).strip() or "1.0.0"
+    version = str(meta.get("version", "v0.4.0")).strip() or "v0.4.0"
     raw_aliases = meta.get("aliases") or []
     if isinstance(raw_aliases, str):
         aliases = tuple(a.strip() for a in raw_aliases.split(",") if a.strip())
@@ -228,28 +228,32 @@ def parse_preset_text(raw_text: str, *, source_path: Path | None = None) -> Pres
 
 
 class InstanceManager:
-    """管理 `presets/` 预设蓝图与 `instances/` 封存生命实例。"""
+    """管理 `personas/` 人设蓝图与 `instances/` 封存生命实例。"""
 
-    def __init__(self, presets_dir: Path | str, instances_dir: Path | str) -> None:
-        self.presets_dir = Path(presets_dir)
+    def __init__(self, personas_dir: Path | str, instances_dir: Path | str) -> None:
+        self.personas_dir = Path(personas_dir)
+        self.presets_dir = self.personas_dir  # 兼容别名
         self.instances_dir = Path(instances_dir)
 
-    def _resolve_preset_path(self, preset_ref: str | Path) -> Path:
-        if isinstance(preset_ref, Path):
-            if preset_ref.is_file():
-                return preset_ref
-            candidate = preset_ref / "preset.md"
-            if candidate.is_file():
-                return candidate
-            raise FileNotFoundError(f"未找到预设文件: {preset_ref}")
+    def _resolve_preset_path(self, persona_ref: str | Path) -> Path:
+        if isinstance(persona_ref, Path):
+            if persona_ref.is_file():
+                return persona_ref
+            for fname in ("persona.md", "preset.md"):
+                candidate = persona_ref / fname
+                if candidate.is_file():
+                    return candidate
+            raise FileNotFoundError(f"未找到人设文件: {persona_ref}")
 
-        direct = Path(preset_ref)
+        direct = Path(persona_ref)
         if direct.is_file():
             return direct
-        named = self.presets_dir / str(preset_ref).strip() / "preset.md"
-        if named.is_file():
-            return named
-        raise FileNotFoundError(f"未找到预设 `{preset_ref}`（期望路径: {named}）")
+        name = str(persona_ref).strip()
+        for fname in ("persona.md", "preset.md"):
+            named = self.personas_dir / name / fname
+            if named.is_file():
+                return named
+        raise FileNotFoundError(f"未找到人设 `{persona_ref}`（期望路径: {self.personas_dir / name / 'persona.md'}）")
 
     @staticmethod
     def _validate_instance_id(instance_id: str) -> str:
@@ -261,13 +265,13 @@ class InstanceManager:
         return cleaned
 
     def list_presets(self) -> list[str]:
-        """列出 `presets/` 下所有包含 `preset.md` 的预设目录名。"""
-        if not self.presets_dir.is_dir():
+        """列出 `personas/` 下所有包含 `persona.md`（或兼容 `preset.md`）的人设目录名。"""
+        if not self.personas_dir.is_dir():
             return []
         return sorted(
             child.name
-            for child in self.presets_dir.iterdir()
-            if child.is_dir() and (child / "preset.md").is_file()
+            for child in self.personas_dir.iterdir()
+            if child.is_dir() and ((child / "persona.md").is_file() or (child / "preset.md").is_file())
         )
 
     def preview(self, preset_ref: str | Path) -> PresetData:
@@ -319,7 +323,7 @@ class InstanceManager:
 
         if legacy_db_path is not None:
             src_db = Path(legacy_db_path)
-            dst_db = instance_dir / "Memory.db"
+            dst_db = instance_dir / "memory.db"
             if src_db.is_file() and not dst_db.exists():
                 self._copy_sqlite_losslessly(src_db, dst_db)
 

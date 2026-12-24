@@ -11,15 +11,15 @@ import unittest
 
 from adapters.base import AdapterCapabilities, PlatformAdapter
 from adapters.napcat import NapCatAdapter
-from core.config import PRESETS_DIR, Settings
+from core.config import PERSONAS_DIR, Settings
 from core.identifiers import is_owner_dm
-from core.instance_manager import (
+from core.memory import LATEST_SCHEMA_VERSION, MemoryStore, apply_migrations, get_schema_version
+from core.persona import (
     InstanceManager,
     InstanceManagerError,
     SnapshotTamperedError,
     parse_preset_text,
 )
-from core.memory import LATEST_SCHEMA_VERSION, MemoryStore, apply_migrations, get_schema_version
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -30,12 +30,13 @@ class TestMuaiPhase0(unittest.TestCase):
     def test_jiqimao_preset_preview_and_lint_rules(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             instances_dir = Path(td) / "instances"
-            mgr = InstanceManager(PRESETS_DIR, instances_dir)
+            mgr = InstanceManager(PERSONAS_DIR, instances_dir)
 
-            self.assertIn("jiqimao_v1", mgr.list_presets())
-            preset = mgr.preview("jiqimao_v1")
+            self.assertIn("jiqimao", mgr.list_presets())
+            preset = mgr.preview("jiqimao")
 
-            self.assertEqual(preset.preset_id, "jiqimao_v1")
+            self.assertEqual(preset.preset_id, "jiqimao")
+            self.assertEqual(preset.version, "v0.4.0")
             self.assertEqual(preset.display_name, "及其猫")
             self.assertIn("暮暮", preset.aliases)
             self.assertEqual(preset.knobs.sleep_hours, (1, 8))
@@ -66,18 +67,18 @@ class TestMuaiPhase0(unittest.TestCase):
     def test_seal_isolation_tamper_detection_and_legacy_db_copy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            presets_dir = root / "presets"
+            personas_dir = root / "personas"
             instances_dir = root / "instances"
-            src_preset_dir = presets_dir / "jiqimao_v1"
-            src_preset_dir.mkdir(parents=True)
-            src_preset_file = src_preset_dir / "preset.md"
-            src_preset_file.write_text(
-                (PRESETS_DIR / "jiqimao_v1" / "preset.md").read_text(encoding="utf-8"),
+            src_persona_dir = personas_dir / "jiqimao"
+            src_persona_dir.mkdir(parents=True)
+            src_persona_file = src_persona_dir / "persona.md"
+            src_persona_file.write_text(
+                (PERSONAS_DIR / "jiqimao" / "persona.md").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
 
             # 准备一份既有旧库
-            legacy_db = root / "legacy_Memory.db"
+            legacy_db = root / "legacy_memory.db"
             legacy_store = MemoryStore(legacy_db)
             legacy_store.save_message(
                 session_id="qq:group:100001",
@@ -88,22 +89,22 @@ class TestMuaiPhase0(unittest.TestCase):
             )
             legacy_store.close()
 
-            mgr = InstanceManager(presets_dir, instances_dir)
-            sealed = mgr.seal("jiqimao_v1", "jiqimao_main", legacy_db_path=legacy_db)
+            mgr = InstanceManager(personas_dir, instances_dir)
+            sealed = mgr.seal("jiqimao", "jiqimao_main", legacy_db_path=legacy_db)
 
             self.assertTrue(sealed.snapshot_path.is_file())
             self.assertTrue((sealed.instance_dir / "knowledge" / "auto_learned").is_dir())
             self.assertTrue((sealed.instance_dir / "snapshots").is_dir())
-            self.assertTrue((sealed.instance_dir / "Memory.db").is_file())
+            self.assertTrue((sealed.instance_dir / "memory.db").is_file())
             self.assertEqual(len(sealed.sha256), 64)
 
             # 重复封存同一实例必须报错
             with self.assertRaises(FileExistsError):
-                mgr.seal("jiqimao_v1", "jiqimao_main")
+                mgr.seal("jiqimao", "jiqimao_main")
 
-            # 修改源 preset.md 不影响已封存实例
-            src_preset_file.write_text(
-                src_preset_file.read_text(encoding="utf-8").replace("mood_baseline: 65", "mood_baseline: 20"),
+            # 修改源 persona.md 不影响已封存实例
+            src_persona_file.write_text(
+                src_persona_file.read_text(encoding="utf-8").replace("mood_baseline: 65", "mood_baseline: 20"),
                 encoding="utf-8",
             )
             verified = mgr.verify_snapshot("jiqimao_main")
@@ -111,7 +112,7 @@ class TestMuaiPhase0(unittest.TestCase):
             self.assertAlmostEqual(verified.preset.knobs.mood_baseline, 65.0)
 
             # 无损继承旧库数据
-            inst_store = MemoryStore(sealed.instance_dir / "Memory.db")
+            inst_store = MemoryStore(sealed.instance_dir / "memory.db")
             try:
                 recent = inst_store.get_recent_messages("qq:group:100001", limit=5)
                 self.assertEqual(len(recent), 1)
@@ -128,9 +129,9 @@ class TestMuaiPhase0(unittest.TestCase):
 
     def test_invalid_instance_id_and_frontmatter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            mgr = InstanceManager(PRESETS_DIR, Path(td) / "instances")
+            mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")
             with self.assertRaises(InstanceManagerError):
-                mgr.seal("jiqimao_v1", "../escape")
+                mgr.seal("jiqimao", "../escape")
             with self.assertRaises(InstanceManagerError):
                 parse_preset_text("没有 frontmatter 的正文")
 

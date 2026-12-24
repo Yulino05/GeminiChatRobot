@@ -4,7 +4,7 @@
   1. 查看最近更新记录：
      python ChatRobot/src/core/changelog_tool.py list 5
 
-  2. 手动记录一次新更新（自动递增小版本号并写入仓库根目录 CHANGELOG.md，机器人热生效）：
+  2. 手动记录一次新更新（自动递增小版本号并写入仓库 docs/CHANGELOG.md，机器人热生效）：
      python ChatRobot/src/core/changelog_tool.py add "新增xxx能力" "支持了A" "优化了B"
 
   3. 从最近 Git 提交 / 工作区改动快速生成一条更新记录：
@@ -174,7 +174,7 @@ class ChangelogManager:
         self._cached_entries: list[ChangelogEntry] = []
 
     def load_entries(self) -> list[ChangelogEntry]:
-        """热读取版本更新日志（默认仓库根目录 CHANGELOG.md），文件变更时自动刷新缓存。"""
+        """热读取版本更新日志（默认仓库 docs/CHANGELOG.md），文件变更时自动刷新缓存。"""
         if not self.changelog_path.is_file():
             self._cached_sig = None
             self._cached_entries = []
@@ -392,7 +392,13 @@ class ChangelogManager:
 
 
 def _default_changelog_path() -> Path:
-    return Path(__file__).resolve().parent.parent.parent.parent / "CHANGELOG.md"
+    """统一复用 `core.config.CHANGELOG_PATH`（避免路径多处硬编码）。"""
+    try:
+        from core.config import CHANGELOG_PATH
+
+        return CHANGELOG_PATH
+    except Exception:
+        return Path(__file__).resolve().parent.parent.parent.parent / "docs" / "CHANGELOG.md"
 
 
 def get_current_version(
@@ -417,7 +423,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--file",
         default=str(_default_changelog_path()),
-        help="更新日志文件路径（默认仓库根目录 CHANGELOG.md）",
+        help="更新日志文件路径（默认仓库 docs/CHANGELOG.md）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

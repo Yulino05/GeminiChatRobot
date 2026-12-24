@@ -23,11 +23,12 @@ from actions import (
 from adapters import IncomingMessage, NapCatAdapter, PlatformAdapter
 from core.brain import BotBrain
 from core.commands import CommandContext, CommandHandler
-from core.config import PRESETS_DIR, Settings
-from core.instance_manager import InstanceManager
+from core.config import PERSONAS_DIR, Settings
 from core.memory import MemoryStore
+from core.pacing import StickerManager
+from core.persona import InstanceManager
 from core.profile_growth import ProfileGrowthService
-from core.tools import StickerManager
+from core.pacing import StickerManager
 from main import SingleInstanceLock
 
 
@@ -49,7 +50,7 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
 
     async def test_function_calling_interactive_sticker_action(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            s_dir = Path(tmpdir) / "emojy"
+            s_dir = Path(tmpdir) / "stickers"
             s_dir.mkdir()
             img_24 = s_dir / "24_气到消音_🤬.png"
             Image.new("RGB", (64, 64), (255, 60, 60)).save(img_24, format="PNG")
@@ -150,11 +151,10 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
             ad_cl = ad_root / "changelog.md"
             ad_cl.write_text("## v0.2.0 | 2026-12-24 | 大脑与外设解耦\n- 支持多平台外设接入\n", encoding="utf-8")
             ad_instances = ad_root / "instances"
-            sealed = InstanceManager(PRESETS_DIR, ad_instances).seal("jiqimao_v1", "jiqimao_main")
+            sealed = InstanceManager(PERSONAS_DIR, ad_instances).seal("jiqimao", "jiqimao_main")
             ad_cfg = Settings(
                 env_path=ad_env,
-                db_path=ad_root / "Memory.db",
-                knowledge_db_path=ad_root / "Knowledge.db",
+                knowledge_db_path=ad_root / "knowledge.db",
                 changelog_path=ad_cl,
                 instances_dir=ad_instances,
                 active_instance_id="jiqimao_main",
@@ -190,7 +190,7 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
                     return None
 
             try:
-                self.assertEqual(brain.http_client.headers.get("User-Agent"), "JiqimiaoBot/0.2.0")
+                self.assertEqual(brain.http_client.headers.get("User-Agent"), "JiqimaoBot/0.2.0")
                 adapter = _MockBilibiliAdapter()
 
                 # 1) 未在白名单中的非 QQ 群聊与私聊必须默认拒绝
