@@ -1,6 +1,9 @@
 # GeminiChatRobot（多平台 Gemini 聊天陪伴机器人 · 及其猫）
 
-> **当前版本**：动态读取自 **[docs/UPDATELOG.md](./docs/UPDATELOG.md)**（全项目版本号唯一真相源，修改即热生效；也可在仓库根目录运行 `python ChatRobot/src/core/changelog_tool.py version --label` 查看）。
+> 基于 **MUAI（Multi-platform Unified Agent Interface，多平台统一智能体接口）** 架构的单一生命体跨平台陪伴机器人
+
+[![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](./docs/UPDATELOG.md)
+[![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./ChatRobot/pyproject.toml)
 
 本仓库采用**协议端与机器人本体分离 + 「大脑 (`core/`) / 外设 (`adapters/`) / 协议集成 (`integrations/`) / 技能 (`skills/`) / 互动工具 (`actions/`)」解耦**结构，采用 **MUAI 生命实例架构**（蓝图人设与运行期实例分离、全局单一情绪/精力/饱食度状态机、分活跃度随机窗口监听、可培养兴趣、夜间反思、主动陪伴与跨平台视频阅读）。
 

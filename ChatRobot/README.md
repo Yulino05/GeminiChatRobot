@@ -1,6 +1,9 @@
 # GeminiChatRobot · 及其猫（暮暮）
 
-> **当前版本**：动态读取自 **[docs/UPDATELOG.md](../docs/UPDATELOG.md)**（全项目版本号唯一真相源；可在 `ChatRobot/` 目录下运行 `python src/core/changelog_tool.py version --label` 查看）。
+> 基于 **MUAI（Multi-platform Unified Agent Interface，多平台统一智能体接口）** 架构的单一生命体跨平台陪伴机器人
+
+[![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
+[![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./pyproject.toml)
 
 基于 **Google Gemini API (`google-genai 3.x`)** 与 **MUAI 生命实例架构** 构建的多平台轻量级聊天陪伴机器人（内置 **NapCatQQ OneBot v11** 与 **B 站评论区 `@` 互动** 双外设，配套 100% 平台无关的 `adapters/common/` 基础设施以便后续扩展微信 / Discord / Telegram），主打「像真人群友一样自然聊天、有独立情绪/精力/饱食度与长期成长」、严格按群与公开渠道隔离隐私、低 Token 成本运行。
 
