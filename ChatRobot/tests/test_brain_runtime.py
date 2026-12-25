@@ -350,6 +350,7 @@ class TestBrainRuntime(unittest.TestCase):
             )
             cfg.active_instance_id = "jiqimao_main"
             cfg.allowed_groups = {"qq:group:100001"}
+            cfg.allowed_groups = {"qq:group:100001"}
             cfg.allowed_private_users = {"qq:user:10001"}
             cfg.owner_users = {"qq:user:10001"}
             cfg.admin_users = {"qq:user:10001"}
@@ -539,6 +540,327 @@ class TestBrainRuntime(unittest.TestCase):
                 finally:
                     await brain.shutdown()
                     self.assertTrue(brain._learning_loop_task is None or brain._learning_loop_task.done())
+
+            asyncio.run(_run())
+        finally:
+            _clear_readonly(Path(td))
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_all_structured_schemas_validate_with_genai_sdk(self) -> None:
+        """防回归测试：所有后台原生 response_schema 必须通过 google-genai types.Schema 校验。"""
+        from google.genai import types
+        from core.knowledge import KNOWLEDGE_SCHEMA
+        from core.persona import (
+            DRIFT_CHECK_SCHEMA,
+            INTEREST_RESPONSE_SCHEMA,
+            REFLECTION_SCHEMA,
+        )
+
+        for name, schema in (
+            ("REFLECTION_SCHEMA", REFLECTION_SCHEMA),
+            ("DRIFT_CHECK_SCHEMA", DRIFT_CHECK_SCHEMA),
+            ("INTEREST_RESPONSE_SCHEMA", INTEREST_RESPONSE_SCHEMA),
+            ("PROACTIVE_SCHEMA", PROACTIVE_SCHEMA),
+            ("KNOWLEDGE_SCHEMA", KNOWLEDGE_SCHEMA),
+        ):
+            validated = types.Schema.model_validate(schema)
+            self.assertIsNotNone(validated, f"{name} 校验失败")
+
+    def test_self_knowledge_injection_and_question_mode_suppresses_catchphrase(self) -> None:
+        td = tempfile.mkdtemp()
+        try:
+            tmp = Path(td)
+            instances_dir = tmp / "instances"
+            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+
+            cfg = Settings(env_path=tmp / ".env", instances_dir=instances_dir)
+            cfg.active_instance_id = "jiqimao_main"
+            cfg.allowed_groups = {"qq:group:100001"}
+            cfg.allowed_private_users = {"qq:user:10001"}
+            cfg.owner_users = {"qq:user:10001"}
+            cfg.catchphrase_probability = 1.0  # 100% 触发口癖，验证提问模式能彻底屏蔽
+            cfg.at_cooldown_seconds = 0.0
+            cfg.reply_delay_range = (0.0, 0.0)
+            cfg.followup_delay_range = (0.0, 0.0)
+            cfg.message_debounce_seconds = 0.02
+            cfg.followup_debounce_seconds = 0.02
+
+            async def _run() -> None:
+                brain = BotBrain(cfg)
+                adapter = _CaptureAdapter()
+                captured: list[dict[str, Any]] = []
+
+                async def _capture_chat(**kwargs: Any) -> ChatReplyResult:
+                    captured.append(kwargs)
+                    return ChatReplyResult(text="我最近记了机械键盘的笔记~")
+
+                brain.llm.chat_reply_with_tools = _capture_chat  # type: ignore[method-assign]
+                try:
+                    # 写入真实日记与兴趣
+                    brain.memory.timeline.add_event(
+                        event_type="daily_diary",
+                        first_person_summary="今天听群友聊了机械键盘，觉得挺有意思。",
+                        sanitized_source_platform="internal",
+                    )
+                    brain.memory.interests.upsert_interest(
+                        topic="机械键盘",
+                        score=75.0,
+                        origin_type="group_chat",
+                        stance_note="轴体声音很解压",
+                    )
+
+                    await brain.handle_incoming(
+                        IncomingMessage(
+                            platform="qq",
+                            session_id="qq:dm:10001",
+                            target_id="10001",
+                            user_id="qq:user:10001",
+                            self_id="qq:user:999999",
+                            message_id=9201,
+                            nickname="主人",
+                            text="你最近日记写了什么，学了啥新东西？",
+                            display_content="你最近日记写了什么，学了啥新东西？",
+                            is_private=True,
+                        ),
+                        adapter,
+                    )
+                    await asyncio.sleep(0.12)
+                    self.assertEqual(len(captured), 1)
+                    call = captured[0]
+                    self.assertTrue(call["is_question_mode"])
+                    self.assertEqual(call["catchphrase_hint"], "")
+                    self.assertIn("今天听群友聊了机械键盘", call["self_knowledge_context"])
+                    self.assertIn("机械键盘", call["self_knowledge_context"])
+                    self.assertIn("暂无：小本本里还没记下新笔记", call["self_knowledge_context"])
+
+                    # 普通闲聊（非提问）应正常允许口癖
+                    await brain.handle_incoming(
+                        IncomingMessage(
+                            platform="qq",
+                            session_id="qq:dm:10001",
+                            target_id="10001",
+                            user_id="qq:user:10001",
+                            self_id="qq:user:999999",
+                            message_id=9202,
+                            nickname="主人",
+                            text="早安呀",
+                            display_content="早安呀",
+                            is_private=True,
+                        ),
+                        adapter,
+                    )
+                    await asyncio.sleep(0.12)
+                    self.assertEqual(len(captured), 2)
+                    self.assertFalse(captured[1]["is_question_mode"])
+                    self.assertEqual(captured[1]["self_knowledge_context"], "")
+
+                    # 群聊问“看看日记”：只注入兴趣与学习笔记，绝不泄露 daily_diary 原文
+                    await brain.handle_incoming(
+                        IncomingMessage(
+                            platform="qq",
+                            session_id="qq:group:100001",
+                            target_id="100001",
+                            user_id="qq:user:20001",
+                            self_id="qq:user:999999",
+                            message_id=9203,
+                            nickname="群友甲",
+                            text="暮暮 看看你最近日记和兴趣",
+                            display_content="暮暮 看看你最近日记和兴趣",
+                            is_private=False,
+                            is_at_bot=True,
+                        ),
+                        adapter,
+                    )
+                    await asyncio.sleep(0.12)
+                    self.assertEqual(len(captured), 3)
+                    self.assertTrue(captured[2]["is_question_mode"])
+                    self.assertIn("机械键盘", captured[2]["self_knowledge_context"])
+                    self.assertNotIn("今天听群友聊了机械键盘", captured[2]["self_knowledge_context"])
+                finally:
+                    await brain.shutdown()
+
+            asyncio.run(_run())
+        finally:
+            _clear_readonly(Path(td))
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_gemini_helium_dual_thinking_levels(self) -> None:
+        """验证 gemini-helium 双档 thinking_level（高频对话 low / 晚间整理 medium）显式透传。"""
+        from core.llm import GeminiLLM
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env_file = tmp / ".env"
+            env_file.write_text(
+                "GEMINI_API_KEY=test_key_redacted\n"
+                "GEMINI_MODEL=gemini-helium\n"
+                "GEMINI_THINKING_LEVEL=low\n"
+                "GEMINI_BG_THINKING_LEVEL=medium\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env_file)
+            self.assertEqual(cfg.gemini_model, "gemini-helium")
+            self.assertEqual(cfg.gemini_thinking_level, "low")
+            self.assertEqual(cfg.gemini_bg_thinking_level, "medium")
+
+            llm = GeminiLLM(cfg)
+            recorded_configs: list[tuple[str, Any]] = []
+
+            class _FakePart:
+                thought = False
+                text = '{"ok": true}'
+                function_call = None
+
+            class _FakeContent:
+                parts = [_FakePart()]
+
+            class _FakeCandidate:
+                content = _FakeContent()
+
+            class _FakeResp:
+                candidates = [_FakeCandidate()]
+                text = '{"ok": true}'
+
+            class _FakeModels:
+                async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+                    recorded_configs.append((model, config))
+                    return _FakeResp()
+
+            class _FakeAio:
+                models = _FakeModels()
+
+            class _FakeClient:
+                aio = _FakeAio()
+
+            llm._get_client = lambda: _FakeClient()  # type: ignore[method-assign]
+
+            async def _run() -> None:
+                await llm.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="小明",
+                    current_content="你好呀",
+                )
+                await llm.generate_structured_json(
+                    prompt="请整理今日反思",
+                    response_schema={"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
+                    operation="夜间反思与漂移检查",
+                )
+                await llm.generate_structured_json(
+                    prompt="主动分享路由",
+                    response_schema={"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
+                    operation="主动分享评估",
+                    thinking_level="low",
+                )
+
+            asyncio.run(_run())
+            self.assertEqual(len(recorded_configs), 3)
+            self.assertEqual(recorded_configs[0][0], "gemini-helium")
+            self.assertEqual(str(recorded_configs[0][1].thinking_config.thinking_level).lower().split(".")[-1], "low")
+            self.assertEqual(str(recorded_configs[1][1].thinking_config.thinking_level).lower().split(".")[-1], "medium")
+            self.assertEqual(str(recorded_configs[2][1].thinking_config.thinking_level).lower().split(".")[-1], "low")
+            self.assertGreaterEqual(recorded_configs[0][1].max_output_tokens, 1024)
+            self.assertGreaterEqual(recorded_configs[1][1].max_output_tokens, 2048)
+
+    def test_bot_peer_breaker_limits_rounds_and_cools_down(self) -> None:
+        """验证方案 A：BOT_PEER_USERS 最多互聊 2 轮 + 强制间隔 + 超限进熔断冷却。"""
+        from core.pacing import BotPeerBreaker
+
+        breaker = BotPeerBreaker()
+        sid = "qq:group:100001"
+        ok1, delay1, reason1 = breaker.evaluate_peer_message(
+            sid, max_rounds=2, round_interval_range=(8.0, 15.0), cooldown_seconds=240.0, now=100.0
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(reason1, "peer_allowed")
+        self.assertGreaterEqual(delay1, 8.0)
+        self.assertLessEqual(delay1, 15.0)
+        r1, tripped1 = breaker.record_peer_reply(sid, max_rounds=2, cooldown_seconds=240.0, now=110.0)
+        self.assertEqual(r1, 1)
+        self.assertFalse(tripped1)
+
+        ok2, delay2, _ = breaker.evaluate_peer_message(
+            sid, max_rounds=2, round_interval_range=(8.0, 15.0), cooldown_seconds=240.0, now=112.0
+        )
+        self.assertTrue(ok2)
+        self.assertGreaterEqual(delay2, 6.0)
+        r2, tripped2 = breaker.record_peer_reply(sid, max_rounds=2, cooldown_seconds=240.0, now=122.0)
+        self.assertEqual(r2, 2)
+        self.assertTrue(tripped2)
+
+        # 触发熔断后第 3 轮拦截；冷却期内人类插话不可提前解除熔断
+        breaker.on_human_message(sid, now=130.0)
+        ok3, _, reason3 = breaker.evaluate_peer_message(
+            sid, max_rounds=2, round_interval_range=(8.0, 15.0), cooldown_seconds=240.0, now=140.0
+        )
+        self.assertFalse(ok3)
+        self.assertEqual(reason3, "peer_cooldown")
+        self.assertGreater(breaker.remaining_cooldown(sid, now=140.0), 200.0)
+
+        # 冷却结束后自动恢复
+        ok4, _, reason4 = breaker.evaluate_peer_message(
+            sid, max_rounds=2, round_interval_range=(8.0, 15.0), cooldown_seconds=240.0, now=370.0
+        )
+        self.assertTrue(ok4)
+        self.assertEqual(reason4, "peer_allowed")
+
+        # 集成验证：BotBrain 收到同伙机器人连续 3 次 @ 仅回复前 2 轮，第 3 轮熔断拦截且记录上下文
+        td = tempfile.mkdtemp()
+        try:
+            tmp = Path(td)
+            instances_dir = tmp / "instances"
+            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+
+            cfg = Settings(env_path=tmp / ".env", instances_dir=instances_dir)
+            cfg.active_instance_id = "jiqimao_main"
+            cfg.allowed_groups = {"qq:group:100001"}
+            cfg.bot_peer_users = {"qq:user:888888"}
+            cfg.bot_peer_max_rounds = 2
+            cfg.bot_peer_round_interval_range = (0.02, 0.02)
+            cfg.bot_peer_cooldown_seconds = 240.0
+            cfg.at_cooldown_seconds = 0.0
+            cfg.reply_delay_range = (0.0, 0.0)
+            cfg.followup_delay_range = (0.0, 0.0)
+            cfg.message_debounce_seconds = 0.02
+            cfg.followup_debounce_seconds = 0.02
+
+            async def _run() -> None:
+                brain = BotBrain(cfg)
+                adapter = _CaptureAdapter()
+                llm_calls = 0
+
+                async def _stub_chat(**kwargs: Any) -> ChatReplyResult:
+                    nonlocal llm_calls
+                    llm_calls += 1
+                    return ChatReplyResult(text=f"斗嘴第{llm_calls}回合喵")
+
+                brain.llm.chat_reply_with_tools = _stub_chat  # type: ignore[method-assign]
+                try:
+                    for i in range(3):
+                        await brain.handle_incoming(
+                            IncomingMessage(
+                                platform="qq",
+                                session_id="qq:group:100001",
+                                target_id="100001",
+                                user_id="qq:user:888888",
+                                self_id="qq:user:999999",
+                                message_id=9500 + i,
+                                nickname="友军小机器人",
+                                text=f"暮暮 第{i + 1}句来斗嘴",
+                                display_content=f"暮暮 第{i + 1}句来斗嘴",
+                                is_private=False,
+                                is_at_bot=True,
+                            ),
+                            adapter,
+                        )
+                        await asyncio.sleep(0.08)
+
+                    # 仅前 2 轮触发回复，第 3 轮已被熔断但消息已写入上下文
+                    self.assertEqual(llm_calls, 2)
+                    self.assertEqual(len(adapter.sent_texts), 2)
+                    recent = brain.memory.get_recent_messages("qq:group:100001", limit=10)
+                    self.assertTrue(any("第3句来斗嘴" in m.content for m in recent))
+                finally:
+                    await brain.shutdown()
 
             asyncio.run(_run())
         finally:

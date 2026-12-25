@@ -215,8 +215,8 @@ class TestInstanceManager(unittest.TestCase):
                         "GEMINI_BG_MODEL=custom-bg-model",
                         "GEMINI_CHAT_TEMPERATURE=0.9",
                         "GEMINI_BG_TEMPERATURE=0.25",
-                        "GEMINI_THINKING_BUDGET=0",
-                        "GEMINI_BG_THINKING_BUDGET=1024",
+                        "GEMINI_THINKING_LEVEL=low",
+                        "GEMINI_BG_THINKING_LEVEL=medium",
                     ]
                 ),
                 encoding="utf-8",
@@ -230,8 +230,8 @@ class TestInstanceManager(unittest.TestCase):
             self.assertEqual(cfg.bg_model, "custom-bg-model")
             self.assertAlmostEqual(cfg.gemini_chat_temperature, 0.9)
             self.assertAlmostEqual(cfg.gemini_bg_temperature, 0.25)
-            self.assertEqual(cfg.gemini_thinking_budget, 0)
-            self.assertEqual(cfg.gemini_bg_thinking_budget, 1024)
+            self.assertEqual(cfg.gemini_thinking_level, "low")
+            self.assertEqual(cfg.gemini_bg_thinking_level, "medium")
 
 
 if __name__ == "__main__":

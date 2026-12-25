@@ -53,6 +53,14 @@ _OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS: int = 600
 _ONLINE_SEARCH_MAX_OUTPUT_TOKENS: int = 650
 # 本地知识库默认语义向量维度
 _DEFAULT_EMBED_DIM: int = 768
+# gemini-helium 思考 token 计入 max_output_tokens：按 thinking_level 设定最低输出预算防正文被截断
+_THINKING_LEVEL_MIN_OUTPUT_TOKENS: dict[str, int] = {
+    "minimal": 512,
+    "low": 1024,
+    "medium": 2048,
+    "high": 4096,
+    "xhigh": 8192,
+}
 
 
 @dataclass
@@ -118,6 +126,23 @@ class GeminiLLM:
             self._client = genai.Client(api_key=key)
             self._client_api_key = key
         return self._client
+
+    @staticmethod
+    def _build_thinking_config(thinking_level: str) -> types.ThinkingConfig | None:
+        """构造 google-genai 3.x ThinkingConfig（显式传递 thinking_level，兼容旧版 SDK 降级）。"""
+        level = (thinking_level or "").strip().lower()
+        if not level or not hasattr(types, "ThinkingConfig"):
+            return None
+        try:
+            return types.ThinkingConfig(thinking_level=level)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _apply_thinking_token_floor(max_tokens: int, thinking_level: str) -> int:
+        """为开启 thinking_level 的请求提供最低输出 Token 预算，避免思考 token 挤占正文。"""
+        floor = _THINKING_LEVEL_MIN_OUTPUT_TOKENS.get((thinking_level or "").strip().lower(), 0)
+        return max(int(max_tokens), floor)
 
     @staticmethod
     def _extract_text(response: types.GenerateContentResponse) -> str:
@@ -218,6 +243,8 @@ class GeminiLLM:
         catchphrase_hint: str = "",
         owner_memory_context: str = "",
         changelog_context: str = "",
+        self_knowledge_context: str = "",
+        is_question_mode: bool = False,
         system_instruction_override: str = "",
         dynamic_tail_cue: str = "",
         session_id: str = "",
@@ -246,6 +273,8 @@ class GeminiLLM:
             catchphrase_hint=catchphrase_hint,
             owner_memory_context=owner_memory_context,
             changelog_context=changelog_context,
+            self_knowledge_context=self_knowledge_context,
+            is_question_mode=is_question_mode,
             system_instruction_override=system_instruction_override,
             dynamic_tail_cue=dynamic_tail_cue,
             function_declarations=(),
@@ -279,6 +308,8 @@ class GeminiLLM:
         attention_context_block: str = "",
         owner_memory_context: str = "",
         changelog_context: str = "",
+        self_knowledge_context: str = "",
+        is_question_mode: bool = False,
         system_instruction_override: str = "",
         dynamic_tail_cue: str = "",
         function_declarations: Sequence[types.FunctionDeclaration] = (),
@@ -334,6 +365,9 @@ class GeminiLLM:
         if changelog_context:
             prompt_sections.append(changelog_context)
 
+        if self_knowledge_context:
+            prompt_sections.append(self_knowledge_context)
+
         if is_private:
             trigger_hint = f"好友「{current_sender}」正在和你一对一私聊"
         elif is_direct:
@@ -367,6 +401,8 @@ class GeminiLLM:
         elif changelog_context:
             length_guidance = tpl.get("changelog_guidance")
             max_tokens = max(max_tokens, _CHANGELOG_MIN_MAX_OUTPUT_TOKENS)
+        elif self_knowledge_context:
+            max_tokens = max(max_tokens, 380)
 
         sticker_hint = ""
         if available_stickers:
@@ -394,12 +430,19 @@ class GeminiLLM:
             rendered_cp = tpl.render("catchphrase_hint", catchphrase=catchphrase_hint)
             catchphrase_block = f"\n{rendered_cp}" if rendered_cp else ""
 
+        question_hint = ""
+        if is_question_mode and not has_skill_mode:
+            question_hint = (
+                "\n【当前为提问模式】对方正在认真问你问题：请先正面、准确、清晰地回答核心问题，"
+                "再保持自然口语感；不要用撒娇、卖萌或“才不告诉你”回避问题。"
+            )
+
         if dynamic_tail_cue:
             prompt_sections.append(dynamic_tail_cue.strip())
 
         prompt_sections.append(
             f"【当前触发消息】\n{trigger_hint}：\n{current_sender}: {current_content}{image_hint}\n\n"
-            f"{length_guidance}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
+            f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
             f"请以「{self.settings.bot_name}」的身份直接回复："
         )
 
@@ -413,11 +456,15 @@ class GeminiLLM:
             if skill_temperature is not None
             else (_TEMP_SKILL_DEFAULT if has_skill_mode else chat_temp)
         )
+        chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
         config_kwargs: dict[str, Any] = {
             "system_instruction": system_instruction_override.strip() or self.settings.system_prompt,
             "temperature": temperature,
-            "max_output_tokens": max_tokens,
+            "max_output_tokens": self._apply_thinking_token_floor(max_tokens, chat_thinking_level),
         }
+        thinking_cfg = self._build_thinking_config(chat_thinking_level)
+        if thinking_cfg is not None:
+            config_kwargs["thinking_config"] = thinking_cfg
         if function_declarations and not has_skill_mode:
             config_kwargs["tools"] = [types.Tool(function_declarations=list(function_declarations))]
 
@@ -461,13 +508,21 @@ class GeminiLLM:
             contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
 
         try:
+            chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
+            cfg_kwargs: dict[str, Any] = {
+                "temperature": _TEMP_STRUCTURED,
+                "max_output_tokens": self._apply_thinking_token_floor(
+                    _CAPTION_MAX_OUTPUT_TOKENS,
+                    chat_thinking_level,
+                ),
+            }
+            thinking_cfg = self._build_thinking_config(chat_thinking_level)
+            if thinking_cfg is not None:
+                cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._get_client().aio.models.generate_content(
                 model=self.settings.gemini_model,
                 contents=contents,
-                config=types.GenerateContentConfig(
-                    temperature=_TEMP_STRUCTURED,
-                    max_output_tokens=_CAPTION_MAX_OUTPUT_TOKENS,
-                ),
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             return self._extract_text(response)
         except Exception as exc:
@@ -507,14 +562,22 @@ class GeminiLLM:
         )
 
         try:
+            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
+            cfg_kwargs: dict[str, Any] = {
+                "system_instruction": self.settings.summary_prompt,
+                "temperature": _TEMP_SUMMARY,
+                "max_output_tokens": self._apply_thinking_token_floor(
+                    _SUMMARY_MAX_OUTPUT_TOKENS,
+                    bg_thinking_level,
+                ),
+            }
+            thinking_cfg = self._build_thinking_config(bg_thinking_level)
+            if thinking_cfg is not None:
+                cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._get_client().aio.models.generate_content(
                 model=self.settings.summary_model,
                 contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=self.settings.summary_prompt,
-                    temperature=_TEMP_SUMMARY,
-                    max_output_tokens=_SUMMARY_MAX_OUTPUT_TOKENS,
-                ),
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             result = self._extract_text(response)
             return result or tpl.render("summary_fallback", bot_name=self.settings.bot_name)
@@ -588,14 +651,22 @@ class GeminiLLM:
         )
 
         try:
-            response = await self._get_client().aio.models.generate_content(
-                model=self.settings.gemini_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=_TEMP_STRUCTURED,
-                    max_output_tokens=_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS,
-                    response_mime_type="application/json",
+            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
+            cfg_kwargs: dict[str, Any] = {
+                "temperature": _TEMP_STRUCTURED,
+                "max_output_tokens": self._apply_thinking_token_floor(
+                    _PROFILE_EXTRACT_MAX_OUTPUT_TOKENS,
+                    bg_thinking_level,
                 ),
+                "response_mime_type": "application/json",
+            }
+            thinking_cfg = self._build_thinking_config(bg_thinking_level)
+            if thinking_cfg is not None:
+                cfg_kwargs["thinking_config"] = thinking_cfg
+            response = await self._get_client().aio.models.generate_content(
+                model=self.settings.bg_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             raw_text = self._extract_text(response)
             if not raw_text:
@@ -650,14 +721,22 @@ class GeminiLLM:
         )
 
         try:
-            response = await self._get_client().aio.models.generate_content(
-                model=self.settings.gemini_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=_TEMP_STRUCTURED,
-                    max_output_tokens=_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
-                    response_mime_type="application/json",
+            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
+            cfg_kwargs: dict[str, Any] = {
+                "temperature": _TEMP_STRUCTURED,
+                "max_output_tokens": self._apply_thinking_token_floor(
+                    _OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
+                    bg_thinking_level,
                 ),
+                "response_mime_type": "application/json",
+            }
+            thinking_cfg = self._build_thinking_config(bg_thinking_level)
+            if thinking_cfg is not None:
+                cfg_kwargs["thinking_config"] = thinking_cfg
+            response = await self._get_client().aio.models.generate_content(
+                model=self.settings.bg_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             raw_text = self._extract_text(response)
             if not raw_text:
@@ -704,15 +783,23 @@ class GeminiLLM:
             )
         )
         try:
+            chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
+            cfg_kwargs: dict[str, Any] = {
+                "system_instruction": self.settings.system_prompt,
+                "temperature": _TEMP_ONLINE_LOOKUP,
+                "max_output_tokens": self._apply_thinking_token_floor(
+                    _ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
+                    chat_thinking_level,
+                ),
+                "tools": [types.Tool(google_search=types.GoogleSearch())],
+            }
+            thinking_cfg = self._build_thinking_config(chat_thinking_level)
+            if thinking_cfg is not None:
+                cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._get_client().aio.models.generate_content(
                 model=self.settings.gemini_model,
                 contents="\n\n".join(sections),
-                config=types.GenerateContentConfig(
-                    system_instruction=self.settings.system_prompt,
-                    temperature=_TEMP_ONLINE_LOOKUP,
-                    max_output_tokens=_ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                ),
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             text = self._extract_text(response)
             return text or tpl.render("online_lookup_empty", query=query, bot_name=self.settings.bot_name)
@@ -750,20 +837,26 @@ class GeminiLLM:
         operation: str = "后台结构化任务",
         temperature: float | None = None,
         max_output_tokens: int = 800,
+        thinking_level: str | None = None,
         session_id: str = "",
     ) -> Any:
-        """通用后台原生 Structured Outputs 调用（使用 bg_model 与原生 response_schema）。"""
+        """通用后台原生 Structured Outputs 调用（使用 bg_model 与显式 thinking_level）。"""
         model_id = self.settings.bg_model
         temp = self.settings.gemini_bg_temperature if temperature is None else float(temperature)
+        effective_level = (
+            (thinking_level or "").strip().lower()
+            or getattr(self.settings, "gemini_bg_thinking_level", "medium")
+            or "medium"
+        )
         config_kwargs: dict[str, Any] = {
             "temperature": temp,
-            "max_output_tokens": max_output_tokens,
+            "max_output_tokens": self._apply_thinking_token_floor(max_output_tokens, effective_level),
             "response_mime_type": "application/json",
             "response_schema": response_schema,
         }
-        thinking_budget = int(getattr(self.settings, "gemini_bg_thinking_budget", 0) or 0)
-        if thinking_budget > 0 and hasattr(types, "ThinkingConfig"):
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+        thinking_cfg = self._build_thinking_config(effective_level)
+        if thinking_cfg is not None:
+            config_kwargs["thinking_config"] = thinking_cfg
 
         try:
             response = await self._get_client().aio.models.generate_content(

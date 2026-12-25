@@ -33,7 +33,7 @@ REFLECTION_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
         "owner_signal": {"type": "STRING", "nullable": True},
-        "tomorrow_mood_shift": {"type": "INTEGER", "enum": [-2, -1, 0, 1, 2]},
+        "tomorrow_mood_shift": {"type": "INTEGER", "minimum": -2, "maximum": 2},
         "diary": {"type": "STRING"},
         "tomorrow_hook": {"type": "STRING", "nullable": True},
     },

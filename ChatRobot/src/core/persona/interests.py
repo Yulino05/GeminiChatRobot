@@ -23,7 +23,7 @@ INTEREST_RESPONSE_SCHEMA: dict[str, Any] = {
         "type": "OBJECT",
         "properties": {
             "topic": {"type": "STRING"},
-            "delta": {"type": "INTEGER", "enum": [-10, -5, 0, 5, 10]},
+            "delta": {"type": "INTEGER", "minimum": -10, "maximum": 10},
             "origin_type": {
                 "type": "STRING",
                 "enum": ["owner_shared", "group_chat", "independent_explore"],

@@ -3,9 +3,16 @@ setlocal DisableDelayedExpansion
 chcp 65001 >nul
 cd /d "%~dp0" || exit /b 1
 
-REM Python 解释器路径（优先使用本地 .venv，其次使用系统 Python 3.9，最后回退到 PATH 中的 python）
-set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
-if not exist "%PYTHON_EXE%" set "PYTHON_EXE=C:\Users\29916\AppData\Local\Programs\Python\Python39\python.exe"
+REM Python 解释器路径（优先使用系统 Python 3.13，回退到 py -3.13 或 PATH 中的 python）
+set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python313\python.exe"
+if not exist "%PYTHON_EXE%" set "PYTHON_EXE=C:\Program Files\Python313\python.exe"
+if not exist "%PYTHON_EXE%" (
+    py -3.13 -c "import sys; print(sys.executable)" > "%TEMP%\chatrobot_py313.txt" 2>nul
+    if exist "%TEMP%\chatrobot_py313.txt" (
+        set /p PYTHON_EXE=<"%TEMP%\chatrobot_py313.txt"
+        del /q "%TEMP%\chatrobot_py313.txt" >nul 2>&1
+    )
+)
 if not exist "%PYTHON_EXE%" set "PYTHON_EXE=python"
 
 set "BOT_VERSION=ChatRobot"

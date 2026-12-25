@@ -1,4 +1,4 @@
-# GeminiChatRobot · 及其猫（暮暮） `v0.4.1`
+# GeminiChatRobot · 及其猫（暮暮） `v0.4.3`
 
 基于 **Google Gemini API (`google-genai`)** 与 **MUAI 生命实例架构** 构建的多平台轻量级聊天陪伴机器人（当前内置 **NapCatQQ OneBot v11** 外设，后续可无痛扩展 B 站 / 微信 / Discord / Telegram），主打「像真人群友一样自然聊天、有独立情绪与长期成长」、严格按群隔离记忆与低 Token 成本运行。
 
@@ -9,8 +9,8 @@
 ### 1. MUAI 生命实例与拟人陪伴（v0.4.0 新增）
 - **蓝图与生命实例分离**：人设蓝图（`personas/<name>/persona.md`）与运行期实例（`instances/<instance_id>/`）严格解耦；支持内存试聊预览与 SHA-256 只读封存校验（`id_snapshot.md`），确保人格底色稳定不漂移。
 - **全局单一状态机 (`core/persona/state.py`)**：纯本地 0 Token 物理启发情绪/精力引擎，内置单群与全局 20 分钟时间窗双限幅、路过围观不耗精力、低电量 5–15 分钟概率静默休整、2 小时半衰期回弹、P1–P7 张力短句合成与动静分离对话模板。
-- **可培养兴趣与反回音室 (`core/persona/interests.py`)**：动态高分兴趣自动并入 0 Token 唤醒池，自然衰减且不影响手动固定兴趣词。
-- **夜间反思与周度漂移校准 (`core/persona/reflection.py`)**：零事件当日 0 Token 跳过，严禁触碰私密原话与只读快照。
+- **可培养兴趣、夜间反思、周度漂移与自我知识库后台循环**：四大长期学习模块已接入后台定时巡检（全支持 `.env` 热开关），仅读取脱敏群聊素材；自省/学习提问 0 Token 注入真实数据（日记仅主人私聊可见，群聊仅共享兴趣与笔记），并区分「提问模式 / 闲聊模式」自动屏蔽正经提问时的随机口癖。
+- **友军机器人互聊熔断 (`BOT_PEER_USERS`)**：支持配置群内其他机器人 QQ，最多连续互聊 2 轮、每轮强制间隔 8–15s，超限自动进入 4 分钟互聊冷却，杜绝无限刷屏。
 - **主动日常分享 (`core/persona/lifecycle.py`)**：内置 7 项本地硬门禁、防打扰退避、素材去重与异常零脏写保护。
 - **实例自我知识库与快照回滚 (`core/knowledge/maintainer.py`)**：遵循 `prepare → validate → commit` 原子写入与可信度防越权，支持 zip 快照回滚。
 
@@ -63,7 +63,7 @@ ChatRobot/
 ├── runtime/                    # 运行时锁与共享向量索引（bot.lock、knowledge.db）
 ├── logs/                       # 运行日志（bot.log 按天轮转；llm_errors.log / .jsonl 独立归档报错）
 ├── tools/                      # 本地调试 CLI（dev_cli.py：模拟群聊 / 假 NapCat 联调）
-├── tests/                      # 模块化离线单元测试与端到端联调套件（66 用例，兼容 unittest / pytest）
+├── tests/                      # 模块化离线单元测试与端到端联调套件（71 用例，兼容 unittest / pytest）
 └── src/                        # 「大脑 (core) + 外设 (adapters) + 技能 (skills) + 工具 (actions)」解耦架构
     ├── main.py                 # 启动入口：单实例锁 + 组装 BotBrain + 启动所选外设
     ├── core/                   # 【大脑】全平台通用（零平台协议依赖）
@@ -105,7 +105,7 @@ ChatRobot/
 ## 快速开始
 
 ### 1. 环境准备
-- Python **3.9+**（推荐 3.11+，已验证兼容 Python 3.9.13）
+- Python **3.13+**（已验证兼容 Python 3.13.17，依赖 `google-genai>=3.0.0`）
 - 已运行并启用 **OneBot v11 正向 WebSocket Server**（默认 `ws://127.0.0.1:3001`）的 NapCatQQ
 - 有效的 Google AI Studio `GEMINI_API_KEY`
 
@@ -119,7 +119,9 @@ pip install -r requirements.txt
 ```env
 NAPCAT_WS_URL=ws://127.0.0.1:3001
 GEMINI_API_KEY=你的_Gemini_API_Key
-GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_MODEL=gemini-helium
+GEMINI_THINKING_LEVEL=low
+GEMINI_BG_THINKING_LEVEL=medium
 ALLOWED_GROUPS=群号1,群号2
 ALLOWED_PRIVATE_USERS=你的QQ号
 OWNER_QQ=你的QQ号

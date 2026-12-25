@@ -45,6 +45,7 @@ from core.media import PreparedImage, download_and_prepare_images
 from core.memory import MemoryStore, StoredMessage
 from core.owner_memory import OwnerMemoryService
 from core.pacing import (
+    BotPeerBreaker,
     DynamicInterjectionTracker,
     GroupCooldown,
     MessageDebouncer,
@@ -89,6 +90,54 @@ _LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
 _LEARNING_SNIPPET_MAX_MESSAGES: int = 25
 _LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
     {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
+)
+_SELF_REFLECTION_QUERY_CUES: tuple[str, ...] = (
+    "日记",
+    "学了什么",
+    "学了啥",
+    "学到什么",
+    "学到啥",
+    "最近关注",
+    "关注什么",
+    "关注啥",
+    "感兴趣",
+    "兴趣",
+    "记住什么",
+    "记住了什么",
+    "记了什么",
+    "记了啥",
+    "笔记",
+    "反思",
+    "自省",
+    "小本本",
+)
+_QUESTION_MODE_CUES: tuple[str, ...] = (
+    "?",
+    "？",
+    "什么",
+    "啥",
+    "怎么",
+    "怎样",
+    "如何",
+    "为什么",
+    "为啥",
+    "为何",
+    "看看",
+    "说说",
+    "讲讲",
+    "帮我",
+    "能不能",
+    "可不可以",
+    "多少",
+    "哪里",
+    "哪儿",
+    "哪个",
+    "是谁",
+    "有没有",
+    "是不是",
+    "懂不懂",
+    "知道吗",
+    "记得吗",
 )
 
 
@@ -190,7 +239,7 @@ class BotBrain:
             timeline=self.memory.timeline,
             preset=self.sealed_snapshot.preset,
             prompt_path=cfg.proactive_prompt_path,
-            llm_caller=self._make_bg_structured_caller("主动分享评估"),
+            llm_caller=self._make_bg_structured_caller("主动分享评估", thinking_level="low"),
         )
         self.knowledge_maintainer = KnowledgeMaintainer(
             self.instance_dir,
@@ -203,6 +252,7 @@ class BotBrain:
             per_group_seconds=cfg.group_cooldowns,
         )
         self.interjection = DynamicInterjectionTracker()
+        self.peer_breaker = BotPeerBreaker()
         self.attention = ContextAttentionEngine()
         self.attention_keywords = AttentionKeywordManager(cfg.attention_keywords_path)
         self.stickers = StickerManager(cfg.stickers_dir)
@@ -294,15 +344,76 @@ class BotBrain:
             instance_id=self.active_instance_id,
         )
 
-    def _make_bg_structured_caller(self, operation: str):
+    def _make_bg_structured_caller(
+        self,
+        operation: str,
+        *,
+        thinking_level: str | None = None,
+    ):
         async def _call(prompt: str, schema: dict[str, Any]) -> Any:
             return await self.llm.generate_structured_json(
                 prompt=prompt,
                 response_schema=schema,
                 operation=operation,
+                thinking_level=thinking_level,
             )
 
         return _call
+
+    @staticmethod
+    def _is_self_reflection_query(text: str) -> bool:
+        clean = (text or "").strip()
+        return bool(clean) and any(cue in clean for cue in _SELF_REFLECTION_QUERY_CUES)
+
+    @staticmethod
+    def _is_question_mode(text: str) -> bool:
+        clean = (text or "").strip()
+        return bool(clean) and any(cue in clean for cue in _QUESTION_MODE_CUES)
+
+    def _build_self_knowledge_context(self, *, include_diary: bool = False) -> str:
+        """0 Token 拉取真实日记（仅主人私聊）、活跃兴趣与自我知识笔记，供自省/学习提问如实作答。"""
+        interests = self.memory.interests.list_interests(limit=6, min_score=40.0)
+        interest_lines = (
+            [
+                f"- {it.topic}（兴趣分 {it.score:.0f}"
+                f"{'，看法：' + it.stance_note if it.stance_note else ''}）"
+                for it in interests
+            ]
+            if interests
+            else ["- （暂无：最近还没培养出明显的新兴趣）"]
+        )
+
+        notes = sorted(
+            self.knowledge_maintainer.load_all_notes(include_deprecated=False),
+            key=lambda n: n.updated_at or "",
+            reverse=True,
+        )[:4]
+        note_lines = (
+            [f"- [{n.category}] {n.title}：{n.content[:80]}" for n in notes]
+            if notes
+            else ["- （暂无：小本本里还没记下新笔记）"]
+        )
+
+        sections: list[str] = []
+        if include_diary:
+            recent_events = self.memory.timeline.get_recent_events(limit=12)
+            diaries = [ev for ev in recent_events if ev.event_type == "daily_diary"][:3]
+            diary_lines = (
+                [f"- {ev.first_person_summary}" for ev in diaries]
+                if diaries
+                else ["- （暂无：最近还没写过日记）"]
+            )
+            sections.append("近期日记：\n" + "\n".join(diary_lines))
+
+        sections.append("近期关注的兴趣：\n" + "\n".join(interest_lines))
+        sections.append("近期学到的笔记：\n" + "\n".join(note_lines))
+
+        header = (
+            "【你的真实日记、近期兴趣与学习笔记（严格按以下事实如实回答；某项为“暂无”时老实说还没写/还没学到，禁止编造内容，也不要用“才不告诉你”搪塞）】"
+            if include_diary
+            else "【你的近期兴趣与学习笔记（严格按以下事实如实回答；某项为“暂无”时老实说还没学到，禁止编造内容；私人日记仅在和主人私聊时分享，群里无需展开日记原文）】"
+        )
+        return header + "\n" + "\n".join(sections)
 
     def _compute_interest_hit_score(self, text: str) -> float:
         lowered = (text or "").lower()
@@ -627,6 +738,8 @@ class BotBrain:
                 role_label = "主人"
             elif self._is_admin(it.user_id):
                 role_label = "管理员"
+            elif it.user_id in self.cfg.bot_peer_users:
+                role_label = "友军机器人"
             else:
                 role_label = "好友" if it.is_private else "群友"
             lines.append(
@@ -1167,6 +1280,27 @@ class BotBrain:
         if msg.session_id in self._muted_sessions:
             return
 
+        is_peer_bot = msg.user_id in self.cfg.bot_peer_users
+        peer_min_delay = 0.0
+        if is_peer_bot:
+            peer_allowed, peer_min_delay, peer_reason = self.peer_breaker.evaluate_peer_message(
+                msg.session_id,
+                max_rounds=self.cfg.bot_peer_max_rounds,
+                round_interval_range=self.cfg.bot_peer_round_interval_range,
+                cooldown_seconds=self.cfg.bot_peer_cooldown_seconds,
+            )
+            if not peer_allowed:
+                logger.info(
+                    "[%s] 友军机器人(%s)互聊熔断拦截 (%s，剩余冷却=%.0fs)，仅记录上下文不回复",
+                    msg.session_id,
+                    msg.user_id,
+                    peer_reason,
+                    self.peer_breaker.remaining_cooldown(msg.session_id),
+                )
+                return
+        else:
+            self.peer_breaker.on_human_message(msg.session_id)
+
         session_memes = self.memory.get_session_memes(msg.session_id)
         meme_hits, meme_auto_trigger = self.memes.match_text(msg.text, session_memes=session_memes)
         called_by_name = any(alias and alias in msg.text for alias in self.cfg.bot_aliases)
@@ -1188,26 +1322,30 @@ class BotBrain:
         is_followup = self.interjection.is_in_active_window(
             msg.session_id, self.cfg.active_chat_window_seconds
         )
-        debounce_delay = self._effective_debounce_delay(is_followup or is_reply_to_bot)
+        debounce_delay = max(
+            self._effective_debounce_delay(is_followup or is_reply_to_bot),
+            peer_min_delay,
+        )
         has_pending = self.debouncer.has_pending(msg.session_id)
 
-        action_ctx = self._build_action_context(
-            adapter,
-            platform=msg.platform,
-            session_id=msg.session_id,
-            target_id=msg.target_id,
-            user_id=msg.user_id,
-            self_id=msg.self_id,
-            text=msg.text,
-            is_private=False,
-            at_user_ids=msg.at_user_ids,
-            is_at_bot=msg.is_at_bot,
-            has_images=bool(msg.image_urls),
-            has_pending_burst=has_pending,
-            is_direct_signal=is_direct_signal,
-        )
-        if self.actions.dispatch(action_ctx):
-            return
+        if not is_peer_bot:
+            action_ctx = self._build_action_context(
+                adapter,
+                platform=msg.platform,
+                session_id=msg.session_id,
+                target_id=msg.target_id,
+                user_id=msg.user_id,
+                self_id=msg.self_id,
+                text=msg.text,
+                is_private=False,
+                at_user_ids=msg.at_user_ids,
+                is_at_bot=msg.is_at_bot,
+                has_images=bool(msg.image_urls),
+                has_pending_burst=has_pending,
+                is_direct_signal=is_direct_signal,
+            )
+            if self.actions.dispatch(action_ctx):
+                return
 
         if has_pending:
             pending_users = {it.user_id for it in self.debouncer.peek_items(msg.session_id)}
@@ -1680,6 +1818,21 @@ class BotBrain:
         )
         self.actions.notify_bot_replied(session_id)
         self._reply_count += 1
+        if not is_private and self.cfg.bot_peer_users and any(
+            it.user_id in self.cfg.bot_peer_users for it in items
+        ):
+            rounds, tripped = self.peer_breaker.record_peer_reply(
+                session_id,
+                max_rounds=self.cfg.bot_peer_max_rounds,
+                cooldown_seconds=self.cfg.bot_peer_cooldown_seconds,
+            )
+            if tripped:
+                logger.info(
+                    "[%s] 与友军机器人互聊已达 %d 轮上限，自动进入 %.0fs 互聊冷却",
+                    session_id,
+                    rounds,
+                    self.cfg.bot_peer_cooldown_seconds,
+                )
 
         joined_reply = "\n".join(bubbles)
         log_reply = " / ".join(bubbles) if len(bubbles) > 1 else joined_reply
@@ -1822,13 +1975,31 @@ class BotBrain:
                 if (is_direct and self.changelog.is_update_query(query_text))
                 else ""
             )
+            is_owner_dm = is_private and self._is_owner(last_item.user_id)
+            self_knowledge_context = (
+                self._build_self_knowledge_context(include_diary=is_owner_dm)
+                if (
+                    is_direct
+                    and not adapter.capabilities.is_public_channel
+                    and self._is_self_reflection_query(query_text)
+                )
+                else ""
+            )
+            is_question_mode = bool(
+                is_direct
+                and (
+                    self._is_question_mode(summary.current_content)
+                    or bool(self_knowledge_context)
+                    or bool(changelog_context)
+                )
+            )
 
             available_stickers = (
                 [] if suppress_casual_extras else self._roll_available_stickers(session_id)
             )
             rolled_catchphrase = (
                 None
-                if suppress_casual_extras
+                if (suppress_casual_extras or is_question_mode)
                 else self.catchphrases.roll_catchphrase(session_id, self.cfg.catchphrase_probability)
             )
             allow_pass = (
@@ -1867,6 +2038,8 @@ class BotBrain:
                 attention_context_block=attention_context_block,
                 owner_memory_context=owner_memory_context,
                 changelog_context=changelog_context,
+                self_knowledge_context=self_knowledge_context,
+                is_question_mode=is_question_mode,
                 system_instruction_override=self.fixed_system_prefix,
                 dynamic_tail_cue=dynamic_tail_cue,
                 function_declarations=ai_tool_decls,

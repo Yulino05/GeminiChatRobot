@@ -179,6 +179,25 @@ def _parse_float_range(
         return fallback
 
 
+_VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+
+
+def _parse_thinking_level(raw: str, fallback: str, field_name: str) -> str:
+    """解析 Gemini thinking_level（支持 minimal / low / medium / high / xhigh）。"""
+    val = (raw or "").strip().lower()
+    if not val:
+        return fallback
+    if val in _VALID_THINKING_LEVELS:
+        return val
+    logger.warning(
+        ".env 中 %s=%r 无效（可选 minimal/low/medium/high/xhigh），保留旧值 %s",
+        field_name,
+        raw,
+        fallback,
+    )
+    return fallback
+
+
 def _parse_reply_verbosity(raw: str, fallback: str = "auto") -> str:
     val = raw.strip().lower()
     if not val:
@@ -323,16 +342,16 @@ class Settings:
     napcat_ws_url: str = "ws://127.0.0.1:3001"
     napcat_access_token: str = ""
 
-    # Gemini API（主对话与后台任务双档路由）
+    # Gemini API（主对话与后台任务双档思考深度路由）
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_model: str = "gemini-helium"
     gemini_bg_model: str = ""
     gemini_summary_model: str = ""
     gemini_embedding_model: str = "gemini-embedding-001"
     gemini_chat_temperature: float = 0.85
     gemini_bg_temperature: float = 0.3
-    gemini_thinking_budget: int = 0
-    gemini_bg_thinking_budget: int = 0
+    gemini_thinking_level: str = "low"
+    gemini_bg_thinking_level: str = "medium"
 
     # 机器人身份与权限
     bot_name: str = "及其猫"
@@ -342,6 +361,10 @@ class Settings:
     allowed_private_users: set[UserId] = field(default_factory=set)
     owner_users: set[UserId] = field(default_factory=set)
     admin_users: set[UserId] = field(default_factory=set)
+    bot_peer_users: set[UserId] = field(default_factory=set)
+    bot_peer_max_rounds: int = 2
+    bot_peer_round_interval_range: tuple[float, float] = (8.0, 15.0)
+    bot_peer_cooldown_seconds: float = 240.0
 
     # 上下文、节奏与风控
     context_limit: int = 25
@@ -370,7 +393,7 @@ class Settings:
     repeat_plus_one_probability: float = 0.25
     enable_ai_action_tools: bool = True
     sticker_reply_probability: float = 0.35
-    catchphrase_probability: float = 0.18
+    catchphrase_probability: float = 0.06
     kb_auto_search: bool = True
     kb_min_score: float = 0.62
     auto_profile_growth: bool = True
@@ -425,7 +448,7 @@ class Settings:
         # 以下为可安全热重载的运行时参数
         self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", "jiqimao_main").strip()
         self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
-        self.gemini_model = env.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        self.gemini_model = env.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
         self.gemini_bg_model = env.get("GEMINI_BG_MODEL", "").strip()
         self.gemini_summary_model = env.get("GEMINI_SUMMARY_MODEL", "").strip()
         self.gemini_embedding_model = (
@@ -446,17 +469,15 @@ class Settings:
             min_val=0.0,
             max_val=2.0,
         )
-        self.gemini_thinking_budget = _safe_int(
-            env.get("GEMINI_THINKING_BUDGET", ""),
-            fallback=self.gemini_thinking_budget,
-            field_name="GEMINI_THINKING_BUDGET",
-            min_val=0,
+        self.gemini_thinking_level = _parse_thinking_level(
+            env.get("GEMINI_THINKING_LEVEL", ""),
+            fallback=self.gemini_thinking_level,
+            field_name="GEMINI_THINKING_LEVEL",
         )
-        self.gemini_bg_thinking_budget = _safe_int(
-            env.get("GEMINI_BG_THINKING_BUDGET", ""),
-            fallback=self.gemini_bg_thinking_budget,
-            field_name="GEMINI_BG_THINKING_BUDGET",
-            min_val=0,
+        self.gemini_bg_thinking_level = _parse_thinking_level(
+            env.get("GEMINI_BG_THINKING_LEVEL", ""),
+            fallback=self.gemini_bg_thinking_level,
+            field_name="GEMINI_BG_THINKING_LEVEL",
         )
 
         self.bot_name = env.get("BOT_NAME", "及其喵").strip() or "及其喵"
@@ -468,6 +489,25 @@ class Settings:
             env.get("OWNER_IDS", "")
         )
         self.admin_users = _parse_user_id_set(env.get("ADMIN_USERS", "")) | self.owner_users
+        self.bot_peer_users = _parse_user_id_set(env.get("BOT_PEER_USERS", ""))
+        self.bot_peer_max_rounds = _safe_int(
+            env.get("BOT_PEER_MAX_ROUNDS", ""),
+            fallback=self.bot_peer_max_rounds,
+            field_name="BOT_PEER_MAX_ROUNDS",
+            min_val=0,
+        )
+        self.bot_peer_round_interval_range = _parse_float_range(
+            env.get("BOT_PEER_ROUND_INTERVAL_SECONDS", ""),
+            fallback=self.bot_peer_round_interval_range,
+            field_name="BOT_PEER_ROUND_INTERVAL_SECONDS",
+        )
+        self.bot_peer_cooldown_seconds = _safe_float(
+            env.get("BOT_PEER_COOLDOWN_SECONDS", ""),
+            fallback=self.bot_peer_cooldown_seconds,
+            field_name="BOT_PEER_COOLDOWN_SECONDS",
+            min_val=0.0,
+            max_val=3600.0,
+        )
 
         self.context_limit = _safe_int(
             env.get("CONTEXT_LIMIT", ""),

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -153,6 +154,8 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                 )
 
                 brain = BotBrain(cfg)
+                # 消除测试对本地挂钟休眠时段 [1, 8) 的时间依赖，确保 24 小时稳定可复现
+                brain.state_engine.knobs = replace(brain.state_engine.knobs, sleep_hours=(0, 0))
                 llm_calls: list[dict[str, Any]] = []
                 next_reply_queue: list[ChatReplyResult] = []
 

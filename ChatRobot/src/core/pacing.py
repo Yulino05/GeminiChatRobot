@@ -503,7 +503,107 @@ def compute_bubble_typing_delay(text: str) -> float:
     return max(_BUBBLE_TYPING_MIN_SECONDS, min(_BUBBLE_TYPING_MAX_SECONDS, base + jitter))
 
 
+@dataclass
+class _PeerSessionState:
+    rounds: int = 0
+    last_reply_ts: float = 0.0
+    cooldown_until: float = 0.0
+
+
+class BotPeerBreaker:
+    """友军机器人互聊轮数熔断器（方案 A）：限轮数 + 强间隔 + 超限进熔断冷却。
+
+    - 允许同一群内与 `BOT_PEER_USERS` 最多来回聊 `max_rounds` 轮（默认 2 轮）；
+    - 每轮强制间隔 `round_interval_range`（默认 8~15 秒），避免秒回互刷；
+    - 达到上限后进入 `cooldown_seconds`（默认 240 秒 / 4 分钟）互聊冷却，期间只记上下文不回复；
+    - 人类群友插话可清零尚未熔断时的连续轮数，但不会解除已触发的熔断冷却。
+    """
+
+    def __init__(self, *, rng: random.Random | None = None) -> None:
+        self._states: dict[SessionId, _PeerSessionState] = {}
+        self._rng = rng or random.Random()
+
+    def _get(self, session_id: SessionId | int) -> _PeerSessionState:
+        key = normalize_session_id(session_id)
+        st = self._states.get(key)
+        if st is None:
+            st = _PeerSessionState()
+            self._states[key] = st
+        return st
+
+    def on_human_message(self, session_id: SessionId | int, *, now: float | None = None) -> None:
+        """人类群友发言时重置未熔断的连续互聊轮数（不提前解除已触发的熔断冷却）。"""
+        st = self._get(session_id)
+        ts = time.monotonic() if now is None else float(now)
+        if st.cooldown_until <= ts and st.rounds > 0:
+            st.rounds = 0
+
+    def remaining_cooldown(self, session_id: SessionId | int, *, now: float | None = None) -> float:
+        st = self._get(session_id)
+        ts = time.monotonic() if now is None else float(now)
+        return max(0.0, st.cooldown_until - ts)
+
+    def evaluate_peer_message(
+        self,
+        session_id: SessionId | int,
+        *,
+        max_rounds: int = 2,
+        round_interval_range: tuple[float, float] = (8.0, 15.0),
+        cooldown_seconds: float = 240.0,
+        now: float | None = None,
+    ) -> tuple[bool, float, str]:
+        """评估同伙机器人发来的消息：返回 `(是否放行, 强制延迟秒数, 原因标签)`。"""
+        ts = time.monotonic() if now is None else float(now)
+        if max_rounds <= 0:
+            return (False, 0.0, "peer_disabled")
+
+        st = self._get(session_id)
+        if st.cooldown_until > ts:
+            return (False, 0.0, "peer_cooldown")
+
+        if st.cooldown_until > 0.0 and ts >= st.cooldown_until:
+            st.cooldown_until = 0.0
+            st.rounds = 0
+
+        if st.rounds >= max_rounds:
+            st.cooldown_until = ts + max(0.0, float(cooldown_seconds))
+            st.rounds = 0
+            return (False, 0.0, "peer_breaker_tripped")
+
+        low, high = round_interval_range
+        low = max(0.0, float(low))
+        high = max(low, float(high))
+        target_interval = self._rng.uniform(low, high) if high > low else low
+        if st.last_reply_ts > 0.0:
+            elapsed = max(0.0, ts - st.last_reply_ts)
+            delay = max(0.0, target_interval - elapsed)
+        else:
+            delay = target_interval
+        return (True, delay, "peer_allowed")
+
+    def record_peer_reply(
+        self,
+        session_id: SessionId | int,
+        *,
+        max_rounds: int = 2,
+        cooldown_seconds: float = 240.0,
+        now: float | None = None,
+    ) -> tuple[int, bool]:
+        """记录完成一次对同伙机器人的回复；返回 `(当前轮数, 是否刚触发熔断)`。"""
+        ts = time.monotonic() if now is None else float(now)
+        st = self._get(session_id)
+        st.rounds += 1
+        st.last_reply_ts = ts
+        if max_rounds > 0 and st.rounds >= max_rounds:
+            st.cooldown_until = ts + max(0.0, float(cooldown_seconds))
+            reached = st.rounds
+            st.rounds = 0
+            return (reached, True)
+        return (st.rounds, False)
+
+
 __all__ = [
+    "BotPeerBreaker",
     "CatchphraseEntry",
     "CatchphraseManager",
     "DynamicInterjectionTracker",
