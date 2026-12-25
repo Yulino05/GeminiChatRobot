@@ -4,6 +4,13 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.5.1 | 2026-12-25 | 分活跃度随机窗口监听、直呼 5 分钟常驻、夜间反思升格主模型与学习来源权重
+- **纯本地 0 Token 群聊三态监听窗口（`core/listening_window.py` + `core/brain.py`）**：将 QQ 等多人群组从 7×24 全量常驻被动监听改为 `DORMANT`（静默省电）/ `RANDOM_WINDOW`（随机窥屏 `90~180s`）/ `ACTIVE_DIRECT`（直呼/指令穿透触发 `5 分钟`常驻并支持回复滑动续期）；私聊与 B 站等公开渠道天然跳过，支持 `.env` 热开关 `ENABLE_WINDOWED_LISTENING` 与全参数热重载
+- **动态占比反推开窗概率与防刷屏冷却**：按实时精力与社交电量（先结算 `advance_time(..., update_last_active=False)` 避免清晨被昨夜快照误判）平滑计算活力因子 $v$，由目标单群监听时间占比上限 `LISTEN_MAX_DUTY_CYCLE=0.15` 与单群掷骰冷却 `RANDOM_LISTEN_ROLL_COOLDOWN_SECONDS=90` 自动反推开窗概率，避免刷屏触发 100% 开窗
+- **静默态环形纯文本微缓存防断层**：`DORMANT` 态仅在内存中保留最近 `15` 条纯文本（不落盘、不识图、不触发动作与学习计数）；被直呼唤醒时按原 `created_at` 顺序仅回填纯文本短期上下文，严禁对旧消息触发静默识图、画像提炼或学习增量
+- **可观测性增强**：管理员指令 `/详细状态` 在群聊中新增「本群监听状态」实时展示（`/状态` 保持精简 7 项不变），`/清空上下文` 同步重置本群窗口态
+- **夜间反思升格主模型与学习来源权重调整**：新增 `GEMINI_REFLECTION_MODEL`（留空默认回退主模型 `GEMINI_MODEL`，而非 `GEMINI_BG_MODEL`），`generate_structured_json()` 支持 `model_override`，并将日记字数硬上限放宽至 `280` 字、`tomorrow_hook` 放宽至 `60` 字（同步更新 `reflection_prompt.md`）；QQ 群聊兴趣演化按 `QQ_INTEREST_WEIGHT=0.5` 降权，同时将 `watched_video` 客观摘要按 `source_ref_id` 持久化去重、以标准权重 `1.0` 纳入兴趣演化与自我知识库闭环；全量离线单测扩充至 105 个用例并全部通过
+
 ## v0.5.0 | 2026-12-25 | 饱食度生理维度、B 站评论区双向交互与视频阅读、指令权限与终端日志升级
 - **饱食度生理维度（Track A）**：SQLite 幂等升级至 `schema_version=4`（`global_state` 新增 `satiety` / `last_fed_at` / `last_food` / `satiety_updated_at`）；实现常规/饭点/休眠三段纯本地 0 Token 懒衰减、吃撑拦截（`>=95`）与单群情绪时间窗限幅、极端饥饿/撑到 `<=40` 字态势短句融合（正常区间 0 额外文本且不破坏固定前缀）；新增热加载食物词典 `prompts/lexicon/foods.txt`、普通指令 `/投喂`（`/喂食`/`/feed`）、自然语言投喂工具 `FeedBotAction` 及饭点低频饥饿主动素材
 - **B 站评论区双向外设与跨平台视频阅读（Track B 四层解耦）**：

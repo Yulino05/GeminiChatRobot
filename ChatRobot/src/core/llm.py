@@ -525,20 +525,21 @@ class GeminiLLM:
         for img in images:
             contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
 
+        bg_model = self.settings.bg_model
         try:
-            chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
+            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "low") or "low"
             cfg_kwargs: dict[str, Any] = {
                 "temperature": _TEMP_STRUCTURED,
                 "max_output_tokens": self._apply_thinking_token_floor(
                     _CAPTION_MAX_OUTPUT_TOKENS,
-                    chat_thinking_level,
+                    bg_thinking_level,
                 ),
             }
-            thinking_cfg = self._build_thinking_config(chat_thinking_level)
+            thinking_cfg = self._build_thinking_config(bg_thinking_level)
             if thinking_cfg is not None:
                 cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._get_client().aio.models.generate_content(
-                model=self.settings.gemini_model,
+                model=bg_model,
                 contents=contents,
                 config=types.GenerateContentConfig(**cfg_kwargs),
             )
@@ -546,7 +547,7 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation="后台图片描述",
-                model=self.settings.gemini_model,
+                model=bg_model,
                 exc=exc,
                 session_id=session_id,
             )
@@ -856,11 +857,12 @@ class GeminiLLM:
         temperature: float | None = None,
         max_output_tokens: int = 800,
         thinking_level: str | None = None,
+        model_override: str | None = None,
         images: Sequence[PreparedImage] = (),
         session_id: str = "",
     ) -> Any:
-        """通用后台原生 Structured Outputs 调用（使用 bg_model、显式 thinking_level，可选附带多模态图片）。"""
-        model_id = self.settings.bg_model
+        """通用后台原生 Structured Outputs 调用（默认使用 bg_model，支持 model_override 与多模态图片）。"""
+        model_id = (model_override or "").strip() or self.settings.bg_model
         temp = self.settings.gemini_bg_temperature if temperature is None else float(temperature)
         effective_level = (
             (thinking_level or "").strip().lower()

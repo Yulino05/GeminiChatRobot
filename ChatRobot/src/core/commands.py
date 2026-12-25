@@ -161,6 +161,7 @@ class CommandHandler:
         get_adapter: Callable[[str], Any] | None = None,
         trigger_bili_browse: Callable[[], Awaitable[Any]] | None = None,
         notify_owners_text: Callable[[str], Awaitable[bool]] | None = None,
+        listening_window: Any = None,
     ) -> None:
         self.cfg = cfg
         self.memory = memory
@@ -175,6 +176,7 @@ class CommandHandler:
         self._get_adapter = get_adapter
         self._trigger_bili_browse = trigger_bili_browse
         self._notify_owners_text = notify_owners_text
+        self._listening_window = listening_window
         self.interjection = interjection
         self.debouncer = debouncer
         self.actions = actions
@@ -830,6 +832,8 @@ class CommandHandler:
             self.debouncer.clear_session(ctx.session_id)
             self.interjection.reset_group(ctx.session_id)
             self.actions.reset_session(ctx.session_id)
+            if self._listening_window is not None:
+                self._listening_window.reset_session(ctx.session_id)
             deleted = self.memory.clear_session_messages(ctx.session_id)
             await self._reply(
                 ctx,
@@ -1280,6 +1284,13 @@ class CommandHandler:
                 f"（AI 自然语言调用：{'开' if self.cfg.enable_ai_action_tools else '关'}）"
             ),
         ]
+        if not ctx.is_private:
+            if self.cfg.enable_windowed_listening and self._listening_window is not None:
+                lines.append(
+                    f"- 本群监听状态：{self._listening_window.get_status_text(ctx.session_id)}"
+                )
+            else:
+                lines.append("- 本群监听状态：常驻监听（窗口门控已关闭）")
         if self._state_engine is not None:
             now_ts = int(time.time())
             st = self._state_engine.advance_time(now_ts, update_last_active=False)

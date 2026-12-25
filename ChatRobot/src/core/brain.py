@@ -13,7 +13,7 @@ import logging
 from pathlib import Path
 import random
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import httpx
 
@@ -46,6 +46,7 @@ from core.identifiers import (
     normalize_user_id,
 )
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
+from core.listening_window import BufferedTextItem, GroupListeningWindowManager
 from core.llm import ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import PreparedImage, download_and_prepare_images
@@ -243,7 +244,10 @@ class BotBrain:
             preset=self.sealed_snapshot.preset,
             reflection_prompt_path=cfg.reflection_prompt_path,
             drift_prompt_path=cfg.drift_check_prompt_path,
-            llm_caller=self._make_bg_structured_caller("夜间反思与漂移检查"),
+            llm_caller=self._make_bg_structured_caller(
+                "夜间反思与漂移检查",
+                model_getter=lambda: self.cfg.reflection_model,
+            ),
         )
         self.lifecycle_scheduler = LifecycleScheduler(
             state_engine=self.state_engine,
@@ -265,6 +269,13 @@ class BotBrain:
         )
         self.interjection = DynamicInterjectionTracker()
         self.peer_breaker = BotPeerBreaker()
+        self.listening_window = GroupListeningWindowManager(
+            direct_window_seconds=cfg.direct_listen_window_seconds,
+            random_window_range=cfg.random_listen_window_range,
+            roll_cooldown_seconds=cfg.random_listen_roll_cooldown_seconds,
+            max_duty_cycle=cfg.listen_max_duty_cycle,
+            ring_buffer_size=cfg.dormant_ring_buffer_size,
+        )
         self.attention = ContextAttentionEngine()
         self.attention_keywords = AttentionKeywordManager(cfg.attention_keywords_path)
         self.stickers = StickerManager(cfg.stickers_dir)
@@ -332,6 +343,7 @@ class BotBrain:
         self._cache_hit_count: int = 0
         self._interest_pending_msgs: dict[SessionId, int] = {}
         self._knowledge_pending_msgs: dict[SessionId, int] = {}
+        self._learned_video_refs: set[str] = set()
         self._last_interest_decay_ts: int = 0
         self._last_snapshot_ts: int = 0
         self._last_proactive_loop_ts: float = 0.0
@@ -380,6 +392,7 @@ class BotBrain:
             get_adapter=self._adapters.get,
             trigger_bili_browse=lambda: self.run_bili_auto_browse_tick(force=True),
             notify_owners_text=self.notify_owners_text,
+            listening_window=self.listening_window,
         )
 
     def _make_bg_structured_caller(
@@ -387,13 +400,16 @@ class BotBrain:
         operation: str,
         *,
         thinking_level: str | None = None,
+        model_getter: Callable[[], str] | None = None,
     ):
         async def _call(prompt: str, schema: dict[str, Any]) -> Any:
+            model_override = model_getter() if model_getter is not None else None
             return await self.llm.generate_structured_json(
                 prompt=prompt,
                 response_schema=schema,
                 operation=operation,
                 thinking_level=thinking_level,
+                model_override=model_override,
             )
 
         return _call
@@ -703,6 +719,13 @@ class BotBrain:
         self.state_engine.enable_satiety = self.cfg.enable_satiety
         self.state_engine.satiety_decay_per_hour = self.cfg.satiety_decay_per_hour
         self.lifecycle_scheduler.enable_satiety = self.cfg.enable_satiety
+        self.listening_window.update_config(
+            direct_window_seconds=self.cfg.direct_listen_window_seconds,
+            random_window_range=self.cfg.random_listen_window_range,
+            roll_cooldown_seconds=self.cfg.random_listen_roll_cooldown_seconds,
+            max_duty_cycle=self.cfg.listen_max_duty_cycle,
+            ring_buffer_size=self.cfg.dormant_ring_buffer_size,
+        )
         if self.cfg.enable_satiety and "feed_bot_ai" not in self.actions.list_tool_names():
             self.actions.register(
                 FeedBotAction(
@@ -1016,6 +1039,7 @@ class BotBrain:
                         updated = await self.interest_service.evaluate_and_update(
                             snippet,
                             now_ts=ts,
+                            weight=self.cfg.qq_interest_weight,
                         )
                         if self.interest_service._last_error_ts == prev_err_ts:
                             self._interest_pending_msgs[sid] = 0
@@ -1118,6 +1142,10 @@ class BotBrain:
                     except Exception as exc:
                         logger.warning("长期学习[自我知识库] 会话 %s 异常: %s", sid, exc)
 
+            # 4.5 纳入近期未学习过的 B 站视频（watched_video）客观摘要，以标准权重 1.0 参与兴趣与知识演化
+            await self._learn_from_watched_videos(ts, summary)
+
+            if self.cfg.enable_self_knowledge_maintenance:
                 if (summary["reflection_ran"] or summary["knowledge_notes_written"] > 0) and (
                     (ts - self._last_snapshot_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS
                 ):
@@ -1134,6 +1162,124 @@ class BotBrain:
                         logger.warning("长期学习[实例快照] 备份失败: %s", exc)
 
         return summary
+
+    def _build_watched_video_learning_material(self, bvid_ref: str, fallback_summary: str) -> str:
+        """优先读取 media_cache 中的视频客观资料，缺失时退回时间线摘要。"""
+        clean_ref = (bvid_ref or "").strip()
+        if clean_ref:
+            cache_key = clean_ref if clean_ref.startswith("video:") else f"video:bili:{clean_ref}"
+            data = self.memory.assets.get_media_cache(cache_key)
+            if isinstance(data, dict):
+                title = str(data.get("title") or "").strip()
+                author = str(data.get("author") or "").strip()
+                obj_summary = str(data.get("summary") or "").strip()
+                hooks = data.get("hooks") if isinstance(data.get("hooks"), list) else []
+                parts = [
+                    f"观看视频：《{title}》（UP主：{author}）" if title else "",
+                    f"客观摘要：{obj_summary}" if obj_summary else "",
+                    f"看点：{'；'.join(str(h) for h in hooks[:4])}" if hooks else "",
+                ]
+                text = "\n".join(p for p in parts if p).strip()
+                if text:
+                    return text
+        return (fallback_summary or "").strip()
+
+    async def _learn_from_watched_videos(self, ts: int, summary: dict[str, Any]) -> None:
+        """抽取近期未学习过的 watched_video 客观摘要（按 source_ref_id 去重），送入兴趣与知识维护。"""
+        if not self.cfg.enable_interest_evolution and not self.cfg.enable_self_knowledge_maintenance:
+            return
+        since_ts = ts - 7 * _LEARNING_DAILY_INTERVAL_SECONDS
+        video_events = self.memory.timeline.get_recent_events(
+            limit=20,
+            event_types=("watched_video",),
+            since_ts=since_ts,
+        )
+        if not video_events:
+            return
+
+        kb_caller = (
+            self._make_bg_structured_caller("视频知识归档")
+            if self.cfg.enable_self_knowledge_maintenance
+            else None
+        )
+        for ev in reversed(video_events):
+            ref_key = (ev.source_ref_id or "").strip() or f"tl:{ev.id}"
+            if ref_key in self._learned_video_refs:
+                continue
+            cache_marker_key = f"learned_video:{ref_key}"
+            if self.memory.assets.get_media_cache(cache_marker_key) is not None:
+                self._learned_video_refs.add(ref_key)
+                continue
+
+            material = self._build_watched_video_learning_material(
+                ev.source_ref_id,
+                ev.first_person_summary,
+            )
+            if not material:
+                self._learned_video_refs.add(ref_key)
+                self.memory.assets.save_media_cache(cache_marker_key, {"learned_at": ts})
+                continue
+
+            had_error = False
+            if self.cfg.enable_interest_evolution:
+                prev_err_ts = self.interest_service._last_error_ts
+                if (
+                    prev_err_ts > 0
+                    and (ts - prev_err_ts) < self.interest_service._error_cooldown_seconds
+                ):
+                    had_error = True
+                else:
+                    try:
+                        updated = await self.interest_service.evaluate_and_update(
+                            material,
+                            now_ts=ts,
+                            weight=1.0,
+                        )
+                        if self.interest_service._last_error_ts != prev_err_ts:
+                            had_error = True
+                        summary["interests_updated"] += len(updated)
+                        if updated:
+                            logger.info(
+                                "长期学习[视频兴趣] %s 更新 %d 条兴趣: %s",
+                                ref_key,
+                                len(updated),
+                                "、".join(f"{it.topic}({it.score:.0f})" for it in updated),
+                            )
+                    except Exception as exc:
+                        had_error = True
+                        logger.warning("长期学习[视频兴趣] %s 异常: %s", ref_key, exc)
+
+            if self.cfg.enable_self_knowledge_maintenance and kb_caller is not None:
+                err_before = self.llm.error_reporter.total_errors
+                try:
+                    decision, note = await self.knowledge_maintainer.process_candidate(
+                        raw_content=material,
+                        source_trust="medium",
+                        source_ref=f"watched_video:{ref_key}",
+                        llm_caller=kb_caller,
+                        now_ts=ts,
+                    )
+                    if (
+                        self.llm.error_reporter.total_errors != err_before
+                        or decision.rejected_reason == "empty_or_malformed_proposal"
+                    ):
+                        had_error = True
+                    if note is not None:
+                        summary["knowledge_notes_written"] += 1
+                        logger.info(
+                            "长期学习[视频知识] %s %s 笔记 %s (%s)",
+                            ref_key,
+                            decision.action,
+                            note.id,
+                            note.title,
+                        )
+                except Exception as exc:
+                    had_error = True
+                    logger.warning("长期学习[视频知识] %s 异常: %s", ref_key, exc)
+
+            if not had_error:
+                self._learned_video_refs.add(ref_key)
+                self.memory.assets.save_media_cache(cache_marker_key, {"learned_at": ts})
 
     async def run_bili_auto_browse_tick(
         self,
@@ -1373,6 +1519,27 @@ class BotBrain:
             eff_prob=eff_prob,
         )
 
+    def _activate_direct_window_and_backfill(
+        self,
+        session_id: SessionId,
+        *,
+        now_ts: float,
+    ) -> int:
+        """开启/续期直呼 5 分钟常驻窗口，并将静默微缓存以纯文本形式补写进短期上下文（绝不触发识图/画像/学习计数）。"""
+        buffered = self.listening_window.activate_direct(session_id, now_ts=now_ts)
+        for item in buffered:
+            self.memory.save_message(
+                session_id=item.session_id,
+                message_id=item.message_id,
+                user_id=item.user_id,
+                nickname=item.nickname,
+                role="user",
+                content=item.content,
+                image_urls=None,
+                created_at=item.created_at,
+            )
+        return len(buffered)
+
     async def _handle_group_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
         allow_public_at = bool(adapter.capabilities.is_public_channel and msg.is_at_bot)
         if not allow_public_at and msg.session_id not in self.cfg.allowed_groups:
@@ -1387,19 +1554,16 @@ class BotBrain:
                 )
             return
 
-        self.memory.upsert_user_profile(
-            session_id=msg.session_id,
-            user_id=msg.user_id,
-            nickname=msg.nickname,
-            memo=None,
-        )
         display_content = (
             self._enrich_at_mentions(msg.session_id, msg.display_content, msg.at_user_ids)
             if msg.at_user_ids
             else msg.display_content
         )
-
         is_public = bool(adapter.capabilities.is_public_channel)
+        use_window_gate = (not is_public) and self.cfg.enable_windowed_listening
+        window_now_ts = time.time()
+        event_ts = float(msg.created_at if msg.created_at else window_now_ts)
+
         if not is_public:
             async def _cmd_send_text(**kwargs: Any) -> int | None:
                 return await self._send_via_adapter_text(adapter, **kwargs)
@@ -1420,8 +1584,50 @@ class BotBrain:
                     send_text=_cmd_send_text,
                 )
             ):
+                if use_window_gate:
+                    self._activate_direct_window_and_backfill(msg.session_id, now_ts=window_now_ts)
                 return
 
+        session_memes = self.memory.get_session_memes(msg.session_id)
+        meme_hits, meme_auto_trigger = self.memes.match_text(msg.text, session_memes=session_memes)
+        called_by_name = any(alias and alias in msg.text for alias in self.cfg.bot_aliases)
+        is_reply_to_bot = self._is_reply_to_bot(msg.session_id, msg.reply_message_id, msg.self_id)
+        is_direct_signal = msg.is_at_bot or called_by_name or meme_auto_trigger or is_reply_to_bot
+
+        if use_window_gate:
+            if is_direct_signal:
+                self._activate_direct_window_and_backfill(msg.session_id, now_ts=window_now_ts)
+            else:
+                st = self.state_engine.advance_time(int(event_ts), update_last_active=False)
+                in_rest = self.state_engine.is_in_rest_period(int(event_ts))
+                allowed, _listen_mode = self.listening_window.evaluate_ambient(
+                    msg.session_id,
+                    st.activity_mode,
+                    window_now_ts,
+                    energy=st.energy,
+                    social_battery=st.social_battery,
+                    in_rest=in_rest,
+                )
+                if not allowed:
+                    self.listening_window.buffer_dormant_message(
+                        msg.session_id,
+                        BufferedTextItem(
+                            session_id=msg.session_id,
+                            user_id=msg.user_id,
+                            nickname=msg.nickname,
+                            content=(display_content or "[图片/表情包]"),
+                            message_id=msg.message_id,
+                            created_at=msg.created_at,
+                        ),
+                    )
+                    return
+
+        self.memory.upsert_user_profile(
+            session_id=msg.session_id,
+            user_id=msg.user_id,
+            nickname=msg.nickname,
+            memo=None,
+        )
         row_id = self.memory.save_message(
             session_id=msg.session_id,
             message_id=msg.message_id,
@@ -1462,11 +1668,6 @@ class BotBrain:
         else:
             self.peer_breaker.on_human_message(msg.session_id)
 
-        session_memes = self.memory.get_session_memes(msg.session_id)
-        meme_hits, meme_auto_trigger = self.memes.match_text(msg.text, session_memes=session_memes)
-        called_by_name = any(alias and alias in msg.text for alias in self.cfg.bot_aliases)
-        is_reply_to_bot = self._is_reply_to_bot(msg.session_id, msg.reply_message_id, msg.self_id)
-        is_direct_signal = msg.is_at_bot or called_by_name or meme_auto_trigger or is_reply_to_bot
         # 仅被直呼时视为实际互动（扣精力并刷新 last_active_ts）；路过围观不扣精力、不打断白天静默恢复
         self.state_engine.observe_signal(
             self._build_physical_signal(
@@ -1982,6 +2183,12 @@ class BotBrain:
             replied_user_ids=[uid for uid, _ in summary.unique_senders],
         )
         self.actions.notify_bot_replied(session_id)
+        if (
+            not is_private
+            and not adapter.capabilities.is_public_channel
+            and self.cfg.enable_windowed_listening
+        ):
+            self.listening_window.renew_direct_if_active(session_id, now_ts=time.time())
         self._reply_count += 1
         if not is_private and self.cfg.bot_peer_users and any(
             it.user_id in self.cfg.bot_peer_users for it in items

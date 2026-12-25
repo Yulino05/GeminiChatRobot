@@ -375,6 +375,11 @@ class StateEngine:
         """映射为中文可读饱食度档位。"""
         return get_satiety_label(satiety)
 
+    def is_in_rest_period(self, now_ts: int | None = None) -> bool:
+        """判断当前是否处于低电量概率静默休整期内。"""
+        ts = int(now_ts if now_ts is not None else time.time())
+        return self._low_battery_rest_until_ts > ts
+
     def _satiety_decay_multiplier(
         self,
         ts: int,

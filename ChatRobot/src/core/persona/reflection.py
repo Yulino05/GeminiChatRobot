@@ -238,12 +238,12 @@ class ReflectionService:
         raw_signal = raw.get("owner_signal")
         owner_signal = str(raw_signal).strip()[:120] if isinstance(raw_signal, str) and raw_signal.strip() else None
 
-        diary = str(raw.get("diary") or "").strip()[:140]
+        diary = str(raw.get("diary") or "").strip()[:280]
         if not diary:
             return None
 
         raw_hook = raw.get("tomorrow_hook")
-        tomorrow_hook = str(raw_hook).strip()[:40] if isinstance(raw_hook, str) and raw_hook.strip() else None
+        tomorrow_hook = str(raw_hook).strip()[:60] if isinstance(raw_hook, str) and raw_hook.strip() else None
 
         # 慢语义校准写回 state.py（含限幅 tomorrow_mood_bias 与次日 P6 低落线索）
         self.state_engine.apply_reflection_calibration(

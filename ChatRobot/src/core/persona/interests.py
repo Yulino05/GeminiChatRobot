@@ -90,12 +90,14 @@ class InterestService:
         raw_items: Any,
         *,
         now_ts: int | None = None,
+        weight: float = 1.0,
     ) -> list[InterestItem]:
-        """严格校验并应用结构化兴趣更新：空数组不写库，畸形或非枚举 delta 安全丢弃。"""
+        """严格校验并应用结构化兴趣更新：空数组不写库，畸形或非枚举 delta 安全丢弃；支持来源权重缩放。"""
         if not isinstance(raw_items, list) or not raw_items:
             return []
 
         ts = int(now_ts if now_ts is not None else time.time())
+        eff_weight = max(0.0, float(weight))
         updated: list[InterestItem] = []
 
         for entry in raw_items:
@@ -120,10 +122,11 @@ class InterestService:
             raw_origin_note = entry.get("origin_note")
             origin_note = str(raw_origin_note).strip() if isinstance(raw_origin_note, str) else ""
             stance_note = str(entry.get("stance_note") or "").strip()[:30]
+            weighted_delta = round(raw_delta * eff_weight, 2)
 
             existing = self.store.find_by_normalized_topic(topic)
             if existing is not None:
-                new_score = max(0.0, min(100.0, existing.score + raw_delta))
+                new_score = max(0.0, min(100.0, existing.score + weighted_delta))
                 saved = self.store.upsert_interest(
                     topic=existing.topic,
                     score=new_score,
@@ -135,10 +138,10 @@ class InterestService:
                 )
                 updated.append(saved)
             else:
-                # 对未建档的新主题，delta == 0 视为无实质兴趣波动，不写脏数据
-                if raw_delta == 0:
+                # 对未建档的新主题，delta == 0 或缩放后为 0 视为无实质兴趣波动，不写脏数据
+                if raw_delta == 0 or weighted_delta == 0.0:
                     continue
-                init_score = max(0.0, min(100.0, 50.0 + raw_delta))
+                init_score = max(0.0, min(100.0, 50.0 + weighted_delta))
                 saved = self.store.upsert_interest(
                     topic=topic,
                     score=init_score,
@@ -157,6 +160,7 @@ class InterestService:
         recent_materials: str,
         *,
         now_ts: int | None = None,
+        weight: float = 1.0,
     ) -> list[InterestItem]:
         """调用后台结构化模型评估兴趣变化并安全落库（异常静默降级 + 短冷却，不脏写）。"""
         if not (recent_materials or "").strip() or self._llm_caller is None:
@@ -174,7 +178,7 @@ class InterestService:
         if raw_result is None:
             self._last_error_ts = ts
             return []
-        return self.apply_llm_updates(raw_result, now_ts=ts)
+        return self.apply_llm_updates(raw_result, now_ts=ts, weight=weight)
 
     def decay_stale_interests(
         self,

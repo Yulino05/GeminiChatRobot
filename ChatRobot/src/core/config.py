@@ -350,6 +350,7 @@ class Settings:
     gemini_api_key: str = ""
     gemini_model: str = "gemini-helium"
     gemini_bg_model: str = ""
+    gemini_reflection_model: str = ""
     gemini_summary_model: str = ""
     gemini_embedding_model: str = "gemini-embedding-001"
     gemini_chat_temperature: float = 0.85
@@ -396,6 +397,12 @@ class Settings:
     allow_ambient_pass: bool = True
     repeat_plus_one_probability: float = 0.25
     enable_ai_action_tools: bool = True
+    enable_windowed_listening: bool = True
+    direct_listen_window_seconds: float = 300.0
+    random_listen_window_range: tuple[float, float] = (90.0, 180.0)
+    random_listen_roll_cooldown_seconds: float = 90.0
+    listen_max_duty_cycle: float = 0.15
+    dormant_ring_buffer_size: int = 15
     enable_satiety: bool = True
     satiety_decay_per_hour: float = 8.0
     enable_video_watcher: bool = True
@@ -419,6 +426,7 @@ class Settings:
     learning_tick_seconds: float = 600.0
     enable_interest_evolution: bool = True
     interest_evolution_interval_messages: int = 25
+    qq_interest_weight: float = 0.5
     enable_daily_reflection: bool = True
     reflection_trigger_hour: int = 3
     enable_weekly_drift_check: bool = True
@@ -465,6 +473,7 @@ class Settings:
         self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
         self.gemini_model = env.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
         self.gemini_bg_model = env.get("GEMINI_BG_MODEL", "").strip()
+        self.gemini_reflection_model = env.get("GEMINI_REFLECTION_MODEL", "").strip()
         self.gemini_summary_model = env.get("GEMINI_SUMMARY_MODEL", "").strip()
         self.gemini_embedding_model = (
             env.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
@@ -662,6 +671,42 @@ class Settings:
             max_val=1.0,
         )
         self.enable_ai_action_tools = _parse_bool(env.get("ENABLE_AI_ACTION_TOOLS", ""), default=True)
+        self.enable_windowed_listening = _parse_bool(
+            env.get("ENABLE_WINDOWED_LISTENING", ""),
+            default=True,
+        )
+        self.direct_listen_window_seconds = _safe_float(
+            env.get("DIRECT_LISTEN_WINDOW_SECONDS", ""),
+            fallback=self.direct_listen_window_seconds,
+            field_name="DIRECT_LISTEN_WINDOW_SECONDS",
+            min_val=10.0,
+            max_val=3600.0,
+        )
+        self.random_listen_window_range = _parse_float_range(
+            env.get("RANDOM_LISTEN_WINDOW_SECONDS", ""),
+            fallback=self.random_listen_window_range,
+            field_name="RANDOM_LISTEN_WINDOW_SECONDS",
+        )
+        self.random_listen_roll_cooldown_seconds = _safe_float(
+            env.get("RANDOM_LISTEN_ROLL_COOLDOWN_SECONDS", ""),
+            fallback=self.random_listen_roll_cooldown_seconds,
+            field_name="RANDOM_LISTEN_ROLL_COOLDOWN_SECONDS",
+            min_val=0.0,
+            max_val=3600.0,
+        )
+        self.listen_max_duty_cycle = _safe_float(
+            env.get("LISTEN_MAX_DUTY_CYCLE", ""),
+            fallback=self.listen_max_duty_cycle,
+            field_name="LISTEN_MAX_DUTY_CYCLE",
+            min_val=0.0,
+            max_val=0.95,
+        )
+        self.dormant_ring_buffer_size = _safe_int(
+            env.get("DORMANT_RING_BUFFER_SIZE", ""),
+            fallback=self.dormant_ring_buffer_size,
+            field_name="DORMANT_RING_BUFFER_SIZE",
+            min_val=0,
+        )
         self.enable_satiety = _parse_bool(env.get("ENABLE_SATIETY", ""), default=True)
         self.satiety_decay_per_hour = _safe_float(
             env.get("SATIETY_DECAY_PER_HOUR", ""),
@@ -753,6 +798,13 @@ class Settings:
             fallback=self.interest_evolution_interval_messages,
             field_name="INTEREST_EVOLUTION_INTERVAL_MESSAGES",
             min_val=5,
+        )
+        self.qq_interest_weight = _safe_float(
+            env.get("QQ_INTEREST_WEIGHT", ""),
+            fallback=self.qq_interest_weight,
+            field_name="QQ_INTEREST_WEIGHT",
+            min_val=0.0,
+            max_val=2.0,
         )
         self.enable_daily_reflection = _parse_bool(
             env.get("ENABLE_DAILY_REFLECTION", ""),
@@ -921,8 +973,13 @@ class Settings:
 
     @property
     def bg_model(self) -> str:
-        """MUAI 后台任务（兴趣/反思/漂移/主动/知识维护）模型，未配置时回退主模型。"""
+        """MUAI 后台任务（兴趣/漂移/主动/知识维护/识图）模型，未配置时回退主模型。"""
         return self.gemini_bg_model or self.gemini_model
+
+    @property
+    def reflection_model(self) -> str:
+        """夜间反思与日记专用模型（留空默认回退主模型 GEMINI_MODEL，而非 GEMINI_BG_MODEL）。"""
+        return self.gemini_reflection_model or self.gemini_model
 
     @property
     def owner_ids(self) -> set[UserId]:

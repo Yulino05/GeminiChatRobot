@@ -355,6 +355,7 @@ class TestBrainRuntime(unittest.TestCase):
             cfg.owner_users = {"qq:user:10001"}
             cfg.admin_users = {"qq:user:10001"}
             cfg.enable_auto_learning_loop = True
+            cfg.enable_windowed_listening = False
             cfg.interest_evolution_interval_messages = 5
             cfg.self_knowledge_interval_messages = 5
             cfg.reflection_trigger_hour = 3
