@@ -12,7 +12,13 @@ from typing import Any, Awaitable, Callable
 from actions import ActionRegistry
 from core.changelog_tool import ChangelogManager
 from core.config import Settings
-from core.content_assets import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
+from core.content_assets import (
+    CatchphraseManager,
+    FoodLexiconManager,
+    MemeManager,
+    StickerManager,
+    extract_sticker_tag,
+)
 from core.identifiers import (
     SessionId,
     UserId,
@@ -114,6 +120,8 @@ class CommandHandler:
         on_reply_increment: Callable[[], None],
         state_engine: Any = None,
         instance_id: str = "",
+        foods: FoodLexiconManager | None = None,
+        feed_bot: Callable[[str, SessionId], dict[str, Any]] | None = None,
     ) -> None:
         self.cfg = cfg
         self.memory = memory
@@ -122,6 +130,8 @@ class CommandHandler:
         self.stickers = stickers
         self.catchphrases = catchphrases
         self.memes = memes
+        self.foods = foods or FoodLexiconManager(cfg.foods_path)
+        self._feed_bot = feed_bot
         self.interjection = interjection
         self.debouncer = debouncer
         self.actions = actions
@@ -178,6 +188,8 @@ class CommandHandler:
             return True
         if await self._handle_changelog_query(ctx, cmd):
             return True
+        if await self._handle_feed_command(ctx, cmd, pfx):
+            return True
 
         skill_ctx = SkillCommandContext(
             session_id=ctx.session_id,
@@ -219,7 +231,7 @@ class CommandHandler:
             lines = [
                 f"喵~ 我是{self.cfg.bot_name}！私聊里直接发消息就行（指令可写 {pfx}/xxx 或直接 /xxx）：",
                 "1. 直接文字、发图片/表情包，或引用消息和我聊",
-                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索",
+                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 给{self.cfg.bot_name}投喂",
                 f"3. {pfx}/总结 [数量/时间] — 总结私聊记录（如 {pfx}/总结、{pfx}/总结 今天）",
                 f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 备注 | {pfx}/看档案 | {pfx}/更新日志",
             ]
@@ -227,7 +239,7 @@ class CommandHandler:
             lines = [
                 f"喵~ 我是{self.cfg.bot_name}！群内指令请加前缀「{self.cfg.command_prefix}」（或 @我）：",
                 "1. 直接 @我 或叫我名字，就能陪你聊天、看图、接热梗、使用已装技能、自然语言点名互动",
-                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/更新日志 — 查看最近更新",
+                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 投喂 | {pfx}/更新日志 — 查看最近更新",
                 f"3. {pfx}/总结 [数量/时间] — 总结群聊内容（如 {pfx}/总结、{pfx}/总结 100、{pfx}/总结 今天）",
                 f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 [@群友] 备注 | {pfx}/关系 @A @B 关系 | {pfx}/看档案",
             ]
@@ -268,6 +280,78 @@ class CommandHandler:
         if arg.isdigit():
             limit = max(1, min(12, int(arg)))
         await self._reply(ctx, self.changelog.format_for_command(limit=limit))
+        return True
+
+    async def _handle_feed_command(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        matched_prefix = ""
+        for prefix in ("/投喂", "/喂食", "/feed"):
+            if cmd == prefix or cmd.startswith(prefix + " "):
+                matched_prefix = prefix
+                break
+        if not matched_prefix:
+            return False
+
+        if not self.cfg.enable_satiety or self._state_engine is None:
+            await self._reply(ctx, "饱食度模块暂时关闭中呢喵~")
+            return True
+
+        food_arg = cmd[len(matched_prefix) :].strip()
+        now_ts = int(time.time())
+        if not food_arg:
+            st = self._state_engine.advance_time(now_ts, update_last_active=False)
+            label = self._state_engine.get_satiety_label(st.satiety)
+            await self._reply(
+                ctx,
+                f"用法：{pfx}/投喂 <食物>（例如：{pfx}/投喂 小鱼干）\n"
+                f"当前饱食度状态：{label}（{st.satiety:.0f}/100）",
+            )
+            return True
+
+        if self._feed_bot is not None:
+            feed_res = self._feed_bot(food_arg, ctx.session_id)
+            accepted = bool(feed_res.get("accepted"))
+            food_name = str(feed_res.get("food_name") or food_arg)
+            satiety_after = float(feed_res.get("satiety_after", 0.0))
+            satiety_label = str(feed_res.get("satiety_label") or "")
+            mood_delta = float(feed_res.get("mood_delta", 0.0))
+            reaction = str(feed_res.get("reaction") or "").strip()
+        else:
+            entry = self.foods.resolve_food(food_arg)
+            res = self._state_engine.feed(
+                food_name=entry.name,
+                satiety_delta=entry.satiety_delta,
+                mood_delta=entry.mood_delta,
+                session_id=ctx.session_id,
+                now_ts=now_ts,
+            )
+            accepted = res.accepted
+            food_name = entry.name
+            satiety_after = res.satiety_after
+            satiety_label = res.satiety_label
+            mood_delta = entry.mood_delta
+            reaction = entry.reaction
+
+        if not accepted:
+            await self._reply(
+                ctx,
+                f"呜呜真的吃不下了喵！肚子已经圆滚滚的了（{satiety_label}，{satiety_after:.0f}/100），"
+                f"先把「{food_name}」收起来一会儿再吃吧~",
+            )
+            self._on_reply_increment()
+            return True
+
+        if reaction:
+            body = f"收到「{food_name}」啦！{reaction}"
+        elif mood_delta < 0:
+            body = f"皱着眉头咬了一口「{food_name}」……唔、怪怪的味道！"
+        else:
+            body = f"啊呜一口吃掉「{food_name}」啦喵~ 好吃！"
+
+        await self._reply(
+            ctx,
+            f"{body}（当前：{satiety_label} {satiety_after:.0f}/100）",
+        )
+        self._on_reply_increment()
         return True
 
     async def _handle_summary(self, ctx: CommandContext, cmd: str) -> bool:
@@ -747,8 +831,13 @@ class CommandHandler:
 
         if self._state_engine is not None:
             st = self._state_engine.advance_time(int(time.time()), update_last_active=False)
+            satiety_part = (
+                f" · {self._state_engine.get_satiety_label(st.satiety)}"
+                if self.cfg.enable_satiety
+                else ""
+            )
             mood_line = (
-                f"- 当前情绪：{st.activity_mode}"
+                f"- 当前情绪：{st.activity_mode}{satiety_part}"
                 f"（情绪 {st.mood:.0f} / 精力 {st.energy:.0f} / 社交电量 {st.social_battery:.0f}）"
             )
         else:
@@ -809,8 +898,32 @@ class CommandHandler:
             ),
         ]
         if self._state_engine is not None:
-            st = self._state_engine.get_state()
+            now_ts = int(time.time())
+            st = self._state_engine.advance_time(now_ts, update_last_active=False)
+            if self.cfg.enable_satiety:
+                sat_label = self._state_engine.get_satiety_label(st.satiety)
+                last_food_text = st.last_food or "暂无"
+                last_fed_desc = self._format_elapsed_since(st.last_fed_at, now_ts)
+                lines.append(
+                    f"- 饱食度：{st.satiety:.1f}/100（{sat_label} | 上次投喂：{last_food_text} / {last_fed_desc}"
+                    f" | 衰减：{self.cfg.satiety_decay_per_hour:.1f}/h）"
+                )
+            else:
+                lines.append("- 饱食度：已关闭")
             # 群聊严格隐藏 owner_signal_note 等私密字段，仅主人私聊可见
             if ctx.is_private and self._is_owner(ctx.user_id) and st.owner_signal_note:
                 lines.append(f"- 近期反思线索（仅私聊可见）：{st.owner_signal_note}")
         await self._reply(ctx, "\n".join(lines))
+
+    @staticmethod
+    def _format_elapsed_since(ts: int, now_ts: int) -> str:
+        if ts <= 0:
+            return "尚未投喂"
+        elapsed = max(0, int(now_ts) - int(ts))
+        if elapsed < 60:
+            return "刚刚"
+        if elapsed < 3600:
+            return f"{elapsed // 60} 分钟前"
+        if elapsed < 86400:
+            return f"{elapsed / 3600:.1f} 小时前"
+        return f"{elapsed // 86400} 天前"

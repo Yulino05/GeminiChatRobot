@@ -38,6 +38,23 @@ MAX_GLOBAL_WINDOW_SOCIAL_DELTA: float = 22.0
 MAX_GLOBAL_WINDOW_ENERGY_DELTA: float = 14.0
 # 单条态势短句最大字符数红线
 MAX_TONE_CUE_CHARS: int = 40
+# 饱食度生理维度常数
+DEFAULT_SATIETY: float = 70.0
+DEFAULT_SATIETY_DECAY_PER_HOUR: float = 8.0
+SATIETY_HUNGRY_THRESHOLD: float = 20.0
+SATIETY_SLIGHTLY_HUNGRY_THRESHOLD: float = 35.0
+SATIETY_COMFORT_MAX: float = 85.0
+SATIETY_FULL_THRESHOLD: float = 95.0
+SATIETY_RECENT_STUFFED_WINDOW_SECONDS: int = 1800
+MAX_LAST_FOOD_CHARS: int = 24
+SATIETY_SLEEP_DECAY_MULTIPLIER: float = 0.35
+SATIETY_MEAL_DECAY_MULTIPLIER: float = 1.25
+# 饭点时间窗（左闭右开，单位：当天分钟数）：07:00-09:00, 11:30-13:30, 17:30-20:00
+_MEAL_TIME_WINDOWS_MINUTES: tuple[tuple[int, int], ...] = (
+    (7 * 60, 9 * 60),
+    (11 * 60 + 30, 13 * 60 + 30),
+    (17 * 60 + 30, 20 * 60),
+)
 # 低电量概率静默休整期时长范围（秒，5–15 分钟，恰好配合 5 分钟白天静默回血）
 LOW_BATTERY_REST_MIN_SECONDS: int = 300
 LOW_BATTERY_REST_MAX_SECONDS: int = 900
@@ -82,6 +99,16 @@ DEFAULT_CUE_POOL: dict[str, tuple[str, ...]] = {
 
 DEFAULT_P7_LOW_SOCIAL_GROUP_CUE: str = "没太大说话欲，简短应个声或丢个短词"
 
+# 极端饱食度体感短句池（严格 <= 40 字，无具体数值、无跨群诱因泄漏）
+SATIETY_HUNGRY_CUES: tuple[str, ...] = (
+    "肚子饿得咕咕叫，说话有点没力气，顺嘴带点想吃东西的念头",
+    "饿扁了有点蔫，正常接话但字里行间透出点嘴馋和想觅食",
+)
+SATIETY_STUFFED_CUES: tuple[str, ...] = (
+    "刚吃得太饱有点撑，懒洋洋窝着回话，语气松软带点满足感",
+    "吃撑了动弹不得，慢吞吞随口接一句，不想再提吃的了",
+)
+
 DEFAULT_TENDENCY_MAP: dict[str, str] = {
     "P1": "半句到 1 句，带一点倦意",
     "P2": "1 句偏短，语气软些但不装满血",
@@ -106,6 +133,37 @@ def is_in_sleep_hours(local_hour: int, sleep_hours: tuple[int, int]) -> bool:
     if start < end:
         return start <= h < end
     return h >= start or h < end
+
+
+def is_in_meal_time(
+    now_ts: int,
+    *,
+    local_hour: int | None = None,
+    local_minute: int | None = None,
+) -> bool:
+    """判断当前本地时间是否落在三餐饭点窗口（07:00-09:00 / 11:30-13:30 / 17:30-20:00）。"""
+    if local_hour is not None:
+        h = int(local_hour) % 24
+        m = int(local_minute or 0) % 60
+    else:
+        dt = datetime.fromtimestamp(now_ts)
+        h, m = dt.hour, dt.minute
+    minutes = h * 60 + m
+    return any(start <= minutes < end for start, end in _MEAL_TIME_WINDOWS_MINUTES)
+
+
+def get_satiety_label(satiety: float) -> str:
+    """将饱食度数值映射为中文可读档位。"""
+    val = _clamp(satiety, 0.0, 100.0)
+    if val < SATIETY_HUNGRY_THRESHOLD:
+        return "饿扁了"
+    if val < SATIETY_SLIGHTLY_HUNGRY_THRESHOLD:
+        return "有点饿"
+    if val <= SATIETY_COMFORT_MAX:
+        return "刚好"
+    if val < SATIETY_FULL_THRESHOLD:
+        return "吃饱了"
+    return "吃撑了"
 
 
 def _derive_activity_mode(
@@ -141,6 +199,25 @@ class GlobalStateSnapshot:
     last_reflection_ts: int = 0
     last_drift_check_ts: int = 0
     updated_at: int = 0
+    satiety: float = DEFAULT_SATIETY
+    last_fed_at: int = 0
+    last_food: str = ""
+    satiety_updated_at: int = 0
+
+
+@dataclass(frozen=True)
+class FeedResult:
+    """单次投喂结算结果。"""
+
+    accepted: bool
+    rejected_reason: str = ""
+    food_name: str = ""
+    satiety_before: float = DEFAULT_SATIETY
+    satiety_after: float = DEFAULT_SATIETY
+    mood_before: float = 60.0
+    mood_after: float = 60.0
+    applied_mood_delta: float = 0.0
+    satiety_label: str = "刚好"
 
 
 @dataclass(frozen=True)
@@ -229,11 +306,15 @@ class StateEngine:
         knobs: PresetKnobs | None = None,
         cue_overrides: dict[str, tuple[str, ...]] | None = None,
         rng: random.Random | None = None,
+        enable_satiety: bool = True,
+        satiety_decay_per_hour: float = DEFAULT_SATIETY_DECAY_PER_HOUR,
     ) -> None:
         self._db = db
         self.knobs = knobs or PresetKnobs()
         self.cue_overrides = dict(cue_overrides or {})
         self._rng = rng or random.Random()
+        self.enable_satiety: bool = bool(enable_satiety)
+        self.satiety_decay_per_hour: float = max(0.0, float(satiety_decay_per_hour))
         # 单群时间窗累计器：session_id -> deque[(ts, mood_delta, social_delta, energy_delta)]
         self._group_windows: dict[SessionId, deque[tuple[int, float, float, float]]] = {}
         # 全局时间窗累计器（防多群叠加抽干精力）
@@ -254,10 +335,11 @@ class StateEngine:
                         last_active_ts, tomorrow_mood_bias, last_cue_id,
                         owner_signal_note, owner_signal_expires_ts,
                         consecutive_ignored, last_proactive_ts,
-                        last_reflection_ts, last_drift_check_ts, updated_at
-                    ) VALUES (1, ?, 80.0, 80.0, '活跃', 0, 0.0, '', NULL, 0, 0, 0, 0, 0, ?)
+                        last_reflection_ts, last_drift_check_ts, updated_at,
+                        satiety, last_fed_at, last_food, satiety_updated_at
+                    ) VALUES (1, ?, 80.0, 80.0, '活跃', 0, 0.0, '', NULL, 0, 0, 0, 0, 0, ?, ?, 0, '', 0)
                     """,
-                    (self.knobs.mood_baseline, now),
+                    (self.knobs.mood_baseline, now, DEFAULT_SATIETY),
                 )
 
     def get_state(self) -> GlobalStateSnapshot:
@@ -266,6 +348,7 @@ class StateEngine:
         if row is None:
             self._ensure_row()
             return self.get_state()
+        keys = set(row.keys())
         return GlobalStateSnapshot(
             mood=float(row["mood"]),
             energy=float(row["energy"]),
@@ -281,6 +364,165 @@ class StateEngine:
             last_reflection_ts=int(row["last_reflection_ts"] or 0),
             last_drift_check_ts=int(row["last_drift_check_ts"] or 0),
             updated_at=int(row["updated_at"] or 0),
+            satiety=float(row["satiety"]) if "satiety" in keys and row["satiety"] is not None else DEFAULT_SATIETY,
+            last_fed_at=int(row["last_fed_at"] or 0) if "last_fed_at" in keys else 0,
+            last_food=str(row["last_food"] or "") if "last_food" in keys else "",
+            satiety_updated_at=int(row["satiety_updated_at"] or 0) if "satiety_updated_at" in keys else 0,
+        )
+
+    @staticmethod
+    def get_satiety_label(satiety: float) -> str:
+        """映射为中文可读饱食度档位。"""
+        return get_satiety_label(satiety)
+
+    def _satiety_decay_multiplier(
+        self,
+        ts: int,
+        *,
+        local_hour: int | None = None,
+        local_minute: int | None = None,
+    ) -> float:
+        hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(ts).hour
+        if is_in_sleep_hours(hour, self.knobs.sleep_hours):
+            return SATIETY_SLEEP_DECAY_MULTIPLIER
+        if is_in_meal_time(ts, local_hour=local_hour, local_minute=local_minute):
+            return SATIETY_MEAL_DECAY_MULTIPLIER
+        return 1.0
+
+    def apply_satiety_decay(
+        self,
+        st: GlobalStateSnapshot,
+        now_ts: int,
+        *,
+        local_hour: int | None = None,
+        local_minute: int | None = None,
+    ) -> GlobalStateSnapshot:
+        """按休眠(0.35x)/饭点(1.25x)/常规(1.0x)分段系数懒结算饱食度衰减，首次老库升级不倒扣。"""
+        ts = int(now_ts)
+        if not self.enable_satiety:
+            if st.satiety_updated_at <= 0:
+                st.satiety_updated_at = ts
+            return st
+
+        if st.satiety_updated_at <= 0:
+            st.satiety_updated_at = ts
+            return st
+
+        if ts <= st.satiety_updated_at:
+            return st
+
+        base_rate = max(0.0, float(self.satiety_decay_per_hour))
+        if base_rate <= 0.0:
+            st.satiety_updated_at = ts
+            return st
+
+        total_sec = ts - st.satiety_updated_at
+        if local_hour is not None:
+            mult = self._satiety_decay_multiplier(
+                ts,
+                local_hour=local_hour,
+                local_minute=local_minute,
+            )
+            decay = (total_sec / 3600.0) * base_rate * mult
+        else:
+            # 按 15 分钟分段积分，兼顾跨休眠/跨饭点精度与离线长跨度性能
+            capped_sec = min(total_sec, 72 * 3600)
+            slice_sec = 900
+            cur = st.satiety_updated_at
+            end = st.satiety_updated_at + capped_sec
+            decay = 0.0
+            while cur < end and decay < st.satiety:
+                step = min(slice_sec, end - cur)
+                mid = cur + step // 2
+                mult = self._satiety_decay_multiplier(mid)
+                decay += (step / 3600.0) * base_rate * mult
+                cur += step
+
+        st.satiety = _clamp(st.satiety - decay, 0.0, 100.0)
+        st.satiety_updated_at = ts
+        return st
+
+    def feed(
+        self,
+        food_name: str,
+        satiety_delta: float,
+        mood_delta: float,
+        session_id: SessionId | str = "",
+        now_ts: int | None = None,
+        *,
+        local_hour: int | None = None,
+        local_minute: int | None = None,
+    ) -> FeedResult:
+        """执行一次本地 0 Token 投喂结算：先衰减、吃撑(>=95)拒绝、情绪增量复用单群时间窗限幅。"""
+        ts = int(now_ts if now_ts is not None else time.time())
+        clean_food = (food_name or "").strip()[:MAX_LAST_FOOD_CHARS] or "神秘小零食"
+        hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(ts).hour
+        state = self.advance_time(
+            ts,
+            local_hour=hour,
+            local_minute=local_minute,
+            persist=False,
+            update_last_active=False,
+        )
+
+        satiety_before = state.satiety
+        mood_before = state.mood
+
+        if not self.enable_satiety:
+            return FeedResult(
+                accepted=False,
+                rejected_reason="disabled",
+                food_name=clean_food,
+                satiety_before=satiety_before,
+                satiety_after=state.satiety,
+                mood_before=mood_before,
+                mood_after=state.mood,
+                applied_mood_delta=0.0,
+                satiety_label=get_satiety_label(state.satiety),
+            )
+
+        if state.satiety >= SATIETY_FULL_THRESHOLD:
+            state.updated_at = ts
+            self.save_state(state)
+            return FeedResult(
+                accepted=False,
+                rejected_reason="stuffed",
+                food_name=clean_food,
+                satiety_before=satiety_before,
+                satiety_after=state.satiety,
+                mood_before=mood_before,
+                mood_after=state.mood,
+                applied_mood_delta=0.0,
+                satiety_label=get_satiety_label(state.satiety),
+            )
+
+        raw_mood = float(mood_delta)
+        sid = str(session_id or "").strip()
+        if sid:
+            eff_mood, _, _ = self._clamp_group_window_deltas(sid, ts, raw_mood, 0.0, 0.0)
+            if not is_private_session_id(sid):
+                eff_mood, _, _ = self._clamp_global_window_deltas(ts, eff_mood, 0.0, 0.0)
+        else:
+            eff_mood = _clamp(raw_mood, -MAX_GROUP_WINDOW_MOOD_DELTA, MAX_GROUP_WINDOW_MOOD_DELTA)
+
+        state.satiety = _clamp(state.satiety + max(0.0, float(satiety_delta)), 0.0, 100.0)
+        state.mood = _clamp(state.mood + eff_mood, 0.0, 100.0)
+        state.last_fed_at = ts
+        state.last_food = clean_food
+        state.satiety_updated_at = ts
+        state.updated_at = ts
+        self.save_state(state)
+
+        return FeedResult(
+            accepted=True,
+            rejected_reason="",
+            food_name=clean_food,
+            satiety_before=satiety_before,
+            satiety_after=state.satiety,
+            mood_before=mood_before,
+            mood_after=state.mood,
+            applied_mood_delta=eff_mood,
+            satiety_label=get_satiety_label(state.satiety),
         )
 
     def boost_with_catnip(self, now_ts: int | None = None) -> GlobalStateSnapshot:
@@ -316,7 +558,11 @@ class StateEngine:
                     last_proactive_ts = ?,
                     last_reflection_ts = ?,
                     last_drift_check_ts = ?,
-                    updated_at = ?
+                    updated_at = ?,
+                    satiety = ?,
+                    last_fed_at = ?,
+                    last_food = ?,
+                    satiety_updated_at = ?
                 WHERE id = 1
                 """,
                 (
@@ -334,6 +580,10 @@ class StateEngine:
                     int(state.last_reflection_ts),
                     int(state.last_drift_check_ts),
                     int(state.updated_at or time.time()),
+                    _clamp(state.satiety, 0.0, 100.0),
+                    max(0, int(state.last_fed_at)),
+                    (state.last_food or "").strip()[:MAX_LAST_FOOD_CHARS],
+                    max(0, int(state.satiety_updated_at)),
                 ),
             )
 
@@ -342,12 +592,21 @@ class StateEngine:
         now_ts: int,
         *,
         local_hour: int | None = None,
+        local_minute: int | None = None,
         persist: bool = True,
         update_last_active: bool = True,
     ) -> GlobalStateSnapshot:
-        """按经过时间推进指数回弹、静默恢复与休眠恢复（以 updated_at 为增量结算时钟，杜绝重复计息）。"""
+        """按经过时间推进指数回弹、静默恢复、休眠恢复与饱食度懒衰减（以 updated_at 为增量结算时钟，杜绝重复计息）。"""
         state = self.get_state()
         hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(now_ts).hour
+
+        # 独立时钟结算饱食度衰减（避免与情绪 updated_at 互相干扰）
+        self.apply_satiety_decay(
+            state,
+            now_ts,
+            local_hour=local_hour,
+            local_minute=local_minute,
+        )
 
         anchor_ts = (
             state.updated_at
@@ -373,7 +632,7 @@ class StateEngine:
                 100.0,
             )
 
-            # 精力恢复：休眠时段快速恢复（+18/h），白天距上次实际互动静默 >= 5 分钟缓慢恢复（+5/h，上限 90）
+            # 精力恢复：休眠时段快速恢复（+18/h），白天距上次实际互动静默 >= 5 分钟缓慢恢复（+5/h，上限 90；饿扁了轻微压低至 75）
             if is_in_sleep_hours(hour, self.knobs.sleep_hours):
                 state.energy = _clamp(
                     state.energy + step_hours * 18.0 * self.knobs.energy_recover_rate,
@@ -381,11 +640,13 @@ class StateEngine:
                     100.0,
                 )
             elif idle_sec >= 300.0:
-                state.energy = _clamp(
-                    min(90.0, state.energy + step_hours * 5.0 * self.knobs.energy_recover_rate),
-                    0.0,
-                    100.0,
-                )
+                energy_cap = 75.0 if (self.enable_satiety and state.satiety < SATIETY_HUNGRY_THRESHOLD) else 90.0
+                if state.energy < energy_cap:
+                    state.energy = _clamp(
+                        min(energy_cap, state.energy + step_hours * 5.0 * self.knobs.energy_recover_rate),
+                        0.0,
+                        100.0,
+                    )
 
         # 过期低落线索自动清理
         if state.owner_signal_note and state.owner_signal_expires_ts > 0 and now_ts >= state.owner_signal_expires_ts:
@@ -508,6 +769,11 @@ class StateEngine:
         if any(w in text for w in _WEAK_NEGATIVE_WORDS):
             raw_mood_delta -= 0.7
 
+        # 极度饥饿（satiety < 20）时微幅拉低心情与精力感（受既有限幅护栏保护）
+        is_starving = self.enable_satiety and state.satiety < SATIETY_HUNGRY_THRESHOLD
+        if is_starving:
+            raw_mood_delta -= 0.4
+
         mood_delta = _clamp(raw_mood_delta * self.knobs.mood_sensitivity, -3.5, 3.5)
 
         # 2. 社交电量与精力微步长消耗（路过围观不扣精力与社交电量）
@@ -518,6 +784,8 @@ class StateEngine:
             social_delta = -social_drain
 
             energy_drain = (0.45 + 0.15 * min(3, max(0, signal.burst_count - 1))) * self.knobs.energy_drain_rate
+            if is_starving:
+                energy_drain += 0.25
             if is_in_sleep_hours(hour, self.knobs.sleep_hours):
                 energy_drain *= 1.4
             energy_delta = -energy_drain
@@ -784,13 +1052,32 @@ class StateEngine:
     ) -> ToneCueResult:
         """按 P1→P7 优先级合成单条 40 字内态势短句，并执行 last_cue_id 去重。"""
         state = self.get_state()
+        self.apply_satiety_decay(state, signal.now_ts, local_hour=signal.local_hour)
         slots = self.merge_slots(signal, state)
         level = self._select_cue_level(slots, signal)
         candidates = self._resolve_candidates(level, slots)
 
+        # 极端饱食度体感融合：仅限非 P1、非公开渠道，且仅在 <20（饿扁了）或 >=95 且刚投喂 30 分钟内生效
+        if self.enable_satiety and level != "P1" and slots.relation != "public_readonly":
+            if state.satiety < SATIETY_HUNGRY_THRESHOLD:
+                candidates = [
+                    (f"{level}_hungry_v{i + 1}", text[:MAX_TONE_CUE_CHARS])
+                    for i, text in enumerate(SATIETY_HUNGRY_CUES)
+                ]
+            elif (
+                state.satiety >= SATIETY_FULL_THRESHOLD
+                and state.last_fed_at > 0
+                and 0 <= (int(signal.now_ts) - state.last_fed_at) <= SATIETY_RECENT_STUFFED_WINDOW_SECONDS
+            ):
+                candidates = [
+                    (f"{level}_stuffed_v{i + 1}", text[:MAX_TONE_CUE_CHARS])
+                    for i, text in enumerate(SATIETY_STUFFED_CUES)
+                ]
+
         # 防复读：若上一轮命中同一模板 ID 且同档位有其他变体，排除上一轮 ID
         pool = [item for item in candidates if item[0] != state.last_cue_id] or candidates
         cue_id, cue_text = self._rng.choice(pool)
+        cue_text = cue_text[:MAX_TONE_CUE_CHARS]
         tendency = DEFAULT_TENDENCY_MAP.get(level, DEFAULT_TENDENCY_MAP["P7"])
 
         if commit_last_cue:

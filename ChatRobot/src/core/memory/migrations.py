@@ -8,7 +8,14 @@ import time
 
 logger = logging.getLogger(__name__)
 
-LATEST_SCHEMA_VERSION: int = 3
+LATEST_SCHEMA_VERSION: int = 4
+
+_V4_SATIETY_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("satiety", "REAL NOT NULL DEFAULT 70.0"),
+    ("last_fed_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_food", "TEXT NOT NULL DEFAULT ''"),
+    ("satiety_updated_at", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 _SCHEMA_VERSION_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -108,5 +115,20 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
         )
         current = 3
         logger.info("SQLite 数据库已完成 MUAI Phase 0 幂等迁移（schema_version=3）。")
+
+    if current < 4:
+        existing_cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(global_state)").fetchall()
+        }
+        for col_name, col_def in _V4_SATIETY_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE global_state ADD COLUMN {col_name} {col_def}")
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, name, applied_at) VALUES (?, ?, ?)",
+            (4, "v4_satiety_dimension", now),
+        )
+        current = 4
+        logger.info("SQLite 数据库已完成饱食度维度幂等迁移（schema_version=4）。")
 
     return current

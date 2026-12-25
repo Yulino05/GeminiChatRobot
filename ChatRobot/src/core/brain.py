@@ -20,13 +20,20 @@ import httpx
 from actions import (
     ActionContext,
     ActionRegistry,
+    FeedBotAction,
     KeywordStickerAction,
     RepeatPlusOneAction,
 )
 from core.changelog_tool import ChangelogManager
 from core.commands import CommandContext, CommandHandler
 from core.config import Settings
-from core.content_assets import CatchphraseManager, MemeManager, StickerManager, extract_sticker_tag
+from core.content_assets import (
+    CatchphraseManager,
+    FoodLexiconManager,
+    MemeManager,
+    StickerManager,
+    extract_sticker_tag,
+)
 from core.context_attention import AttentionKeywordManager, ContextAttentionEngine
 from core.identifiers import (
     SessionId,
@@ -218,6 +225,8 @@ class BotBrain:
             self.memory.db,
             knobs=self.sealed_snapshot.preset.knobs,
             cue_overrides=self.sealed_snapshot.preset.cue_overrides,
+            enable_satiety=cfg.enable_satiety,
+            satiety_decay_per_hour=cfg.satiety_decay_per_hour,
         )
         self.interest_service = InterestService(
             self.memory.interests,
@@ -240,6 +249,7 @@ class BotBrain:
             preset=self.sealed_snapshot.preset,
             prompt_path=cfg.proactive_prompt_path,
             llm_caller=self._make_bg_structured_caller("主动分享评估", thinking_level="low"),
+            enable_satiety=cfg.enable_satiety,
         )
         self.knowledge_maintainer = KnowledgeMaintainer(
             self.instance_dir,
@@ -256,6 +266,7 @@ class BotBrain:
         self.attention = ContextAttentionEngine()
         self.attention_keywords = AttentionKeywordManager(cfg.attention_keywords_path)
         self.stickers = StickerManager(cfg.stickers_dir)
+        self.foods = FoodLexiconManager(cfg.foods_path)
         self.actions = ActionRegistry()
         self.actions.register(
             KeywordStickerAction(
@@ -263,6 +274,14 @@ class BotBrain:
                 stickers=self.stickers,
             )
         )
+        if cfg.enable_satiety:
+            self.actions.register(
+                FeedBotAction(
+                    foods=self.foods,
+                    stickers=self.stickers,
+                    is_enabled=lambda: self.cfg.enable_satiety,
+                )
+            )
         self.actions.register(RepeatPlusOneAction())
         self.catchphrases = CatchphraseManager(cfg.catchphrases_path)
         self.memes = MemeManager(cfg.memes_path)
@@ -342,6 +361,8 @@ class BotBrain:
             on_reply_increment=self._inc_reply_count,
             state_engine=self.state_engine,
             instance_id=self.active_instance_id,
+            foods=self.foods,
+            feed_bot=self._feed_bot_callback,
         )
 
     def _make_bg_structured_caller(
@@ -656,6 +677,17 @@ class BotBrain:
         self.cooldown.normal_seconds = self.cfg.group_cooldown_seconds
         self.cooldown.at_seconds = self.cfg.at_cooldown_seconds
         self.cooldown.per_group_seconds = dict(self.cfg.group_cooldowns)
+        self.state_engine.enable_satiety = self.cfg.enable_satiety
+        self.state_engine.satiety_decay_per_hour = self.cfg.satiety_decay_per_hour
+        self.lifecycle_scheduler.enable_satiety = self.cfg.enable_satiety
+        if self.cfg.enable_satiety and "feed_bot_ai" not in self.actions.list_tool_names():
+            self.actions.register(
+                FeedBotAction(
+                    foods=self.foods,
+                    stickers=self.stickers,
+                    is_enabled=lambda: self.cfg.enable_satiety,
+                )
+            )
         self._seen_unallowed_groups.clear()
         self._seen_unallowed_users.clear()
 
@@ -774,6 +806,41 @@ class BotBrain:
             content=content,
         )
 
+    def _feed_bot_callback(self, raw_food: str, session_id: SessionId) -> dict[str, Any]:
+        """供自然语言 FeedBotAction 调用的本地 0 Token 投喂回调。"""
+        entry = self.foods.resolve_food(raw_food)
+        now_ts = int(time.time())
+        res = self.state_engine.feed(
+            food_name=entry.name,
+            satiety_delta=entry.satiety_delta,
+            mood_delta=entry.mood_delta,
+            session_id=session_id,
+            now_ts=now_ts,
+        )
+        if res.accepted:
+            try:
+                self.memory.timeline.add_event(
+                    event_type="fed_snack",
+                    first_person_summary=f"刚才吃到了「{entry.name}」，现在感觉{res.satiety_label}",
+                    sanitized_source_platform="internal",
+                    source_ref_id=f"feed:{now_ts}",
+                    mood_tag=("dislike" if entry.mood_delta < 0 else "fed"),
+                    timestamp=now_ts,
+                )
+            except Exception as exc:
+                logger.debug("记录自然语言投喂时间线失败（已忽略）: %s", exc)
+        return {
+            "accepted": res.accepted,
+            "rejected_reason": res.rejected_reason,
+            "food_name": res.food_name,
+            "satiety_before": res.satiety_before,
+            "satiety_after": res.satiety_after,
+            "satiety_label": res.satiety_label,
+            "mood_delta": entry.mood_delta,
+            "applied_mood_delta": res.applied_mood_delta,
+            "reaction": entry.reaction,
+        }
+
     def _build_action_context(
         self,
         adapter: PlatformAdapter,
@@ -824,6 +891,7 @@ class BotBrain:
             record_reply_sent=self._record_action_reply_sent,
             save_assistant_message=self._save_action_assistant_message,
             resolve_nickname_to_user_id=self.memory.find_user_id_by_nickname,
+            feed_bot=self._feed_bot_callback,
             spawn_task=self._spawn_task,
         )
 

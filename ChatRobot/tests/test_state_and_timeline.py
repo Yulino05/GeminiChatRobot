@@ -9,8 +9,8 @@ import tempfile
 import unittest
 
 from core.config import DIALOGUE_CUE_TEMPLATE_PATH, PERSONAS_DIR
-from core.memory import MemoryStore
-from core.persona.state import MAX_GLOBAL_WINDOW_ENERGY_DELTA
+from core.memory import LATEST_SCHEMA_VERSION, MemoryStore
+from core.persona.state import DEFAULT_SATIETY, MAX_GLOBAL_WINDOW_ENERGY_DELTA
 from core.persona import (
     MAX_GROUP_WINDOW_MOOD_DELTA,
     MAX_GROUP_WINDOW_SOCIAL_DELTA,
@@ -429,6 +429,20 @@ class TestStateAndTimeline(unittest.TestCase):
                 )
                 self.assertTrue(grp_after.should_respond)
                 self.assertEqual(grp_after.reason, "normal")
+            finally:
+                store.close()
+
+    def test_v4_schema_and_default_satiety_state_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, engine = self._make_engine(td)
+            try:
+                self.assertEqual(store.db.schema_version, LATEST_SCHEMA_VERSION)
+                self.assertGreaterEqual(store.db.schema_version, 4)
+                st = engine.get_state()
+                self.assertAlmostEqual(st.satiety, DEFAULT_SATIETY)
+                self.assertEqual(st.last_fed_at, 0)
+                self.assertEqual(st.last_food, "")
+                self.assertEqual(st.satiety_updated_at, 0)
             finally:
                 store.close()
 

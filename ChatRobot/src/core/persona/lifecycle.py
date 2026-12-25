@@ -23,7 +23,7 @@ from core.identifiers import SessionId, extract_raw_id
 from core.memory.models import TimelineEvent
 from core.memory.timeline_store import TimelineRepository
 from core.persona.instance_manager import PresetData
-from core.persona.state import PhysicalSignal, StateEngine, is_in_sleep_hours
+from core.persona.state import PhysicalSignal, StateEngine, is_in_meal_time, is_in_sleep_hours
 from core.protocol import AdapterCapabilities, PlatformAdapter
 
 logger = logging.getLogger(__name__)
@@ -73,7 +73,13 @@ class ProactiveDecision:
 class LifecycleScheduler:
     """主动分享心跳调度器：防打扰退避、硬门禁、素材去重与离线惰性单次补算。"""
 
-    SHAREABLE_EVENT_TYPES: tuple[str, ...] = ("chat_highlight", "watched_video", "daily_diary")
+    SHAREABLE_EVENT_TYPES: tuple[str, ...] = (
+        "chat_highlight",
+        "watched_video",
+        "daily_diary",
+        "hunger_nudge",
+    )
+    HUNGER_PROACTIVE_THRESHOLD: float = 25.0
 
     def __init__(
         self,
@@ -85,6 +91,7 @@ class LifecycleScheduler:
         llm_caller: StructuredCaller | None = None,
         rng: random.Random | None = None,
         error_cooldown_seconds: int = 300,
+        enable_satiety: bool = True,
     ) -> None:
         self.state_engine = state_engine
         self.timeline = timeline
@@ -94,6 +101,7 @@ class LifecycleScheduler:
         self._rng = rng or random.Random()
         self._error_cooldown_seconds = max(0, int(error_cooldown_seconds))
         self._last_error_ts: int = 0
+        self.enable_satiety: bool = bool(enable_satiety)
 
     def compute_next_interval_seconds(self) -> int:
         """计算下一次主动评估间隔：白天 1–2 小时 + 随机抖动；连续被忽略达阈值显著退避。"""
@@ -144,6 +152,13 @@ class LifecycleScheduler:
         if st.social_battery <= 35.0:
             return False, "low_social_battery_blocked", []
 
+        # 全部硬门禁放行后，饭点极低饱食度每日最多补充 1 条低频生理候选素材
+        self._maybe_seed_hunger_material(
+            satiety=st.satiety,
+            now_ts=now_ts,
+            local_hour=local_hour,
+        )
+
         # 抽取近期（72 小时内）未分享素材；池空直接 0 Token 退出
         materials = self.timeline.get_unshared_events(
             limit=5,
@@ -154,6 +169,36 @@ class LifecycleScheduler:
             return False, "empty_material_pool", []
 
         return True, "", materials
+
+    def _maybe_seed_hunger_material(
+        self,
+        *,
+        satiety: float,
+        now_ts: int,
+        local_hour: int | None = None,
+    ) -> bool:
+        """饭点且饱食度 < 25 且当日尚未生成饥饿冒泡时，向候选池补充一条低频生理素材。"""
+        if not (self.enable_satiety and self.state_engine.enable_satiety):
+            return False
+        if satiety >= self.HUNGER_PROACTIVE_THRESHOLD:
+            return False
+        if not is_in_meal_time(now_ts, local_hour=local_hour):
+            return False
+
+        dt_day = datetime.fromtimestamp(now_ts)
+        day_start = int(dt_day.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        if self.timeline.count_events(since_ts=day_start, event_types=("hunger_nudge",)) > 0:
+            return False
+
+        self.timeline.add_event(
+            event_type="hunger_nudge",
+            first_person_summary="肚子有点饿了，正好到饭点，想问问今天吃啥",
+            sanitized_source_platform="internal",
+            source_ref_id=f"hunger:{dt_day.strftime('%Y-%m-%d')}",
+            mood_tag="hungry",
+            timestamp=now_ts,
+        )
+        return True
 
     def _render_prompt(
         self,

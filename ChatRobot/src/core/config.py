@@ -55,6 +55,7 @@ KNOWLEDGE_PROMPT_PATH: Path = BACKGROUND_PROMPTS_DIR / "knowledge_prompt.md"
 LEXICON_DIR: Path = PROMPTS_DIR / "lexicon"
 CATCHPHRASES_PATH: Path = LEXICON_DIR / "catchphrases.txt"
 MEMES_PATH: Path = LEXICON_DIR / "memes.txt"
+FOODS_PATH: Path = LEXICON_DIR / "foods.txt"
 KEYWORD_STICKERS_PATH: Path = LEXICON_DIR / "keyword_stickers.txt"
 ATTENTION_KEYWORDS_PATH: Path = LEXICON_DIR / "attention_keywords.txt"
 # 可插拔技能提示词与配置目录
@@ -326,6 +327,7 @@ class Settings:
     star_citizen_skill_path: Path = STAR_CITIZEN_SKILL_PATH
     catchphrases_path: Path = CATCHPHRASES_PATH
     memes_path: Path = MEMES_PATH
+    foods_path: Path = FOODS_PATH
     keyword_stickers_path: Path = KEYWORD_STICKERS_PATH
     attention_keywords_path: Path = ATTENTION_KEYWORDS_PATH
     changelog_path: Path = CHANGELOG_PATH
@@ -392,6 +394,8 @@ class Settings:
     allow_ambient_pass: bool = True
     repeat_plus_one_probability: float = 0.25
     enable_ai_action_tools: bool = True
+    enable_satiety: bool = True
+    satiety_decay_per_hour: float = 8.0
     sticker_reply_probability: float = 0.35
     catchphrase_probability: float = 0.06
     kb_auto_search: bool = True
@@ -647,6 +651,14 @@ class Settings:
             max_val=1.0,
         )
         self.enable_ai_action_tools = _parse_bool(env.get("ENABLE_AI_ACTION_TOOLS", ""), default=True)
+        self.enable_satiety = _parse_bool(env.get("ENABLE_SATIETY", ""), default=True)
+        self.satiety_decay_per_hour = _safe_float(
+            env.get("SATIETY_DECAY_PER_HOUR", ""),
+            fallback=self.satiety_decay_per_hour,
+            field_name="SATIETY_DECAY_PER_HOUR",
+            min_val=0.0,
+            max_val=50.0,
+        )
         self.sticker_reply_probability = _safe_float(
             env.get("STICKER_REPLY_PROBABILITY", ""),
             fallback=self.sticker_reply_probability,

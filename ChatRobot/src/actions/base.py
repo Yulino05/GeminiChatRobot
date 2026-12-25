@@ -53,6 +53,7 @@ class ActionContext:
     resolve_nickname_to_user_id: Callable[[SessionId, str], UserId | None] | None = None
     # 兼容旧版回调字段名
     resolve_nickname_to_qq: Callable[[SessionId, str], UserId | None] | None = None
+    feed_bot: Callable[[str, SessionId], dict[str, Any]] | None = None
     spawn_task: Callable[[Awaitable[Any]], Any] | None = None
 
     def __post_init__(self) -> None:
