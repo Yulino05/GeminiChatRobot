@@ -11,20 +11,117 @@ import logging
 from logging.handlers import TimedRotatingFileHandler
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
 from adapters import NapCatAdapter, PlatformAdapter
+from adapters.bilibili import BilibiliAdapter
 from core.brain import BotBrain
 from core.config import settings
 
 
 # 按天轮转日志保留的历史文件天数
 _LOG_BACKUP_DAYS: int = 7
+# 终端静默过滤的第三方高频 INFO 日志前缀（保留 WARNING 及以上，且不影响 logs/bot.log 完整落盘）
+_CONSOLE_QUIET_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "google_genai.models")
+_MODEL_TAIL_RE = re.compile(r"(\((?:minimal|low|medium|high|xhigh)\s+\d+(?:\.\d+)?s(?:\s*·\s*思\d+)?\))$")
+
+
+def _enable_windows_ansi() -> bool:
+    """尝试启用 Windows 控制台 VT100/ANSI 转义序列支持；检测 NO_COLOR 与 TTY。"""
+    if os.environ.get("NO_COLOR"):
+        return False
+    stream = sys.stderr
+    if not (hasattr(stream, "isatty") and stream.isatty()):
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        err_handle = kernel32.GetStdHandle(-12)  # STD_ERROR_HANDLE
+        if kernel32.GetConsoleMode(err_handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(err_handle, mode.value | 0x0004)
+        return True
+    except Exception:
+        return False
+
+
+class _TerminalNoiseFilter(logging.Filter):
+    """仅作用于终端 Handler：过滤 httpx / httpx2 / google_genai.models 的 INFO 及以下刷屏日志。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno <= logging.INFO:
+            name = record.name or ""
+            for prefix in _CONSOLE_QUIET_LOGGERS:
+                if name == prefix or name.startswith(prefix + "."):
+                    return False
+        return True
+
+
+class _CompactConsoleFormatter(logging.Formatter):
+    """精简彩色终端日志格式：仅显示 HH:MM:SS，去掉常规 INFO 标签，兼容 Windows ANSI 分色。"""
+
+    _RESET = "\x1b[0m"
+    _DIM = "\x1b[90m"
+    _CYAN = "\x1b[36m"
+    _YELLOW = "\x1b[33m"
+    _RED_BOLD = "\x1b[1;31m"
+
+    def __init__(self, *, use_color: bool = True) -> None:
+        super().__init__(datefmt="%H:%M:%S")
+        self.use_color = use_color
+
+    @staticmethod
+    def _short_name(name: str) -> str:
+        if name == "jiqimao":
+            return "main"
+        if name.startswith("jiqimao.adapter."):
+            return name[len("jiqimao.adapter.") :]
+        if name.startswith("jiqimao."):
+            return name[len("jiqimao.") :]
+        return name
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = self.formatTime(record, self.datefmt)
+        short = self._short_name(record.name)
+        msg = record.getMessage()
+
+        if record.exc_info:
+            exc_text = self.formatException(record.exc_info)
+            msg = f"{msg}\n{exc_text}" if msg else exc_text
+
+        if not self.use_color:
+            lvl = "" if record.levelno == logging.INFO else f"[{record.levelname}] "
+            return f"{ts} {lvl}{short}: {msg}"
+
+        ts_col = f"{self._DIM}{ts}{self._RESET}"
+        name_col = f"{self._CYAN}{short}{self._RESET}"
+        if record.levelno >= logging.ERROR:
+            lvl_col = f"{self._RED_BOLD}[{record.levelname}]{self._RESET} "
+            msg_col = f"{self._RED_BOLD}{msg}{self._RESET}"
+        elif record.levelno >= logging.WARNING:
+            lvl_col = f"{self._YELLOW}[WARN]{self._RESET} "
+            msg_col = f"{self._YELLOW}{msg}{self._RESET}"
+        elif record.levelno < logging.INFO:
+            lvl_col = f"{self._DIM}[DEBUG]{self._RESET} "
+            msg_col = f"{self._DIM}{msg}{self._RESET}"
+        else:
+            lvl_col = ""
+            # 行末模型思考/耗时小尾巴使用暗灰配色
+            msg_col = _MODEL_TAIL_RE.sub(f"{self._DIM}\\1{self._RESET}", msg)
+
+        return f"{ts_col} {lvl_col}{name_col}: {msg_col}"
 
 
 def _setup_logging(logs_dir: Path) -> logging.Logger:
-    """配置控制台与按天轮转文件日志。
+    """配置精简彩色终端输出与完整格式的按天轮转文件日志。
 
     Args:
         logs_dir: 日志文件输出目录。
@@ -34,9 +131,10 @@ def _setup_logging(logs_dir: Path) -> logging.Logger:
     """
     root_logger = logging.getLogger()
     if not root_logger.handlers:
-        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        file_fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
         stream_handler = logging.StreamHandler()
-        stream_handler.setFormatter(fmt)
+        stream_handler.setFormatter(_CompactConsoleFormatter(use_color=_enable_windows_ansi()))
+        stream_handler.addFilter(_TerminalNoiseFilter())
         root_logger.addHandler(stream_handler)
 
         try:
@@ -48,7 +146,7 @@ def _setup_logging(logs_dir: Path) -> logging.Logger:
                 backupCount=_LOG_BACKUP_DAYS,
                 encoding="utf-8",
             )
-            file_handler.setFormatter(fmt)
+            file_handler.setFormatter(file_fmt)
             root_logger.addHandler(file_handler)
         except OSError as exc:
             stream_handler.stream.write(f"初始化文件日志失败，将仅输出到控制台: {exc}\n")
@@ -149,9 +247,20 @@ async def main() -> None:
     brain = BotBrain(settings)
     adapters: list[PlatformAdapter] = [
         NapCatAdapter(settings, brain),
-        # 未来拓展新外设只需在此追加，例如：
-        # BilibiliAdapter(settings, brain),
     ]
+    if settings.enable_bilibili_adapter:
+        adapters.append(
+            BilibiliAdapter(
+                settings,
+                brain,
+                on_risk_alert=brain.notify_owners_text,
+            )
+        )
+        logger.info(
+            "已按配置挂载 B 站评论区外设（mode=%s, dry_run=%s）",
+            settings.bili_comment_mode,
+            settings.bili_dry_run,
+        )
     try:
         await brain.start_background_services()
         await asyncio.gather(*(ad.run_forever() for ad in adapters))

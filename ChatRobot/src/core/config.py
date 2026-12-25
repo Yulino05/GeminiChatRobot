@@ -6,6 +6,8 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
+import tempfile
 
 from core.identifiers import (
     SessionId,
@@ -396,6 +398,15 @@ class Settings:
     enable_ai_action_tools: bool = True
     enable_satiety: bool = True
     satiety_decay_per_hour: float = 8.0
+    enable_video_watcher: bool = True
+    enable_bilibili_adapter: bool = False
+    bili_comment_mode: str = "at_only"
+    bili_dry_run: bool = True
+    bili_allowed_video_oids: set[str] = field(default_factory=set)
+    bili_allowed_user_mids: set[str] = field(default_factory=set)
+    bili_credentials_path: Path = field(default_factory=lambda: RUNTIME_DIR / "bili_credentials.json")
+    enable_bili_auto_browse: bool = False
+    bili_auto_browse_interval_hours: float = 3.0
     sticker_reply_probability: float = 0.35
     catchphrase_probability: float = 0.06
     kb_auto_search: bool = True
@@ -659,6 +670,33 @@ class Settings:
             min_val=0.0,
             max_val=50.0,
         )
+        self.enable_video_watcher = _parse_bool(env.get("ENABLE_VIDEO_WATCHER", ""), default=True)
+        self.enable_bilibili_adapter = _parse_bool(
+            env.get("ENABLE_BILIBILI_ADAPTER", ""),
+            default=False,
+        )
+        raw_bili_mode = env.get("BILI_COMMENT_MODE", "at_only").strip().lower()
+        self.bili_comment_mode = raw_bili_mode if raw_bili_mode in {"at_only", "reply_and_at"} else "at_only"
+        self.bili_dry_run = _parse_bool(env.get("BILI_DRY_RUN", ""), default=True)
+        self.bili_allowed_video_oids = set(_split_list(env.get("BILI_ALLOWED_VIDEO_OIDS", "")))
+        self.bili_allowed_user_mids = set(_split_list(env.get("BILI_ALLOWED_USER_MIDS", "")))
+        raw_cred_path = env.get("BILI_CREDENTIALS_PATH", "").strip()
+        if raw_cred_path:
+            p = Path(raw_cred_path)
+            self.bili_credentials_path = p if p.is_absolute() else (BASE_DIR / p)
+        else:
+            self.bili_credentials_path = self.runtime_dir / "bili_credentials.json"
+        self.enable_bili_auto_browse = _parse_bool(
+            env.get("ENABLE_BILI_AUTO_BROWSE", ""),
+            default=False,
+        )
+        self.bili_auto_browse_interval_hours = _safe_float(
+            env.get("BILI_AUTO_BROWSE_INTERVAL_HOURS", ""),
+            fallback=self.bili_auto_browse_interval_hours,
+            field_name="BILI_AUTO_BROWSE_INTERVAL_HOURS",
+            min_val=0.5,
+            max_val=48.0,
+        )
         self.sticker_reply_probability = _safe_float(
             env.get("STICKER_REPLY_PROBABILITY", ""),
             fallback=self.sticker_reply_probability,
@@ -776,6 +814,55 @@ class Settings:
                 self.group_cooldowns,
                 self.auto_caption_images,
             )
+        return True
+
+    def update_env_key(self, key: str, value: str) -> bool:
+        """原子更新 .env 中指定键的值（保留原有注释与其余配置），并立即热重载生效。"""
+        clean_key = (key or "").strip()
+        if not clean_key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", clean_key):
+            raise ValueError(f"非法的环境变量键名: {key!r}")
+        clean_val = str(value).replace("\r", "").replace("\n", "").strip()
+
+        existing_text = ""
+        if self.env_path.is_file():
+            existing_text = self.env_path.read_text(encoding="utf-8")
+
+        line_re = re.compile(rf"^(\s*{re.escape(clean_key)}\s*=).*$")
+        lines = existing_text.splitlines()
+        replaced = False
+        new_lines: list[str] = []
+        for line in lines:
+            if not replaced and line_re.match(line):
+                new_lines.append(f"{clean_key}={clean_val}")
+                replaced = True
+            else:
+                new_lines.append(line)
+        if not replaced:
+            if new_lines and new_lines[-1].strip():
+                new_lines.append("")
+            new_lines.append(f"{clean_key}={clean_val}")
+
+        new_text = "\n".join(new_lines) + "\n"
+        self.env_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.env_path.name}.",
+            suffix=".tmp",
+            dir=str(self.env_path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(new_text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, self.env_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        self.reload_if_changed(force=True, quiet=False)
         return True
 
     def get_reply_probability(self, session_id: SessionId | int) -> float:

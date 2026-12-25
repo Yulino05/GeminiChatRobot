@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import logging
+import time
 from typing import Any, Sequence
 
 from google import genai
@@ -73,6 +74,9 @@ class ToolCallRequest:
 class ChatReplyResult:
     text: str
     tool_calls: list[ToolCallRequest] = field(default_factory=list)
+    thinking_level: str = ""
+    latency_sec: float = 0.0
+    thinking_tokens: int | None = None
 
 
 class GeminiLLM:
@@ -468,19 +472,33 @@ class GeminiLLM:
         if function_declarations and not has_skill_mode:
             config_kwargs["tools"] = [types.Tool(function_declarations=list(function_declarations))]
 
+        t0 = time.monotonic()
         try:
             response = await self._get_client().aio.models.generate_content(
                 model=self.settings.gemini_model,
                 contents=contents,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
+            latency_sec = max(0.0, time.monotonic() - t0)
+            usage = getattr(response, "usage_metadata", None)
+            raw_thoughts = getattr(usage, "thoughts_token_count", None) if usage is not None else None
+            thinking_tokens = int(raw_thoughts) if isinstance(raw_thoughts, int) and raw_thoughts > 0 else None
             tool_calls = self._extract_function_calls(response)
             reply = self._extract_text(response)
             if not reply and not tool_calls:
                 return ChatReplyResult(
-                    text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
+                    text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name),
+                    thinking_level=chat_thinking_level,
+                    latency_sec=latency_sec,
+                    thinking_tokens=thinking_tokens,
                 )
-            return ChatReplyResult(text=reply, tool_calls=tool_calls)
+            return ChatReplyResult(
+                text=reply,
+                tool_calls=tool_calls,
+                thinking_level=chat_thinking_level,
+                latency_sec=latency_sec,
+                thinking_tokens=thinking_tokens,
+            )
         except Exception as exc:
             ev = self._report_error(
                 operation="对话回复",
@@ -838,9 +856,10 @@ class GeminiLLM:
         temperature: float | None = None,
         max_output_tokens: int = 800,
         thinking_level: str | None = None,
+        images: Sequence[PreparedImage] = (),
         session_id: str = "",
     ) -> Any:
-        """通用后台原生 Structured Outputs 调用（使用 bg_model 与显式 thinking_level）。"""
+        """通用后台原生 Structured Outputs 调用（使用 bg_model、显式 thinking_level，可选附带多模态图片）。"""
         model_id = self.settings.bg_model
         temp = self.settings.gemini_bg_temperature if temperature is None else float(temperature)
         effective_level = (
@@ -858,10 +877,20 @@ class GeminiLLM:
         if thinking_cfg is not None:
             config_kwargs["thinking_config"] = thinking_cfg
 
+        contents: Any = prompt
+        if images:
+            contents = [
+                prompt,
+                *(
+                    types.Part.from_bytes(data=img.data, mime_type=img.mime_type)
+                    for img in images
+                ),
+            ]
+
         try:
             response = await self._get_client().aio.models.generate_content(
                 model=model_id,
-                contents=prompt,
+                contents=contents,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
             raw = self._extract_text(response)

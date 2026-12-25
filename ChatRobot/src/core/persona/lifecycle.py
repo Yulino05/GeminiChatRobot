@@ -48,6 +48,7 @@ _MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*|__([^_]+)__")
 _MD_ITALIC_RE = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
 _MD_CODE_RE = re.compile(r"`([^`]+)`")
 _MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_BVID_EXTRACT_RE = re.compile(r"(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])")
 
 
 def strip_markdown(text: str) -> str:
@@ -340,6 +341,31 @@ class LifecycleScheduler:
         final_text = message if adapter.capabilities.supports_markdown else strip_markdown(message)
         if not final_text:
             return ProactiveDecision(sent=False, blocked_reason="empty_after_strip", llm_called=True)
+
+        # 视频分享硬约束（Section 4.4）：watched_video 仅允许推送到 QQ 主人私聊，且格式限定为「简短推荐语 + 视频直链」
+        if chosen_event.event_type == "watched_video":
+            if adapter.platform_name != "qq" or not str(target_session_id).startswith("qq:dm:"):
+                return ProactiveDecision(
+                    sent=False,
+                    blocked_reason="watched_video_qq_owner_dm_only",
+                    hook_quality=hook_quality,
+                    material_id=str(chosen_event.id),
+                    llm_called=True,
+                )
+            bvid_match = _BVID_EXTRACT_RE.search(chosen_event.source_ref_id or "") or _BVID_EXTRACT_RE.search(
+                chosen_event.first_person_summary or ""
+            )
+            short_rec = strip_markdown(final_text).strip()
+            if bvid_match:
+                bvid = bvid_match.group(1)
+                video_url = f"https://www.bilibili.com/video/{bvid}"
+                if video_url not in short_rec:
+                    short_rec = short_rec[:100].rstrip()
+                    final_text = f"{short_rec}\n{video_url}"
+                else:
+                    final_text = short_rec
+            else:
+                final_text = short_rec[:120]
 
         await adapter.send_text(
             target_id=extract_raw_id(target_session_id),

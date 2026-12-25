@@ -229,6 +229,11 @@ class NapCatAdapter(PlatformAdapter):
         if post_type == "meta_event":
             if data.get("meta_event_type") == "lifecycle" and data.get("sub_type") == "connect":
                 logger.info("NapCat OneBot v11 握手成功，机器人 QQ=%s", data.get("self_id"))
+                logger.info(
+                    "%s 上岗啦喵~ 当前版本：%s",
+                    self.cfg.bot_name,
+                    self.brain.changelog.get_current_version_label(),
+                )
             return
 
         if post_type == "message":
@@ -250,11 +255,7 @@ class NapCatAdapter(PlatformAdapter):
                 async with websockets.connect(self.cfg.napcat_ws_url, **connect_kwargs) as ws:
                     self._ws = ws
                     backoff = _RECONNECT_INITIAL_BACKOFF_SECONDS
-                    logger.info(
-                        "已连接到 NapCat，%s 上岗啦喵~ 当前版本：%s",
-                        self.cfg.bot_name,
-                        self.brain.changelog.get_current_version_label(),
-                    )
+                    logger.info("已连接到 NapCat")
                     async for raw in ws:
                         if isinstance(raw, bytes):
                             raw = raw.decode("utf-8", errors="ignore")

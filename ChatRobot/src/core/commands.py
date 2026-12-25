@@ -22,6 +22,8 @@ from core.content_assets import (
 from core.identifiers import (
     SessionId,
     UserId,
+    extract_platform,
+    extract_raw_id,
     make_dm_session_id_for_user,
     normalize_session_id,
     normalize_user_id,
@@ -59,6 +61,13 @@ _ADMIN_CMDS: tuple[str, ...] = (
     "/忘记",
     "/忘关系",
     "/忘梗",
+    "/学梗",
+    "/记住",
+    "/印象",
+    "/关系",
+    "/看档案",
+    "/档案",
+    "/看关系",
     "/提炼档案",
     "/成长",
     "/记更新",
@@ -72,6 +81,31 @@ _ADMIN_CMDS: tuple[str, ...] = (
     "/猫薄荷",
     "/恢复精力",
     "/回血",
+    "/加友军",
+    "/删友军",
+    "/加群",
+    "/删群",
+    "/加私聊",
+    "/删私聊",
+    "/看白名单",
+    "/B站状态",
+    "/b站状态",
+    "/B站演练模式",
+    "/b站演练模式",
+    "/B站只读",
+    "/b站只读",
+    "/B站恢复",
+    "/b站恢复",
+    "/B站刷一下",
+    "/b站刷一下",
+    "/加演练模式B站视频",
+    "/加演练模式b站视频",
+    "/删演练模式B站视频",
+    "/删演练模式b站视频",
+    "/加B站用户",
+    "/加b站用户",
+    "/删B站用户",
+    "/删b站用户",
 )
 
 
@@ -87,6 +121,7 @@ class CommandContext:
     at_user_ids: list[UserId]
     is_private: bool
     is_at_bot: bool = False
+    is_public_channel: bool = False
     send_text: Callable[..., Awaitable[int | None]] | None = None
 
     def __post_init__(self) -> None:
@@ -122,6 +157,10 @@ class CommandHandler:
         instance_id: str = "",
         foods: FoodLexiconManager | None = None,
         feed_bot: Callable[[str, SessionId], dict[str, Any]] | None = None,
+        on_config_reloaded: Callable[[], None] | None = None,
+        get_adapter: Callable[[str], Any] | None = None,
+        trigger_bili_browse: Callable[[], Awaitable[Any]] | None = None,
+        notify_owners_text: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         self.cfg = cfg
         self.memory = memory
@@ -132,6 +171,10 @@ class CommandHandler:
         self.memes = memes
         self.foods = foods or FoodLexiconManager(cfg.foods_path)
         self._feed_bot = feed_bot
+        self._on_config_reloaded = on_config_reloaded
+        self._get_adapter = get_adapter
+        self._trigger_bili_browse = trigger_bili_browse
+        self._notify_owners_text = notify_owners_text
         self.interjection = interjection
         self.debouncer = debouncer
         self.actions = actions
@@ -172,7 +215,9 @@ class CommandHandler:
         )
 
     async def handle(self, ctx: CommandContext) -> bool:
-        """尝试解析并处理斜杠指令；命中并处理返回 True。"""
+        """尝试解析并处理斜杠指令；命中并处理返回 True。公开评论渠道一律不响应斜杠指令。"""
+        if ctx.is_public_channel:
+            return False
         cmd = extract_command_text(
             ctx.text,
             self.cfg.command_prefix,
@@ -210,7 +255,9 @@ class CommandHandler:
 
         if await self._handle_summary(ctx, cmd):
             return True
-        if await self._handle_profile_commands(ctx, cmd):
+        if await self._handle_bili_user_commands(ctx, cmd, pfx):
+            return True
+        if await self._handle_profile_commands(ctx, cmd, is_admin):
             return True
         if await self._handle_meme_commands(ctx, cmd, pfx, is_admin):
             return True
@@ -229,19 +276,19 @@ class CommandHandler:
 
         if ctx.is_private:
             lines = [
-                f"喵~ 我是{self.cfg.bot_name}！私聊里直接发消息就行（指令可写 {pfx}/xxx 或直接 /xxx）：",
-                "1. 直接文字、发图片/表情包，或引用消息和我聊",
-                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 给{self.cfg.bot_name}投喂",
+                f"喵~ 咱是{self.cfg.bot_name}！私聊里直接发消息就行（指令可写 {pfx}/xxx 或直接 /xxx）：",
+                "1. 直接文字、发图片/表情包，或引用消息和咱聊",
+                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 投喂 | {pfx}/看视频 <BV/链接> | {pfx}/搜B站 <词>",
                 f"3. {pfx}/总结 [数量/时间] — 总结私聊记录（如 {pfx}/总结、{pfx}/总结 今天）",
-                f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 备注 | {pfx}/看档案 | {pfx}/更新日志",
+                f"4. {pfx}/看梗 | {pfx}/更新日志",
             ]
         else:
             lines = [
-                f"喵~ 我是{self.cfg.bot_name}！群内指令请加前缀「{self.cfg.command_prefix}」（或 @我）：",
-                "1. 直接 @我 或叫我名字，就能陪你聊天、看图、接热梗、使用已装技能、自然语言点名互动",
-                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 投喂 | {pfx}/更新日志 — 查看最近更新",
+                f"喵~ 咱是{self.cfg.bot_name}！群内指令请加前缀「{self.cfg.command_prefix}」（或 @咱）：",
+                "1. 直接 @咱 或叫名字，就能陪你聊天、看图、接热梗、使用已装技能、自然语言点名互动",
+                f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 投喂 | {pfx}/看视频 <BV/链接> | {pfx}/搜B站 <词>",
                 f"3. {pfx}/总结 [数量/时间] — 总结群聊内容（如 {pfx}/总结、{pfx}/总结 100、{pfx}/总结 今天）",
-                f"4. {pfx}/学梗 <词> <意思> [触发] | {pfx}/看梗 | {pfx}/记住 [@群友] 备注 | {pfx}/关系 @A @B 关系 | {pfx}/看档案",
+                f"4. {pfx}/看梗 | {pfx}/更新日志",
             ]
         if is_admin:
             admin_cmds = [
@@ -251,10 +298,30 @@ class CommandHandler:
                 f"{pfx}/详细状态",
                 f"{pfx}/猫薄荷",
                 f"{pfx}/清空上下文",
+                f"{pfx}/学梗",
+                f"{pfx}/记住",
+                f"{pfx}/关系",
+                f"{pfx}/看档案",
                 f"{pfx}/忘记",
                 f"{pfx}/忘关系",
                 f"{pfx}/忘梗",
                 f"{pfx}/提炼档案",
+                f"{pfx}/加群",
+                f"{pfx}/删群",
+                f"{pfx}/加私聊",
+                f"{pfx}/删私聊",
+                f"{pfx}/加友军",
+                f"{pfx}/删友军",
+                f"{pfx}/看白名单",
+                f"{pfx}/B站状态",
+                f"{pfx}/B站演练模式",
+                f"{pfx}/B站只读",
+                f"{pfx}/B站恢复",
+                f"{pfx}/B站刷一下",
+                f"{pfx}/加演练模式B站视频",
+                f"{pfx}/删演练模式B站视频",
+                f"{pfx}/加B站用户",
+                f"{pfx}/删B站用户",
                 *self.skills.collect_admin_commands(pfx),
                 f"{pfx}/记更新",
             ]
@@ -402,8 +469,72 @@ class CommandHandler:
         )
         return True
 
-    async def _handle_profile_commands(self, ctx: CommandContext, cmd: str) -> bool:
+    async def _handle_bili_user_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        """QQ 侧普通用户 B 站指令（/看视频、/搜B站），绝不在 B 站公开评论区暴露。"""
+        if ctx.is_public_channel:
+            return False
+
+        if cmd == "/看视频" or cmd.startswith("/看视频 "):
+            arg = cmd[len("/看视频") :].strip()
+            if not arg:
+                await self._reply(ctx, f"用法：{pfx}/看视频 <BV号或B站视频链接>")
+                return True
+            skill = self.skills.get_skill("video_watcher")
+            if skill is None:
+                await self._reply(ctx, "视频阅读技能尚未启用呢喵~")
+                return True
+            try:
+                bvids = await skill.resolve_bvids(arg)
+                if not bvids:
+                    await self._reply(ctx, "没从消息里识别到有效的 B 站 BV 号或短链呢~")
+                    return True
+                report = await skill.analyze_video(bvid=bvids[0], record_timeline=True)
+                hooks_part = f"\n看点：{'；'.join(report.hooks)}" if report.hooks else ""
+                await self._reply(
+                    ctx,
+                    f"【{report.title}】UP主：{report.author}\n"
+                    f"{report.summary}{hooks_part}\n"
+                    f"{report.source_url}",
+                )
+                self._on_reply_increment()
+            except Exception as exc:
+                logger.warning("/看视频 执行失败 (%s): %s", arg[:60], exc)
+                await self._reply(ctx, "呜喵，读取这个视频时出了点小状况，稍后再试试吧~")
+            return True
+
+        for search_pfx in ("/搜B站", "/搜b站"):
+            if cmd == search_pfx or cmd.startswith(search_pfx + " "):
+                query = cmd[len(search_pfx) :].strip()
+                if not query:
+                    await self._reply(ctx, f"用法：{pfx}/搜B站 <关键词>")
+                    return True
+                skill = self.skills.get_skill("video_watcher")
+                if skill is None:
+                    await self._reply(ctx, "视频搜索功能尚未启用呢喵~")
+                    return True
+                try:
+                    results = await skill.search_videos(query, limit=5)
+                except Exception as exc:
+                    logger.warning("/搜B站 执行失败 (%s): %s", query[:40], exc)
+                    await self._reply(ctx, "呜喵，搜索 B 站视频失败了，稍后再试试吧~")
+                    return True
+                if not results:
+                    await self._reply(ctx, f"没搜到和「{query}」相关的 B 站视频呢~")
+                    return True
+                out_lines = [f"【B 站搜索：{query}】"]
+                for idx, item in enumerate(results[:5], start=1):
+                    out_lines.append(f"{idx}. 《{item.title}》({item.author})\n   {item.source_url}")
+                await self._reply(ctx, "\n".join(out_lines))
+                self._on_reply_increment()
+                return True
+
+        return False
+
+    async def _handle_profile_commands(self, ctx: CommandContext, cmd: str, is_admin: bool) -> bool:
         if cmd.startswith("/记住") or cmd.startswith("/印象"):
+            if not is_admin:
+                await self._reply(ctx, "呜喵，这个管理指令只有管理员才能用哦~")
+                return True
             arg = cmd.split(maxsplit=1)[1].strip() if " " in cmd else ""
             if not arg:
                 usage = (
@@ -431,6 +562,9 @@ class CommandHandler:
             return True
 
         if not ctx.is_private and (cmd == "/关系" or cmd.startswith("/关系 ")):
+            if not is_admin:
+                await self._reply(ctx, "呜喵，这个管理指令只有管理员才能用哦~")
+                return True
             desc = re.sub(r"@\S+", "", cmd[len("/关系") :]).strip()
             unique_ats = list(dict.fromkeys(ctx.at_user_ids))
             if len(unique_ats) == 1 and unique_ats[0] != ctx.user_id:
@@ -451,6 +585,9 @@ class CommandHandler:
             return True
 
         if cmd in {"/看档案", "/档案", "/看关系"}:
+            if not is_admin:
+                await self._reply(ctx, "呜喵，这个管理指令只有管理员才能用哦~")
+                return True
             profiles = self.memory.get_session_profiles(ctx.session_id, limit=15)
             relations = [] if ctx.is_private else self.memory.get_session_relations(ctx.session_id, limit=15)
             if not profiles and not relations:
@@ -480,6 +617,9 @@ class CommandHandler:
 
     async def _handle_meme_commands(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
         if cmd == "/学梗" or cmd.startswith("/学梗 "):
+            if not is_admin:
+                await self._reply(ctx, "呜喵，这个管理指令只有管理员才能用哦~")
+                return True
             rest = cmd[len("/学梗") :].strip()
             parts = rest.split(maxsplit=1)
             if len(parts) < 2:
@@ -802,6 +942,249 @@ class CommandHandler:
                 f"（精力 {st.energy:.0f}/100 | 社交电量 {st.social_battery:.0f}/100 | 心情 {st.mood:.0f}/100 | 模式：{st.activity_mode}）",
             )
             return True
+
+        if await self._handle_whitelist_admin_commands(ctx, cmd, pfx):
+            return True
+
+        if not ctx.is_public_channel and await self._handle_bili_admin_commands(ctx, cmd, pfx):
+            return True
+
+        return False
+
+    @staticmethod
+    def _format_id_for_env(item: str) -> str:
+        """QQ 命名空间存为紧凑纯数字，其余平台保留完整命名空间。"""
+        plat = extract_platform(item, default="qq")
+        raw = extract_raw_id(item)
+        if plat == "qq" and raw.isdigit():
+            return raw
+        return item
+
+    @staticmethod
+    def _extract_target_id_arg(arg: str, ctx: CommandContext, *, allow_at: bool = True) -> str:
+        cleaned = re.sub(r"@\S+", "", arg or "").strip()
+        if cleaned:
+            return cleaned
+        if allow_at:
+            for uid in ctx.at_user_ids:
+                if uid != ctx.self_id:
+                    return extract_raw_id(uid)
+        return ""
+
+    def _sync_after_env_update(self) -> None:
+        if self._on_config_reloaded is not None:
+            self._on_config_reloaded()
+
+    async def _handle_whitelist_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        if cmd == "/看白名单":
+            groups = sorted(self._format_id_for_env(g) for g in self.cfg.allowed_groups)
+            privs = sorted(self._format_id_for_env(u) for u in self.cfg.allowed_private_users)
+            peers = sorted(self._format_id_for_env(u) for u in self.cfg.bot_peer_users)
+            bili_vids = sorted(self.cfg.bili_allowed_video_oids)
+            bili_users = sorted(self.cfg.bili_allowed_user_mids)
+            lines = [
+                "【当前白名单与友军列表】",
+                f"- QQ 群白名单 ({len(groups)})：{', '.join(groups) or '空'}",
+                f"- QQ 私聊白名单 ({len(privs)})：{', '.join(privs) or '空'}",
+                f"- 机器人友军 ({len(peers)})：{', '.join(peers) or '空'}",
+                f"- B 站视频白名单 ({len(bili_vids)})：{', '.join(bili_vids) or '不限'}",
+                f"- B 站用户白名单 ({len(bili_users)})：{', '.join(bili_users) or '不限'}",
+            ]
+            await self._reply(ctx, "\n".join(lines))
+            return True
+
+        env_ops: tuple[tuple[str, str, bool, bool, str], ...] = (
+            ("/加友军", "BOT_PEER_USERS", True, True, "机器人友军"),
+            ("/删友军", "BOT_PEER_USERS", False, True, "机器人友军"),
+            ("/加群", "ALLOWED_GROUPS", True, False, "QQ 群白名单"),
+            ("/删群", "ALLOWED_GROUPS", False, False, "QQ 群白名单"),
+            ("/加私聊", "ALLOWED_PRIVATE_USERS", True, True, "QQ 私聊白名单"),
+            ("/删私聊", "ALLOWED_PRIVATE_USERS", False, True, "QQ 私聊白名单"),
+        )
+        for prefix, env_key, is_add, is_user, label in env_ops:
+            if cmd == prefix or cmd.startswith(prefix + " "):
+                raw_arg = cmd[len(prefix) :].strip()
+                target = self._extract_target_id_arg(raw_arg, ctx, allow_at=is_user)
+                if not target or (":" not in target and not target.isdigit()):
+                    usage = f"{pfx}{prefix} <QQ号/@人>" if is_user else f"{pfx}{prefix} <群号>"
+                    await self._reply(ctx, f"用法：{usage}")
+                    return True
+
+                if env_key == "ALLOWED_GROUPS":
+                    current = set(self.cfg.allowed_groups)
+                    norm_target = normalize_session_id(target, is_private=False)
+                elif env_key == "ALLOWED_PRIVATE_USERS":
+                    current = set(self.cfg.allowed_private_users)
+                    norm_target = normalize_user_id(target)
+                else:
+                    current = set(self.cfg.bot_peer_users)
+                    norm_target = normalize_user_id(target)
+
+                if is_add:
+                    if norm_target in current:
+                        await self._reply(ctx, f"「{self._format_id_for_env(norm_target)}」已经在{label}里啦~")
+                        return True
+                    current.add(norm_target)
+                    verb = "已加入"
+                else:
+                    if norm_target not in current:
+                        await self._reply(ctx, f"{label}里本来就没有「{self._format_id_for_env(norm_target)}」呢~")
+                        return True
+                    current.discard(norm_target)
+                    verb = "已移出"
+
+                serialized = ",".join(sorted(self._format_id_for_env(x) for x in current))
+                self.cfg.update_env_key(env_key, serialized)
+                self._sync_after_env_update()
+                await self._reply(
+                    ctx,
+                    f"{verb}{label}：{self._format_id_for_env(norm_target)}（已热写入 .env 并立即生效喵~）",
+                )
+                return True
+
+        return False
+
+    async def _handle_bili_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        low_cmd = cmd.lower()
+
+        if low_cmd == "/b站状态":
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            cred_status = "未登录/缺失"
+            try:
+                from adapters.common.credentials import JsonCredentialStore
+
+                cred_raw = JsonCredentialStore(self.cfg.bili_credentials_path).load()
+                if cred_raw and cred_raw.get("SESSDATA") and cred_raw.get("DedeUserID"):
+                    cred_status = f"有效 (UID={cred_raw.get('DedeUserID')})"
+            except Exception:
+                cred_status = "读取异常"
+
+            quota_line = "未挂载外设"
+            cb_line = "未挂载外设"
+            if bili_adapter is not None:
+                rl = getattr(bili_adapter, "rate_limiter", None)
+                if rl is not None and hasattr(rl, "quota_summary"):
+                    q = rl.quota_summary()
+                    quota_line = (
+                        f"小时余 {q['remaining_hour']}/{q['max_hour']} | "
+                        f"日余 {q['remaining_day']}/{q['max_day']}"
+                    )
+                cb = getattr(bili_adapter, "circuit_breaker", None)
+                if cb is not None:
+                    if cb.is_open():
+                        cb_line = f"熔断只读中（剩余 {cb.remaining_seconds():.0f}s）"
+                    else:
+                        cb_line = "正常"
+
+            lines = [
+                "【B 站组件状态】",
+                f"- 评论外设：{'开' if self.cfg.enable_bilibili_adapter else '关'}（模式：{self.cfg.bili_comment_mode} | 演练模式：{'开' if self.cfg.bili_dry_run else '关'}）",
+                f"- 凭证状态：{cred_status}",
+                f"- 发评余量：{quota_line}",
+                f"- 写通道熔断：{cb_line}",
+                f"- 自主只读刷B站：{'开' if self.cfg.enable_bili_auto_browse else '关'}（间隔 {self.cfg.bili_auto_browse_interval_hours:.1f}h）",
+            ]
+            await self._reply(ctx, "\n".join(lines))
+            return True
+
+        if low_cmd == "/b站演练模式" or low_cmd.startswith("/b站演练模式 "):
+            arg = cmd[len("/B站演练模式") :].strip().lower()
+            if arg in {"开", "on", "true", "1"}:
+                self.cfg.update_env_key("BILI_DRY_RUN", "true")
+                self._sync_after_env_update()
+                await self._reply(ctx, "已开启 B 站演练模式（BILI_DRY_RUN=true，仅记日志不发评，已热生效）~")
+                return True
+            if arg in {"关", "off", "false", "0"}:
+                self.cfg.update_env_key("BILI_DRY_RUN", "false")
+                self._sync_after_env_update()
+                await self._reply(ctx, "已关闭 B 站演练模式（BILI_DRY_RUN=false，实弹发评已热生效）~")
+                return True
+            await self._reply(
+                ctx,
+                f"用法：{pfx}/B站演练模式 <开|关>（当前：{'开' if self.cfg.bili_dry_run else '关'}）",
+            )
+            return True
+
+        if low_cmd == "/b站只读":
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
+                await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
+                return True
+            bili_adapter.circuit_breaker.trip("admin_manual_readonly")
+            await self._reply(ctx, "已手动熔断 B 站写通道，切换为只读模式（发 /B站恢复 可解除）~")
+            return True
+
+        if low_cmd == "/b站恢复":
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
+                await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
+                return True
+            bili_adapter.circuit_breaker.reset()
+            await self._reply(ctx, "已手动解除 B 站写通道熔断，恢复正常状态喵~")
+            return True
+
+        if low_cmd == "/b站刷一下":
+            if self._trigger_bili_browse is None:
+                await self._reply(ctx, "自主刷 B 站回调尚未挂载呢~")
+                return True
+            try:
+                report = await self._trigger_bili_browse()
+            except Exception as exc:
+                logger.warning("/B站刷一下 异常: %s", exc)
+                await self._reply(ctx, "呜喵，刚去刷 B 站时出了点小状况，稍后再试试吧~")
+                return True
+            if report is None:
+                await self._reply(ctx, "本轮没刷到新的高分兴趣未看视频呢（确认有兴趣词或稍后再试）~")
+                return True
+            share_text = f"咱刚按兴趣刷到个有意思的视频《{report.title}》，主公有空可以瞄一眼~\n{report.source_url}"
+            if ctx.is_private and self._is_owner(ctx.user_id):
+                await self._reply(ctx, share_text)
+            else:
+                sent_dm = (
+                    await self._notify_owners_text(share_text)
+                    if self._notify_owners_text is not None
+                    else False
+                )
+                if sent_dm:
+                    await self._reply(ctx, f"刚刷到《{report.title}》，已经把视频直链悄悄私聊发给主公啦~")
+                else:
+                    await self._reply(ctx, f"刚刷到《{report.title}》并已写入小本本（当前未连 QQ 私聊通道，无法自动推送）~")
+            return True
+
+        bili_wl_ops: tuple[tuple[str, str, bool, str], ...] = (
+            ("/加演练模式b站视频", "BILI_ALLOWED_VIDEO_OIDS", True, "B 站视频白名单"),
+            ("/删演练模式b站视频", "BILI_ALLOWED_VIDEO_OIDS", False, "B 站视频白名单"),
+            ("/加b站用户", "BILI_ALLOWED_USER_MIDS", True, "B 站用户白名单"),
+            ("/删b站用户", "BILI_ALLOWED_USER_MIDS", False, "B 站用户白名单"),
+        )
+        for prefix_low, env_key, is_add, label in bili_wl_ops:
+            if low_cmd == prefix_low or low_cmd.startswith(prefix_low + " "):
+                arg = cmd[len(prefix_low) :].strip()
+                if not arg:
+                    hint = "<BV号或oid>" if "视频" in label else "<mid>"
+                    await self._reply(ctx, f"用法：{pfx}{cmd.split()[0]} {hint}")
+                    return True
+                current = set(
+                    self.cfg.bili_allowed_video_oids
+                    if env_key == "BILI_ALLOWED_VIDEO_OIDS"
+                    else self.cfg.bili_allowed_user_mids
+                )
+                if is_add:
+                    if arg in current:
+                        await self._reply(ctx, f"「{arg}」已经在{label}里啦~")
+                        return True
+                    current.add(arg)
+                    verb = "已加入"
+                else:
+                    if arg not in current:
+                        await self._reply(ctx, f"{label}里本来就没有「{arg}」呢~")
+                        return True
+                    current.discard(arg)
+                    verb = "已移出"
+                self.cfg.update_env_key(env_key, ",".join(sorted(current)))
+                self._sync_after_env_update()
+                await self._reply(ctx, f"{verb}{label}：{arg}（已热写入 .env 并立即生效喵~）")
+                return True
 
         return False
 

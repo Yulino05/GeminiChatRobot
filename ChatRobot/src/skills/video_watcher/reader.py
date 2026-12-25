@@ -1,0 +1,328 @@
+"""跨平台视频阅读器（Layer 3）：严格执行「阶段一客观事实汇总」与 media_cache 缓存。
+
+解耦边界：
+- 仅依赖 Layer 1 `integrations/bilibili/` 只读接口与 `AssetRepository.media_cache`；
+- 严禁依赖 `adapters/bilibili/` 或 `core/brain.py`；
+- 阶段一提示词严格保持中立客观（无猫娘人设），确保 `media_cache` 可在 QQ / B 站 / 未来微信间纯净复用。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import logging
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from typing import Any, Awaitable, Callable, Sequence
+
+from PIL import Image
+
+from core.media import PreparedImage, _to_rgb_white_bg
+from core.memory.asset_store import AssetRepository
+from core.memory.timeline_store import TimelineRepository
+from integrations.bilibili.client import BiliCommentItem, BiliVideoInfo, BilibiliClient
+from integrations.bilibili.url_parser import normalize_bili_video_url
+from skills.video_watcher.models import VideoReport
+
+logger = logging.getLogger(__name__)
+
+# 原生 Structured Outputs Schema（阶段一客观事实汇总，严格去人设）
+VIDEO_REPORT_SUMMARY_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "summary": {"type": "STRING"},
+        "hooks": {
+            "type": "ARRAY",
+            "items": {"type": "STRING"},
+        },
+    },
+    "required": ["summary", "hooks"],
+}
+
+_OBJECTIVE_SUMMARY_PROMPT = """你是一个中立、客观的视频事实整理助手（不要使用任何角色扮演、口癖或主观情绪语气）。
+
+请严格根据下方提供的 B 站视频元数据、字幕摘录与热评抽样，提炼一份简洁客观的事实汇总：
+1. `summary`（80~180 字）：客观概括视频主题、核心论点或主要事件，以及评论区的主要讨论倾向。
+2. `hooks`（1~3 条短句，每条 <= 30 字）：视频中最值得讨论的争议点、有趣细节或关键结论。
+3. 信息不足时仅基于已有信息概括，严禁编造视频中未出现的画面、台词或数据。
+
+【视频元数据】
+- 标题：{title}
+- UP主：{author}
+- 分区：{tname}
+- 时长：{duration_sec} 秒
+- 简介：{description}
+
+【字幕摘录】
+{subtitles_block}
+
+【热评抽样】
+{comments_block}
+"""
+
+ObjectiveSummaryCaller = Callable[[str, dict[str, Any], Sequence[PreparedImage]], Awaitable[Any]]
+
+_KEYFRAME_MAX_EDGE: int = 512
+_KEYFRAME_JPEG_QUALITY: int = 82
+
+
+def build_keyframe_collage(frame_bytes_list: Sequence[bytes], *, max_frames: int = 4) -> PreparedImage | None:
+    """将最多 4 张视频关键帧拼接为单张紧凑 JPEG（2x2 或横向拼图），复用 core/media.py 视觉规范。"""
+    images: list[Image.Image] = []
+    for raw in list(frame_bytes_list)[: max(1, int(max_frames))]:
+        if not raw:
+            continue
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                rgb = _to_rgb_white_bg(im)
+                rgb.thumbnail((_KEYFRAME_MAX_EDGE, _KEYFRAME_MAX_EDGE))
+                images.append(rgb)
+        except Exception:
+            continue
+
+    if not images:
+        return None
+
+    if len(images) == 1:
+        canvas = images[0]
+    elif len(images) == 2:
+        w = sum(im.width for im in images)
+        h = max(im.height for im in images)
+        canvas = Image.new("RGB", (w, h), (255, 255, 255))
+        canvas.paste(images[0], (0, (h - images[0].height) // 2))
+        canvas.paste(images[1], (images[0].width, (h - images[1].height) // 2))
+    else:
+        # 2x2 网格拼图
+        cell_w = max(im.width for im in images)
+        cell_h = max(im.height for im in images)
+        canvas = Image.new("RGB", (cell_w * 2, cell_h * 2), (255, 255, 255))
+        positions = [(0, 0), (cell_w, 0), (0, cell_h), (cell_w, cell_h)]
+        for im, (px, py) in zip(images[:4], positions):
+            canvas.paste(im, (px + (cell_w - im.width) // 2, py + (cell_h - im.height) // 2))
+
+    out = io.BytesIO()
+    canvas.save(out, format="JPEG", quality=_KEYFRAME_JPEG_QUALITY, optimize=True)
+    data = out.getvalue()
+    return PreparedImage(
+        data=data,
+        mime_type="image/jpeg",
+        source_url="ffmpeg:keyframes",
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+
+def extract_keyframes_with_ffmpeg(
+    media_source: str,
+    *,
+    duration_sec: int = 0,
+    max_frames: int = 4,
+    timeout_seconds: float = 15.0,
+) -> PreparedImage | None:
+    """Tier 2 可选关键帧抽取：未安装 ffmpeg 或抽取失败时静默返回 None 自动降级。"""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not media_source:
+        return None
+
+    count = max(1, min(4, int(max_frames)))
+    if duration_sec > 8:
+        step = duration_sec / (count + 1)
+        timestamps = [max(1, int(step * (i + 1))) for i in range(count)]
+    else:
+        timestamps = [1]
+
+    frame_bytes: list[bytes] = []
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            for idx, ts in enumerate(timestamps):
+                out_path = Path(td) / f"frame_{idx}.jpg"
+                cmd = [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    str(ts),
+                    "-i",
+                    media_source,
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "5",
+                    "-y",
+                    str(out_path),
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_path.is_file():
+                    frame_bytes.append(out_path.read_bytes())
+    except Exception as exc:
+        logger.debug("Tier 2 ffmpeg 关键帧抽取失败，已自动降级: %s", exc)
+        return None
+
+    return build_keyframe_collage(frame_bytes, max_frames=count)
+
+
+def _format_objective_prompt(
+    info: BiliVideoInfo,
+    subtitles: Sequence[str],
+    comments: Sequence[BiliCommentItem],
+) -> str:
+    sub_block = "\n".join(subtitles) if subtitles else "（无可用字幕）"
+    if len(sub_block) > 3500:
+        sub_block = sub_block[:3500] + "…"
+    cmt_block = (
+        "\n".join(f"- [赞 {c.likes}] {c.content}" for c in comments[:8])
+        if comments
+        else "（无热评抽样）"
+    )
+    return _OBJECTIVE_SUMMARY_PROMPT.format(
+        title=info.title or info.bvid,
+        author=info.author or "未知UP主",
+        tname=info.tname or "未分区",
+        duration_sec=info.duration_sec,
+        description=(info.description or "无")[:300],
+        subtitles_block=sub_block,
+        comments_block=cmt_block,
+    )
+
+
+def _fallback_metadata_summary(
+    info: BiliVideoInfo,
+    comments: Sequence[BiliCommentItem],
+) -> tuple[str, tuple[str, ...]]:
+    desc = (info.description or "").strip()[:140]
+    base = f"视频《{info.title}》（UP主：{info.author or '未知'}，时长 {info.duration_sec} 秒）"
+    summary = f"{base}。简介：{desc}" if desc else f"{base}。"
+    hooks = tuple(c.content[:30] for c in comments[:2] if c.content.strip())
+    return summary, hooks
+
+
+class VideoWatcherReader:
+    """B 站视频两段式管线的阶段一执行器：查缓存 → Tier 1/2 抽取 → 客观汇总 → 写回 media_cache。"""
+
+    def __init__(
+        self,
+        *,
+        client: BilibiliClient,
+        assets: AssetRepository | None = None,
+        timeline: TimelineRepository | None = None,
+        summary_caller: ObjectiveSummaryCaller | None = None,
+        llm_timeout_seconds: float = 20.0,
+    ) -> None:
+        self.client = client
+        self.assets = assets
+        self.timeline = timeline
+        self._summary_caller = summary_caller
+        self.llm_timeout_seconds = max(3.0, float(llm_timeout_seconds))
+
+    async def read_video(
+        self,
+        bvid: str,
+        *,
+        source_url: str = "",
+        video_focus: str = "details_and_mood",
+        record_timeline: bool = True,
+        allow_tier2_keyframes: bool = False,
+        tier2_media_source: str = "",
+    ) -> VideoReport:
+        clean_bvid = (bvid or "").strip()
+        if not clean_bvid:
+            raise ValueError("bvid 不能为空")
+
+        cache_key = f"video:bili:{clean_bvid}"
+        if self.assets is not None:
+            cached = self.assets.get_media_cache(cache_key)
+            if cached is not None:
+                return VideoReport.from_cache_payload(cached)
+
+        info = await self.client.get_video_info(clean_bvid)
+        subtitles = await self.client.get_video_subtitles(
+            info.bvid,
+            info.cid,
+            aid=info.aid,
+        )
+        comments = await self.client.get_hot_comments(info.aid, limit=8)
+
+        # Tier 2 可选 ffmpeg 关键帧（仅在无字幕且显式允许时尝试，未装 ffmpeg 自动降级）
+        keyframe_images: list[PreparedImage] = []
+        if allow_tier2_keyframes and not subtitles and tier2_media_source:
+            collage = await asyncio.to_thread(
+                extract_keyframes_with_ffmpeg,
+                tier2_media_source,
+                duration_sec=info.duration_sec,
+            )
+            if collage is not None:
+                keyframe_images.append(collage)
+
+        tier_used = (
+            "tier2_keyframes"
+            if keyframe_images
+            else (
+                "tier1_subtitle_comments"
+                if subtitles
+                else ("tier1_comments" if comments else "tier0_metadata")
+            )
+        )
+
+        summary_text = ""
+        hooks: tuple[str, ...] = ()
+        if self._summary_caller is not None:
+            prompt = _format_objective_prompt(info, subtitles, comments)
+            try:
+                raw = await asyncio.wait_for(
+                    self._summary_caller(prompt, VIDEO_REPORT_SUMMARY_SCHEMA, keyframe_images),
+                    timeout=self.llm_timeout_seconds,
+                )
+                if isinstance(raw, dict):
+                    summary_text = str(raw.get("summary") or "").strip()
+                    raw_hooks = raw.get("hooks") or []
+                    if isinstance(raw_hooks, list):
+                        hooks = tuple(
+                            str(h).strip()[:40] for h in raw_hooks if str(h).strip()
+                        )[:3]
+                elif isinstance(raw, str) and raw.strip():
+                    summary_text = raw.strip()[:260]
+            except Exception as exc:
+                logger.warning("视频客观汇总 LLM 调用失败，降级为标题+简介 (%s): %s", clean_bvid, exc)
+
+        if not summary_text:
+            summary_text, hooks = _fallback_metadata_summary(info, comments)
+            tier_used = "tier0_metadata"
+
+        report = VideoReport(
+            bvid=info.bvid,
+            title=info.title or info.bvid,
+            author=info.author or "未知UP主",
+            duration_sec=info.duration_sec,
+            tier_used=tier_used,
+            source_url=(source_url or info.source_url or normalize_bili_video_url(info.bvid)),
+            summary=summary_text,
+            hooks=hooks,
+            video_focus=video_focus,
+            source_platform="bili",
+        )
+
+        if self.assets is not None:
+            self.assets.save_media_cache(report.cache_key, report.to_cache_payload())
+
+        if record_timeline and self.timeline is not None:
+            try:
+                self.timeline.add_event(
+                    event_type="watched_video",
+                    first_person_summary=report.to_timeline_summary(),
+                    sanitized_source_platform="public",
+                    source_ref_id=report.cache_key,
+                    mood_tag="video",
+                )
+            except Exception as exc:
+                logger.debug("写入 watched_video 时间线失败（已忽略）: %s", exc)
+
+        return report

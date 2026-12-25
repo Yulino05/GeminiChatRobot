@@ -1,4 +1,4 @@
-"""MUAI Phase 6（预留占位）：伙伴导向视频理解报告契约与可替换感官源基类。"""
+"""跨平台视频阅读报告契约（VideoReport，供 QQ / B 站 / 未来微信共享 media_cache）。"""
 
 from __future__ import annotations
 

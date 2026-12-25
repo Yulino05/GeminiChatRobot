@@ -2,6 +2,7 @@
 
 from skills.base import BaseSkill, SkillCommandContext, SkillPromptInjection, SkillRegistry
 from skills.star_citizen_guide import StarCitizenGuideSkill
+from skills.video_watcher import VideoReport, VideoWatcherReader, VideoWatcherSkill
 
 __all__ = [
     "BaseSkill",
@@ -9,4 +10,7 @@ __all__ = [
     "SkillPromptInjection",
     "SkillRegistry",
     "StarCitizenGuideSkill",
+    "VideoReport",
+    "VideoWatcherReader",
+    "VideoWatcherSkill",
 ]

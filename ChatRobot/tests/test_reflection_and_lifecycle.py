@@ -350,16 +350,6 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             finally:
                 store.close()
 
-        with self.assertRaises(NotImplementedError):
-            asyncio.run(BiliSearchAction().search_readonly("星际公民"))
-        with self.assertRaises(NotImplementedError):
-            asyncio.run(
-                VideoWatcherSkill().analyze_video(
-                    bvid="BV1xx411c7mD",
-                    source_url="https://www.bilibili.com/video/BV1xx411c7mD",
-                )
-            )
-
 
 if __name__ == "__main__":
     unittest.main()

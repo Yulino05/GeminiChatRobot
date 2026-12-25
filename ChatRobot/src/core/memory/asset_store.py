@@ -113,7 +113,7 @@ class AssetRepository(BaseRepository):
         ]
 
     def get_media_cache(self, cache_key: str) -> dict[str, Any] | None:
-        """读取通用媒体缓存（如 `video:bili:<bvid>`，对应 Phase 6 预留契约）。"""
+        """读取通用媒体缓存（如 `video:bili:<bvid>`，供跨平台视频阅读技能共享）。"""
         key = (cache_key or "").strip()
         if not key:
             return None

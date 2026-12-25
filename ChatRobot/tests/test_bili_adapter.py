@@ -1,0 +1,426 @@
+"""v0.5.0 Track B Phase 2 单元测试：BilibiliAdapter 演练模式、防重、隐私剥离、风控熔断与 4.4 主动视频分享约束（100% 离线 Mock）。"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime
+import os
+from pathlib import Path
+import stat
+import tempfile
+from typing import Any
+import unittest
+
+import httpx
+
+import tests  # noqa: F401
+from adapters.bilibili import BilibiliAdapter
+from core.brain import BotBrain
+from core.config import PERSONAS_DIR, PROACTIVE_PROMPT_PATH, Settings
+from core.llm import ChatReplyResult
+from core.media import PreparedImage
+from core.memory import MemoryStore
+from core.persona import InstanceManager, LifecycleScheduler, StateEngine
+from core.protocol import AdapterCapabilities, PlatformAdapter
+from integrations.bilibili import BiliAuthManager, BiliCredentials, BilibiliClient
+from skills.video_watcher import VideoWatcherReader, VideoWatcherSkill
+
+
+class _DummyPlatformAdapter(PlatformAdapter):
+    def __init__(self, platform_name: str, capabilities: AdapterCapabilities) -> None:
+        self.platform_name = platform_name
+        self.capabilities = capabilities
+        self.sent: list[tuple[str, str, bool]] = []
+
+    async def send_text(
+        self,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: int | None = None,
+    ) -> int | None:
+        self.sent.append((target_id, text, is_private))
+        return len(self.sent)
+
+    async def send_image(
+        self,
+        *,
+        target_id: str,
+        image_path: Path,
+        is_private: bool,
+        at_user_ids: Any = (),
+    ) -> int | None:
+        return None
+
+    async def run_forever(self) -> None:
+        return None
+
+
+class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
+    async def test_dry_run_at_only_dedup_whitelist_and_public_privacy_stripping(self) -> None:
+        post_comment_calls = 0
+
+        def _http_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal post_comment_calls
+            url_str = str(request.url)
+            if "/x/msgfeed/at" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                # 1. 合法视频评论 @（在白名单内）
+                                {
+                                    "id": 1001,
+                                    "at_time": 1_700_000_100,
+                                    "user": {"mid": 555001, "nickname": "测试主人"},
+                                    "item": {
+                                        "type": "reply",
+                                        "business_id": 1,
+                                        "subject_id": 987654,
+                                        "root_id": 0,
+                                        "source_id": 777001,
+                                        "target_id": 0,
+                                        "source_content": "@暮暮 这个视频你怎么看？",
+                                        "title": "Pyro 星系实测",
+                                        "uri": "https://www.bilibili.com/video/BV1xx411c7mD",
+                                    },
+                                },
+                                # 2. 自身 mid 通知 -> 必须丢弃
+                                {
+                                    "id": 1002,
+                                    "at_time": 1_700_000_101,
+                                    "user": {"mid": 888999, "nickname": "小号自己"},
+                                    "item": {
+                                        "type": "reply",
+                                        "business_id": 1,
+                                        "subject_id": 987654,
+                                        "root_id": 0,
+                                        "source_id": 777002,
+                                        "target_id": 0,
+                                        "source_content": "自己@自己",
+                                        "title": "Pyro 星系实测",
+                                        "uri": "https://www.bilibili.com/video/BV1xx411c7mD",
+                                    },
+                                },
+                                # 3. 非白名单用户 -> 必须拦截
+                                {
+                                    "id": 1003,
+                                    "at_time": 1_700_000_102,
+                                    "user": {"mid": 999111, "nickname": "路人"},
+                                    "item": {
+                                        "type": "reply",
+                                        "business_id": 1,
+                                        "subject_id": 987654,
+                                        "root_id": 0,
+                                        "source_id": 777003,
+                                        "target_id": 0,
+                                        "source_content": "@暮暮 路人测试",
+                                        "title": "Pyro 星系实测",
+                                        "uri": "https://www.bilibili.com/video/BV1xx411c7mD",
+                                    },
+                                },
+                                # 4. 非视频评论类型（如动态）-> 必须忽略
+                                {
+                                    "id": 1004,
+                                    "at_time": 1_700_000_103,
+                                    "user": {"mid": 555001, "nickname": "测试主人"},
+                                    "item": {
+                                        "type": "dynamic",
+                                        "business_id": 11,
+                                        "subject_id": 12345,
+                                        "source_id": 777004,
+                                        "source_content": "动态@",
+                                    },
+                                },
+                            ]
+                        },
+                    },
+                )
+            if "/x/web-interface/view" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "bvid": "BV1xx411c7mD",
+                            "aid": 987654,
+                            "cid": 112233,
+                            "title": "Pyro 星系实测",
+                            "owner": {"name": "星际老舰长"},
+                            "desc": "实测新星系任务与风险。",
+                            "duration": 300,
+                        },
+                    },
+                )
+            if "/x/v2/reply/add" in url_str:
+                post_comment_calls += 1
+                return httpx.Response(200, json={"code": 0, "data": {"rpid": 999999}})
+            return httpx.Response(200, json={"code": 0, "data": {}})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text(
+                "BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\nOWNER_QQ=10001\n"
+                "ENABLE_BILIBILI_ADAPTER=true\nBILI_COMMENT_MODE=at_only\nBILI_DRY_RUN=true\n"
+                "BILI_ALLOWED_USER_MIDS=555001\nBILI_ALLOWED_VIDEO_OIDS=BV1xx411c7mD\n"
+                "REPLY_DELAY_SECONDS=0\nMESSAGE_DEBOUNCE_SECONDS=0\n",
+                encoding="utf-8",
+            )
+            cl_path = root / "CHANGELOG.md"
+            cl_path.write_text("## v0.4.3 | 2026-12-25 | 测试\n- ok\n", encoding="utf-8")
+            inst_dir = root / "instances"
+            sealed = InstanceManager(PERSONAS_DIR, inst_dir).seal("jiqimao", "jiqimao_main")
+
+            cfg = Settings(
+                env_path=env_path,
+                runtime_dir=root / "runtime",
+                knowledge_db_path=root / "knowledge.db",
+                changelog_path=cl_path,
+                instances_dir=inst_dir,
+                active_instance_id="jiqimao_main",
+            )
+            brain = BotBrain(cfg)
+            # 避免深夜测试时段触发休眠拦截
+            brain.state_engine.knobs = replace(brain.state_engine.knobs, sleep_hours=(0, 0))
+            # 写入一条主人私密记忆，验证公开渠道绝不注入
+            brain.memory.upsert_owner_memory(
+                owner_id="qq:user:10001",
+                category="secret",
+                content="绝密私聊信息_仅主人可见",
+                share_in_group=False,
+            )
+
+            captured_llm_kwargs: list[dict[str, Any]] = []
+
+            async def _mock_chat_reply(**kwargs: Any) -> ChatReplyResult:
+                captured_llm_kwargs.append(kwargs)
+                return ChatReplyResult(
+                    text="**哼谁是糖猫啊**\n《Pyro 星系实测》太真实了，详情见 https://evil.test/abc 哈哈~",
+                    tool_calls=[],
+                )
+
+            brain.llm.chat_reply_with_tools = _mock_chat_reply  # type: ignore[method-assign]
+
+            cred_path = root / "runtime" / "bili_credentials.json"
+            auth = BiliAuthManager(cred_path)
+            auth.save_credentials(
+                BiliCredentials(
+                    sessdata="sess_test",
+                    bili_jct="csrf_test",
+                    dede_user_id="888999",
+                    refresh_token="ref_test",
+                )
+            )
+
+            transport = httpx.MockTransport(_http_handler)
+            try:
+                async with httpx.AsyncClient(transport=transport) as http_client:
+                    bili_client = BilibiliClient(auth=auth, http_client=http_client)
+                    reader = VideoWatcherReader(client=bili_client, assets=brain.memory.assets)
+                    adapter = BilibiliAdapter(
+                        cfg,
+                        brain,
+                        client=bili_client,
+                        auth=auth,
+                        video_reader=reader,
+                        send_delay_range=(0.0, 0.0),
+                    )
+                    # 0. 初始化即自动注册到 brain._adapters，无需等到收到首条 @ 通知
+                    self.assertIs(brain._adapters.get("bilibili"), adapter)
+
+                    # 1. 首次轮询：仅 1 条合法白名单 @ 通知通过
+                    count1 = await adapter.poll_once()
+                    await asyncio.sleep(0.15)
+                    self.assertEqual(count1, 1)
+
+                    # 2. DRY_RUN=true 绝不调用发评 API，但完整走完 LLM + 清洗并落入 dry_run_records
+                    self.assertEqual(post_comment_calls, 0)
+                    self.assertEqual(len(adapter.dry_run_records), 1)
+                    dry_text = adapter.dry_run_records[0].text
+                    self.assertNotIn("**", dry_text)
+                    self.assertNotIn("https://", dry_text)
+                    self.assertIn("哼谁是糖猫啊", dry_text)
+                    self.assertIn("太真实了", dry_text)
+
+                    # 3. 验证 is_public_channel=True 自动剥离主人私密记忆、禁用表情包并注入公开评论区防吞评提示
+                    self.assertEqual(len(captured_llm_kwargs), 1)
+                    self.assertEqual(captured_llm_kwargs[0]["owner_memory_context"], "")
+                    self.assertEqual(captured_llm_kwargs[0]["available_stickers"], [])
+                    self.assertIn("避免提及求赞", captured_llm_kwargs[0]["skill_guidance"])
+                    self.assertIn("视频客观摘要", captured_llm_kwargs[0]["current_content"])
+
+                    # 4. 模拟重启重建 Adapter：rpid=777001 已持久化去重，不会重复处理
+                    adapter_restarted = BilibiliAdapter(
+                        cfg,
+                        brain,
+                        client=bili_client,
+                        auth=auth,
+                        video_reader=reader,
+                        send_delay_range=(0.0, 0.0),
+                    )
+                    count2 = await adapter_restarted.poll_once()
+                    self.assertEqual(count2, 0)
+            finally:
+                await brain.shutdown()
+                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+
+    async def test_risk_code_412_trips_circuit_breaker_and_alerts_owner(self) -> None:
+        alerts: list[str] = []
+        post_attempts = 0
+
+        def _http_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal post_attempts
+            if "/x/v2/reply/add" in str(request.url):
+                post_attempts += 1
+                return httpx.Response(412, text="Precondition Failed")
+            return httpx.Response(200, json={"code": 0, "data": {}})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text(
+                "ENABLE_BILIBILI_ADAPTER=true\nBILI_COMMENT_MODE=at_only\nBILI_DRY_RUN=false\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            cred_path = root / "runtime" / "bili_credentials.json"
+            auth = BiliAuthManager(cred_path)
+            auth.save_credentials(
+                BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
+            )
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_http_handler)) as http_client:
+                bili_client = BilibiliClient(auth=auth, http_client=http_client)
+                adapter = BilibiliAdapter(
+                    cfg,
+                    brain=object(),
+                    client=bili_client,
+                    auth=auth,
+                    on_risk_alert=lambda msg: alerts.append(msg),
+                    send_delay_range=(0.0, 0.0),
+                )
+                adapter._pending_reply_meta[777001] = {
+                    "oid": 987654,
+                    "root": 777001,
+                    "parent": 777001,
+                    "sender_mid": "555001",
+                }
+
+                # 首次发评遭遇 HTTP 412 -> 立即熔断 6 小时并触发主人告警
+                r1 = await adapter.send_text(
+                    target_id="987654",
+                    text="测试回复",
+                    is_private=False,
+                    reply_message_id=777001,
+                )
+                self.assertIsNone(r1)
+                self.assertTrue(adapter.circuit_breaker.is_open())
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("412", alerts[0])
+
+                # 熔断期间再次调用 send_text 直接拦截，绝不再发起 HTTP 请求
+                r2 = await adapter.send_text(
+                    target_id="987654",
+                    text="熔断期间不应发出",
+                    is_private=False,
+                    reply_message_id=777001,
+                )
+                self.assertIsNone(r2)
+                self.assertEqual(post_attempts, 1)
+
+    async def test_tier2_images_passthrough_in_video_watcher_skill(self) -> None:
+        captured: dict[str, Any] = {}
+
+        class _StubLLM:
+            async def generate_structured_json(self, **kwargs: Any) -> dict[str, Any]:
+                captured.update(kwargs)
+                return {"summary": "ok", "hooks": []}
+
+        skill = VideoWatcherSkill(llm=_StubLLM())
+        caller = skill._make_objective_llm_caller()
+        fake_img = PreparedImage(data=b"jpegbytes", mime_type="image/jpeg", sha256="abc")
+        await caller("prompt", {"type": "OBJECT"}, [fake_img])
+        self.assertEqual(len(captured.get("images", ())), 1)
+        self.assertEqual(captured["images"][0].data, b"jpegbytes")
+
+    async def test_watched_video_proactive_share_locked_to_qq_owner_dm_with_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = MemoryStore(Path(td) / "memory.db")
+            preset = InstanceManager(PERSONAS_DIR, Path(td) / "instances").preview("jiqimao")
+            engine = StateEngine(store.db, knobs=preset.knobs)
+            noon_ts = int(datetime(2026, 12, 25, 14, 0, 0).timestamp())
+
+            async def _mock_llm(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "hook_quality": "strong",
+                    "should_send": True,
+                    "message": "**刚看到一个超有意思的星际公民实测视频**，感觉你会喜欢！",
+                    "material_id": None,
+                    "timeline_note": "给主人分享了视频",
+                }
+
+            scheduler = LifecycleScheduler(
+                state_engine=engine,
+                timeline=store.timeline,
+                preset=preset,
+                prompt_path=PROACTIVE_PROMPT_PATH,
+                llm_caller=_mock_llm,
+            )
+            try:
+                store.timeline.add_event(
+                    event_type="watched_video",
+                    first_person_summary="刚看了《Pyro 实测》：收益高但风险也大",
+                    sanitized_source_platform="public",
+                    source_ref_id="video:bili:BV1xx411c7mD",
+                    mood_tag="video",
+                    timestamp=noon_ts - 600,
+                )
+
+                # 1. 非 QQ 平台或群聊会话禁止推送 watched_video
+                non_qq_adapter = _DummyPlatformAdapter(
+                    "wechat",
+                    AdapterCapabilities(supports_proactive=True, is_public_channel=False),
+                )
+                dec_blocked = await scheduler.evaluate_and_maybe_send(
+                    adapter=non_qq_adapter,
+                    target_session_id="wechat:dm:10001",
+                    last_chat_ts=noon_ts - 1800,
+                    now_ts=noon_ts,
+                    local_hour=14,
+                )
+                self.assertFalse(dec_blocked.sent)
+                self.assertEqual(dec_blocked.blocked_reason, "watched_video_qq_owner_dm_only")
+                self.assertEqual(non_qq_adapter.sent, [])
+
+                # 2. QQ 主人私聊放行，且自动剥离 Markdown 并附带 B 站直链
+                st = engine.get_state()
+                st.last_proactive_ts = 0
+                engine.save_state(st)
+
+                qq_adapter = _DummyPlatformAdapter(
+                    "qq",
+                    AdapterCapabilities(supports_proactive=True, is_public_channel=False),
+                )
+                dec_ok = await scheduler.evaluate_and_maybe_send(
+                    adapter=qq_adapter,
+                    target_session_id="qq:dm:10001",
+                    last_chat_ts=noon_ts - 1800,
+                    now_ts=noon_ts,
+                    local_hour=14,
+                )
+                self.assertTrue(dec_ok.sent)
+                self.assertEqual(len(qq_adapter.sent), 1)
+                sent_text = qq_adapter.sent[0][1]
+                self.assertNotIn("**", sent_text)
+                self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", sent_text)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

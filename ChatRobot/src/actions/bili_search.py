@@ -1,11 +1,14 @@
-"""MUAI Phase 6（预留占位）：B 站只读搜索动作接口契约。
-
-边界红线：本轮仅锁定接口签名与数据结构，严禁包含网络抓取、登录态 Cookie 或 WBI 签名逻辑。
-"""
+"""B 站只读视频搜索动作（Layer 3 配套：复用 Layer 1 BilibiliClient 只读搜索）。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from integrations.bilibili.auth import BiliAuthManager
+from integrations.bilibili.client import BilibiliClient
 
 
 @dataclass(frozen=True)
@@ -25,10 +28,34 @@ class BiliSearchResult:
 
 
 class BiliSearchAction:
-    """主大脑按需检索只读视频候选的接口占位。"""
+    """主大脑按需检索 B 站只读视频候选的动作封装（零写操作）。"""
 
     name: str = "bili_search"
 
+    def __init__(
+        self,
+        *,
+        client: BilibiliClient | None = None,
+        credentials_path: Path | str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if client is not None:
+            self.client = client
+        else:
+            auth = BiliAuthManager(credentials_path) if credentials_path is not None else None
+            self.client = BilibiliClient(auth=auth, http_client=http_client)
+
     async def search_readonly(self, query: str, *, limit: int = 5) -> list[BiliSearchResult]:
-        """预留接口：后续按需接入只读检索实现，当前版本不发起任何网络请求。"""
-        raise NotImplementedError("Phase 6 预留占位：当前版本不含 B 站联网搜索或抓取实现")
+        """按关键词只读搜索 B 站视频，返回标准化 `BiliSearchResult` 列表。"""
+        items = await self.client.search_videos(query, limit=limit)
+        return [
+            BiliSearchResult(
+                bvid=it.bvid,
+                title=it.title,
+                author=it.author,
+                duration_sec=it.duration_sec,
+                source_url=it.source_url,
+                description=it.description,
+            )
+            for it in items
+        ]

@@ -4,6 +4,16 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.5.0 | 2026-12-25 | 饱食度生理维度、B 站评论区双向交互与视频阅读、指令权限与终端日志升级
+- **饱食度生理维度（Track A）**：SQLite 幂等升级至 `schema_version=4`（`global_state` 新增 `satiety` / `last_fed_at` / `last_food` / `satiety_updated_at`）；实现常规/饭点/休眠三段纯本地 0 Token 懒衰减、吃撑拦截（`>=95`）与单群情绪时间窗限幅、极端饥饿/撑到 `<=40` 字态势短句融合（正常区间 0 额外文本且不破坏固定前缀）；新增热加载食物词典 `prompts/lexicon/foods.txt`、普通指令 `/投喂`（`/喂食`/`/feed`）、自然语言投喂工具 `FeedBotAction` 及饭点低频饥饿主动素材
+- **B 站评论区双向外设与跨平台视频阅读（Track B 四层解耦）**：
+  - Layer 0 (`adapters/common/`)：100% 平台无关的通用凭证存储、多维滑动窗口限流器 + 风控熔断器、跨重启事件防重、回复清洗与休眠静默轮询器；
+  - Layer 1 (`integrations/bilibili/`) + `tools/bili_login.py`：Web 二维码扫码登录（方式 A）、WBI 签名（12h 缓存）、`b23.tv` 短链展开、视频元数据/字幕/热评/搜索/@通知/发评协议；
+  - Layer 2 (`adapters/bilibili/`)：`BilibiliAdapter` 极薄胶水层（默认 `ENABLE_BILIBILI_ADAPTER=false`、`BILI_COMMENT_MODE=at_only`、`BILI_DRY_RUN=true`、公开渠道自动剥离隐私与禁拆气泡、HTTP 412/风控码 6h 自动熔断并私聊告警主公）；
+  - Layer 3 (`skills/video_watcher/` + `actions/bili_search.py`)：两段式「先客观汇总写 `media_cache`、再交 `BotBrain` 主观判断」视频阅读与 Tier 2 可选 `ffmpeg` 关键帧拼图（含多模态图片透传与无 `ffmpeg` 自动降级），并支持低频自主只读刷 B 站（`ENABLE_BILI_AUTO_BROWSE`）与 `watched_video` 硬锁定仅向 QQ 主公私聊分享直链
+- **指令权限收紧、动态白名单与 QQ 侧 B 站指令**：将 `/学梗`、`/记住`、`/关系`、`/看档案` 收紧为管理员指令；新增原子写回 `.env` 并即时热重载的 `/加群`、`/删群`、`/加私聊`、`/删私聊`、`/加友军`、`/删友军`、`/看白名单`；新增 QQ 侧专属 B 站指令（普通：`/看视频`、`/搜B站`；管理员：`/B站状态`、`/B站演练模式`、`/B站只读`、`/B站恢复`、`/B站刷一下`、`/加/删演练模式B站视频`、`/加/删B站用户`）
+- **终端日志可读性与人设微调**：终端 Handler 切换为精简 `HH:MM:SS` + 兼容 Windows 的 ANSI 分色格式、过滤 `httpx`/`httpx2`/`google_genai.models` 常规 INFO 刷屏（`logs/bot.log` 保持完整格式不变），回复日志附带暗灰模型耗时/思考尾标，启动「上岗啦喵~」置底输出；人设称呼更新为「主公」与自称「咱/本喵」；全量离线单测扩充至 98 个用例并全部通过
+
 ## v0.4.3 | 2026-12-25 | 升级 Python 3.13 + Gemini Helium 双档思考、自省真实注入与友军互聊熔断
 - 升级运行环境与 SDK 至 **Python 3.13+** 与 **`google-genai>=3.0.0`**，默认模型切换为 **`gemini-helium`** 并全调用点显式配置双档 `thinking_level`（日常闲聊/看图/联网搜索/主动分享路由 `low`，夜间反思/漂移检查/兴趣演化/自我知识库/档案提炼/总结 `medium`），清理废弃的 `thinking_budget` 配置并加设输出 Token 安全底线
 - 修复 `REFLECTION_SCHEMA` 与 `INTEREST_RESPONSE_SCHEMA` 整型 `enum` 触发 `google-genai` Pydantic `ValidationError` 的缺陷，新增全仓原生 Schema SDK 校验防回归单测，并消除 E2E 测试对本地挂钟休眠时段的时间依赖

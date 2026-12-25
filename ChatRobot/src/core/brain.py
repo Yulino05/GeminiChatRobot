@@ -71,10 +71,11 @@ from core.persona import (
     ReflectionService,
     SealedSnapshot,
     StateEngine,
+    is_in_sleep_hours,
 )
 from core.profile_growth import ProfileGrowthService
 from core.protocol import IncomingMessage, PlatformAdapter
-from skills import SkillPromptInjection, SkillRegistry, StarCitizenGuideSkill
+from skills import SkillPromptInjection, SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
 
 logger = logging.getLogger("jiqimao.brain")
 
@@ -94,6 +95,7 @@ _STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
 _LOG_REPLY_PREVIEW_CHARS: int = 80
 _LEARNING_INITIAL_DELAY_SECONDS: float = 60.0
 _LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
+_PROACTIVE_TICK_INTERVAL_SECONDS: float = 1200.0
 _LEARNING_SNIPPET_MAX_MESSAGES: int = 25
 _LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
     {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
@@ -306,6 +308,14 @@ class BotBrain:
             headers={"User-Agent": f"JiqimaoBot/{self.changelog.get_current_version()}"},
             timeout=_HTTP_TIMEOUT_SECONDS,
         )
+        # 注册跨平台视频阅读技能（仅通过 SkillRegistry 接入，不直接 import integrations/bilibili）
+        self._video_watcher_skill = VideoWatcherSkill(
+            cfg=cfg,
+            llm=self.llm,
+            memory=self.memory,
+            http_client=self.http_client,
+        )
+        self.skills.register(self._video_watcher_skill)
 
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._adapters: dict[str, PlatformAdapter] = {}
@@ -324,6 +334,9 @@ class BotBrain:
         self._knowledge_pending_msgs: dict[SessionId, int] = {}
         self._last_interest_decay_ts: int = 0
         self._last_snapshot_ts: int = 0
+        self._last_proactive_loop_ts: float = 0.0
+        self._last_bili_browse_ts: int = 0
+        self._next_bili_browse_interval_sec: float = 0.0
         self._learning_tick_lock: asyncio.Lock | None = None
         self._learning_loop_task: asyncio.Task[Any] | None = None
 
@@ -363,6 +376,10 @@ class BotBrain:
             instance_id=self.active_instance_id,
             foods=self.foods,
             feed_bot=self._feed_bot_callback,
+            on_config_reloaded=self._sync_reloaded_config,
+            get_adapter=self._adapters.get,
+            trigger_bili_browse=lambda: self.run_bili_auto_browse_tick(force=True),
+            notify_owners_text=self.notify_owners_text,
         )
 
     def _make_bg_structured_caller(
@@ -509,11 +526,10 @@ class BotBrain:
         plat = (getattr(adapter, "platform_name", "") or "qq").strip().lower() or "qq"
         self._adapters[plat] = adapter
 
-    async def _notify_owners_on_llm_error(self, event: LLMErrorEvent) -> bool:
-        """当 LLM 报错时，通过已注册的 QQ（或对应平台）外设向主人发送私聊诊断通知。"""
-        if not self.cfg.owner_users:
+    async def notify_owners_text(self, text: str) -> bool:
+        """通过已注册的 QQ（或对应平台）外设向所有主人发送纯文本私聊告警/通知。"""
+        if not self.cfg.owner_users or not (text or "").strip():
             return False
-        dm_text = self.llm.error_reporter.format_owner_dm(event, bot_name=self.cfg.bot_name)
         any_sent = False
         for owner_uid in sorted(self.cfg.owner_users):
             plat = extract_platform(owner_uid, default="qq")
@@ -524,12 +540,19 @@ class BotBrain:
             sent_id = await self._send_via_adapter_text(
                 adapter,
                 target_id=raw_target,
-                text=dm_text,
+                text=text.strip(),
                 is_private=True,
             )
             if sent_id is not None:
                 any_sent = True
         return any_sent
+
+    async def _notify_owners_on_llm_error(self, event: LLMErrorEvent) -> bool:
+        """当 LLM 报错时，通过已注册的 QQ（或对应平台）外设向主人发送私聊诊断通知。"""
+        if not self.cfg.owner_users:
+            return False
+        dm_text = self.llm.error_reporter.format_owner_dm(event, bot_name=self.cfg.bot_name)
+        return await self.notify_owners_text(dm_text)
 
     @property
     def kb(self) -> KnowledgeBase:
@@ -896,17 +919,17 @@ class BotBrain:
         )
 
     async def start_background_services(self) -> None:
-        """校验配置、启动技能后台初始化，并挂载 MUAI 四个长期学习模块的后台定时循环。"""
+        """校验配置、启动技能后台初始化，并挂载后台定时调度循环（学习/自主探索/主动分享各按独立开关运行）。"""
         for warn in self.cfg.validate():
             logger.warning(warn)
         self._spawn_task(self.skills.startup_all())
-        if self.cfg.enable_auto_learning_loop and (
-            self._learning_loop_task is None or self._learning_loop_task.done()
-        ):
+        if self._learning_loop_task is None or self._learning_loop_task.done():
             self._learning_loop_task = self._spawn_task(self._learning_loop())
             logger.info(
-                "已启动 MUAI 长期学习后台循环（心跳间隔=%.0fs，兴趣=%s，夜间反思=%s@%02d:00，周度漂移=%s，自我知识库=%s）",
+                "已启动后台定时调度循环（心跳间隔=%.0fs，长期学习=%s，自主刷B站=%s，兴趣=%s，夜间反思=%s@%02d:00，周度漂移=%s，自我知识库=%s）",
                 self.cfg.learning_tick_seconds,
+                self.cfg.enable_auto_learning_loop,
+                self.cfg.enable_bili_auto_browse,
                 self.cfg.enable_interest_evolution,
                 self.cfg.enable_daily_reflection,
                 self.cfg.reflection_trigger_hour,
@@ -1112,8 +1135,62 @@ class BotBrain:
 
         return summary
 
+    async def run_bili_auto_browse_tick(
+        self,
+        *,
+        now_ts: int | None = None,
+        local_hour: int | None = None,
+        force: bool = False,
+    ) -> Any:
+        """Phase 4 低频自主只读刷 B 站：按高分兴趣搜索 → 去重已看 → 客观汇总入库（绝不主动发评）。"""
+        ts = int(now_ts if now_ts is not None else time.time())
+        if not force:
+            if not self.cfg.enable_bili_auto_browse:
+                return None
+            hour = (
+                int(local_hour) % 24
+                if local_hour is not None
+                else time.localtime(ts).tm_hour
+            )
+            if is_in_sleep_hours(hour, self.state_engine.knobs.sleep_hours):
+                return None
+            # 先按当前时间结算自然精力恢复与模式切换，避免清晨刚出休眠时段被昨夜快照误判跳过
+            st = self.state_engine.advance_time(
+                ts,
+                local_hour=hour,
+                update_last_active=False,
+            )
+            if st.energy <= 35.0 or st.activity_mode == "休眠":
+                return None
+            bili_adapter = self._adapters.get("bilibili")
+            cb = getattr(bili_adapter, "circuit_breaker", None)
+            if cb is not None and cb.is_open():
+                return None
+            base_sec = max(1800.0, float(self.cfg.bili_auto_browse_interval_hours) * 3600.0)
+            needed = self._next_bili_browse_interval_sec or base_sec
+            if self._last_bili_browse_ts > 0 and (ts - self._last_bili_browse_ts) < needed:
+                return None
+
+        interests = self.memory.interests.list_interests(limit=5, min_score=60.0)
+        if not interests:
+            return None
+
+        chosen_interest = random.choice(interests[:3])
+        report = await self._video_watcher_skill.browse_by_topic(chosen_interest.topic, limit=5)
+        self._last_bili_browse_ts = ts
+        base_sec = max(1800.0, float(self.cfg.bili_auto_browse_interval_hours) * 3600.0)
+        self._next_bili_browse_interval_sec = base_sec * random.uniform(0.85, 1.15)
+        if report is not None:
+            logger.info(
+                "自主探索[B站只读] 按兴趣「%s」浏览了《%s》(%s)，已入库待择机分享给主公",
+                chosen_interest.topic,
+                report.title,
+                report.bvid,
+            )
+        return report
+
     async def _learning_loop(self) -> None:
-        """后台常驻长期学习调度循环（支持 .env 热开关与优雅取消退出）。"""
+        """后台常驻长期学习、自主探索与主动分享调度循环（支持 .env 热开关与优雅取消退出）。"""
         try:
             await asyncio.sleep(_LEARNING_INITIAL_DELAY_SECONDS)
             while True:
@@ -1121,6 +1198,18 @@ class BotBrain:
                     self._sync_reloaded_config()
                 if self.cfg.enable_auto_learning_loop:
                     await self.run_learning_tick()
+                if self.cfg.enable_bili_auto_browse:
+                    try:
+                        await self.run_bili_auto_browse_tick()
+                    except Exception as exc:
+                        logger.warning("后台自主刷 B 站异常（已静默降级）: %s", exc)
+                now_mono = time.monotonic()
+                if (now_mono - self._last_proactive_loop_ts) >= _PROACTIVE_TICK_INTERVAL_SECONDS:
+                    self._last_proactive_loop_ts = now_mono
+                    try:
+                        await self.run_proactive_tick()
+                    except Exception as exc:
+                        logger.warning("后台主动分享调度异常（已静默降级）: %s", exc)
                 await asyncio.sleep(max(60.0, float(self.cfg.learning_tick_seconds)))
         except asyncio.CancelledError:
             logger.debug("MUAI 长期学习后台循环已安全停止。")
@@ -1285,7 +1374,8 @@ class BotBrain:
         )
 
     async def _handle_group_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
-        if msg.session_id not in self.cfg.allowed_groups:
+        allow_public_at = bool(adapter.capabilities.is_public_channel and msg.is_at_bot)
+        if not allow_public_at and msg.session_id not in self.cfg.allowed_groups:
             if msg.session_id not in self._seen_unallowed_groups:
                 self._seen_unallowed_groups.add(msg.session_id)
                 hint_id = msg.target_id if msg.platform == "qq" else msg.session_id
@@ -1309,25 +1399,28 @@ class BotBrain:
             else msg.display_content
         )
 
-        async def _cmd_send_text(**kwargs: Any) -> int | None:
-            return await self._send_via_adapter_text(adapter, **kwargs)
+        is_public = bool(adapter.capabilities.is_public_channel)
+        if not is_public:
+            async def _cmd_send_text(**kwargs: Any) -> int | None:
+                return await self._send_via_adapter_text(adapter, **kwargs)
 
-        if await self.commands.handle(
-            CommandContext(
-                session_id=msg.session_id,
-                target_id=msg.target_id,
-                user_id=msg.user_id,
-                self_id=msg.self_id,
-                message_id=msg.message_id,
-                nickname=msg.nickname,
-                text=msg.text,
-                at_user_ids=msg.at_user_ids,
-                is_private=False,
-                is_at_bot=msg.is_at_bot,
-                send_text=_cmd_send_text,
-            )
-        ):
-            return
+            if await self.commands.handle(
+                CommandContext(
+                    session_id=msg.session_id,
+                    target_id=msg.target_id,
+                    user_id=msg.user_id,
+                    self_id=msg.self_id,
+                    message_id=msg.message_id,
+                    nickname=msg.nickname,
+                    text=msg.text,
+                    at_user_ids=msg.at_user_ids,
+                    is_private=False,
+                    is_at_bot=msg.is_at_bot,
+                    is_public_channel=False,
+                    send_text=_cmd_send_text,
+                )
+            ):
+                return
 
         row_id = self.memory.save_message(
             session_id=msg.session_id,
@@ -1396,7 +1489,7 @@ class BotBrain:
         )
         has_pending = self.debouncer.has_pending(msg.session_id)
 
-        if not is_peer_bot:
+        if not is_peer_bot and not is_public:
             action_ctx = self._build_action_context(
                 adapter,
                 platform=msg.platform,
@@ -1509,6 +1602,7 @@ class BotBrain:
                 text=msg.text,
                 at_user_ids=[],
                 is_private=True,
+                is_public_channel=bool(adapter.capabilities.is_public_channel),
                 send_text=_cmd_send_text,
             )
         ):
@@ -1815,6 +1909,7 @@ class BotBrain:
         is_private: bool,
         is_followup: bool,
         started_at: float,
+        llm_tail: str = "",
     ) -> None:
         last_item = items[-1]
         target_id = last_item.target_id
@@ -1834,7 +1929,9 @@ class BotBrain:
                 return
             reply_text = "呜喵？"
 
-        disable_split = bool(skill_injection and skill_injection.disable_bubble_split)
+        disable_split = bool(adapter.capabilities.is_public_channel) or bool(
+            skill_injection and skill_injection.disable_bubble_split
+        )
         bubbles: list[str] = []
         if reply_text:
             if self.cfg.split_reply_bubbles and not disable_split:
@@ -1917,7 +2014,8 @@ class BotBrain:
         merged_tag = f"合并{len(items)}条/" if len(items) > 1 else ""
         preview = log_reply.replace("\n", " ")[:_LOG_REPLY_PREVIEW_CHARS]
         mode = "私聊" if is_private else ("直呼" if is_direct else "插话")
-        logger.info("[%s] 回复 %s (%s%s): %s", session_id, summary.current_sender, merged_tag, mode, preview)
+        tail_suffix = f" {llm_tail}" if llm_tail else ""
+        logger.info("[%s] 回复 %s (%s%s): %s%s", session_id, summary.current_sender, merged_tag, mode, preview, tail_suffix)
 
     async def _flush_burst(
         self,
@@ -2063,7 +2161,9 @@ class BotBrain:
             )
 
             available_stickers = (
-                [] if suppress_casual_extras else self._roll_available_stickers(session_id)
+                []
+                if (suppress_casual_extras or adapter.capabilities.is_public_channel)
+                else self._roll_available_stickers(session_id)
             )
             rolled_catchphrase = (
                 None
@@ -2078,9 +2178,22 @@ class BotBrain:
             )
             ai_tool_decls = (
                 self.actions.get_ai_tool_declarations()
-                if (is_direct and not suppress_casual_extras and self.cfg.enable_ai_action_tools)
+                if (
+                    is_direct
+                    and not suppress_casual_extras
+                    and not adapter.capabilities.is_public_channel
+                    and self.cfg.enable_ai_action_tools
+                )
                 else []
             )
+            effective_skill_guidance = skill_injection.length_guidance if skill_injection else ""
+            if adapter.capabilities.is_public_channel:
+                public_hint = "当前为公开评论区，请用简短自然的纯文本回复，避免提及求赞、三连、关注、私信、外链或引流词。"
+                effective_skill_guidance = (
+                    f"{effective_skill_guidance}\n{public_hint}"
+                    if effective_skill_guidance
+                    else public_hint
+                )
 
             reply_result = await self.llm.chat_reply_with_tools(
                 recent_messages=recent_without_current,
@@ -2088,7 +2201,7 @@ class BotBrain:
                 current_content=summary.current_content,
                 speaker_cards=speaker_cards,
                 skill_context=(skill_injection.context_block if skill_injection else ""),
-                skill_guidance=(skill_injection.length_guidance if skill_injection else ""),
+                skill_guidance=effective_skill_guidance,
                 skill_temperature=(skill_injection.temperature if skill_injection else None),
                 skill_min_output_tokens=(
                     skill_injection.min_max_output_tokens if skill_injection else 0
@@ -2127,6 +2240,13 @@ class BotBrain:
             ):
                 return
 
+            llm_tail = ""
+            if reply_result.thinking_level and reply_result.latency_sec > 0:
+                if reply_result.thinking_tokens:
+                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s · 思{reply_result.thinking_tokens})"
+                else:
+                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s)"
+
             await self._deliver_reply_and_record(
                 adapter=adapter,
                 session_id=session_id,
@@ -2140,6 +2260,7 @@ class BotBrain:
                 is_private=is_private,
                 is_followup=is_followup,
                 started_at=started_at,
+                llm_tail=llm_tail,
             )
 
     async def shutdown(self) -> None:
