@@ -1,4 +1,4 @@
-"""及其猫聊天机器人（版本号自动同步自仓库 docs/CHANGELOG.md）。"""
+"""及其猫聊天机器人（版本号自动同步自仓库 docs/UPDATELOG.md）。"""
 
 try:
     from .core.changelog_tool import get_current_version

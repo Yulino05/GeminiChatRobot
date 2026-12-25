@@ -1,4 +1,6 @@
-# GeminiChatRobot · 及其猫（暮暮） `v0.5.0`
+# GeminiChatRobot · 及其猫（暮暮）
+
+> **当前版本**：动态读取自 **[docs/UPDATELOG.md](../docs/UPDATELOG.md)**（全项目版本号唯一真相源；可在 `ChatRobot/` 目录下运行 `python src/core/changelog_tool.py version --label` 查看）。
 
 基于 **Google Gemini API (`google-genai 3.x`)** 与 **MUAI 生命实例架构** 构建的多平台轻量级聊天陪伴机器人（内置 **NapCatQQ OneBot v11** 与 **B 站评论区 `@` 互动** 双外设，配套 100% 平台无关的 `adapters/common/` 基础设施以便后续扩展微信 / Discord / Telegram），主打「像真人群友一样自然聊天、有独立情绪/精力/饱食度与长期成长」、严格按群与公开渠道隔离隐私、低 Token 成本运行。
 
@@ -12,7 +14,8 @@
 - **投喂交互与食物词典**：热加载 `prompts/lexicon/foods.txt`，支持 `/投喂 <食物>`（0 Token 反馈）与自然语言投喂工具 `FeedBotAction`（Function Calling 自动配表情包）；极端饥饿/刚吃撑时才在动态尾部融合 `<=40` 字体感，正常区间 0 额外文本。
 - **可培养兴趣、夜间反思、周度漂移与自我知识库后台循环**：四大长期学习模块已接入后台定时巡检（全支持 `.env` 热开关），仅读取脱敏群聊素材；自省/学习提问 0 Token 注入真实数据（日记仅主公私聊可见，群聊仅共享兴趣与笔记），并区分「提问模式 / 闲聊模式」自动屏蔽正经提问时的随机口癖。
 - **友军机器人互聊熔断 (`BOT_PEER_USERS`)**：支持配置群内其他机器人 QQ，最多连续互聊 2 轮、每轮强制间隔 8–15s，超限自动进入 4 分钟互聊冷却，杜绝无限刷屏。
-- **B 站评论区双向交互与跨平台视频阅读（v0.5.0 新增）**：
+- **分活跃度随机窗口监听与直呼 5 分钟常驻 (`core/listening_window.py`)**：QQ 等多人群组采用 `DORMANT`（静默省电）/ `RANDOM_WINDOW`（随机窥屏 `90~180s`）/ `ACTIVE_DIRECT`（直呼/指令穿透触发 5 分钟常驻并支持回复续期）三态状态机，按实时精力与社交电量动态反推开窗概率、带 `90s` 防刷屏冷却与 `15` 条静默纯文本环形微缓存（支持 `.env` 热开关 `ENABLE_WINDOWED_LISTENING`）。
+- **B 站评论区双向交互与跨平台视频阅读**：
   - 四层解耦架构（`adapters/common/` 100% 平台无关 → `integrations/bilibili/` 纯协议与 WBI 签名 → `adapters/bilibili/` 评论区 `@` 外设 → `skills/video_watcher/` 跨平台视频阅读）；
   - 独立小号扫码登录（`python tools/bili_login.py`），默认保守策略 `ENABLE_BILIBILI_ADAPTER=false`、`BILI_COMMENT_MODE=at_only`、`BILI_DRY_RUN=true`，内置多维滑窗限流、跨重启 `rpid` 防重、HTTP 412/风控码 6 小时自动熔断并私聊告警主公；
   - 视频理解严格「先客观汇总入 `media_cache`、再交 `BotBrain` 主观评价」，支持 QQ / B 站共享二次 0 Token 缓存，并可选开启低频自主只读刷 B 站（`ENABLE_BILI_AUTO_BROWSE`），仅向 QQ 主公私聊分享推荐语与视频直链。
@@ -51,7 +54,7 @@
 ```text
 ChatRobot/
 ├── start.bat                   # Windows 一键启动脚本（CRLF）
-├── pyproject.toml              # 工程配置（动态版本同步自 docs/CHANGELOG.md）
+├── pyproject.toml              # 工程配置（动态版本同步自 docs/UPDATELOG.md）
 ├── requirements.txt            # Python 依赖清单
 ├── .env.example                # 配置模板（复制为 .env 后填写）
 ├── personas/                   # 纯声明式人设蓝图（不随运行期改写）
@@ -68,11 +71,16 @@ ChatRobot/
 ├── runtime/                    # 运行时锁、凭证、防重表与共享向量索引（bot.lock、knowledge.db 等）
 ├── logs/                       # 运行日志（bot.log 完整格式按天轮转；终端精简 ANSI 分色；llm_errors.log 归档报错）
 ├── tools/                      # CLI 工具（dev_cli.py 调试；bili_login.py B 站小号扫码登录）
-├── tests/                      # 模块化离线单元测试与端到端联调套件（98 用例，兼容 unittest / pytest）
+├── tests/                      # 模块化离线单元测试与端到端联调套件（107 用例，兼容 unittest / pytest）
 └── src/                        # 「大脑 (core) + 外设 (adapters) + 协议 (integrations) + 技能 (skills) + 工具 (actions)」解耦架构
     ├── main.py                 # 启动入口：精简彩色终端日志 + 单实例锁 + 组装 BotBrain + 并发挂载外设
     ├── core/                   # 【大脑】全平台通用（零平台协议依赖）
-    │   ├── brain.py            # 大脑总控 BotBrain：统一消息事件处理与思考/回复编排
+    │   ├── brain.py            # 大脑主装配器 BotBrain 与入站分发（薄转发至三大平级协作器）
+    │   ├── learning_scheduler.py # 长期学习、watched_video 闭环、自主刷 B 站与主动陪伴调度器
+    │   ├── trigger_policy.py   # 群聊门控、物理信号、触发仲裁与自省/主人记忆上下文拼装
+    │   ├── reply_pipeline.py   # 连发聚合、上下文筛选、模型生成与多气泡派发管线
+    │   ├── listening_window.py # 群聊分活跃度随机窗口与直呼 5 分钟常驻监听状态机（0 Token）
+    │   ├── commands/           # 平台无关斜杠指令路由包（handler / memory_cmds / admin_cmds / bili_cmds）
     │   ├── config.py           # .env 解析、容错保护、原子写回与热重载
     │   ├── identifiers.py      # 跨平台命名空间 ID 规范化（qq:group:* / bilibili:group:* / ...）
     │   ├── protocol.py         # 跨平台统一消息模型 (IncomingMessage) 与外设抽象接口 (PlatformAdapter)
@@ -85,9 +93,8 @@ ChatRobot/
     │   ├── content_assets.py   # 表情包目录扫描、口癖池、热梗词典与热加载食物词典
     │   ├── prompt_templates.py # 分段式 Markdown 提示词模板热读取器
     │   ├── changelog_tool.py   # 版本更新日志热读、动态版本号与 CLI/Git 同步工具
-    │   ├── commands.py         # 平台无关斜杠指令路由器（含动态白名单与 QQ 侧 B 站指令）
     │   ├── media.py            # 时间格式化、图片透明底转码与动图抽帧拼接
-    │   ├── persona/            # MUAI 人格演化层（instance_manager / state / interests / reflection / lifecycle）
+    │   ├── persona/            # MUAI 人格演化层（instance_manager / state / cue_renderer / interests / reflection / lifecycle）
     │   ├── memory/             # 模块化 SQLite 记忆层（schema v4 迁移 + 六大领域子仓库）
     │   └── knowledge/          # 通用本地 RAG 检索引擎与实例自我知识库维护（store / maintainer）
     ├── integrations/           # 【Layer 1 纯协议层】不依赖 core/brain
@@ -139,7 +146,28 @@ ADMIN_USERS=你的QQ号
 ```
 > 除 NapCat 连接地址和代理外，其余所有配置修改保存后都会在下一条消息到来时自动热重载。
 
-### 3. 启动与安全停止
+### 3. B 站独立小号登录（可选，用于评论区 `@` 互动与登录态视频阅读）
+> 请务必使用 **B 站独立小号**，凭证文件默认位于 `runtime/bili_credentials.json`（已加入 `.gitignore`）。
+
+- **方式 A（推荐）：终端二维码扫码登录**
+  ```bash
+  python tools/bili_login.py
+  ```
+  用手机 B 站小号扫码确认，脚本会自动获取 `SESSDATA` / `bili_jct` / `DedeUserID` / `refresh_token` 并原子写入 `runtime/bili_credentials.json`。
+- **方式 B（备用）：手动提取浏览器 Cookie 写入凭证文件**
+  1. 在浏览器登录 B 站独立小号，打开 `https://www.bilibili.com`；
+  2. 按 `F12` → **Application / 存储** → **Cookies** → `https://www.bilibili.com`，复制 `SESSDATA`、`bili_jct`、`DedeUserID`（及可选 `buvid3`）；
+  3. 手动创建 `runtime/bili_credentials.json` 并填入：
+     ```json
+     {
+       "SESSDATA": "你的_SESSDATA",
+       "bili_jct": "你的_bili_jct",
+       "DedeUserID": "你的_UID",
+       "buvid3": "可选_buvid3"
+     }
+     ```
+
+### 4. 启动与安全停止
 - **启动**：双击 `start.bat`（或在 `ChatRobot/` 目录执行 `python src/main.py`）。
 - **安全停止**：在控制台窗口按 **`Ctrl+C`**，程序会取消待发任务、刷新并关闭 SQLite 数据库后安全退出。
 
@@ -187,7 +215,7 @@ ADMIN_USERS=你的QQ号
 | `暮暮 /加演练模式B站视频` / `/删演练模式B站视频` `<BV/oid>` | （QQ 侧）动态修改 `BILI_ALLOWED_VIDEO_OIDS` 并即时热重载 |
 | `暮暮 /加B站用户` / `/删B站用户` `<mid>` | （QQ 侧）动态修改 `BILI_ALLOWED_USER_MIDS` 并即时热重载 |
 | `暮暮 /更新知识库` | 重新扫描 `knowledge/` 目录并增量更新向量索引 |
-| `暮暮 /记更新 <主题> \| <要点1> ; <要点2>` | 直接录入一条新版本更新记录到 `docs/CHANGELOG.md`（自动递增版本并热生效） |
+| `暮暮 /记更新 <主题> \| <要点1> ; <要点2>` | 直接录入一条新版本更新记录到 `docs/UPDATELOG.md`（自动递增版本并热生效） |
 
 ### 主人深层记忆指令（仅 `OWNER_QQ` 本人可用）
 | 指令 | 说明 |

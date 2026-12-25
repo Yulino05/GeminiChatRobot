@@ -1,0 +1,596 @@
+"""连发聚合、上下文拼装、模型回复与多气泡派发管线（从 BotBrain 抽离的协作器）。"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import logging
+import random
+import time
+from typing import TYPE_CHECKING
+
+from core.content_assets import extract_sticker_tag
+from core.identifiers import SessionId, UserId
+from core.media import PreparedImage, download_and_prepare_images
+from core.memory import StoredMessage
+from core.pacing import (
+    compute_bubble_typing_delay,
+    is_pass_reply,
+    split_human_bubbles,
+)
+from core.protocol import IncomingMessage, PlatformAdapter
+from skills import SkillPromptInjection
+
+if TYPE_CHECKING:
+    from core.brain import BotBrain
+
+logger = logging.getLogger("jiqimao.brain")
+
+_MIN_ATTENTION_FETCH_LIMIT: int = 40
+_MEME_SCAN_RECENT_MESSAGES: int = 3
+_CHANGELOG_PROMPT_LIMIT: int = 4
+_GROUP_RELATIONS_LIMIT: int = 10
+_STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
+_LOG_REPLY_PREVIEW_CHARS: int = 80
+
+
+@dataclass
+class _PendingMessageItem:
+    """连发合并缓冲队列中的单条待回复消息快照。"""
+
+    adapter: PlatformAdapter
+    platform: str
+    session_id: SessionId
+    target_id: str
+    is_private: bool
+    user_id: UserId
+    self_id: UserId
+    message_id: int | None
+    nickname: str
+    display_content: str
+    image_urls: list[str]
+    reply_message_id: int | None
+    row_id: int
+    is_direct: bool
+    received_at: float
+    is_followup: bool = False
+    at_user_ids: list[UserId] = field(default_factory=list)
+
+
+@dataclass
+class _BurstSummary:
+    """一次连发合并批次的说话人聚合结果。"""
+
+    unique_senders: list[tuple[UserId, str]]
+    current_sender: str
+    current_content: str
+    reply_target_msg_id: int | None
+
+
+class ReplyPipeline:
+    """负责连发聚合、人物卡/上下文拼装、LLM 生成、多气泡派发与落库记账。"""
+
+    def __init__(self, brain: BotBrain) -> None:
+        self._brain = brain
+
+    def build_speaker_cards(self, session_id: SessionId, items: list[_PendingMessageItem]) -> str:
+        b = self._brain
+        lines: list[str] = []
+        seen_uids: set[UserId] = set()
+        for it in items:
+            if it.user_id in seen_uids:
+                continue
+            seen_uids.add(it.user_id)
+            profile = b.memory.get_user_profile(session_id, it.user_id)
+            traits = profile.traits if (profile and profile.traits) else "暂无"
+            memo = profile.memo if (profile and profile.memo) else "暂无"
+            if b._is_owner(it.user_id):
+                role_label = "主人"
+            elif b._is_admin(it.user_id):
+                role_label = "管理员"
+            elif it.user_id in b.cfg.bot_peer_users:
+                role_label = "友军机器人"
+            else:
+                role_label = "好友" if it.is_private else "群友"
+            lines.append(
+                f"- 昵称：{it.nickname} | ID：{it.user_id} | 身份：{role_label}"
+                f" | 性格：{traits} | 备注：{memo}"
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def make_pending_item(
+        adapter: PlatformAdapter,
+        msg: IncomingMessage,
+        display_content: str,
+        row_id: int,
+        is_direct: bool,
+        is_followup: bool = False,
+    ) -> _PendingMessageItem:
+        return _PendingMessageItem(
+            adapter=adapter,
+            platform=msg.platform,
+            session_id=msg.session_id,
+            target_id=msg.target_id,
+            is_private=msg.is_private,
+            user_id=msg.user_id,
+            self_id=msg.self_id,
+            message_id=msg.message_id,
+            nickname=msg.nickname,
+            display_content=display_content,
+            image_urls=list(msg.image_urls),
+            reply_message_id=msg.reply_message_id,
+            row_id=row_id,
+            is_direct=is_direct,
+            received_at=time.monotonic(),
+            is_followup=is_followup,
+            at_user_ids=list(msg.at_user_ids),
+        )
+
+    @staticmethod
+    def summarize_burst_senders(items: list[_PendingMessageItem]) -> _BurstSummary:
+        unique_senders: list[tuple[UserId, str]] = []
+        seen_uids: set[UserId] = set()
+        for it in items:
+            if it.user_id not in seen_uids:
+                seen_uids.add(it.user_id)
+                unique_senders.append((it.user_id, it.nickname))
+
+        if len(unique_senders) == 1:
+            uid, nick = unique_senders[0]
+            current_sender = f"{nick}(ID:{uid})"
+            current_content = "\n".join(
+                (it.display_content or "[发了一张图片/表情包]") for it in items
+            )
+        else:
+            current_sender = "、".join(f"{nick}(ID:{uid})" for uid, nick in unique_senders)
+            current_content = "\n".join(
+                f"{it.nickname}(ID:{it.user_id}): {it.display_content or '[发了一张图片/表情包]'}"
+                for it in items
+            )
+
+        direct_items = [it for it in items if it.is_direct]
+        reply_target = direct_items[-1].message_id if direct_items else items[-1].message_id
+        return _BurstSummary(
+            unique_senders=unique_senders,
+            current_sender=current_sender,
+            current_content=current_content,
+            reply_target_msg_id=reply_target,
+        )
+
+    async def collect_quoted_and_images(
+        self,
+        adapter: PlatformAdapter,
+        session_id: SessionId,
+        items: list[_PendingMessageItem],
+    ) -> tuple[str, list[PreparedImage], set[int]]:
+        b = self._brain
+        quoted_texts: list[str] = []
+        all_image_urls: list[str] = []
+        seen_reply_ids: set[int] = set()
+
+        for it in items:
+            all_image_urls.extend(it.image_urls)
+            rid = it.reply_message_id
+            if rid is not None and rid not in seen_reply_ids:
+                seen_reply_ids.add(rid)
+                q_text, q_imgs = await b._resolve_quoted_message(
+                    adapter, session_id, rid, it.self_id
+                )
+                if q_text:
+                    quoted_texts.append(q_text)
+                all_image_urls.extend(q_imgs)
+
+        prepared_images = await download_and_prepare_images(
+            all_image_urls,
+            b.http_client,
+            max_count=b.cfg.max_images_per_request,
+        )
+        return "\n".join(quoted_texts), prepared_images, seen_reply_ids
+
+    def select_context_history(
+        self,
+        *,
+        session_id: SessionId,
+        items: list[_PendingMessageItem],
+        seen_reply_ids: set[int],
+        query_text: str,
+        is_direct: bool,
+        is_private: bool,
+        has_images: bool,
+    ) -> tuple[list[StoredMessage], str]:
+        b = self._brain
+        burst_row_ids = {it.row_id for it in items}
+        max_age_sec = (
+            int(b.cfg.context_max_age_hours * 3600)
+            if b.cfg.context_max_age_hours > 0
+            else None
+        )
+        fetch_limit = (
+            max(b.cfg.context_limit * 2, _MIN_ATTENTION_FETCH_LIMIT)
+            if b.cfg.enable_context_attention
+            else b.cfg.context_limit
+        )
+        recent = b.memory.get_recent_messages(
+            session_id,
+            limit=fetch_limit + len(burst_row_ids),
+            max_age_seconds=max_age_sec,
+        )
+        candidate_history = [m for m in recent if m.id not in burst_row_ids]
+
+        if b.cfg.enable_context_attention and candidate_history:
+            burst_at_uids = {uid for it in items for uid in it.at_user_ids}
+            attn_result = b.attention.select(
+                candidates=candidate_history,
+                current_user_ids={it.user_id for it in items},
+                mentioned_user_ids=burst_at_uids,
+                quoted_message_ids=seen_reply_ids,
+                owner_user_ids=b.cfg.owner_users,
+                current_text=query_text,
+                is_direct=is_direct,
+                is_private=is_private,
+                has_images=has_images,
+                max_context_limit=b.cfg.context_limit,
+            )
+            return (
+                attn_result.selected_messages,
+                b.attention.format_for_prompt(attn_result, is_private=is_private),
+            )
+        return candidate_history[-b.cfg.context_limit :], ""
+
+    async def deliver_reply_and_record(
+        self,
+        *,
+        adapter: PlatformAdapter,
+        session_id: SessionId,
+        items: list[_PendingMessageItem],
+        summary: _BurstSummary,
+        raw_reply: str,
+        available_stickers: list[str],
+        skill_injection: SkillPromptInjection | None,
+        allow_pass: bool,
+        is_direct: bool,
+        is_private: bool,
+        is_followup: bool,
+        started_at: float,
+        llm_tail: str = "",
+    ) -> None:
+        b = self._brain
+        last_item = items[-1]
+        target_id = last_item.target_id
+
+        if allow_pass and is_pass_reply(raw_reply):
+            logger.info("[%s] 随机插话命中但 AI 判断无需插嘴 ([PASS])，默默潜水", session_id)
+            return
+
+        reply_text, sticker_category = extract_sticker_tag(
+            raw_reply, available_stickers, sticker_manager=b.stickers
+        )
+        sticker_path = b.stickers.pick_sticker(sticker_category) if sticker_category else None
+
+        if not reply_text and (sticker_path is None or not sticker_category):
+            if not is_direct and not is_private:
+                logger.info("[%s] 随机插话解析结果为空，跳过本次回复", session_id)
+                return
+            reply_text = "呜喵？"
+
+        disable_split = bool(adapter.capabilities.is_public_channel) or bool(
+            skill_injection and skill_injection.disable_bubble_split
+        )
+        bubbles: list[str] = (
+            split_human_bubbles(
+                reply_text, max_bubbles=b.cfg.max_reply_bubbles, strip_trailing_period=True
+            )
+            if (reply_text and b.cfg.split_reply_bubbles and not disable_split)
+            else ([reply_text] if reply_text else [])
+        )
+
+        await b._wait_reply_delay(started_at, is_followup=is_followup)
+        sent_msg_id: int | None = None
+        for idx, bubble in enumerate(bubbles):
+            if idx > 0:
+                await asyncio.sleep(compute_bubble_typing_delay(bubble))
+            msg_id = await b._send_via_adapter_text(
+                adapter,
+                target_id=target_id,
+                text=bubble,
+                is_private=is_private,
+                reply_message_id=(
+                    summary.reply_target_msg_id
+                    if (idx == 0 and not is_private and is_direct)
+                    else None
+                ),
+            )
+            sent_msg_id = sent_msg_id or msg_id
+
+        if sticker_path is not None and sticker_category:
+            if bubbles:
+                await asyncio.sleep(random.uniform(*_STICKER_SEND_DELAY_RANGE))
+            img_msg_id = await b._send_via_adapter_image(
+                adapter, target_id=target_id, image_path=sticker_path, is_private=is_private
+            )
+            if img_msg_id is not None:
+                b.stickers.mark_used(session_id, sticker_category)
+            sent_msg_id = sent_msg_id or img_msg_id
+
+        b.cooldown.mark_replied(session_id)
+        b.interjection.record_bot_reply(
+            session_id,
+            is_direct=is_direct,
+            active_window=b.cfg.active_chat_window_seconds,
+            replied_user_ids=[uid for uid, _ in summary.unique_senders],
+        )
+        b.actions.notify_bot_replied(session_id)
+        if not is_private and not adapter.capabilities.is_public_channel and b.cfg.enable_windowed_listening:
+            b.listening_window.renew_direct_if_active(session_id, now_ts=time.time())
+        b._reply_count += 1
+        if not is_private and b.cfg.bot_peer_users and any(it.user_id in b.cfg.bot_peer_users for it in items):
+            rounds, tripped = b.peer_breaker.record_peer_reply(
+                session_id, max_rounds=b.cfg.bot_peer_max_rounds, cooldown_seconds=b.cfg.bot_peer_cooldown_seconds
+            )
+            if tripped:
+                logger.info(
+                    "[%s] 与友军机器人互聊已达 %d 轮上限，自动进入 %.0fs 互聊冷却",
+                    session_id, rounds, b.cfg.bot_peer_cooldown_seconds,
+                )
+
+        joined_reply = "\n".join(bubbles)
+        log_reply = " / ".join(bubbles) if len(bubbles) > 1 else joined_reply
+        if sticker_category and sticker_path is not None:
+            log_reply = f"{log_reply} [已发图:{sticker_category}]".strip()
+        b.memory.save_message(
+            session_id=session_id, message_id=sent_msg_id, user_id=last_item.self_id,
+            nickname=b.cfg.bot_name, role="assistant", content=joined_reply or "（发了一张表情包）",
+        )
+        merged_tag = f"合并{len(items)}条/" if len(items) > 1 else ""
+        preview = log_reply.replace("\n", " ")[:_LOG_REPLY_PREVIEW_CHARS]
+        mode = "私聊" if is_private else ("直呼" if is_direct else "插话")
+        tail_suffix = f" {llm_tail}" if llm_tail else ""
+        logger.info("[%s] 回复 %s (%s%s): %s%s", session_id, summary.current_sender, merged_tag, mode, preview, tail_suffix)
+
+    async def flush_burst(
+        self,
+        session_id: SessionId,
+        items: list[_PendingMessageItem],
+    ) -> None:
+        b = self._brain
+        if not items or session_id in b._muted_sessions:
+            return
+
+        last_item = items[-1]
+        adapter = last_item.adapter
+        is_private = last_item.is_private
+        is_direct = True if is_private else any(it.is_direct for it in items)
+        is_followup = any(it.is_followup for it in items)
+        started_at = last_item.received_at
+
+        summary = self.summarize_burst_senders(items)
+        speaker_cards = self.build_speaker_cards(session_id, items)
+
+        async with b._get_session_lock(session_id):
+            quoted_text, prepared_images, seen_reply_ids = await self.collect_quoted_and_images(
+                adapter, session_id, items
+            )
+            query_text = f"{summary.current_content}\n{quoted_text}".strip()
+            recent_without_current, attention_context_block = self.select_context_history(
+                session_id=session_id,
+                items=items,
+                seen_reply_ids=seen_reply_ids,
+                query_text=query_text,
+                is_direct=is_direct,
+                is_private=is_private,
+                has_images=bool(prepared_images),
+            )
+
+            active_uids = (
+                {it.user_id for it in items}
+                | {uid for it in items for uid in it.at_user_ids}
+                | {m.user_id for m in recent_without_current if m.role == "user"}
+            )
+            profiles = b.memory.get_profiles_for_users(session_id, list(active_uids))
+            relations = (
+                []
+                if is_private
+                else b.memory.get_relations_for_users(
+                    session_id, list(active_uids), limit=_GROUP_RELATIONS_LIMIT
+                )
+            )
+            owner_memory_context = (
+                ""
+                if adapter.capabilities.is_public_channel
+                else b._build_owner_memory_context(
+                    session_id=session_id,
+                    dm_peer_user_id=last_item.user_id,
+                    is_private=is_private,
+                    active_uids=active_uids,
+                    query_text=query_text,
+                )
+            )
+
+            skill_injection = await b.skills.enrich_chat(
+                summary.current_content,
+                is_direct=is_direct,
+                is_private=is_private,
+            )
+            suppress_casual_extras = bool(
+                skill_injection and skill_injection.disable_stickers_and_tools
+            )
+
+            recent_snippet = "\n".join(
+                m.content for m in recent_without_current[-_MEME_SCAN_RECENT_MESSAGES:]
+            )
+            meme_hits, _ = b.memes.match_text(
+                f"{query_text}\n{recent_snippet}",
+                session_memes=b.memory.get_session_memes(session_id),
+            )
+            meme_context = b.memes.format_matches_for_prompt(meme_hits)
+            # 合并 Phase 5 自我知识库中的 memes（尊重 deprecated 标记并按标题去重）
+            auto_memes = b.knowledge_maintainer.search(
+                query_text,
+                limit=3,
+                include_deprecated=False,
+                category="memes",
+            )
+            if auto_memes:
+                existing_kw_lower = {
+                    (getattr(m, "keyword", "") or "").strip().lower() for m in meme_hits
+                }
+                extra_lines = [
+                    f"- {note.title}：{note.content[:120]}"
+                    for note in auto_memes
+                    if note.title.strip().lower() not in existing_kw_lower
+                ]
+                if extra_lines:
+                    meme_context = (
+                        f"{meme_context}\n" + "\n".join(extra_lines)
+                        if meme_context
+                        else "\n".join(extra_lines)
+                    )
+
+            burst_signal = b._build_physical_signal(
+                session_id=session_id,
+                user_id=last_item.user_id,
+                text=summary.current_content,
+                now_ts=int(time.time()),
+                adapter=adapter,
+                burst_count=len(items),
+                has_images=bool(prepared_images),
+                is_reply_or_followup=is_followup,
+                is_direct_call=is_direct,
+            )
+            # 非直呼群聊真正触发插话回复时，结算一次实际互动精力消耗并刷新 last_active_ts
+            if not is_direct and not is_private:
+                b.state_engine.observe_signal(burst_signal, engaged=True)
+            tone_cue = b.state_engine.synthesize_tone_cue(burst_signal)
+            recent_timeline = b.memory.timeline.get_recent_events(limit=4)
+            dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
+                tone_cue,
+                recent_timeline,
+                is_public_channel=bool(adapter.capabilities.is_public_channel),
+            )
+            changelog_context = (
+                b.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
+                if (is_direct and b.changelog.is_update_query(query_text))
+                else ""
+            )
+            is_owner_dm_flag = is_private and b._is_owner(last_item.user_id)
+            self_knowledge_context = (
+                b._build_self_knowledge_context(include_diary=is_owner_dm_flag)
+                if (
+                    is_direct
+                    and not adapter.capabilities.is_public_channel
+                    and b._is_self_reflection_query(query_text)
+                )
+                else ""
+            )
+            is_question_mode = bool(
+                is_direct
+                and (
+                    b._is_question_mode(summary.current_content)
+                    or bool(self_knowledge_context)
+                    or bool(changelog_context)
+                )
+            )
+
+            available_stickers = (
+                []
+                if (suppress_casual_extras or adapter.capabilities.is_public_channel)
+                else b._roll_available_stickers(session_id)
+            )
+            rolled_catchphrase = (
+                None
+                if (suppress_casual_extras or is_question_mode)
+                else b.catchphrases.roll_catchphrase(session_id, b.cfg.catchphrase_probability)
+            )
+            allow_pass = (
+                (not is_private)
+                and (not is_direct)
+                and (not suppress_casual_extras)
+                and b.cfg.allow_ambient_pass
+            )
+            ai_tool_decls = (
+                b.actions.get_ai_tool_declarations()
+                if (
+                    is_direct
+                    and not suppress_casual_extras
+                    and not adapter.capabilities.is_public_channel
+                    and b.cfg.enable_ai_action_tools
+                )
+                else []
+            )
+            effective_skill_guidance = skill_injection.length_guidance if skill_injection else ""
+            if adapter.capabilities.is_public_channel:
+                public_hint = "当前为公开评论区，请用简短自然的纯文本回复，避免提及求赞、三连、关注、私信、外链或引流词。"
+                effective_skill_guidance = (
+                    f"{effective_skill_guidance}\n{public_hint}"
+                    if effective_skill_guidance
+                    else public_hint
+                )
+
+            reply_result = await b.llm.chat_reply_with_tools(
+                recent_messages=recent_without_current,
+                current_sender=summary.current_sender,
+                current_content=summary.current_content,
+                speaker_cards=speaker_cards,
+                skill_context=(skill_injection.context_block if skill_injection else ""),
+                skill_guidance=effective_skill_guidance,
+                skill_temperature=(skill_injection.temperature if skill_injection else None),
+                skill_min_output_tokens=(
+                    skill_injection.min_max_output_tokens if skill_injection else 0
+                ),
+                meme_context=meme_context,
+                images=prepared_images,
+                quoted_context=quoted_text,
+                profiles=profiles,
+                relations=relations,
+                is_direct=is_direct,
+                is_private=is_private,
+                allow_pass=allow_pass,
+                available_stickers=available_stickers,
+                catchphrase_hint=rolled_catchphrase.format_hint() if rolled_catchphrase else "",
+                attention_context_block=attention_context_block,
+                owner_memory_context=owner_memory_context,
+                changelog_context=changelog_context,
+                self_knowledge_context=self_knowledge_context,
+                is_question_mode=is_question_mode,
+                system_instruction_override=b.fixed_system_prefix,
+                dynamic_tail_cue=dynamic_tail_cue,
+                function_declarations=ai_tool_decls,
+                session_id=session_id,
+            )
+
+            if await b._try_execute_tool_calls(
+                adapter=adapter,
+                reply_result=reply_result,
+                items=items,
+                current_content=summary.current_content,
+                is_direct=is_direct,
+                is_private=is_private,
+                is_followup=is_followup,
+                has_images=bool(prepared_images),
+                started_at=started_at,
+            ):
+                return
+
+            llm_tail = ""
+            if reply_result.thinking_level and reply_result.latency_sec > 0:
+                if reply_result.thinking_tokens:
+                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s · 思{reply_result.thinking_tokens})"
+                else:
+                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s)"
+
+            await self.deliver_reply_and_record(
+                adapter=adapter,
+                session_id=session_id,
+                items=items,
+                summary=summary,
+                raw_reply=reply_result.text,
+                available_stickers=available_stickers,
+                skill_injection=skill_injection,
+                allow_pass=allow_pass,
+                is_direct=is_direct,
+                is_private=is_private,
+                is_followup=is_followup,
+                started_at=started_at,
+                llm_tail=llm_tail,
+            )

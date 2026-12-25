@@ -64,8 +64,8 @@ ATTENTION_KEYWORDS_PATH: Path = LEXICON_DIR / "attention_keywords.txt"
 SKILL_PROMPTS_DIR: Path = PROMPTS_DIR / "skills"
 STAR_CITIZEN_SKILL_PATH: Path = SKILL_PROMPTS_DIR / "star_citizen_guide.md"
 VIDEO_WATCHER_PROMPT_PATH: Path = SKILL_PROMPTS_DIR / "video_watcher.md"
-# 版本更新日志热加载 Markdown 路径（位于仓库 docs/CHANGELOG.md）
-CHANGELOG_PATH: Path = REPO_ROOT / "docs" / "CHANGELOG.md"
+# 版本更新日志热加载 Markdown 路径（位于仓库 docs/UPDATELOG.md）
+CHANGELOG_PATH: Path = REPO_ROOT / "docs" / "UPDATELOG.md"
 
 # 启动时的系统环境变量快照，用于 .env 注释/删除某项时回退到系统值而非残留旧值
 _INITIAL_OS_ENV: dict[str, str] = dict(os.environ)

@@ -1,0 +1,220 @@
+"""QQ 侧 B 站普通与管理斜杠指令处理器（严格不在 B 站公开评论区暴露）。"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from core.commands.handler import CommandContext
+
+logger = logging.getLogger("core.commands")
+
+
+class BilibiliCommandsMixin:
+    """封装 QQ 侧 B 站普通指令（/看视频、/搜B站）与管理员运维指令。"""
+
+    async def _handle_bili_user_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        """QQ 侧普通用户 B 站指令（/看视频、/搜B站），绝不在 B 站公开评论区暴露。"""
+        if ctx.is_public_channel:
+            return False
+
+        if cmd == "/看视频" or cmd.startswith("/看视频 "):
+            arg = cmd[len("/看视频") :].strip()
+            if not arg:
+                await self._reply(ctx, f"用法：{pfx}/看视频 <BV号或B站视频链接>")
+                return True
+            skill = self.skills.get_skill("video_watcher")
+            if skill is None:
+                await self._reply(ctx, "视频阅读技能尚未启用呢喵~")
+                return True
+            try:
+                bvids = await skill.resolve_bvids(arg)
+                if not bvids:
+                    await self._reply(ctx, "没从消息里识别到有效的 B 站 BV 号或短链呢~")
+                    return True
+                report = await skill.analyze_video(bvid=bvids[0], record_timeline=True)
+                hooks_part = f"\n看点：{'；'.join(report.hooks)}" if report.hooks else ""
+                await self._reply(
+                    ctx,
+                    f"【{report.title}】UP主：{report.author}\n"
+                    f"{report.summary}{hooks_part}\n"
+                    f"{report.source_url}",
+                )
+                self._on_reply_increment()
+            except Exception as exc:
+                logger.warning("/看视频 执行失败 (%s): %s", arg[:60], exc)
+                await self._reply(ctx, "呜喵，读取这个视频时出了点小状况，稍后再试试吧~")
+            return True
+
+        for search_pfx in ("/搜B站", "/搜b站"):
+            if cmd == search_pfx or cmd.startswith(search_pfx + " "):
+                query = cmd[len(search_pfx) :].strip()
+                if not query:
+                    await self._reply(ctx, f"用法：{pfx}/搜B站 <关键词>")
+                    return True
+                skill = self.skills.get_skill("video_watcher")
+                if skill is None:
+                    await self._reply(ctx, "视频搜索功能尚未启用呢喵~")
+                    return True
+                try:
+                    results = await skill.search_videos(query, limit=5)
+                except Exception as exc:
+                    logger.warning("/搜B站 执行失败 (%s): %s", query[:40], exc)
+                    await self._reply(ctx, "呜喵，搜索 B 站视频失败了，稍后再试试吧~")
+                    return True
+                if not results:
+                    await self._reply(ctx, f"没搜到和「{query}」相关的 B 站视频呢~")
+                    return True
+                out_lines = [f"【B 站搜索：{query}】"]
+                for idx, item in enumerate(results[:5], start=1):
+                    out_lines.append(f"{idx}. 《{item.title}》({item.author})\n   {item.source_url}")
+                await self._reply(ctx, "\n".join(out_lines))
+                self._on_reply_increment()
+                return True
+
+        return False
+
+    async def _handle_bili_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        low_cmd = cmd.lower()
+
+        if low_cmd == "/b站状态":
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            cred_status = "未登录/缺失"
+            try:
+                from adapters.common.credentials import JsonCredentialStore
+
+                cred_raw = JsonCredentialStore(self.cfg.bili_credentials_path).load()
+                if cred_raw and cred_raw.get("SESSDATA") and cred_raw.get("DedeUserID"):
+                    cred_status = f"有效 (UID={cred_raw.get('DedeUserID')})"
+            except Exception:
+                cred_status = "读取异常"
+
+            quota_line = "未挂载外设"
+            cb_line = "未挂载外设"
+            if bili_adapter is not None:
+                rl = getattr(bili_adapter, "rate_limiter", None)
+                if rl is not None and hasattr(rl, "quota_summary"):
+                    q = rl.quota_summary()
+                    quota_line = (
+                        f"小时余 {q['remaining_hour']}/{q['max_hour']} | "
+                        f"日余 {q['remaining_day']}/{q['max_day']}"
+                    )
+                cb = getattr(bili_adapter, "circuit_breaker", None)
+                if cb is not None:
+                    if cb.is_open():
+                        cb_line = f"熔断只读中（剩余 {cb.remaining_seconds():.0f}s）"
+                    else:
+                        cb_line = "正常"
+
+            lines = [
+                "【B 站组件状态】",
+                f"- 评论外设：{'开' if self.cfg.enable_bilibili_adapter else '关'}（模式：{self.cfg.bili_comment_mode} | 演练模式：{'开' if self.cfg.bili_dry_run else '关'}）",
+                f"- 凭证状态：{cred_status}",
+                f"- 发评余量：{quota_line}",
+                f"- 写通道熔断：{cb_line}",
+                f"- 自主只读刷B站：{'开' if self.cfg.enable_bili_auto_browse else '关'}（间隔 {self.cfg.bili_auto_browse_interval_hours:.1f}h）",
+            ]
+            await self._reply(ctx, "\n".join(lines))
+            return True
+
+        if low_cmd == "/b站演练模式" or low_cmd.startswith("/b站演练模式 "):
+            arg = cmd[len("/B站演练模式") :].strip().lower()
+            if arg in {"开", "on", "true", "1"}:
+                self.cfg.update_env_key("BILI_DRY_RUN", "true")
+                self._sync_after_env_update()
+                await self._reply(ctx, "已开启 B 站演练模式（BILI_DRY_RUN=true，仅记日志不发评，已热生效）~")
+                return True
+            if arg in {"关", "off", "false", "0"}:
+                self.cfg.update_env_key("BILI_DRY_RUN", "false")
+                self._sync_after_env_update()
+                await self._reply(ctx, "已关闭 B 站演练模式（BILI_DRY_RUN=false，实弹发评已热生效）~")
+                return True
+            await self._reply(
+                ctx,
+                f"用法：{pfx}/B站演练模式 <开|关>（当前：{'开' if self.cfg.bili_dry_run else '关'}）",
+            )
+            return True
+
+        if low_cmd == "/b站只读":
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
+                await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
+                return True
+            bili_adapter.circuit_breaker.trip("admin_manual_readonly")
+            await self._reply(ctx, "已手动熔断 B 站写通道，切换为只读模式（发 /B站恢复 可解除）~")
+            return True
+
+        if low_cmd == "/b站恢复":
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
+                await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
+                return True
+            bili_adapter.circuit_breaker.reset()
+            await self._reply(ctx, "已手动解除 B 站写通道熔断，恢复正常状态喵~")
+            return True
+
+        if low_cmd == "/b站刷一下":
+            if self._trigger_bili_browse is None:
+                await self._reply(ctx, "自主刷 B 站回调尚未挂载呢~")
+                return True
+            try:
+                report = await self._trigger_bili_browse()
+            except Exception as exc:
+                logger.warning("/B站刷一下 异常: %s", exc)
+                await self._reply(ctx, "呜喵，刚去刷 B 站时出了点小状况，稍后再试试吧~")
+                return True
+            if report is None:
+                await self._reply(ctx, "本轮没刷到新的高分兴趣未看视频呢（确认有兴趣词或稍后再试）~")
+                return True
+            share_text = f"咱刚按兴趣刷到个有意思的视频《{report.title}》，主公有空可以瞄一眼~\n{report.source_url}"
+            if ctx.is_private and self._is_owner(ctx.user_id):
+                await self._reply(ctx, share_text)
+            else:
+                sent_dm = (
+                    await self._notify_owners_text(share_text)
+                    if self._notify_owners_text is not None
+                    else False
+                )
+                if sent_dm:
+                    await self._reply(ctx, f"刚刷到《{report.title}》，已经把视频直链悄悄私聊发给主公啦~")
+                else:
+                    await self._reply(ctx, f"刚刷到《{report.title}》并已写入小本本（当前未连 QQ 私聊通道，无法自动推送）~")
+            return True
+
+        bili_wl_ops: tuple[tuple[str, str, bool, str], ...] = (
+            ("/加演练模式b站视频", "BILI_ALLOWED_VIDEO_OIDS", True, "B 站视频白名单"),
+            ("/删演练模式b站视频", "BILI_ALLOWED_VIDEO_OIDS", False, "B 站视频白名单"),
+            ("/加b站用户", "BILI_ALLOWED_USER_MIDS", True, "B 站用户白名单"),
+            ("/删b站用户", "BILI_ALLOWED_USER_MIDS", False, "B 站用户白名单"),
+        )
+        for prefix_low, env_key, is_add, label in bili_wl_ops:
+            if low_cmd == prefix_low or low_cmd.startswith(prefix_low + " "):
+                arg = cmd[len(prefix_low) :].strip()
+                if not arg:
+                    hint = "<BV号或oid>" if "视频" in label else "<mid>"
+                    await self._reply(ctx, f"用法：{pfx}{cmd.split()[0]} {hint}")
+                    return True
+                current = set(
+                    self.cfg.bili_allowed_video_oids
+                    if env_key == "BILI_ALLOWED_VIDEO_OIDS"
+                    else self.cfg.bili_allowed_user_mids
+                )
+                if is_add:
+                    if arg in current:
+                        await self._reply(ctx, f"「{arg}」已经在{label}里啦~")
+                        return True
+                    current.add(arg)
+                    verb = "已加入"
+                else:
+                    if arg not in current:
+                        await self._reply(ctx, f"{label}里本来就没有「{arg}」呢~")
+                        return True
+                    current.discard(arg)
+                    verb = "已移出"
+                self.cfg.update_env_key(env_key, ",".join(sorted(current)))
+                self._sync_after_env_update()
+                await self._reply(ctx, f"{verb}{label}：{arg}（已热写入 .env 并立即生效喵~）")
+                return True
+
+        return False

@@ -7,11 +7,14 @@
 ```text
 ChatRobot/src/
 ├── core/                  # 核心大脑与领域层（严禁直接 import integrations/* 或具体平台适配器）
-│   ├── brain.py           # 主编排器（仅依赖 core/protocol.py 抽象契约）
-│   ├── commands.py        # 斜杠指令路由（公开渠道一律跳过）
+│   ├── brain.py           # 主装配器与入站分发（仅依赖 core/protocol.py 抽象契约）
+│   ├── learning_scheduler.py # 长期学习、watched_video 闭环、自主刷 B 站与主动陪伴调度器
+│   ├── trigger_policy.py  # 群聊门控、物理信号、触发仲裁与自省/主人记忆上下文拼装
+│   ├── reply_pipeline.py  # 连发聚合、上下文筛选、模型生成与多气泡派发管线
+│   ├── commands/          # 斜杠指令路由包（handler / memory_cmds / admin_cmds / bili_cmds，公开渠道一律跳过）
 │   ├── config.py          # 热重载配置 + update_env_key() 原子写回
 │   ├── listening_window.py# 群聊动态监听窗口（0 Token，仅作用于非公开群聊）
-│   ├── persona/           # MUAI 单一生命体：state.py / interests.py / reflection.py / lifecycle.py
+│   ├── persona/           # MUAI 单一生命体：state.py / cue_renderer.py / interests.py / reflection.py / lifecycle.py
 │   ├── memory/            # SQLite 持久化（instances/<id>/memory.db）
 │   └── knowledge/         # 外部领域知识库与自我知识库
 ├── adapters/
@@ -49,4 +52,4 @@ ChatRobot/src/
 - **测试命令**（在 `ChatRobot/` 目录下）：`python -m unittest discover -s tests -v`（必须 100% 离线，零真实网络/LLM 调用）。
 - **串联测试优先**：跨模块衔接处只 Mock 外部 HTTP 与 Gemini API，内部模块（SQLite / `StateEngine` / `VideoWatcherReader` / `BotBrain`）用真实临时目录串联验证。
 - **敏感信息零泄漏**：严禁将真实 QQ 号、群号、B 站 UID、API Key、Cookie（`ChatRobot/.env`、`runtime/bili_credentials.json`）写入源码、测试或公开文档。
-- **变更边界**：未获用户明确指令前，不修改 `docs/CHANGELOG.md` 版本号、不执行 `git commit/push`、不改写用户本地 `ChatRobot/.env`。
+- **变更边界**：未获用户明确指令前，不修改 `docs/UPDATELOG.md` 版本号、不执行 `git commit/push`、不改写用户本地 `ChatRobot/.env`。

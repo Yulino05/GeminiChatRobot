@@ -4,6 +4,12 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.5.2 | 2026-12-25 | 核心超大文件瘦身重构（Pure Refactor）与更新日志更名
+- **斜杠指令路由拆分（`core/commands/`）**：将原 1,323 行的单文件 `core/commands.py` 无损拆分为 `handler.py`（375 行）、`memory_cmds.py`（305 行）、`admin_cmds.py`（413 行）、`bili_cmds.py`（220 行）与 `__init__.py`（16 行），保持 `from core.commands import ...` 全部既有导出符号 100% 兼容且无循环导入
+- **大脑核心瘦身与三大平级协作器（`core/brain.py` 2,484 → 983 行）**：抽出 `LearningScheduler`（`learning_scheduler.py`，466 行）、`TriggerPolicy`（`trigger_policy.py`，561 行）与 `ReplyPipeline`（`reply_pipeline.py`，595 行）；`BotBrain` 继续持有单一事实源运行态并保留既有方法薄转发，实现零双份状态与零单测破坏
+- **状态机与对话短句渲染分离（`core/persona/cue_renderer.py`）**：将 `DialogueCueRenderer`、P1–P7 模板池及短句合成纯函数从 `state.py`（1,180 → 987 行）迁出至 `cue_renderer.py`（228 行），并在 `state.py` 与 `core/persona/__init__.py` 保持同一对象重导出
+- **兼容性测试、架构地图与日志更名**：新增 `tests/test_refactor_compat.py`（验证全量公开导出兼容与真实 SQLite 跨协作器串联链路，全量离线单测扩充至 107 个用例并全部通过）；同步更新 `AGENTS.md` 目录树；将版本更新日志正式更名为 `docs/UPDATELOG.md` 并同步全仓引用
+
 ## v0.5.1 | 2026-12-25 | 分活跃度随机窗口监听、直呼 5 分钟常驻、夜间反思升格主模型与学习来源权重
 - **纯本地 0 Token 群聊三态监听窗口（`core/listening_window.py` + `core/brain.py`）**：将 QQ 等多人群组从 7×24 全量常驻被动监听改为 `DORMANT`（静默省电）/ `RANDOM_WINDOW`（随机窥屏 `90~180s`）/ `ACTIVE_DIRECT`（直呼/指令穿透触发 `5 分钟`常驻并支持回复滑动续期）；私聊与 B 站等公开渠道天然跳过，支持 `.env` 热开关 `ENABLE_WINDOWED_LISTENING` 与全参数热重载
 - **动态占比反推开窗概率与防刷屏冷却**：按实时精力与社交电量（先结算 `advance_time(..., update_last_active=False)` 避免清晨被昨夜快照误判）平滑计算活力因子 $v$，由目标单群监听时间占比上限 `LISTEN_MAX_DUTY_CYCLE=0.15` 与单群掷骰冷却 `RANDOM_LISTEN_ROLL_COOLDOWN_SECONDS=90` 自动反推开窗概率，避免刷屏触发 100% 开窗

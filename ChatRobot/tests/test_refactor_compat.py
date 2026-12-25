@@ -1,0 +1,255 @@
+"""v0.5.2 核心瘦身重构兼容性与跨模块串联冒烟测试（100% 离线，仅 Mock LLM 与 HTTP）。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import os
+from pathlib import Path
+import stat
+import tempfile
+from typing import Any
+import unittest
+
+import tests  # noqa: F401
+from core.brain import (
+    BotBrain,
+    InstanceNotReadyError,
+    _BurstSummary,
+    _PendingMessageItem,
+    _TriggerDecision,
+)
+from core.commands import (
+    CommandContext,
+    CommandHandler,
+    _ADMIN_CMDS,
+    _OWNER_MEMORY_CMDS,
+    extract_command_text,
+)
+from core.config import PERSONAS_DIR, Settings
+from core.learning_scheduler import LearningScheduler
+from core.llm import ChatReplyResult
+from core.persona import (
+    DEFAULT_CUE_POOL as PERSONA_DEFAULT_CUE_POOL,
+    DialogueCueRenderer as PersonaDialogueCueRenderer,
+    InstanceManager,
+    StateEngine as PersonaStateEngine,
+)
+from core.persona.cue_renderer import (
+    DEFAULT_CUE_POOL as CUE_DEFAULT_CUE_POOL,
+    MAX_TONE_CUE_CHARS as CUE_MAX_TONE_CUE_CHARS,
+    PUBLIC_ALLOWED_CUE_LEVELS as CUE_PUBLIC_ALLOWED_CUE_LEVELS,
+    DialogueCueRenderer as CueDialogueCueRenderer,
+    StateSlots as CueStateSlots,
+    ToneCueResult as CueToneCueResult,
+)
+from core.persona.state import (
+    DEFAULT_CUE_POOL,
+    MAX_TONE_CUE_CHARS,
+    PUBLIC_ALLOWED_CUE_LEVELS,
+    SATIETY_HUNGRY_CUES,
+    SATIETY_STUFFED_CUES,
+    DialogueCueRenderer,
+    StateEngine,
+    StateSlots,
+    ToneCueResult,
+)
+from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
+from core.reply_pipeline import ReplyPipeline
+from core.trigger_policy import TriggerPolicy
+
+
+class _SmokeAdapter(PlatformAdapter):
+    platform_name = "qq"
+
+    def __init__(self) -> None:
+        self.capabilities = AdapterCapabilities(
+            supports_proactive=True,
+            proactive_window_hours=None,
+            supports_markdown=False,
+            is_public_channel=False,
+        )
+        self.sent_texts: list[tuple[str, str, bool]] = []
+
+    async def send_text(
+        self,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: int | None = None,
+    ) -> int | None:
+        self.sent_texts.append((target_id, text, is_private))
+        return 8000 + len(self.sent_texts)
+
+    async def send_image(
+        self,
+        *,
+        target_id: str,
+        image_path: Path,
+        is_private: bool,
+        at_user_ids: Any = (),
+    ) -> int | None:
+        return None
+
+
+def _cleanup_readonly_snapshots(tmp_root: Path) -> None:
+    for p in tmp_root.rglob("id_snapshot.md"):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+
+
+class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
+    """验证 v0.5.2 三阶段拆分后的全量导出兼容与真实 SQLite 跨协作器串联链路。"""
+
+    def test_public_exports_and_zero_circular_imports(self) -> None:
+        # 1. core.commands 包导出兼容
+        self.assertIsNotNone(CommandHandler)
+        self.assertIsNotNone(CommandContext)
+        self.assertTrue(callable(extract_command_text))
+        self.assertIn("/状态", _ADMIN_CMDS)
+        self.assertIn("/记主人", _OWNER_MEMORY_CMDS)
+
+        # 2. core.brain 与三大平级协作器导出兼容
+        self.assertIsNotNone(BotBrain)
+        self.assertIsNotNone(InstanceNotReadyError)
+        self.assertIsNotNone(_PendingMessageItem)
+        self.assertIsNotNone(_BurstSummary)
+        self.assertIsNotNone(_TriggerDecision)
+        self.assertIsNotNone(LearningScheduler)
+        self.assertIsNotNone(TriggerPolicy)
+        self.assertIsNotNone(ReplyPipeline)
+
+        # 3. core.persona.state 与 cue_renderer / core.persona 同一对象重导出
+        self.assertIs(DialogueCueRenderer, CueDialogueCueRenderer)
+        self.assertIs(DialogueCueRenderer, PersonaDialogueCueRenderer)
+        self.assertIs(StateEngine, PersonaStateEngine)
+        self.assertIs(DEFAULT_CUE_POOL, CUE_DEFAULT_CUE_POOL)
+        self.assertIs(DEFAULT_CUE_POOL, PERSONA_DEFAULT_CUE_POOL)
+        self.assertEqual(MAX_TONE_CUE_CHARS, CUE_MAX_TONE_CUE_CHARS)
+        self.assertEqual(PUBLIC_ALLOWED_CUE_LEVELS, CUE_PUBLIC_ALLOWED_CUE_LEVELS)
+        self.assertIs(StateSlots, CueStateSlots)
+        self.assertIs(ToneCueResult, CueToneCueResult)
+        self.assertTrue(SATIETY_HUNGRY_CUES)
+        self.assertTrue(SATIETY_STUFFED_CUES)
+
+    def test_end_to_end_collaborators_pipeline_with_real_sqlite(self) -> None:
+        """串联验证：BotBrain 装配三大协作器 -> 群聊直呼触发 TriggerPolicy -> ReplyPipeline 生成记录 -> LearningScheduler 调度学习。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            try:
+                instances_dir = tmp_root / "instances"
+                env_path = tmp_root / ".env"
+                env_path.write_text("", encoding="utf-8")
+                InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+
+                cfg = Settings(
+                    env_path=env_path,
+                    runtime_dir=tmp_root / "runtime",
+                    logs_dir=tmp_root / "logs",
+                    instances_dir=instances_dir,
+                    personas_dir=PERSONAS_DIR,
+                )
+                cfg.active_instance_id = "jiqimao_main"
+                cfg.allowed_groups = {"qq:group:100001"}
+                cfg.allowed_private_users = {"qq:user:10001"}
+                cfg.owner_users = {"qq:user:10001"}
+                cfg.admin_users = {"qq:user:10001"}
+                cfg.bot_name = "及其猫"
+                cfg.bot_aliases = ["及其猫", "暮暮"]
+                cfg.command_prefix = "暮暮"
+                cfg.random_reply_probability = 0.0
+                cfg.reply_delay_range = (0.0, 0.0)
+                cfg.followup_delay_range = (0.0, 0.0)
+                cfg.message_debounce_seconds = 0.01
+                cfg.followup_debounce_seconds = 0.01
+                cfg.interest_evolution_interval_messages = 1
+                cfg.self_knowledge_interval_messages = 999
+                cfg.enable_daily_reflection = False
+                cfg.enable_weekly_drift_check = False
+
+                brain = BotBrain(cfg)
+                self.assertIsInstance(brain._learning_scheduler, LearningScheduler)
+                self.assertIsInstance(brain._trigger_policy, TriggerPolicy)
+                self.assertIsInstance(brain._reply_pipeline, ReplyPipeline)
+
+                adapter = _SmokeAdapter()
+
+                async def _fake_chat_reply(**kwargs: Any) -> ChatReplyResult:
+                    return ChatReplyResult(
+                        text="主公叫咱来啦喵~",
+                        thinking_level="low",
+                        latency_sec=0.05,
+                    )
+
+                async def _fake_structured_json(
+                    *,
+                    prompt: str,
+                    response_schema: dict[str, Any],
+                    operation: str = "",
+                    **kwargs: Any,
+                ) -> Any:
+                    if operation == "兴趣演化":
+                        return [
+                            {
+                                "topic": "星际航行",
+                                "delta": 10,
+                                "origin_type": "group_chat",
+                                "origin_note": "群聊直呼",
+                                "stance_note": "很有意思",
+                            }
+                        ]
+                    return []
+
+                brain.llm.chat_reply_with_tools = _fake_chat_reply  # type: ignore[method-assign]
+                brain.llm.generate_structured_json = _fake_structured_json  # type: ignore[method-assign]
+
+                async def _run() -> None:
+                    try:
+                        now_ts = int(datetime(2026, 12, 25, 14, 0).timestamp())
+                        # 1) 群聊直呼 -> TriggerPolicy 穿透窗口门控 -> ReplyPipeline 生成并落库
+                        await brain.handle_incoming(
+                            IncomingMessage(
+                                platform="qq",
+                                session_id="qq:group:100001",
+                                target_id="100001",
+                                user_id="qq:user:10001",
+                                self_id="qq:user:999999",
+                                message_id=9101,
+                                nickname="主公",
+                                text="暮暮 今天聊星际航行吗",
+                                display_content="暮暮 今天聊星际航行吗",
+                                is_private=False,
+                                is_at_bot=True,
+                                created_at=now_ts,
+                            ),
+                            adapter,
+                        )
+                        await asyncio.sleep(0.08)
+
+                        self.assertEqual(len(adapter.sent_texts), 1)
+                        self.assertIn("主公叫咱来啦喵~", adapter.sent_texts[0][1])
+                        msgs = brain.memory.get_recent_messages("qq:group:100001", limit=10)
+                        self.assertEqual(len(msgs), 2)
+                        self.assertEqual(msgs[0].role, "user")
+                        self.assertEqual(msgs[1].role, "assistant")
+
+                        # 2) LearningScheduler 调度学习并写入真实 SQLite interests 表
+                        summary = await brain.run_learning_tick(now_ts=now_ts + 10)
+                        self.assertEqual(summary["interests_updated"], 1)
+                        it = brain.memory.interests.find_by_normalized_topic("星际航行")
+                        self.assertIsNotNone(it)
+                        assert it is not None
+                        self.assertAlmostEqual(it.score, 55.0, places=2)
+                    finally:
+                        await brain.shutdown()
+
+                asyncio.run(_run())
+            finally:
+                _cleanup_readonly_snapshots(tmp_root)
+
+
+if __name__ == "__main__":
+    unittest.main()

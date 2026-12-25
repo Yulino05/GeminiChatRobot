@@ -1,13 +1,15 @@
-# GeminiChatRobot（v0.5.0 · 多平台 Gemini 聊天陪伴机器人 · 及其猫）
+# GeminiChatRobot（多平台 Gemini 聊天陪伴机器人 · 及其猫）
 
-本仓库采用**协议端与机器人本体分离 + 「大脑 (`core/`) / 外设 (`adapters/`) / 协议集成 (`integrations/`) / 技能 (`skills/`) / 互动工具 (`actions/`)」解耦**结构，采用 **MUAI 生命实例架构**（蓝图人设与运行期实例分离、全局单一情绪/精力/饱食度状态机、可培养兴趣、夜间反思、主动陪伴与跨平台视频阅读）。
+> **当前版本**：动态读取自 **[docs/UPDATELOG.md](./docs/UPDATELOG.md)**（全项目版本号唯一真相源，修改即热生效；也可在仓库根目录运行 `python ChatRobot/src/core/changelog_tool.py version --label` 查看）。
+
+本仓库采用**协议端与机器人本体分离 + 「大脑 (`core/`) / 外设 (`adapters/`) / 协议集成 (`integrations/`) / 技能 (`skills/`) / 互动工具 (`actions/`)」解耦**结构，采用 **MUAI 生命实例架构**（蓝图人设与运行期实例分离、全局单一情绪/精力/饱食度状态机、分活跃度随机窗口监听、可培养兴趣、夜间反思、主动陪伴与跨平台视频阅读）。
 
 ## 目录结构
 
 ```text
 GeminiChatRobot/
 ├── docs/
-│   ├── CHANGELOG.md       # 版本更新日志（全项目动态版本号唯一真相源，机器人热读取）
+│   ├── UPDATELOG.md       # 版本更新日志（全项目动态版本号唯一真相源，机器人热读取）
 │   └── archive/           # 历史规划与旧版人设归档
 ├── start_all.bat          # 一键联合启动（自动检测/启动 NapCat + 机器人）
 ├── NapCat/                # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
@@ -26,6 +28,31 @@ GeminiChatRobot/
    - 若 NapCat（默认 WebUI 端口 `6099`）未运行，会自动在新窗口启动 `NapCat/start_napcat.bat` 并等待初始化；
    - 随后自动启动 `ChatRobot/start.bat`。
 3. **单独重启机器人**：NapCat 保持运行无需重启，只需在机器人窗口按 `Ctrl+C` 安全退出后，再次双击 `ChatRobot/start.bat`。
-4. **版本管理**：版本号自动与 [docs/CHANGELOG.md](./docs/CHANGELOG.md) 同步；如需切换多套机器人本体目录，只需修改 `start_all.bat` 顶部的 `ROBOT_DIR` 路径即可。
+4. **版本管理**：版本号自动与 [docs/UPDATELOG.md](./docs/UPDATELOG.md) 同步；如需切换多套机器人本体目录，只需修改 `start_all.bat` 顶部的 `ROBOT_DIR` 路径即可。
+
+## B 站账号登录（可选，用于评论区 `@` 互动与视频阅读）
+
+> 请务必使用 **B 站独立小号**，凭证文件 `ChatRobot/runtime/bili_credentials.json` 已加入 `.gitignore`，切勿提交至公开仓库。
+
+### 方式 A：命令行二维码扫码登录（推荐）
+在 `ChatRobot/` 目录下运行内置扫码脚本，用手机 B 站小号扫码确认后会自动原子写入凭证文件（并附带 `refresh_token` 便于续期检测）：
+```bash
+cd ChatRobot
+python tools/bili_login.py
+```
+
+### 方式 B：手动提取浏览器 Cookie 写入凭证文件（备用）
+1. 在浏览器无痕窗口登录 B 站独立小号，打开 `https://www.bilibili.com`；
+2. 按 `F12` 打开开发者工具 → **Application / 存储** → **Cookies** → `https://www.bilibili.com`，复制 `SESSDATA`、`bili_jct`、`DedeUserID`（以及可选的 `buvid3`）；
+3. 手动创建或编辑 `ChatRobot/runtime/bili_credentials.json`，填入以下 JSON 结构后保存：
+```json
+{
+  "SESSDATA": "你的_SESSDATA",
+  "bili_jct": "你的_bili_jct",
+  "DedeUserID": "你的_UID",
+  "buvid3": "可选_buvid3"
+}
+```
+4. 登录完成后，在 `ChatRobot/.env` 中按需开启 `ENABLE_BILIBILI_ADAPTER=true`（建议先保持 `BILI_DRY_RUN=true` 演练验证，确认无误后再通过 QQ 发送 `暮暮 /B站演练模式 关` 切入实弹）。
 
 详细的功能说明、MUAI 架构、热修配置、群聊指令与本地测试方式，请参阅 **[ChatRobot/README.md](./ChatRobot/README.md)**。
