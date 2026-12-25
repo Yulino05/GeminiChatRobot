@@ -149,7 +149,13 @@ ADMIN_USERS=你的QQ号
 ```
 > 除 NapCat 连接地址和代理外，其余所有配置修改保存后都会在下一条消息到来时自动热重载。
 
-### 3. B 站独立小号登录（可选，用于评论区 `@` 互动与登录态视频阅读）
+### 3. 首次封存 MUAI 生命实例（仅新克隆仓库首次运行需执行一次）
+由于 `instances/` 默认不随 Git 提交，首次启动前请先从 `personas/jiqimao/persona.md` 封存只读快照（启动后会自动创建并迁移 SQLite `memory.db`，表结构见 [docs/DATABASE_SCHEMA.md](../docs/DATABASE_SCHEMA.md)）：
+```powershell
+python -c "import sys; sys.path.insert(0, 'src'); from core.config import PERSONAS_DIR, INSTANCES_DIR; from core.persona import InstanceManager; InstanceManager(PERSONAS_DIR, INSTANCES_DIR).seal('jiqimao', 'jiqimao_main'); print('实例封存完成')"
+```
+
+### 4. B 站独立小号登录（可选，用于评论区 `@` 互动与登录态视频阅读）
 > 请务必使用 **B 站独立小号**，凭证文件默认位于 `runtime/bili_credentials.json`（已加入 `.gitignore`）。
 
 - **方式 A（推荐）：终端二维码扫码登录**
@@ -170,7 +176,7 @@ ADMIN_USERS=你的QQ号
      }
      ```
 
-### 4. 启动与安全停止
+### 5. 启动与安全停止
 - **启动**：双击 `start.bat`（或在 `ChatRobot/` 目录执行 `python src/main.py`）。
 - **安全停止**：在控制台窗口按 **`Ctrl+C`**，程序会取消待发任务、刷新并关闭 SQLite 数据库后安全退出。
 

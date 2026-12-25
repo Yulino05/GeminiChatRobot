@@ -13,6 +13,7 @@
 GeminiChatRobot/
 ├── docs/
 │   ├── UPDATELOG.md       # 版本更新日志（全项目动态版本号唯一真相源，机器人热读取）
+│   ├── DATABASE_SCHEMA.md # SQLite 数据库表结构与首次建库说明（启动自动建表，无需手动执行 SQL）
 │   └── archive/           # 历史规划与旧版人设归档
 ├── start_all.bat          # 一键联合启动（自动检测/启动 NapCat + 机器人）
 ├── NapCat/                # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
@@ -26,7 +27,13 @@ GeminiChatRobot/
 
 ## 快速启动
 
-1. **首次使用**：先在 `ChatRobot/` 中参考 `.env.example` 配置 `.env`（填写 `GEMINI_API_KEY`、白名单群号、管理员 QQ 等）。
+1. **首次使用（配置 `.env` + 封存实例）**：
+   - 在 `ChatRobot/` 中复制 `.env.example` 为 `.env`（填写 `GEMINI_API_KEY`、白名单群号、管理员 QQ 等）；
+   - 首次克隆仓库后执行一次 MUAI 实例封存（生成只读 `instances/jiqimao_main/id_snapshot.md`，启动后会自动建好 SQLite `memory.db`，详见 [docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)）：
+     ```powershell
+     cd ChatRobot
+     python -c "import sys; sys.path.insert(0, 'src'); from core.config import PERSONAS_DIR, INSTANCES_DIR; from core.persona import InstanceManager; InstanceManager(PERSONAS_DIR, INSTANCES_DIR).seal('jiqimao', 'jiqimao_main'); print('实例封存完成')"
+     ```
 2. **一键启动**：双击根目录 `start_all.bat`：
    - 若 NapCat（默认 WebUI 端口 `6099`）未运行，会自动在新窗口启动 `NapCat/start_napcat.bat` 并等待初始化；
    - 随后自动启动 `ChatRobot/start.bat`。

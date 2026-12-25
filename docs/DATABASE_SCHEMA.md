@@ -1,0 +1,153 @@
+# GeminiChatRobot 数据库结构与自动构建说明
+
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 4`），无需手动导入 `.sql` 文件。  
+> 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
+
+---
+
+## 一、首次克隆部署：封存实例与自动建库
+
+由于 `ChatRobot/instances/` 与 `ChatRobot/runtime/` 默认位于 `.gitignore`（不随 Git 提交个人记忆数据），新拉取仓库后只需先执行一次**人设蓝图封存**，再启动机器人即可自动初始化全部数据库：
+
+```powershell
+cd ChatRobot
+python -c "import sys; sys.path.insert(0, 'src'); from core.config import PERSONAS_DIR, INSTANCES_DIR; from core.persona import InstanceManager; InstanceManager(PERSONAS_DIR, INSTANCES_DIR).seal('jiqimao', 'jiqimao_main'); print('实例封存完成')"
+```
+
+封存完成后会生成只读快照 `ChatRobot/instances/jiqimao_main/id_snapshot.md`；随后启动机器人（`python src/main.py` 或 `start.bat`），系统会自动创建：
+- `ChatRobot/instances/jiqimao_main/memory.db`（主记忆与 MUAI 状态库，WAL 模式）
+- `ChatRobot/runtime/knowledge.db`（本地共享攻略 RAG 向量索引库，WAL 模式）
+
+---
+
+## 二、统一命名空间 ID 契约
+
+主库中所有会话与用户主键均采用跨平台命名空间字符串（由 `core/identifiers.py` 规范化）：
+- **群聊 / 频道**：`{platform}:group:{raw_id}`（例如 `qq:group:100001`、`bilibili:group:896365496`）
+- **私聊**：`{platform}:dm:{raw_id}`（例如 `qq:dm:10001`）
+- **用户**：`{platform}:user:{raw_id}`（例如 `qq:user:10001`、`bilibili:user:333147736`）
+
+---
+
+## 三、主记忆库：`instances/<instance_id>/memory.db`
+
+建表与迁移源码位置：
+- 基础表（v2）：`ChatRobot/src/core/memory/database.py`
+- 增量迁移（v3 MUAI + v4 饱食度）：`ChatRobot/src/core/memory/migrations.py`
+
+### 1. 基础对话与记忆表（v2）
+
+| 表名 | 用途 | 主键 / 索引 |
+| :--- | :--- | :--- |
+| `messages` | 群聊与私聊消息流水（含图片 URL 列表与识图描述） | `id` 自增；索引 `(session_id, created_at DESC)`、`(session_id, id DESC)`、`(session_id, message_id)` |
+| `session_meta` | 各会话成长提炼与主人记忆同步的水位线 | `session_id` |
+| `user_profiles` | 按会话隔离的成员昵称、手动备注与自动提炼性格 | `(session_id, user_id)` |
+| `user_relations` | 按会话隔离的群友两两关系网 | `(session_id, user_a, user_b)`；索引 `(session_id, updated_at DESC)` |
+| `summaries` | `/总结` 生成的历史聊天总结归档 | `id` 自增；索引 `(session_id, created_at DESC)` |
+| `image_cache` | 跨会话共享的图片/表情包 SHA-256 识图描述缓存 | `sha256` |
+| `session_memes` | 按会话隔离的 `/学梗` 专属热梗词典 | `(session_id, keyword)` |
+| `owner_memories` | 主人全局深层记忆胶囊（支持私密隔离与纪念日 `MM-DD`） | `id` 自增；索引 `(owner_id, share_in_group, updated_at DESC)` |
+
+### 2. MUAI 生命体与跨平台资产表（v3 & v4）
+
+| 表名 | 用途 | 主键 / 索引 |
+| :--- | :--- | :--- |
+| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 4`） | `version` |
+| `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** | `id CHECK (id = 1)` |
+| `self_timeline` | 脱敏后的第一人称近期经历（`daily_diary`、`watched_video`、`fed_snack`、`drift_note` 等） | `id` 自增；索引 `(timestamp DESC, id DESC)`、`(event_type, timestamp DESC)` |
+| `interests` | 可培养兴趣与反回音室来源记录（含 7 天衰减与唤醒词导出） | `topic`；索引 `(score DESC, updated_at DESC)` |
+| `media_cache` | 跨平台共享媒体 JSON 缓存（B 站视频客观摘要键固定为 `video:bili:<bvid>`，视频学习去重键为 `learned_video:<ref>`） | `cache_key` |
+
+### 3. 核心表完整 DDL 参考
+
+```sql
+-- 全局单一状态机（含 schema_version=4 饱食度字段）
+CREATE TABLE IF NOT EXISTS global_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mood REAL NOT NULL DEFAULT 60.0,
+    energy REAL NOT NULL DEFAULT 80.0,
+    social_battery REAL NOT NULL DEFAULT 80.0,
+    activity_mode TEXT NOT NULL DEFAULT '活跃',
+    last_active_ts INTEGER NOT NULL DEFAULT 0,
+    tomorrow_mood_bias REAL NOT NULL DEFAULT 0.0,
+    last_cue_id TEXT NOT NULL DEFAULT '',
+    owner_signal_note TEXT,
+    owner_signal_expires_ts INTEGER NOT NULL DEFAULT 0,
+    consecutive_ignored INTEGER NOT NULL DEFAULT 0,
+    last_proactive_ts INTEGER NOT NULL DEFAULT 0,
+    last_reflection_ts INTEGER NOT NULL DEFAULT 0,
+    last_drift_check_ts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    satiety REAL NOT NULL DEFAULT 70.0,
+    last_fed_at INTEGER NOT NULL DEFAULT 0,
+    last_food TEXT NOT NULL DEFAULT '',
+    satiety_updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- 脱敏自我时间线
+CREATE TABLE IF NOT EXISTS self_timeline (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    sanitized_source_platform TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    first_person_summary TEXT NOT NULL,
+    source_ref_id TEXT NOT NULL DEFAULT '',
+    mood_tag TEXT NOT NULL DEFAULT '',
+    shared_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+-- 可培养兴趣
+CREATE TABLE IF NOT EXISTS interests (
+    topic TEXT PRIMARY KEY,
+    score REAL NOT NULL DEFAULT 50.0,
+    origin_type TEXT NOT NULL DEFAULT 'group_chat',
+    origin_note TEXT NOT NULL DEFAULT '',
+    stance_note TEXT NOT NULL DEFAULT '',
+    last_mentioned_ts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+-- 跨平台通用媒体缓存
+CREATE TABLE IF NOT EXISTS media_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+```
+
+---
+
+## 四、本地 RAG 向量库：`runtime/knowledge.db`
+
+建表源码位置：`ChatRobot/src/core/knowledge/store.py`（自动按 `ChatRobot/knowledge/` 下 `.md` / `.txt` / `.pdf` 文档增量计算 SHA-256 与向量）。
+
+```sql
+CREATE TABLE IF NOT EXISTS kb_files (
+    rel_path TEXT PRIMARY KEY,
+    file_sha256 TEXT NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kb_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    heading TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    embedding BLOB
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_path
+    ON kb_chunks (rel_path);
+```
+
+---
+
+## 五、其他运行时持久化文件（`ChatRobot/runtime/`）
+
+以下文件均自动创建并已加入 `.gitignore`：
+- `bot.lock`：OS 级单实例进程锁，防止误双开重复回复。
+- `bili_credentials.json`：B 站独立小号登录凭证（JSON，由 `tools/bili_login.py` 原子写入或手动配置）。
+- `bili_processed.json`：外设跨重启已处理事件防重表（JSON，由 `adapters/common/dedup.py` 维护，默认保留最近 10,000 条）。
