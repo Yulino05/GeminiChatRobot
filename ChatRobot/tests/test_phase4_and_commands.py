@@ -206,6 +206,27 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(search_calls, 1)
 
+                    # 5b. 失败不推进正常周期，并进入独立 15 分钟退避
+                    browse_calls = 0
+
+                    async def _failed_browse(topic: str, *, limit: int = 5) -> None:
+                        nonlocal browse_calls
+                        browse_calls += 1
+                        return None
+
+                    brain._video_watcher_skill.browse_by_topic = _failed_browse  # type: ignore[method-assign]
+                    failed_ts = 1_700_001_000
+                    self.assertIsNone(
+                        await brain.run_bili_auto_browse_tick(now_ts=failed_ts, force=True)
+                    )
+                    self.assertEqual(browse_calls, 1)
+                    self.assertEqual(brain._last_bili_browse_ts, 1_700_000_000)
+                    self.assertEqual(brain._bili_browse_failure_until_ts, failed_ts + 900)
+                    self.assertIsNone(
+                        await brain.run_bili_auto_browse_tick(now_ts=failed_ts + 600, force=True)
+                    )
+                    self.assertEqual(browse_calls, 1)
+
                     # 6. 即使关闭 ENABLE_AUTO_LEARNING_LOOP，start_background_services 仍会挂载后台调度循环
                     cfg.enable_auto_learning_loop = False
                     await brain.start_background_services()

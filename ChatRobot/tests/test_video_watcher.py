@@ -340,14 +340,36 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
                     async def _failing_llm(prompt: str, schema: dict[str, Any], images: Any) -> Any:
                         raise TimeoutError("mock llm timeout")
 
+                    class _RecordingAssets:
+                        def __init__(self) -> None:
+                            self.saved = 0
+
+                        def get_media_cache(self, key: str) -> None:
+                            return None
+
+                        def save_media_cache(self, key: str, payload: dict[str, Any]) -> None:
+                            self.saved += 1
+
+                    class _RecordingTimeline:
+                        def __init__(self) -> None:
+                            self.writes = 0
+
+                        def add_event(self, **kwargs: Any) -> None:
+                            self.writes += 1
+
+                    fallback_assets = _RecordingAssets()
+                    fallback_timeline = _RecordingTimeline()
                     reader_fallback = VideoWatcherReader(
                         client=bili_client,
-                        assets=None,
-                        timeline=None,
+                        assets=fallback_assets,
+                        timeline=fallback_timeline,
                         summary_caller=_failing_llm,
                     )
-                    fb_report = await reader_fallback.read_video("BV1xx411c7mD", record_timeline=False)
+                    fb_report = await reader_fallback.read_video("BV1xx411c7mD", record_timeline=True)
                     self.assertEqual(fb_report.tier_used, "tier0_metadata")
+                    self.assertFalse(fb_report.analysis_succeeded)
+                    self.assertEqual(fallback_assets.saved, 0)
+                    self.assertEqual(fallback_timeline.writes, 0)
                     self.assertIn("星际公民 4.0 Pyro", fb_report.summary)
 
                     # 5. BiliSearchAction 只读搜索（剥离 <em> 高亮标签并解析时长）

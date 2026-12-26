@@ -12,6 +12,11 @@ from core.config import Settings
 
 
 class TestConfigHotReload(unittest.TestCase):
+    def test_env_example_documents_temperature_switches(self) -> None:
+        example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("GEMINI_CHAT_TEMPERATURE=", example)
+        self.assertIn("GEMINI_BG_TEMPERATURE=", example)
+
     def test_env_hot_reload_and_namespaced_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_env = Path(tmpdir) / ".env"

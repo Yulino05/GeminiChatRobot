@@ -444,31 +444,44 @@ class BilibiliClient:
         if parent > 0:
             data["parent"] = int(parent)
 
-        resp = await client.post(
-            _REPLY_ADD_URL,
-            data=data,
-            headers=self._headers(),
-            timeout=self.timeout,
-        )
-        http_status = int(resp.status_code)
-        if http_status == 412:
-            return BiliPostCommentResult(
-                ok=False,
-                code=412,
-                http_status=412,
-                message="HTTP 412 风控拦截",
+        try:
+            resp = await client.post(
+                _REPLY_ADD_URL,
+                data=data,
+                headers=self._headers(),
+                timeout=self.timeout,
             )
-        if http_status >= 400:
-            return BiliPostCommentResult(
-                ok=False,
-                code=http_status,
-                http_status=http_status,
-                message=f"HTTP {http_status}",
-            )
+            http_status = int(resp.status_code)
+            if http_status == 412:
+                return BiliPostCommentResult(
+                    ok=False,
+                    code=412,
+                    http_status=412,
+                    message="HTTP 412 风控拦截",
+                )
+            if http_status >= 400:
+                return BiliPostCommentResult(
+                    ok=False,
+                    code=http_status,
+                    http_status=http_status,
+                    message=f"HTTP {http_status}",
+                )
 
-        payload = resp.json()
-        code = int(payload.get("code", -1))
-        msg = str(payload.get("message") or "")
+            payload = resp.json()
+            code = int(payload.get("code", -1))
+            msg = str(payload.get("message") or "")
+        except Exception as exc:
+            logger.warning(
+                "B 站发评请求异常 oid=%s (%s)",
+                oid,
+                type(exc).__name__,
+            )
+            return BiliPostCommentResult(
+                ok=False,
+                code=599,
+                http_status=599,
+                message=f"transport_or_decode_error:{type(exc).__name__}",
+            )
         if code != 0:
             return BiliPostCommentResult(
                 ok=False,

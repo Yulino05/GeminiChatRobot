@@ -323,6 +323,7 @@ class VideoWatcherReader:
 
         summary_text = ""
         hooks: tuple[str, ...] = ()
+        analysis_succeeded = self._summary_caller is None
         if self._summary_caller is not None:
             prompt = _format_objective_prompt(
                 info,
@@ -344,8 +345,10 @@ class VideoWatcherReader:
                         )[:3]
                 elif isinstance(raw, str) and raw.strip():
                     summary_text = raw.strip()[:260]
+                analysis_succeeded = bool(summary_text)
             except Exception as exc:
                 logger.warning("视频客观汇总 LLM 调用失败，降级为标题+简介 (%s): %s", clean_bvid, exc)
+                analysis_succeeded = False
 
         if not summary_text:
             summary_text, hooks = _fallback_metadata_summary(info, comments)
@@ -362,12 +365,13 @@ class VideoWatcherReader:
             hooks=hooks,
             video_focus=video_focus,
             source_platform="bili",
+            analysis_succeeded=analysis_succeeded,
         )
 
-        if self.assets is not None:
+        if analysis_succeeded and self.assets is not None:
             self.assets.save_media_cache(report.cache_key, report.to_cache_payload())
 
-        if record_timeline and self.timeline is not None:
+        if analysis_succeeded and record_timeline and self.timeline is not None:
             try:
                 self.timeline.add_event(
                     event_type="watched_video",

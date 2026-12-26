@@ -20,6 +20,7 @@ class VideoReport:
     hooks: tuple[str, ...] = ()
     video_focus: str = "details_and_mood"
     source_platform: str = "bili"
+    analysis_succeeded: bool = True
 
     @property
     def cache_key(self) -> str:
@@ -43,6 +44,7 @@ class VideoReport:
             hooks=tuple(str(h) for h in (payload.get("hooks") or []) if str(h).strip()),
             video_focus=str(payload.get("video_focus", "details_and_mood")),
             source_platform=str(payload.get("source_platform", "bili")),
+            analysis_succeeded=bool(payload.get("analysis_succeeded", True)),
         )
 
     def to_timeline_summary(self) -> str:

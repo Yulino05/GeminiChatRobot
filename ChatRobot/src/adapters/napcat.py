@@ -57,6 +57,7 @@ class NapCatAdapter(PlatformAdapter):
         self._ws: Any = None
         self._pending_echoes: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
+        self._stop_event = asyncio.Event()
         self.brain.register_adapter(self)
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
@@ -249,7 +250,7 @@ class NapCatAdapter(PlatformAdapter):
         backoff = _RECONNECT_INITIAL_BACKOFF_SECONDS
         connect_kwargs = self._build_ws_connect_kwargs()
 
-        while True:
+        while not self._stop_event.is_set():
             try:
                 logger.info("正在连接 NapCat WebSocket: %s", self.cfg.napcat_ws_url)
                 async with websockets.connect(self.cfg.napcat_ws_url, **connect_kwargs) as ws:
@@ -274,10 +275,30 @@ class NapCatAdapter(PlatformAdapter):
                     if not fut.done():
                         fut.set_exception(ConnectionError("WebSocket disconnected"))
                 self._pending_echoes.clear()
+                if self._stop_event.is_set():
+                    break
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, _RECONNECT_MAX_BACKOFF_SECONDS)
+            else:
+                self._ws = None
+                for fut in list(self._pending_echoes.values()):
+                    if not fut.done():
+                        fut.set_exception(ConnectionError("WebSocket disconnected"))
+                self._pending_echoes.clear()
+                if self._stop_event.is_set():
+                    break
+                logger.warning("NapCat WebSocket 正常关闭，%.0f 秒后重连...", backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, _RECONNECT_MAX_BACKOFF_SECONDS)
 
     async def close(self) -> None:
+        self._stop_event.set()
+        ws = self._ws
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception as exc:
+                logger.debug("关闭 NapCat WebSocket 失败: %s", exc)
         self._ws = None
         for fut in list(self._pending_echoes.values()):
             if not fut.done():

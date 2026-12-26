@@ -325,10 +325,12 @@ async def main() -> None:
         await asyncio.gather(*(ad.run_forever() for ad in adapters))
     finally:
         try:
-            await asyncio.gather(*(ad.close() for ad in adapters), return_exceptions=True)
             await brain.shutdown()
         finally:
-            lock.release()
+            try:
+                await asyncio.gather(*(ad.close() for ad in adapters), return_exceptions=True)
+            finally:
+                lock.release()
 
 
 if __name__ == "__main__":

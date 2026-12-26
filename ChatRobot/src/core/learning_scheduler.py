@@ -23,6 +23,7 @@ logger = logging.getLogger("jiqimao.brain")
 
 _LEARNING_INITIAL_DELAY_SECONDS: float = 60.0
 _LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
+_BILI_BROWSE_FAILURE_BACKOFF_SECONDS: int = 15 * 60
 _PROACTIVE_TICK_INTERVAL_SECONDS: float = 1200.0
 _LEARNING_SNIPPET_MAX_MESSAGES: int = 25
 _LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -221,7 +222,6 @@ class LearningScheduler:
                     if not snippet:
                         b._knowledge_pending_msgs[sid] = 0
                         continue
-                    err_before = b.llm.error_reporter.total_errors
                     try:
                         decision, note = await b.knowledge_maintainer.process_candidate(
                             raw_content=snippet,
@@ -230,10 +230,7 @@ class LearningScheduler:
                             llm_caller=kb_caller,
                             now_ts=ts,
                         )
-                        if (
-                            b.llm.error_reporter.total_errors == err_before
-                            and decision.rejected_reason != "empty_or_malformed_proposal"
-                        ):
+                        if decision.rejected_reason != "empty_or_malformed_proposal":
                             b._knowledge_pending_msgs[sid] = 0
                         if note is not None:
                             summary["knowledge_notes_written"] += 1
@@ -355,7 +352,6 @@ class LearningScheduler:
                         logger.warning("长期学习[视频兴趣] %s 异常: %s", ref_key, exc)
 
             if b.cfg.enable_self_knowledge_maintenance and kb_caller is not None:
-                err_before = b.llm.error_reporter.total_errors
                 try:
                     decision, note = await b.knowledge_maintainer.process_candidate(
                         raw_content=material,
@@ -364,10 +360,7 @@ class LearningScheduler:
                         llm_caller=kb_caller,
                         now_ts=ts,
                     )
-                    if (
-                        b.llm.error_reporter.total_errors != err_before
-                        or decision.rejected_reason == "empty_or_malformed_proposal"
-                    ):
+                    if decision.rejected_reason == "empty_or_malformed_proposal":
                         had_error = True
                     if note is not None:
                         summary["knowledge_notes_written"] += 1
@@ -396,6 +389,8 @@ class LearningScheduler:
         """Phase 4 低频自主只读刷 B 站：按高分兴趣搜索 → 去重已看 → 客观汇总入库（绝不主动发评）。"""
         b = self._brain
         ts = int(now_ts if now_ts is not None else time.time())
+        if b._bili_browse_failure_until_ts > ts:
+            return None
         if not force:
             if not b.cfg.enable_bili_auto_browse:
                 return None
@@ -429,6 +424,14 @@ class LearningScheduler:
 
         chosen_interest = random.choice(interests[:3])
         report = await b._video_watcher_skill.browse_by_topic(chosen_interest.topic, limit=5)
+        if report is None or not getattr(report, "analysis_succeeded", True):
+            b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            logger.warning(
+                "自主探索[B站只读] 本轮失败，进入 %d 秒独立退避",
+                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
+            )
+            return report
+        b._bili_browse_failure_until_ts = 0
         b._last_bili_browse_ts = ts
         base_sec = max(1800.0, float(b.cfg.bili_auto_browse_interval_hours) * 3600.0)
         b._next_bili_browse_interval_sec = base_sec * random.uniform(0.85, 1.15)

@@ -7,51 +7,79 @@
     "experiment_matrix": [
       {
         "id": "Exp-0",
-        "name": "Baseline（现状基线）",
+        "name": "legacy_split 基线",
         "env_overrides": {
-          "CONTEXT_MODE": "attention_split",
-          "PROFILE_INJECTION_MODE": "always_push",
-          "SYSTEM_PROMPT_PROFILE": "full",
+          "CONTEXT_MODE": "legacy_split",
+          "INJECT_PROFILES_MODE": "full",
+          "PROMPT_PROFILE": "full",
+          "ENABLE_NATIVE_MULTITURN": "false",
+          "ENABLE_PERSONA_LORE": "false",
+          "ENABLE_MEMORY_PULL_TOOLS": "false",
           "GEMINI_THINKING_LEVEL": "low"
         }
       },
       {
         "id": "Exp-1",
-        "name": "WP-1 纯时间序上下文（去双区拆分）",
+        "name": "chronological 上下文",
         "env_overrides": {
           "CONTEXT_MODE": "chronological",
-          "PROFILE_INJECTION_MODE": "always_push",
-          "SYSTEM_PROMPT_PROFILE": "full",
+          "INJECT_PROFILES_MODE": "full",
+          "PROMPT_PROFILE": "full",
+          "ENABLE_NATIVE_MULTITURN": "false",
+          "ENABLE_PERSONA_LORE": "false",
+          "ENABLE_MEMORY_PULL_TOOLS": "false",
           "GEMINI_THINKING_LEVEL": "low"
         }
       },
       {
         "id": "Exp-2",
-        "name": "WP-1 + WP-2 档案/记忆按需门控 + 去指令冲突",
+        "name": "chronological + 档案门控瘦身",
         "env_overrides": {
           "CONTEXT_MODE": "chronological",
-          "PROFILE_INJECTION_MODE": "relevance_gated",
-          "SYSTEM_PROMPT_PROFILE": "full",
+          "INJECT_PROFILES_MODE": "minimal",
+          "PROMPT_PROFILE": "full",
+          "ENABLE_NATIVE_MULTITURN": "false",
+          "ENABLE_PERSONA_LORE": "true",
+          "ENABLE_MEMORY_PULL_TOOLS": "false",
           "GEMINI_THINKING_LEVEL": "low"
         }
       },
       {
         "id": "Exp-3",
-        "name": "WP-1 + WP-2 + WP-3 System Prompt 瘦身",
+        "name": "门控瘦身 + 原生多轮",
         "env_overrides": {
           "CONTEXT_MODE": "chronological",
-          "PROFILE_INJECTION_MODE": "relevance_gated",
-          "SYSTEM_PROMPT_PROFILE": "slim",
+          "INJECT_PROFILES_MODE": "minimal",
+          "PROMPT_PROFILE": "slim",
+          "ENABLE_NATIVE_MULTITURN": "true",
+          "ENABLE_PERSONA_LORE": "true",
+          "ENABLE_MEMORY_PULL_TOOLS": "false",
           "GEMINI_THINKING_LEVEL": "low"
         }
       },
       {
         "id": "Exp-4",
-        "name": "WP-1~3 + 推理深度提升（Medium / 备选主模型对比）",
+        "name": "原生多轮 + memory_pull_tools",
         "env_overrides": {
           "CONTEXT_MODE": "chronological",
-          "PROFILE_INJECTION_MODE": "relevance_gated",
-          "SYSTEM_PROMPT_PROFILE": "slim",
+          "INJECT_PROFILES_MODE": "off",
+          "PROMPT_PROFILE": "slim",
+          "ENABLE_NATIVE_MULTITURN": "true",
+          "ENABLE_PERSONA_LORE": "true",
+          "ENABLE_MEMORY_PULL_TOOLS": "true",
+          "GEMINI_THINKING_LEVEL": "low"
+        }
+      },
+      {
+        "id": "Exp-5",
+        "name": "全量方案 + medium 推理",
+        "env_overrides": {
+          "CONTEXT_MODE": "chronological",
+          "INJECT_PROFILES_MODE": "off",
+          "PROMPT_PROFILE": "slim",
+          "ENABLE_NATIVE_MULTITURN": "true",
+          "ENABLE_PERSONA_LORE": "true",
+          "ENABLE_MEMORY_PULL_TOOLS": "true",
           "GEMINI_THINKING_LEVEL": "medium"
         }
       }

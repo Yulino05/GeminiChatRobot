@@ -16,6 +16,7 @@ import httpx
 
 import tests  # noqa: F401
 from adapters.bilibili import BilibiliAdapter
+from adapters.common import ProcessedEventStore, RateLimitConfig, SlidingWindowRateLimiter
 from core.brain import BotBrain
 from core.config import PERSONAS_DIR, PROACTIVE_PROMPT_PATH, Settings
 from core.llm import ChatReplyResult
@@ -23,7 +24,13 @@ from core.media import PreparedImage
 from core.memory import MemoryStore
 from core.persona import InstanceManager, LifecycleScheduler, StateEngine
 from core.protocol import AdapterCapabilities, PlatformAdapter
-from integrations.bilibili import BiliAuthManager, BiliCredentials, BilibiliClient
+from integrations.bilibili import (
+    BiliAtNotification,
+    BiliAuthManager,
+    BiliCredentials,
+    BiliPostCommentResult,
+    BilibiliClient,
+)
 from skills.video_watcher import VideoWatcherReader, VideoWatcherSkill
 
 
@@ -350,6 +357,130 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
         await caller("prompt", {"type": "OBJECT"}, [fake_img])
         self.assertEqual(len(captured.get("images", ())), 1)
         self.assertEqual(captured["images"][0].data, b"jpegbytes")
+
+    async def test_notification_is_retried_then_skipped_after_three_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text("BILI_DRY_RUN=true\n", encoding="utf-8")
+            cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            auth = BiliAuthManager(root / "credentials.json")
+            auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="999"))
+            notif = BiliAtNotification(
+                notify_id=1,
+                rpid=777,
+                root_rpid=777,
+                parent_rpid=777,
+                oid=123,
+                bvid="",
+                video_title="",
+                sender_mid="555",
+                sender_name="tester",
+                content="@bot fail",
+                created_at=1_700_000_000,
+            )
+
+            class _Client:
+                async def get_at_notifications(self, *, limit: int = 20) -> list[Any]:
+                    return [notif]
+
+                async def aclose(self) -> None:
+                    return None
+
+            class _Brain:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def register_adapter(self, adapter: Any) -> None:
+                    return None
+
+                async def handle_incoming(self, incoming: Any, adapter: Any) -> None:
+                    self.calls += 1
+                    raise RuntimeError("synthetic handler failure")
+
+            brain = _Brain()
+            adapter = BilibiliAdapter(
+                cfg,
+                brain,
+                client=_Client(),
+                auth=auth,
+                dedup_store=ProcessedEventStore(root / "processed.json"),
+                send_delay_range=(0.0, 0.0),
+            )
+            await adapter.poll_once()
+            await adapter.poll_once()
+            await adapter.poll_once()
+            self.assertEqual(brain.calls, 3)
+            self.assertTrue(adapter.dedup_store.contains("bilibili", 777))
+            await adapter.poll_once()
+            self.assertEqual(brain.calls, 3)
+
+    async def test_transport_failure_is_converted_to_breaker_result(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            auth = BiliAuthManager(root / "credentials.json")
+            auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="999"))
+
+            def _handler(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectError("offline", request=request)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+                client = BilibiliClient(auth=auth, http_client=http_client)
+                result = await client.post_comment(oid=123, message="hello")
+            self.assertFalse(result.ok)
+            self.assertEqual(result.code, 599)
+            self.assertEqual(result.http_status, 599)
+
+    async def test_concurrent_sends_are_serialized_by_rate_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text("BILI_DRY_RUN=false\n", encoding="utf-8")
+            cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            auth = BiliAuthManager(root / "credentials.json")
+            auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="999"))
+            calls = 0
+
+            class _Client:
+                async def post_comment(self, **kwargs: Any) -> BiliPostCommentResult:
+                    nonlocal calls
+                    calls += 1
+                    await asyncio.sleep(0.01)
+                    return BiliPostCommentResult(ok=True, code=0, http_status=200, rpid=calls)
+
+                async def aclose(self) -> None:
+                    return None
+
+            class _Brain:
+                def register_adapter(self, adapter: Any) -> None:
+                    return None
+
+            adapter = BilibiliAdapter(
+                cfg,
+                _Brain(),
+                client=_Client(),
+                auth=auth,
+                rate_limiter=SlidingWindowRateLimiter(
+                    RateLimitConfig(
+                        min_global_interval_seconds=0,
+                        max_per_hour=1,
+                        max_per_day=1,
+                        per_user_cooldown_seconds=0,
+                        per_user_max_per_day=0,
+                        per_target_max_per_day=0,
+                        per_thread_max_total=0,
+                    )
+                ),
+                send_delay_range=(0.0, 0.0),
+            )
+            adapter._pending_reply_meta[1] = {"oid": 123, "root": 1, "parent": 1, "sender_mid": "1"}
+            adapter._pending_reply_meta[2] = {"oid": 123, "root": 2, "parent": 2, "sender_mid": "2"}
+            results = await asyncio.gather(
+                adapter.send_text(target_id="123", text="one", is_private=False, reply_message_id=1),
+                adapter.send_text(target_id="123", text="two", is_private=False, reply_message_id=2),
+            )
+            self.assertEqual(calls, 1)
+            self.assertEqual(sum(result is not None for result in results), 1)
 
     async def test_watched_video_proactive_share_locked_to_qq_owner_dm_with_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -43,6 +43,7 @@ _DEFAULT_CIRCUIT_BREAKER_SECONDS: float = 6 * 3600.0
 _DEFAULT_MAX_REPLY_CHARS: int = 180
 _DEFAULT_SEND_DELAY_RANGE: tuple[float, float] = (5.0, 15.0)
 _MAX_PENDING_REPLY_META: int = 500
+_MAX_NOTIFICATION_FAILURE_RETRIES: int = 3
 
 
 @dataclass(frozen=True)
@@ -117,8 +118,12 @@ class BilibiliAdapter(PlatformAdapter):
         self._send_delay_range = send_delay_range
         self.max_reply_chars = max(20, int(max_reply_chars))
         self._pending_reply_meta: dict[int, dict[str, Any]] = {}
+        self._notification_failures: dict[str, int] = {}
+        self._notification_skipped: set[str] = set()
         self.dry_run_records: list[DryRunCommentRecord] = []
         self._stop_event = asyncio.Event()
+        self._send_lock = asyncio.Lock()
+        self._risk_alert_message: str | None = None
 
         sleep_hours = getattr(
             getattr(getattr(brain, "state_engine", None), "knobs", None),
@@ -149,6 +154,8 @@ class BilibiliAdapter(PlatformAdapter):
     def _is_allowed_notification(self, notif: BiliAtNotification, self_mid: str) -> tuple[bool, str]:
         if notif.sender_mid and notif.sender_mid == self_mid:
             return False, "self_message"
+        if str(notif.rpid) in self._notification_skipped:
+            return False, "failure_retry_limit"
         if self.dedup_store.contains(self.platform_name, notif.rpid):
             return False, "already_processed"
 
@@ -222,8 +229,6 @@ class BilibiliAdapter(PlatformAdapter):
                 logger.debug("跳过 B 站 @ 通知 rpid=%s: %s", notif.rpid, reason)
                 continue
 
-            # 持久化标记已处理，防重启重复回复
-            self.dedup_store.mark_processed(self.platform_name, notif.rpid)
             self._store_pending_reply_meta(
                 notif.rpid,
                 {
@@ -234,23 +239,79 @@ class BilibiliAdapter(PlatformAdapter):
                 },
             )
 
-            display_content = await self._build_objective_display_content(notif)
-            incoming = IncomingMessage(
-                platform=self.platform_name,
-                session_id=f"bilibili:group:{notif.oid}",
-                target_id=str(notif.oid),
-                user_id=f"bilibili:user:{notif.sender_mid}",
-                self_id=f"bilibili:user:{self_mid}",
-                message_id=notif.rpid,
-                nickname=notif.sender_name,
-                text=notif.content,
-                display_content=display_content,
-                is_private=False,
-                is_at_bot=True,
-                reply_message_id=notif.rpid,
-                created_at=notif.created_at or int(time.time()),
-            )
-            await self.brain.handle_incoming(incoming, self)
+            try:
+                display_content = await self._build_objective_display_content(notif)
+                incoming = IncomingMessage(
+                    platform=self.platform_name,
+                    session_id=f"bilibili:group:{notif.oid}",
+                    target_id=str(notif.oid),
+                    user_id=f"bilibili:user:{notif.sender_mid}",
+                    self_id=f"bilibili:user:{self_mid}",
+                    message_id=notif.rpid,
+                    nickname=notif.sender_name,
+                    text=notif.content,
+                    display_content=display_content,
+                    is_private=False,
+                    is_at_bot=True,
+                    reply_message_id=notif.rpid,
+                    created_at=notif.created_at or int(time.time()),
+                )
+                await self.brain.handle_incoming(incoming, self)
+            except Exception as exc:
+                key = str(notif.rpid)
+                attempts = self._notification_failures.get(key, 0) + 1
+                if attempts >= _MAX_NOTIFICATION_FAILURE_RETRIES:
+                    self._notification_failures.pop(key, None)
+                    self._notification_skipped.add(key)
+                    try:
+                        self.dedup_store.mark_processed(self.platform_name, notif.rpid)
+                    except Exception as mark_exc:
+                        logger.warning(
+                            "B 站通知 rpid=%s 达到失败上限但无法写入跳过标记: %s",
+                            notif.rpid,
+                            type(mark_exc).__name__,
+                        )
+                    logger.warning(
+                        "B 站通知 rpid=%s 连续失败 %d 次，标记跳过: %s",
+                        notif.rpid,
+                        _MAX_NOTIFICATION_FAILURE_RETRIES,
+                        type(exc).__name__,
+                    )
+                else:
+                    self._notification_failures[key] = attempts
+                    logger.warning(
+                        "B 站通知 rpid=%s 处理失败，将重试 %d/%d: %s",
+                        notif.rpid,
+                        attempts,
+                        _MAX_NOTIFICATION_FAILURE_RETRIES,
+                        type(exc).__name__,
+                    )
+                continue
+
+            try:
+                self.dedup_store.mark_processed(self.platform_name, notif.rpid)
+            except Exception as exc:
+                key = str(notif.rpid)
+                attempts = self._notification_failures.get(key, 0) + 1
+                if attempts >= _MAX_NOTIFICATION_FAILURE_RETRIES:
+                    self._notification_failures.pop(key, None)
+                    self._notification_skipped.add(key)
+                    logger.warning(
+                        "B 站通知 rpid=%s 去重标记连续失败，已在本进程跳过: %s",
+                        notif.rpid,
+                        type(exc).__name__,
+                    )
+                else:
+                    self._notification_failures[key] = attempts
+                    logger.warning(
+                        "B 站通知 rpid=%s 去重标记写入失败，将重试 %d/%d: %s",
+                        notif.rpid,
+                        attempts,
+                        _MAX_NOTIFICATION_FAILURE_RETRIES,
+                        type(exc).__name__,
+                    )
+                continue
+            self._notification_failures.pop(str(notif.rpid), None)
             processed_count += 1
 
         return processed_count
@@ -266,6 +327,28 @@ class BilibiliAdapter(PlatformAdapter):
             logger.warning("发送 B 站风控告警给 QQ 主人失败: %s", exc)
 
     async def send_text(
+        self,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: int | None = None,
+    ) -> int | None:
+        alert_message: str | None = None
+        async with self._send_lock:
+            self._risk_alert_message = None
+            result = await self._send_text_unlocked(
+                target_id=target_id,
+                text=text,
+                is_private=is_private,
+                reply_message_id=reply_message_id,
+            )
+            alert_message = self._risk_alert_message
+        if alert_message:
+            await self._emit_risk_alert(alert_message)
+        return result
+
+    async def _send_text_unlocked(
         self,
         *,
         target_id: str,
@@ -392,7 +475,7 @@ class BilibiliAdapter(PlatformAdapter):
             tripped,
         )
         if tripped:
-            await self._emit_risk_alert(
+            self._risk_alert_message = (
                 f"【B 站外设风控熔断告警】发评接口返回异常（HTTP {res.http_status} / code={res.code} / {res.message}），"
                 "已自动将 B 站写通道切换为 6 小时只读模式，QQ 主通道不受影响。"
             )
@@ -420,4 +503,5 @@ class BilibiliAdapter(PlatformAdapter):
 
     async def close(self) -> None:
         self._stop_event.set()
-        await self.client.aclose()
+        async with self._send_lock:
+            await self.client.aclose()

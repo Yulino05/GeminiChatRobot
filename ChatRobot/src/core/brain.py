@@ -251,6 +251,7 @@ class BotBrain:
         self._last_proactive_loop_ts: float = 0.0
         self._last_bili_browse_ts: int = 0
         self._next_bili_browse_interval_sec: float = 0.0
+        self._bili_browse_failure_until_ts: int = 0
         self._learning_tick_lock: asyncio.Lock | None = None
         self._learning_loop_task: asyncio.Task[Any] | None = None
 
