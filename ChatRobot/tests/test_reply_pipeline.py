@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime
 
 import tests  # noqa: F401
 from core.memory import StoredMessage
@@ -101,6 +102,27 @@ class TestNativeMultiturnContents(unittest.TestCase):
         self.assertIn("热梗提示", tail[0]["text"])
         self.assertIn("有点困", tail[0]["text"])
         self.assertEqual(tail[-1]["inlineData"]["data"], "abc")
+
+    def test_native_history_inserts_cross_day_separator(self) -> None:
+        day_one = int(datetime(2026, 12, 26, 23, 58).timestamp())
+        day_two = int(datetime(2026, 12, 27, 0, 2).timestamp())
+        contents = build_native_multiturn_contents(
+            [_message(1, "user", "昨晚消息", day_one)],
+            {
+                "created_at": day_two,
+                "user_id": "qq:user:2",
+                "nickname": "群友",
+                "content": "今早消息",
+            },
+            current_time_str="2026-12-27 00:02",
+            owner_qq="",
+            slim=True,
+        )
+        folded = str(contents[-1]["parts"][0]["text"])
+        self.assertIn("--- 12-27 ---", folded)
+        self.assertIn("昨晚消息", folded)
+        self.assertIn("今早消息", folded)
+        self.assertNotIn("【当前触发消息】", folded)
 
 
 if __name__ == "__main__":

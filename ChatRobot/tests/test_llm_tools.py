@@ -146,6 +146,44 @@ class TestLLMToolRounds(unittest.TestCase):
         self.assertIn("[表情包可用：委屈/贴贴/震惊]", rendered)
         self.assertNotIn("顺毛呼噜", rendered)
 
+    def test_one_sentence_profiles_disable_multi_bubble_guidance(self) -> None:
+        models = _FakeModels([_FakeResponse([_FakePart(text="收到")])])
+        llm = self._llm(models)
+        llm.settings.split_reply_bubbles = True
+        asyncio.run(
+            llm.chat_reply_with_tools(
+                recent_messages=[],
+                current_sender="甲",
+                current_content="好呀",
+                is_direct=True,
+                native_contents=[{"role": "user", "parts": [{"text": "好呀"}]}],
+                system_instruction_override="固定前缀",
+            )
+        )
+        rendered = str(models.calls[0][0])
+        self.assertIn("【字数控制：极简回复】", rendered)
+        self.assertNotIn("【多气泡习惯】", rendered)
+
+    def test_native_slim_scene_collapses_trigger_and_marks_owner(self) -> None:
+        models = _FakeModels([_FakeResponse([_FakePart(text="收到")])])
+        llm = self._llm(models)
+        llm.settings.prompt_profile = "slim"
+        asyncio.run(
+            llm.chat_reply_with_tools(
+                recent_messages=[],
+                current_sender="主公(ID:qq:user:10001)",
+                current_content="当前问题",
+                current_sender_is_owner=True,
+                is_direct=True,
+                native_contents=[{"role": "user", "parts": [{"text": "历史流末尾：当前问题"}]}],
+                system_instruction_override="固定前缀",
+            )
+        )
+        rendered = str(models.calls[0][0])
+        self.assertIn("【回复场景】主人", rendered)
+        self.assertNotIn("【当前触发消息】", rendered)
+        self.assertNotIn("群友「主公", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

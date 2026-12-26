@@ -72,6 +72,12 @@ class TestMemoryRecallAction(unittest.TestCase):
             event_type="daily_diary", first_person_summary="私密日记打捞记录"
         )
         self.memory.timeline.add_event(
+            event_type="night_reflection", first_person_summary="夜间反思打捞记录"
+        )
+        self.memory.timeline.add_event(
+            event_type="self_note", first_person_summary="内部自我笔记打捞记录"
+        )
+        self.memory.timeline.add_event(
             event_type="watched_video", first_person_summary="公开打捞视频"
         )
 
@@ -126,6 +132,8 @@ class TestMemoryRecallAction(unittest.TestCase):
             )
         )
         self.assertIn("打捞飞船截图", image_memory["result"])
+        self.assertIn("[图片: 打捞飞船截图]", image_memory["result"])
+        self.assertNotIn("图片/表情包内容", image_memory["result"])
 
         multi_word = asyncio.run(
             self.action.execute_ai_tool(
@@ -146,9 +154,22 @@ class TestMemoryRecallAction(unittest.TestCase):
         )
         self.assertIn("公开打捞视频", result["result"])
         self.assertNotIn("私密日记", result["result"])
+        self.assertNotIn("夜间反思", result["result"])
+        self.assertNotIn("内部自我笔记", result["result"])
+
+        non_owner_dm = self._ctx(user_id="qq:user:20001", is_private=True)
+        private_result = asyncio.run(
+            self.action.execute_ai_tool(
+                SEARCH_MEMORY_TOOL_NAME,
+                {"query": "打捞", "scope": "self"},
+                non_owner_dm,
+            )
+        )
+        self.assertNotIn("私密日记", private_result["result"])
 
         public_ctx = self._ctx()
         public_ctx.session_id = "bilibili:group:100001"
+        public_ctx.platform = "bilibili"
         blocked = asyncio.run(
             self.action.execute_ai_tool(
                 SEARCH_MEMORY_TOOL_NAME,
@@ -177,6 +198,54 @@ class TestMemoryRecallAction(unittest.TestCase):
             )
         )
         self.assertIn("密码提示", owner_dm["result"])
+
+    def test_owner_search_filters_after_fetching_more_than_display_limit(self) -> None:
+        for idx in range(12):
+            self.memory.upsert_owner_memory(
+                owner_id=self.owner,
+                category="杂项",
+                content=f"无关主人记忆 {idx}",
+                share_in_group=True,
+            )
+        self.memory.upsert_owner_memory(
+            owner_id=self.owner,
+            category="偏好",
+            content="主人偏好星际公民跑商路线",
+            share_in_group=True,
+        )
+        result = asyncio.run(
+            self.action.execute_ai_tool(
+                SEARCH_MEMORY_TOOL_NAME,
+                {"query": "星际公民 跑商", "scope": "owner"},
+                self._ctx(),
+            )
+        )
+        self.assertIn("星际公民跑商路线", result["result"])
+
+    def test_recall_result_has_single_result_field_and_description_guards(self) -> None:
+        declarations = {decl.name: decl.description for decl in self.action.get_ai_tool_declarations()}
+        self.assertIn("日常闲聊与接梗无需调用", declarations[SEARCH_MEMORY_TOOL_NAME])
+        self.assertNotIn("版本更新日志", declarations["search_knowledge"])
+        result = asyncio.run(
+            self.action.execute_ai_tool(
+                SEARCH_MEMORY_TOOL_NAME,
+                {"query": "打捞", "scope": "group"},
+                self._ctx(),
+            )
+        )
+        self.assertIn("result", result)
+        self.assertNotIn("text", result)
+
+    def test_knowledge_tool_exception_is_caught_at_dispatch_boundary(self) -> None:
+        async def _raise(_args: dict[str, object]) -> object:
+            raise RuntimeError("vector store offline")
+
+        self.action._search_knowledge = _raise  # type: ignore[method-assign]
+        result = asyncio.run(
+            self.action.execute_ai_tool("search_knowledge", {"query": "攻略"}, self._ctx())
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("失败", result["error"])
 
     def test_disabled_action_is_silent_and_readonly(self) -> None:
         disabled = MemoryRecallAction(

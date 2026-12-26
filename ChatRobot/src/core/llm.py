@@ -234,6 +234,7 @@ class GeminiLLM:
         recent_messages: Sequence[StoredMessage],
         current_sender: str,
         current_content: str,
+        current_sender_is_owner: bool = False,
         speaker_cards: str = "",
         skill_context: str = "",
         skill_guidance: str = "",
@@ -265,6 +266,7 @@ class GeminiLLM:
             recent_messages=recent_messages,
             current_sender=current_sender,
             current_content=current_content,
+            current_sender_is_owner=current_sender_is_owner,
             speaker_cards=speaker_cards,
             skill_context=skill_context,
             skill_guidance=skill_guidance,
@@ -300,6 +302,7 @@ class GeminiLLM:
         recent_messages: Sequence[StoredMessage],
         current_sender: str,
         current_content: str,
+        current_sender_is_owner: bool = False,
         speaker_cards: str = "",
         skill_context: str = "",
         skill_guidance: str = "",
@@ -387,7 +390,10 @@ class GeminiLLM:
         if self_knowledge_context:
             prompt_sections.append(self_knowledge_context)
 
-        if is_private:
+        slim_native_mode = native_mode and str(getattr(self.settings, "prompt_profile", "full")).lower() == "slim"
+        if current_sender_is_owner:
+            trigger_hint = f"主人「{current_sender}」正在和你对话"
+        elif is_private:
             trigger_hint = f"好友「{current_sender}」正在和你一对一私聊"
         elif is_direct:
             trigger_hint = f"群友「{current_sender}」正在直接和你搭话（或提到了你）"
@@ -441,7 +447,12 @@ class GeminiLLM:
                 sticker_hint = f"\n{rendered_sticker}" if rendered_sticker else ""
 
         bubble_hint = ""
-        if self.settings.split_reply_bubbles and not has_skill_mode and (is_direct or is_private):
+        if (
+            self.settings.split_reply_bubbles
+            and not has_skill_mode
+            and (is_direct or is_private)
+            and length_profile.mode not in {"short", "ambient"}
+        ):
             raw_bubble = tpl.get("bubble_hint")
             bubble_hint = f"\n{raw_bubble}" if raw_bubble else ""
 
@@ -466,11 +477,19 @@ class GeminiLLM:
             prompt_sections.append(dynamic_tail_cue.strip())
 
         if native_mode:
-            trigger_guidance = (
-                f"【回复场景】\n{trigger_hint}{image_hint}\n\n"
-                f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
-                f"请以「{self.settings.bot_name}」的身份直接回复："
-            )
+            if slim_native_mode:
+                scene_label = "主人" if current_sender_is_owner else ("好友" if is_private else "群友")
+                trigger_guidance = (
+                    f"【回复场景】{scene_label}{image_hint}\n\n"
+                    f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
+                    f"请以「{self.settings.bot_name}」的身份直接回复："
+                )
+            else:
+                trigger_guidance = (
+                    f"【回复场景】\n{trigger_hint}{image_hint}\n\n"
+                    f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
+                    f"请以「{self.settings.bot_name}」的身份直接回复："
+                )
         else:
             trigger_guidance = (
                 f"【当前触发消息】\n{trigger_hint}：\n{current_sender}: {current_content}{image_hint}\n\n"

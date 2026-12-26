@@ -76,6 +76,13 @@ def _history_timestamp(message: Mapping[str, Any] | object, fallback: int) -> tu
         return fallback, fallback
 
 
+def _history_day_marker(timestamp: int) -> str:
+    try:
+        return datetime.fromtimestamp(timestamp).strftime("%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
 def _format_native_history_user_line(
     message: Mapping[str, Any] | object,
     *,
@@ -136,6 +143,7 @@ def build_native_multiturn_contents(
     meme_hints: list[str] | None = None,
     somatic_cue: str | None = None,
     media_parts: list[dict] | None = None,
+    slim: bool = False,
 ) -> list[dict]:
     """将时间正序流水折叠为 Gemini 原生 user/model 交替 contents。
 
@@ -149,7 +157,10 @@ def build_native_multiturn_contents(
         key=lambda item: _history_timestamp(item, 0),
     )
     grouped: list[dict[str, Any]] = []
+    previous_day = ""
     for item in ordered:
+        item_timestamp, _ = _history_timestamp(item, 0)
+        item_day = _history_day_marker(item_timestamp)
         raw_content = str(_message_value(item, "content", "") or "").strip()
         if _is_model_history_message(item):
             if not raw_content or any(marker in raw_content for marker in _SILENT_REPLY_MARKERS):
@@ -159,20 +170,30 @@ def build_native_multiturn_contents(
         else:
             role = "user"
             text = _format_native_history_user_line(item, owner_qq=owner_qq)
+        if item_day and previous_day and item_day != previous_day and grouped:
+            grouped[-1]["parts"][0]["text"] += f"\n--- {item_day} ---"
         if grouped and grouped[-1]["role"] == role:
             grouped[-1]["parts"][0]["text"] += "\n" + text
         else:
             grouped.append({"role": role, "parts": [{"text": text}]})
+        if item_day:
+            previous_day = item_day
 
     # Gemini contents 必须从 user 开始。窗口截断后孤立的 model 直接丢弃。
     while grouped and grouped[0]["role"] == "model":
         grouped.pop(0)
 
     trigger_line = _format_native_history_user_line(trigger_message or {}, owner_qq=owner_qq)
-    tail_lines: list[str] = [
-        f"【当前时间】\n{str(current_time_str or '').strip()}",
-        f"【当前触发消息】\n{trigger_line}",
-    ]
+    trigger_timestamp, _ = _history_timestamp(trigger_message or {}, 0)
+    trigger_day = _history_day_marker(trigger_timestamp)
+    date_separator = (
+        f"--- {trigger_day} ---"
+        if trigger_day and previous_day and trigger_day != previous_day
+        else ""
+    )
+    tail_lines: list[str] = [f"【当前时间】\n{str(current_time_str or '').strip()}"]
+    if not slim:
+        tail_lines.append(f"【当前触发消息】\n{trigger_line}")
     hints = [str(h).strip() for h in (meme_hints or []) if str(h).strip()]
     if hints:
         tail_lines.append("【命中的词典提示】\n" + "\n".join(hints))
@@ -181,10 +202,16 @@ def build_native_multiturn_contents(
         tail_lines.append(cue)
     tail_text = "\n\n".join(tail_lines)
 
+    trigger_prefix = f"\n{date_separator}" if date_separator else ""
     if grouped and grouped[-1]["role"] == "user":
-        grouped[-1]["parts"][0]["text"] += "\n" + trigger_line + "\n\n" + tail_text
+        grouped[-1]["parts"][0]["text"] += trigger_prefix + "\n" + trigger_line + "\n\n" + tail_text
     else:
-        grouped.append({"role": "user", "parts": [{"text": trigger_line + "\n\n" + tail_text}]})
+        grouped.append(
+            {
+                "role": "user",
+                "parts": [{"text": (date_separator + "\n" if date_separator else "") + trigger_line + "\n\n" + tail_text}],
+            }
+        )
 
     final_parts = grouped[-1]["parts"]
     for media in media_parts or []:
@@ -899,6 +926,7 @@ class ReplyPipeline:
                     current_time_str=datetime.now().strftime("%Y-%m-%d %H:%M"),
                     owner_qq=str(owner_qq),
                     media_parts=media_parts,
+                    slim=slim_prompt,
                 )
 
             tool_executor = None
@@ -939,6 +967,7 @@ class ReplyPipeline:
                 recent_messages=recent_without_current,
                 current_sender=summary.current_sender,
                 current_content=summary.current_content,
+                current_sender_is_owner=b._is_owner(last_item.user_id),
                 speaker_cards=speaker_cards,
                 skill_context=(skill_injection.context_block if skill_injection else ""),
                 skill_guidance=effective_skill_guidance,
