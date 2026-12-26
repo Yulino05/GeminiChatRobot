@@ -1,6 +1,13 @@
-# AGENTS.md — MUAI 架构地图与开发硬契约
+# AGENTS.md — MUAI 导航地图与开发硬契约
 
 > 所有参与本仓库开发/审查的 Agent 在修改代码前必须先阅读本文档，严格遵守以下分层边界与跨模块契约。
+
+## 0. Agent 工作入口
+
+- 实际 Python 项目根目录是 `ChatRobot/`。除非任务明确涉及仓库级文件，否则命令和检索均在该目录执行。
+- 首轮检索默认跳过 `logs/`、`instances/`、`knowledge/`、`runtime/`、`stickers/`、`personas/`。这些目录包含运行数据、静态资源或人设正文，不是代码导航入口。
+- 配置键以 `ChatRobot/.env.example` 和 `src/core/config.py` 为唯一事实来源。不要凭记忆新增同义键或修改本地 `ChatRobot/.env`。
+- 变更涉及三个以上文件、核心状态机、并发、风控或持久化时，先列出目标、边界、文件清单和验收用例，再落盘。
 
 ## 1. 目录与四层解耦边界
 
@@ -64,7 +71,24 @@ ChatRobot/
 ## 3. 测试、安全与提交规范
 
 - **运行与测试命令**（在 `ChatRobot/` 目录下）：`python -m unittest discover -s tests -v`（必须 100% 离线，零真实网络/LLM 调用）。
+- **静态检查命令**：普通交付只检查本轮修改的 Python 文件，例如 `python -m ruff check <changed.py ...>` 和 `python -m mypy --explicit-package-bases --follow-imports=skip <changed.py ...>`。`--follow-imports=skip` 用于避免把未修改的传递依赖纳入本轮门禁。全仓 `python -m ruff check src tests tools` 与 `python -m mypy src` 属于专项债务清理，不作为每次改动的阻断门禁。工具未安装时必须在结果中明确标记为未执行，不能把未执行当作通过。
 - **数据库与 Windows 兼容**：迁移/备份 SQLite 必须使用 `sqlite3.Connection.backup()`（禁止在可能存在 WAL 时裸拷贝）；测试清理含只读 `id_snapshot.md` 的临时目录前须先恢复写权限。
 - **串联测试优先**：跨模块衔接处只 Mock 外部 HTTP 与 Gemini API，内部模块（SQLite / `StateEngine` / `VideoWatcherReader` / `BotBrain`）用真实 `tempfile.TemporaryDirectory` 串联验证。
 - **敏感信息零泄漏**：严禁将真实 QQ 号、群号、B 站 UID、API Key、Cookie（`ChatRobot/.env`、`runtime/bili_credentials.json`）写入源码、测试或公开文档。
 - **变更边界**：未获用户明确指令前，不修改 `docs/UPDATELOG.md` 版本号、不执行 `git commit/push`、不改写用户本地 `ChatRobot/.env`、不直接修改已封存实例的 `id_snapshot.md`。
+
+## 4. 结构化实现约束
+
+- **单文件体量**：新职责优先拆成纯计算模块和 I/O 模块。已有大文件按渐进方式拆分，不要求一次性重写。新增文件超过约 500 行，必须在任务说明中写出拆分边界和暂不拆分的理由。
+- **类型契约**：跨模块返回值优先使用 `dataclass`、`Enum` 和明确类型注解。裸 `dict` 只用于外部 JSON 边界，并在边界处完成校验和归一化。
+- **单一事实来源**：配置默认值、工具注册表、上下文拼装和平台 ID 规则只能有一套权威实现。CLI、评测回放和测试辅助代码应调用生产函数，不复制简化版逻辑。
+- **模块顶部说明**：核心管线、平台适配器和大型工具文件的顶部 Docstring 用简短文字说明职责、明确不负责的事情和对外入口。改动时保持说明与实际入口同步。
+- **失败路径**：后台调用失败必须静默降级并保持业务状态不变。退避、重试、去重、熔断和发送配额必须有独立状态与可测试的边界。
+
+## 5. 交付前检查顺序
+
+1. 先运行受影响的定向测试，确认失败路径和边界条件。
+2. 再运行 `python -m unittest discover -s tests -v`。
+3. 对本轮修改的 Python 文件运行 ruff 和 mypy，并记录未执行项。全仓静态检查仅在专项债务清理时运行。
+4. 检查 `git diff --name-only`，确认没有触及本地配置、生产数据库、人设正文和排除目录。
+5. 需要评测回放时使用 `python tools/eval_replay.py --dry-run`，报告必须区分纯文本字符数与整包 JSON 长度，不使用 `chars // 4` 估算 Token。
