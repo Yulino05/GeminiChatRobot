@@ -1,6 +1,6 @@
-# GeminiChatRobot（多平台 Gemini 聊天陪伴机器人 · 及其猫）
+# MUAI（Multi-platform Unified Agent Interface）
 
-> 基于 **MUAI（Multi-platform Unified Agent Interface，多平台统一智能体接口）** 架构的单一生命体跨平台陪伴机器人
+> **多平台统一智能体接口** — 基于 Google Gemini API 的单一生命体跨平台陪伴机器人（示例人设：暮暮）
 
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](./docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./ChatRobot/pyproject.toml)
@@ -29,10 +29,10 @@ GeminiChatRobot/
 
 1. **首次使用（配置 `.env` + 封存实例）**：
    - 在 `ChatRobot/` 中复制 `.env.example` 为 `.env`（填写 `GEMINI_API_KEY`、白名单群号、管理员 QQ 等）；
-   - 首次克隆仓库后执行一次 MUAI 实例封存（生成只读 `instances/jiqimao_main/id_snapshot.md`，启动后会自动建好 SQLite `memory.db`，详见 [docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)）：
-     ```powershell
+   - 首次克隆仓库（或后续修订 `personas/mumu/persona.md`）后，执行内置无损封存脚本即可生成/刷新只读 `instances/mumu_main/id_snapshot.md`（绝不触碰 `memory.db`，首次启动会自动建库，详见 [docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)）：
+     ```bash
      cd ChatRobot
-     python -c "import sys; sys.path.insert(0, 'src'); from core.config import PERSONAS_DIR, INSTANCES_DIR; from core.persona import InstanceManager; InstanceManager(PERSONAS_DIR, INSTANCES_DIR).seal('jiqimao', 'jiqimao_main'); print('实例封存完成')"
+     python tools/reseal_persona.py
      ```
 2. **一键启动**：双击根目录 `start_all.bat`：
    - 若 NapCat（默认 WebUI 端口 `6099`）未运行，会自动在新窗口启动 `NapCat/start_napcat.bat` 并等待初始化；

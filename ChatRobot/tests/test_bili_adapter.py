@@ -165,7 +165,7 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
             root = Path(td)
             env_path = root / ".env"
             env_path.write_text(
-                "BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\nOWNER_QQ=10001\n"
+                "BOT_NAME=极其猫\nCOMMAND_PREFIX=暮暮\nOWNER_QQ=10001\n"
                 "ENABLE_BILIBILI_ADAPTER=true\nBILI_COMMENT_MODE=at_only\nBILI_DRY_RUN=true\n"
                 "BILI_ALLOWED_USER_MIDS=555001\nBILI_ALLOWED_VIDEO_OIDS=BV1xx411c7mD\n"
                 "REPLY_DELAY_SECONDS=0\nMESSAGE_DEBOUNCE_SECONDS=0\n",

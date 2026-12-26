@@ -410,7 +410,9 @@ class GeminiLLM:
 
         sticker_hint = ""
         if available_stickers:
-            cats = "、".join(available_stickers)
+            from core.content_assets import StickerManager
+
+            cats = StickerManager.format_candidates_for_prompt(available_stickers)
             sticker_only_note = "" if has_skill_mode else tpl.get("sticker_only_note")
             rendered_sticker = tpl.render(
                 "sticker_hint",
@@ -527,15 +529,16 @@ class GeminiLLM:
 
         bg_model = self.settings.bg_model
         try:
-            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "low") or "low"
+            # 25 字内后台静默识图固定使用 minimal 思考档，砍掉多余思考 Token 并提速
+            caption_thinking_level = "minimal"
             cfg_kwargs: dict[str, Any] = {
                 "temperature": _TEMP_STRUCTURED,
                 "max_output_tokens": self._apply_thinking_token_floor(
                     _CAPTION_MAX_OUTPUT_TOKENS,
-                    bg_thinking_level,
+                    caption_thinking_level,
                 ),
             }
-            thinking_cfg = self._build_thinking_config(bg_thinking_level)
+            thinking_cfg = self._build_thinking_config(caption_thinking_level)
             if thinking_cfg is not None:
                 cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._get_client().aio.models.generate_content(

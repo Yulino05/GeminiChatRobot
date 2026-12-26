@@ -16,7 +16,7 @@ from core.persona import INTEREST_RESPONSE_SCHEMA, InstanceManager, InterestServ
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
 _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
-_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
+_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"极其猫|及其猫|暮暮|糖猫")
 
 
 class TestInterests(unittest.TestCase):
@@ -27,7 +27,7 @@ class TestInterests(unittest.TestCase):
 
         async def _fake_llm(prompt: str, schema: dict) -> object:
             self.assertEqual(schema, INTEREST_RESPONSE_SCHEMA)
-            self.assertIn("及其猫", prompt)
+            self.assertIn("暮暮", prompt)
             return mock_result
 
         svc = InterestService(

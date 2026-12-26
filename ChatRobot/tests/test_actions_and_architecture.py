@@ -144,7 +144,7 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
             ad_root = Path(ad_tmp)
             ad_env = ad_root / ".env"
             ad_env.write_text(
-                "BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\nALLOWED_GROUPS=bilibili:group:room_90001\n",
+                "BOT_NAME=极其猫\nCOMMAND_PREFIX=暮暮\nALLOWED_GROUPS=bilibili:group:room_90001\n",
                 encoding="utf-8",
             )
             ad_cl = ad_root / "changelog.md"

@@ -1,6 +1,6 @@
-# GeminiChatRobot · 及其猫（暮暮）
+# MUAI · 暮暮
 
-> 基于 **MUAI（Multi-platform Unified Agent Interface，多平台统一智能体接口）** 架构的单一生命体跨平台陪伴机器人
+> **MUAI（Multi-platform Unified Agent Interface，多平台统一智能体接口）** — 单一生命体跨平台陪伴机器人本体
 
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./pyproject.toml)
@@ -28,13 +28,14 @@
 ### 2. 拟人化群聊体验
 - **多气泡分段连发**：日常回复自动拆成 1~3 条短气泡，按字数模拟打字间隔发送，并去掉单句末尾刻板中文句号。
 - **自主潜水 `[PASS]`**：随机插话命中但判断话题不适合插嘴时，模型可静默跳过，消除尬聊感。
-- **纯表情包回复 & 71 张情绪图库**：支持只甩表情包不打字；自动扫描 `stickers/`（内置 71 张按场景命名的 Q 版猫娘图），按会话近期冷却防重复。
+- **0 Token 反重复引擎 (`core/reply_pipeline.py`)**：自动扫描本会话近期回复的起手词、连续句尾语气词（`喵/捏/~`）与近 3 轮已发表情包标签，仅在动态尾部注入避重约束并物理过滤近期表情包，零额外常驻 Token 且不破坏固定前缀缓存（支持 `ENABLE_REPLY_ANTI_REPEAT` 热开关）。
+- **纯表情包回复 & 情绪分桶图库 (`stickers/`)**：支持只甩表情包不打字；内置 71 张 Q 版猫娘图并按 **14 个日常情绪桶 + 3 个 `_` 前缀 0 Token 规则触发桶**（`_困了晚安` / `_冷热体感` / `_特殊场景`）组织，支持 `low_` 前缀降权抽图、动态子集释义渲染与会话冷却避重。
 - **`+1` 复读队形（0 Token）**：检测到 2 位以上不同群友连发相同短句时小概率免费跟风复读。
 - **动态插话、注意力关键词唤醒与热聊追问加速**：平时降频克制、主人/连续对话自动提频，并由 `prompts/lexicon/attention_keywords.txt` 与话头延续度实现 0 Token 注意力唤醒；刚回复后的活跃窗口内被追问自动切为极速合并与快响应。
 - **连发消息合并**：短时间内同一触发者连发的多条消息会合并成一次上下文统一回复，省 Token 且不被打断。
 
 ### 3. 多模态理解与联网能力
-- **图片与动图识别**：自动转码透明底 PNG/WebP，动态 GIF/WebP 抽取首/中/尾 3 帧横向拼接供模型看懂动图梗；后台看图带 SHA256 哈希缓存（同一表情包永久只识图一次）。
+- **图片与动图识别**：自动转码透明底 PNG/WebP，动态 GIF/WebP 抽取首/中/尾 3 帧横向拼接供模型看懂动图梗；后台静默识图走 `GEMINI_BG_MODEL` + `thinking_level="minimal"`（区分表情包 15~25 字 / 文字截图 40~60 字），并带 SHA256 哈希缓存（同一表情包永久只识图一次）。
 - **实时联网搜索**：支持 `暮暮 /搜索 <问题>`（兼容 `/查梗`、`/搜`、`/联网查`）调用 Gemini Google Search Grounding 实时检索最新信息与网络热梗。
 - **0 Token 热梗/谐音词典**：本地按需匹配 `prompts/lexicon/memes.txt` 与本群 `/学梗` 词条，命中才注入 Prompt。
 
@@ -61,20 +62,20 @@ ChatRobot/
 ├── requirements.txt            # Python 依赖清单
 ├── .env.example                # 配置模板（复制为 .env 后填写）
 ├── personas/                   # 纯声明式人设蓝图（不随运行期改写）
-│   └── jiqimao/persona.md
+│   └── mumu/persona.md
 ├── instances/                  # 运行期生命实例（默认加入 .gitignore）
-│   └── jiqimao_main/           # 含 id_snapshot.md、memory.db、knowledge/、snapshots/
+│   └── mumu_main/              # 含 id_snapshot.md、memory.db、knowledge/、snapshots/
 ├── prompts/                    # 全部支持热修改（按用途分层）
 │   ├── chat/                   # 对话层模板（llm_prompts.md、dialogue_cue_template.md）
 │   ├── background/             # 后台任务提示词（summary / interest / reflection / drift_check / proactive / knowledge）
 │   ├── lexicon/                # 词典与规则（attention_keywords / catchphrases / foods / keyword_stickers / memes）
 │   └── skills/                 # 可插拔技能提示词（star_citizen_guide.md、video_watcher.md）
-├── stickers/                   # 本地表情包图库（命名如 01_元气招手_😄.png）
+├── stickers/                   # 本地表情包分桶图库（14 个日常情绪桶 + 3 个 `_` 前缀规则触发桶，支持 `low_` 降权）
 ├── knowledge/                  # 共享攻略知识库文档（.md/.txt/.pdf）
 ├── runtime/                    # 运行时锁、凭证、防重表与共享向量索引（bot.lock、knowledge.db 等）
-├── logs/                       # 运行日志（bot.log 完整格式按天轮转；终端精简 ANSI 分色；llm_errors.log 归档报错）
-├── tools/                      # CLI 工具（dev_cli.py 调试；bili_login.py B 站小号扫码登录）
-├── tests/                      # 模块化离线单元测试与端到端联调套件（107 用例，兼容 unittest / pytest）
+├── logs/                       # 运行日志（bot.log 主业务 7 天 / error.log 告警异常 14 天 / http.log 底层网络 3 天；llm_errors.log 归档报错）
+├── tools/                      # CLI 工具（dev_cli.py 调试；bili_login.py B 站扫码登录；reseal_persona.py 一键无损重封存人设）
+├── tests/                      # 模块化离线单元测试与端到端联调套件（114 用例，兼容 unittest / pytest，自动隔离不写 logs/）
 └── src/                        # 「大脑 (core) + 外设 (adapters) + 协议 (integrations) + 技能 (skills) + 工具 (actions)」解耦架构
     ├── main.py                 # 启动入口：精简彩色终端日志 + 单实例锁 + 组装 BotBrain + 并发挂载外设
     ├── core/                   # 【大脑】全平台通用（零平台协议依赖）
@@ -149,10 +150,11 @@ ADMIN_USERS=你的QQ号
 ```
 > 除 NapCat 连接地址和代理外，其余所有配置修改保存后都会在下一条消息到来时自动热重载。
 
-### 3. 首次封存 MUAI 生命实例（仅新克隆仓库首次运行需执行一次）
-由于 `instances/` 默认不随 Git 提交，首次启动前请先从 `personas/jiqimao/persona.md` 封存只读快照（启动后会自动创建并迁移 SQLite `memory.db`，表结构见 [docs/DATABASE_SCHEMA.md](../docs/DATABASE_SCHEMA.md)）：
-```powershell
-python -c "import sys; sys.path.insert(0, 'src'); from core.config import PERSONAS_DIR, INSTANCES_DIR; from core.persona import InstanceManager; InstanceManager(PERSONAS_DIR, INSTANCES_DIR).seal('jiqimao', 'jiqimao_main'); print('实例封存完成')"
+### 3. 首次封存与后续人设重封存（MUAI 生命实例）
+由于 `instances/` 默认不随 Git 提交，首次启动或后续修改 `personas/mumu/persona.md` 后，只需运行内置无损封存工具即可刷新只读 `id_snapshot.md` 与 SHA-256 指纹（**绝不触碰已有 `memory.db`**，首次启动会自动建库，表结构见 [docs/DATABASE_SCHEMA.md](../docs/DATABASE_SCHEMA.md)）：
+```bash
+python tools/reseal_persona.py --dry-run
+python tools/reseal_persona.py
 ```
 
 ### 4. B 站独立小号登录（可选，用于评论区 `@` 互动与登录态视频阅读）
@@ -264,5 +266,5 @@ python tools/dev_cli.py mock-napcat 100001
 ## 常见问题
 
 - **提示「检测到已有另一个实例正在运行」**：说明已有机器人窗口在运行，系统自动阻止双开以防重复回复；如需重启，请先在旧窗口按 `Ctrl+C` 退出后再启动。
-- **如何排查运行问题**：常规流水查看 `logs/bot.log`（按天轮转保留 7 天）；模型调用报错会自动通过 QQ 私聊通知 `OWNER_QQ`，并将完整诊断分类与脱敏堆栈归档至 `logs/llm_errors.log`（及结构化索引 `logs/llm_errors.jsonl`）。
+- **如何排查运行问题**：常规业务流水查看 `logs/bot.log`（7 天，已过滤底层 HTTP 刷屏），告警与异常堆栈集中查看 `logs/error.log`（14 天），底层 HTTP/SDK 请求查看 `logs/http.log`（3 天）；模型调用报错会自动通过 QQ 私聊通知 `OWNER_QQ` 并归档至 `logs/llm_errors.log`（及结构化索引 `logs/llm_errors.jsonl`）。
 - **如何新增自然语言互动表情包**：直接编辑 `prompts/lexicon/keyword_stickers.txt` 新增一行 `动作名 | 表情编号 | 给AI看的触发场景说明`，保存即热生效。

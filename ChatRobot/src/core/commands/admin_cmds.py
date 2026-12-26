@@ -336,7 +336,12 @@ class AdminCommandsMixin:
         await self._reply(ctx, "\n".join(lines))
 
     async def _handle_detailed_status(self, ctx: CommandContext) -> None:
-        sticker_count = len(self.stickers.list_available_categories())
+        total_stickers, daily_buckets, rule_buckets = self.stickers.count_stickers()
+        sticker_bucket_desc = (
+            f"{daily_buckets} 日常桶 + {rule_buckets} 规则桶"
+            if rule_buckets > 0
+            else f"{daily_buckets} 桶"
+        )
         catchphrase_count = len(self.catchphrases.load_entries())
         meme_count = len(self.memes.load_global_rules()) + len(self.memory.get_session_memes(ctx.session_id))
         owner_mem_count = self.memory.count_owner_memories(list(self.cfg.owner_users))
@@ -361,7 +366,7 @@ class AdminCommandsMixin:
                 f"（有效 {owner_mem_count} 条 / 每 {self.cfg.owner_memory_sync_interval} 条私聊同步）"
             ),
             *self.skills.collect_status_lines(),
-            f"- 表情包库存：{sticker_count} 张（发图概率 {self.cfg.sticker_reply_probability:.0%}）",
+            f"- 表情包库存：{total_stickers} 张（{sticker_bucket_desc}，发图概率 {self.cfg.sticker_reply_probability:.0%}）",
             f"- 二次元口癖池：{catchphrase_count} 条（触发概率 {self.cfg.catchphrase_probability:.0%}）",
             f"- 热梗/黑话词典：{meme_count} 条",
             (

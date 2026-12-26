@@ -32,7 +32,7 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
         env_path.write_text(
             "# 顶部注释保留测试\n"
             "GEMINI_API_KEY=SECRET_KEY_MUST_NOT_LEAK\n"
-            "BOT_NAME=及其猫\n"
+            "BOT_NAME=极其猫\n"
             "COMMAND_PREFIX=暮暮\n"
             "OWNER_QQ=10001\n"
             "ALLOWED_GROUPS=100001\n"
@@ -46,7 +46,7 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
             f"{extra_env}",
             encoding="utf-8",
         )
-        cl_path = root / "CHANGELOG.md"
+        cl_path = root / "UPDATELOG.md"
         cl_path.write_text("## v0.4.3 | 2026-12-25 | 测试\n- ok\n", encoding="utf-8")
         inst_dir = root / "instances"
         sealed = InstanceManager(PERSONAS_DIR, inst_dir).seal("jiqimao", "jiqimao_main")
@@ -433,10 +433,10 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertNotIn("BV1TEST00001", cfg.bili_allowed_video_oids)
 
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /加B站用户 333147736", uid="qq:user:10001")))
-                    self.assertIn("333147736", cfg.bili_allowed_user_mids)
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /删B站用户 333147736", uid="qq:user:10001")))
-                    self.assertNotIn("333147736", cfg.bili_allowed_user_mids)
+                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /加B站用户 100000001", uid="qq:user:10001")))
+                    self.assertIn("100000001", cfg.bili_allowed_user_mids)
+                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /删B站用户 100000001", uid="qq:user:10001")))
+                    self.assertNotIn("100000001", cfg.bili_allowed_user_mids)
 
                     # /B站刷一下：群内触发时将视频直链私聊发给主公，不直接贴到群里
                     brain.memory.interests.upsert_interest(topic="测试", score=80.0, origin_type="group_chat")

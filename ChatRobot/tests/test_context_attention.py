@@ -27,7 +27,7 @@ class TestContextAttention(unittest.TestCase):
             StoredMessage(4, sid, 104, "qq:user:30004", "路人丙", "user", "草", [], "", now_ts - 580),
             StoredMessage(5, sid, 105, "qq:user:30003", "路人乙", "user", "666", [], "", now_ts - 560),
             StoredMessage(6, sid, 106, "qq:user:30004", "路人丙", "user", "今晚谁打副本记得喊我一声", [], "", now_ts - 120),
-            StoredMessage(7, sid, 107, "qq:user:99999", "及其猫", "assistant", "好哒狐桃，等下一起去派罗拉货喵", [], "", now_ts - 60),
+            StoredMessage(7, sid, 107, "qq:user:99999", "极其猫", "assistant", "好哒狐桃，等下一起去派罗拉货喵", [], "", now_ts - 60),
             StoredMessage(8, sid, 108, "qq:user:30002", "啧喵", "user", "那我先开秃鹫号去接你", [], "", now_ts - 30),
         ]
 

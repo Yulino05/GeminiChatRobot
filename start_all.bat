@@ -10,7 +10,7 @@ set "NAPCAT_SCRIPT=%~dp0NapCat\start_napcat.bat"
 REM ==================================================
 
 echo ==================================================
-echo   GeminiChatRobot 一键启动 (NapCat + 及其猫)
+echo   MUAI 一键启动 (NapCat + 暮暮)
 echo ==================================================
 echo.
 

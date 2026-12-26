@@ -137,7 +137,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
 
             prompts_dir = tmp / "prompts"
             prompts_dir.mkdir()
-            (prompts_dir / "persona.md").write_text("你是及其猫。", encoding="utf-8")
+            (prompts_dir / "persona.md").write_text("你是极其猫。", encoding="utf-8")
             (prompts_dir / "summary_prompt.md").write_text("请总结。", encoding="utf-8")
             (prompts_dir / "changelog.md").write_text("## v0.2.1 | 2026-12-24 | 测试\n- 测试\n", encoding="utf-8")
             (tmp / "stickers").mkdir()
@@ -190,7 +190,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                         [
                             f"NAPCAT_WS_URL=ws://127.0.0.1:{port}",
                             f"GEMINI_API_KEY={fake_secret}",
-                            "BOT_NAME=及其猫",
+                            "BOT_NAME=极其猫",
                             "COMMAND_PREFIX=暮暮",
                             f"ALLOWED_GROUPS={group_id}",
                             f"ALLOWED_PRIVATE_USERS={owner_qq}",

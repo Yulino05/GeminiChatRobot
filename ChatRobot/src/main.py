@@ -1,4 +1,4 @@
-"""及其猫主程序入口：组装核心大脑 (core.BotBrain) 与外设适配器 (adapters.*)。
+"""MUAI（暮暮）主程序入口：组装核心大脑 (core.BotBrain) 与外设适配器 (adapters.*)。
 
 以后新增 B站 / 微信 / Discord / Telegram 等平台时，只需在 `src/adapters/` 新增外设文件，
 并在此处的 `adapters` 列表中追加实例即可，无需改动 `src/core/` 大脑代码。
@@ -21,9 +21,11 @@ from core.brain import BotBrain
 from core.config import settings
 
 
-# 按天轮转日志保留的历史文件天数
+# 按天轮转日志保留的历史文件天数（主业务 / 告警异常 / 底层 HTTP）
 _LOG_BACKUP_DAYS: int = 7
-# 终端静默过滤的第三方高频 INFO 日志前缀（保留 WARNING 及以上，且不影响 logs/bot.log 完整落盘）
+_ERROR_LOG_BACKUP_DAYS: int = 14
+_HTTP_LOG_BACKUP_DAYS: int = 3
+# 归入 logs/http.log 且在终端与 logs/bot.log 中过滤常规 INFO 刷屏的第三方底层日志前缀
 _CONSOLE_QUIET_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "google_genai.models")
 _MODEL_TAIL_RE = re.compile(r"(\((?:minimal|low|medium|high|xhigh)\s+\d+(?:\.\d+)?s(?:\s*·\s*思\d+)?\))$")
 
@@ -53,16 +55,28 @@ def _enable_windows_ansi() -> bool:
         return False
 
 
+def _is_http_noise_logger(name: str) -> bool:
+    clean = name or ""
+    for prefix in _CONSOLE_QUIET_LOGGERS:
+        if clean == prefix or clean.startswith(prefix + "."):
+            return True
+    return False
+
+
 class _TerminalNoiseFilter(logging.Filter):
-    """仅作用于终端 Handler：过滤 httpx / httpx2 / google_genai.models 的 INFO 及以下刷屏日志。"""
+    """作用于终端与主业务 bot.log：过滤 httpx / httpx2 / google_genai.models 的 INFO 及以下刷屏日志。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno <= logging.INFO:
-            name = record.name or ""
-            for prefix in _CONSOLE_QUIET_LOGGERS:
-                if name == prefix or name.startswith(prefix + "."):
-                    return False
+        if record.levelno <= logging.INFO and _is_http_noise_logger(record.name):
+            return False
         return True
+
+
+class _HttpOnlyFilter(logging.Filter):
+    """仅作用于 logs/http.log：专收 httpx / httpx2 / google_genai.models 底层网络请求流水。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return _is_http_noise_logger(record.name)
 
 
 class _CompactConsoleFormatter(logging.Formatter):
@@ -120,36 +134,81 @@ class _CompactConsoleFormatter(logging.Formatter):
         return f"{ts_col} {lvl_col}{name_col}: {msg_col}"
 
 
-def _setup_logging(logs_dir: Path) -> logging.Logger:
-    """配置精简彩色终端输出与完整格式的按天轮转文件日志。
+def _is_running_under_tests() -> bool:
+    """检测是否处于离线单测环境，避免测试运行向正式 ChatRobot/logs/ 写入生产日志。"""
+    if os.environ.get("MUAI_DISABLE_FILE_LOGS", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    return ("unittest" in sys.modules) or ("pytest" in sys.modules)
+
+
+def _setup_logging(
+    logs_dir: Path,
+    *,
+    enable_file_handlers: bool | None = None,
+    target_logger: logging.Logger | None = None,
+) -> logging.Logger:
+    """配置精简彩色终端输出与按维度三分流的按天轮转文件日志（bot.log / error.log / http.log）。
 
     Args:
         logs_dir: 日志文件输出目录。
+        enable_file_handlers: 是否挂载文件日志；默认在单测环境下自动关闭以隔离生产日志。
+        target_logger: 可选目标 Logger（默认使用 root logger，单测可传入独立 Logger 隔离验证）。
 
     Returns:
         主程序专用 Logger 实例。
     """
-    root_logger = logging.getLogger()
+    root_logger = target_logger if target_logger is not None else logging.getLogger()
+    write_files = (not _is_running_under_tests()) if enable_file_handlers is None else bool(enable_file_handlers)
+
     if not root_logger.handlers:
         file_fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        noise_filter = _TerminalNoiseFilter()
+
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(_CompactConsoleFormatter(use_color=_enable_windows_ansi()))
-        stream_handler.addFilter(_TerminalNoiseFilter())
+        stream_handler.addFilter(noise_filter)
         root_logger.addHandler(stream_handler)
 
-        try:
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            file_handler = TimedRotatingFileHandler(
-                filename=str(logs_dir / "bot.log"),
-                when="midnight",
-                interval=1,
-                backupCount=_LOG_BACKUP_DAYS,
-                encoding="utf-8",
-            )
-            file_handler.setFormatter(file_fmt)
-            root_logger.addHandler(file_handler)
-        except OSError as exc:
-            stream_handler.stream.write(f"初始化文件日志失败，将仅输出到控制台: {exc}\n")
+        if write_files:
+            try:
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                # 1. logs/bot.log（7 天）：主业务流水，过滤 httpx/genai 常规 INFO 刷屏
+                bot_handler = TimedRotatingFileHandler(
+                    filename=str(logs_dir / "bot.log"),
+                    when="midnight",
+                    interval=1,
+                    backupCount=_LOG_BACKUP_DAYS,
+                    encoding="utf-8",
+                )
+                bot_handler.setFormatter(file_fmt)
+                bot_handler.addFilter(noise_filter)
+                root_logger.addHandler(bot_handler)
+
+                # 2. logs/error.log（14 天）：全仓 WARNING 及以上告警与异常堆栈
+                error_handler = TimedRotatingFileHandler(
+                    filename=str(logs_dir / "error.log"),
+                    when="midnight",
+                    interval=1,
+                    backupCount=_ERROR_LOG_BACKUP_DAYS,
+                    encoding="utf-8",
+                )
+                error_handler.setLevel(logging.WARNING)
+                error_handler.setFormatter(file_fmt)
+                root_logger.addHandler(error_handler)
+
+                # 3. logs/http.log（3 天）：底层网络与 SDK 请求流水
+                http_handler = TimedRotatingFileHandler(
+                    filename=str(logs_dir / "http.log"),
+                    when="midnight",
+                    interval=1,
+                    backupCount=_HTTP_LOG_BACKUP_DAYS,
+                    encoding="utf-8",
+                )
+                http_handler.setFormatter(file_fmt)
+                http_handler.addFilter(_HttpOnlyFilter())
+                root_logger.addHandler(http_handler)
+            except OSError as exc:
+                stream_handler.stream.write(f"初始化文件日志失败，将仅输出到控制台: {exc}\n")
 
         root_logger.setLevel(logging.INFO)
     return logging.getLogger("jiqimao")

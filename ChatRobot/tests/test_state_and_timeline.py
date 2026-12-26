@@ -24,7 +24,7 @@ from core.persona import (
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
 _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
-_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
+_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"极其猫|及其猫|暮暮|糖猫")
 
 
 class TestStateAndTimeline(unittest.TestCase):
@@ -250,7 +250,7 @@ class TestStateAndTimeline(unittest.TestCase):
             prefix_2 = renderer.render_fixed_prefix(preset)
             self.assertEqual(prefix_1, prefix_2)
             self.assertEqual(prefix_1.encode("utf-8"), prefix_2.encode("utf-8"))
-            self.assertIn("你是「及其猫」", prefix_1)
+            self.assertIn("你是「暮暮」", prefix_1)
             self.assertNotIn("2026-", prefix_1)
 
     def test_timeline_repository_crud_and_shared_tracking(self) -> None:

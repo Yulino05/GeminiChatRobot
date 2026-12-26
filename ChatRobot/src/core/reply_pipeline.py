@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 import logging
 import random
+import re
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
 from core.content_assets import extract_sticker_tag
 from core.identifiers import SessionId, UserId
@@ -32,6 +34,95 @@ _CHANGELOG_PROMPT_LIMIT: int = 4
 _GROUP_RELATIONS_LIMIT: int = 10
 _STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
 _LOG_REPLY_PREVIEW_CHARS: int = 80
+_BRACKET_TAG_RE = re.compile(r"\[(?:sticker|表情|已发图):[^\]]+\]", re.IGNORECASE)
+_SENT_STICKER_TAG_RE = re.compile(r"\[已发图:([^\]]+)\]")
+_OPENER_DELIM_RE = re.compile(r"[,，!！?？。.~～、…：:；;\s]")
+_LEADING_STRIP_CHARS: str = " \t\r\n“”\"'‘’「」『』()（）【】[]…—-·~～!！?？,，.。:：;；"
+_TRAILING_PUNCT_STRIP_CHARS: str = " \t\r\n!！?？。.,，…—-”\"'’」』)）"
+_TAIL_TONE_CHARS: frozenset[str] = frozenset({"喵", "捏", "~", "～"})
+
+
+def extract_reply_opener(text: str) -> str:
+    """剥离表情标签与前导标点，提取首句短起手词（如好家伙/啊这/哟）或前 2~3 字特征。"""
+    cleaned = _BRACKET_TAG_RE.sub("", text or "").strip()
+    if not cleaned:
+        return ""
+    first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
+    first_line = first_line.lstrip(_LEADING_STRIP_CHARS)
+    if not first_line:
+        return ""
+    m = _OPENER_DELIM_RE.search(first_line)
+    if m and 1 <= m.start() <= 5:
+        return first_line[: m.start()]
+    return first_line[:3] if len(first_line) >= 3 else first_line
+
+
+def _ends_with_tail_tone(text: str) -> bool:
+    cleaned = _BRACKET_TAG_RE.sub("", text or "").strip()
+    if not cleaned:
+        return False
+    if cleaned[-1] in _TAIL_TONE_CHARS:
+        return True
+    stripped = cleaned.rstrip(_TRAILING_PUNCT_STRIP_CHARS)
+    return bool(stripped) and stripped[-1] in _TAIL_TONE_CHARS
+
+
+def build_anti_repetition_hint(
+    recent_messages: Sequence[StoredMessage],
+    *,
+    scan_limit: int = 5,
+) -> str:
+    """0 Token 扫描近期机器人回复，生成起手词与句尾语气词避重提示（仅注入动态尾部）。"""
+    limit = max(1, int(scan_limit))
+    bot_msgs = [m for m in recent_messages if m.role == "assistant" and (m.content or "").strip()][-limit:]
+    if not bot_msgs:
+        return ""
+
+    openers: list[str] = []
+    seen: set[str] = set()
+    for m in reversed(bot_msgs):
+        op = extract_reply_opener(m.content)
+        if op and op not in seen:
+            seen.add(op)
+            openers.append(op)
+        if len(openers) >= 4:
+            break
+
+    parts: list[str] = []
+    if openers:
+        parts.append(
+            f"近期已用过开头「{'、'.join(openers)}」，本轮换个完全不同的自然起手方式，直接说事别套感叹词"
+        )
+    if len(bot_msgs) >= 3 and all(_ends_with_tail_tone(m.content) for m in bot_msgs[-3:]):
+        parts.append("最近连续几句都以「喵/捏/~」收尾，本轮自然说完即可，别再加句尾语气词或波浪号")
+
+    if not parts:
+        return ""
+    return "[避重] " + "；".join(parts) + "。"
+
+
+def filter_recent_stickers(
+    candidates: Sequence[str],
+    recent_messages: Sequence[StoredMessage],
+    *,
+    recent_categories: Sequence[str] = (),
+    window: int = 3,
+) -> list[str]:
+    """物理过滤当前会话最近 2~3 轮已发过的表情包标签；若过滤后为空则安全回退原池。"""
+    cand_list = list(candidates)
+    if not cand_list:
+        return []
+    win = max(1, int(window))
+    blocked: set[str] = {str(c).strip() for c in recent_categories if str(c).strip()}
+    bot_msgs = [m for m in recent_messages if m.role == "assistant"][-win:]
+    for m in bot_msgs:
+        for tag in _SENT_STICKER_TAG_RE.findall(m.content or ""):
+            if tag.strip():
+                blocked.add(tag.strip())
+    if not blocked:
+        return cand_list
+    filtered = [c for c in cand_list if c not in blocked]
+    return filtered if filtered else cand_list
 
 
 @dataclass
@@ -72,6 +163,7 @@ class ReplyPipeline:
 
     def __init__(self, brain: BotBrain) -> None:
         self._brain = brain
+        self._recent_stickers: dict[SessionId, deque[str]] = {}
 
     def build_speaker_cards(self, session_id: SessionId, items: list[_PendingMessageItem]) -> str:
         b = self._brain
@@ -311,6 +403,8 @@ class ReplyPipeline:
             )
             if img_msg_id is not None:
                 b.stickers.mark_used(session_id, sticker_category)
+                buf = self._recent_stickers.setdefault(session_id, deque(maxlen=3))
+                buf.append(sticker_category)
             sent_msg_id = sent_msg_id or img_msg_id
 
         b.cooldown.mark_replied(session_id)
@@ -468,6 +562,17 @@ class ReplyPipeline:
                 recent_timeline,
                 is_public_channel=bool(adapter.capabilities.is_public_channel),
             )
+            if b.cfg.enable_reply_anti_repeat:
+                anti_repeat_hint = build_anti_repetition_hint(
+                    recent_without_current,
+                    scan_limit=b.cfg.reply_anti_repeat_window,
+                )
+                if anti_repeat_hint:
+                    dynamic_tail_cue = (
+                        f"{dynamic_tail_cue}\n{anti_repeat_hint}"
+                        if dynamic_tail_cue
+                        else anti_repeat_hint
+                    )
             changelog_context = (
                 b.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
                 if (is_direct and b.changelog.is_update_query(query_text))
@@ -492,11 +597,22 @@ class ReplyPipeline:
                 )
             )
 
-            available_stickers = (
-                []
-                if (suppress_casual_extras or adapter.capabilities.is_public_channel)
-                else b._roll_available_stickers(session_id)
-            )
+            if suppress_casual_extras or adapter.capabilities.is_public_channel:
+                available_stickers: list[str] = []
+            else:
+                available_stickers = b._roll_available_stickers(session_id)
+                # 规则触发桶（晚安/冷热/红包等）独立于普通随机概率，只要未禁发图即按语境直接激活
+                if b.cfg.sticker_reply_probability > 0:
+                    for rb in b.stickers.match_rule_bucket_labels(query_text):
+                        if rb not in available_stickers:
+                            available_stickers.append(rb)
+            if available_stickers and b.cfg.enable_reply_anti_repeat:
+                available_stickers = filter_recent_stickers(
+                    available_stickers,
+                    recent_without_current,
+                    recent_categories=self._recent_stickers.get(session_id, ()),
+                    window=3,
+                )
             rolled_catchphrase = (
                 None
                 if (suppress_casual_extras or is_question_mode)

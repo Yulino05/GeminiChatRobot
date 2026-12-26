@@ -37,7 +37,7 @@ class TestInstanceManager(unittest.TestCase):
 
             self.assertEqual(preset.preset_id, "jiqimao")
             self.assertEqual(preset.version, "v0.4.0")
-            self.assertEqual(preset.display_name, "及其猫")
+            self.assertEqual(preset.display_name, "暮暮")
             self.assertIn("暮暮", preset.aliases)
             self.assertEqual(preset.knobs.sleep_hours, (1, 8))
             self.assertAlmostEqual(preset.knobs.owner_dm_leniency, 0.75)
@@ -52,7 +52,7 @@ class TestInstanceManager(unittest.TestCase):
             self.assertIsNone(_FORBIDDEN_PSYCH_RE.search(preset.body))
             self.assertIsNone(_FORBIDDEN_SLASH_COMMENT_RE.search(preset.body))
             self.assertIsNone(_FORBIDDEN_JSON_BLOCK_RE.search(preset.body))
-            self.assertNotIn("你是「及其猫」", preset.body)
+            self.assertNotIn("你是「极其猫」", preset.body)
 
             # P1-P7 覆盖池均不超过 40 字且无数字分值或禁令腔
             for level in ("P1", "P2", "P3", "P4", "P5", "P6", "P7"):

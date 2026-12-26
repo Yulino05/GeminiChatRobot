@@ -13,20 +13,50 @@ from core.identifiers import SessionId, normalize_session_id
 
 # 支持自动扫描入库的本地表情包图片文件扩展名集合
 _STICKER_EXTENSIONS: set[str] = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-# 提取回复末尾表情包标签的正则（兼容 [表情:xxx]、[发了表情包:xxx] 及裸 [表情包]）
+# 提取回复末尾表情包标签的正则（兼容 [sticker:xxx]、[表情:xxx]、[发了表情包:xxx] 及裸 [表情包]）
 _STICKER_TAG_RE = re.compile(
-    r"\[(?:发了表情包|发送表情包|表情包|发表情|表情)(?:[:：]\s*([^\]\s]+))?\s*\]"
+    r"\[(?:sticker|发了表情包|发送表情包|表情包|发表情|表情)(?:[:：]\s*([^\]\s]+))?\s*\]",
+    re.IGNORECASE,
 )
+# 带 low_ 前缀表情包的相对抽图权重（普通图为 1.0）
+_LOW_WEIGHT_STICKER_WEIGHT: float = 0.25
+# 下划线前缀规则触发桶的 0 Token 关键词映射（仅命中场景时动态加入本轮候选，日常不占 Prompt）
+_RULE_BUCKET_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "_困了晚安": ("晚安", "睡了", "去睡", "睡觉", "好困", "困死", "犯困", "熬夜", "打哈欠", "眯一会", "早点睡"),
+    "_冷热体感": ("好热", "热死", "热化", "中暑", "空调", "好冷", "冷死", "冻死", "发抖", "降温", "下雪", "秋裤", "天气"),
+    "_特殊场景": ("红包", "发财", "暴富", "老板大气", "收到", "遵命", "收到啦", "许愿", "保佑", "玄学", "出金", "欧皇", "抽卡"),
+}
+# 各情绪桶给模型看的精简释义（按本轮可用子集动态渲染，避免与冷却过滤冲突）
+_STICKER_BUCKET_DESCRIPTIONS: dict[str, str] = {
+    "开心": "乐天大笑、摇尾巴、元气打招呼",
+    "贴贴": "顺毛呼噜、撒娇比心、被哄和好",
+    "夸夸": "星星眼崇拜、大力赞同、庆祝",
+    "调皮": "精力过剩、拆家整活、得意吐舌",
+    "心虚": "摸鱼装样子被抓、拆家装乖、尴尬开溜",
+    "傲娇": "小小吃醋、嘴硬轻哼、害羞脸红",
+    "炸毛": "红温哈气、被喊绰号、摸太重生气、和Grok掐架",
+    "无语": "嫌弃吐槽、翻白眼、拒绝",
+    "委屈": "挨批蔫了、鱼干见底、趴猫窝求哄",
+    "宕机": "犯傻卡壳、精力耗尽摊平、听晕摆烂",
+    "震惊": "闯祸吓一跳、大脑爆炸、目瞪口呆",
+    "疑惑": "歪头不解、怀疑不信、认真琢磨",
+    "吃瓜": "暗中观察、好奇凑热闹",
+    "求投喂": "馋小鱼干、摇空罐子求投喂",
+    "_困了晚安": "道晚安、犯困打哈欠、深夜催睡",
+    "_冷热体感": "喊热化了、冷到发抖、聊天气体感",
+    "_特殊场景": "财迷求红包、收到遵命、玄学许愿",
+}
 
 
 def _extract_flat_sticker_label(file_path: Path) -> tuple[str, list[str]]:
-    """从平铺表情包文件名提取主标签和匹配别名。
+    """从表情包文件名提取主标签和匹配别名（兼容可选 `low_` 降权前缀）。
 
-    例如 `01_元气招手_😄.png` -> 主标签 `元气招手`，别名包含 `01_元气招手_😄`、`01`、`1`、`😄`。
+    例如 `01_元气招手_😄.png` 或 `low_65_遇见讨厌.png` -> 主标签与编号/名称/emoji 别名。
     """
     stem = file_path.stem.strip()
-    parts = [p.strip() for p in stem.split("_") if p.strip()]
-    aliases: list[str] = [stem, file_path.name]
+    clean_stem = stem[4:] if stem.lower().startswith("low_") else stem
+    parts = [p.strip() for p in clean_stem.split("_") if p.strip()]
+    aliases: list[str] = [stem, clean_stem, file_path.name]
 
     if len(parts) >= 2 and parts[0].isdigit():
         label = parts[1]
@@ -36,29 +66,30 @@ def _extract_flat_sticker_label(file_path: Path) -> tuple[str, list[str]]:
         if len(parts) >= 3:
             aliases.append(parts[2])
     else:
-        label = stem
+        label = clean_stem
 
     return label, aliases
 
 
 class StickerManager:
-    """动态扫描表情包目录（兼容平铺命名文件如 `01_元气招手_😄.png` 与子目录分类）。
+    """动态扫描表情包目录（支持子目录归桶、`_` 前缀规则触发桶、`low_` 前缀降权及平铺命名兼容）。
 
     内置按会话的近期冷却与候选列表随机打乱机制，显著提高全套表情包覆盖率。
     """
 
-    def __init__(self, stickers_dir: Path | str, recent_cooldown: int = 8) -> None:
+    def __init__(self, stickers_dir: Path | str, recent_cooldown: int = 3) -> None:
         self.stickers_dir = Path(stickers_dir)
         self.recent_cooldown = max(0, recent_cooldown)
         self._last_picked: dict[str, Path] = {}
         self._recent_labels: dict[SessionId, deque[str]] = {}
 
-    def scan_catalog(self) -> tuple[dict[str, list[Path]], dict[str, str]]:
-        """返回 (主标签 -> 图片路径列表, 别名 -> 主标签)。"""
+    def _scan_all(self) -> tuple[dict[str, list[Path]], dict[str, str], dict[str, Path]]:
+        """返回 (主标签 -> 图片列表, 别名 -> 主标签, 单图精确别名 -> 对应文件路径)。"""
         categories: dict[str, list[Path]] = {}
         alias_to_label: dict[str, str] = {}
+        direct_file_aliases: dict[str, Path] = {}
         if not self.stickers_dir.is_dir():
-            return categories, alias_to_label
+            return categories, alias_to_label, direct_file_aliases
 
         for entry in sorted(self.stickers_dir.iterdir()):
             if entry.name.startswith("."):
@@ -73,27 +104,78 @@ class StickerManager:
                     label = entry.name
                     categories.setdefault(label, []).extend(files)
                     alias_to_label[label] = label
+                    if label.startswith("_") and len(label) > 1:
+                        alias_to_label.setdefault(label[1:], label)
+                    for f in files:
+                        sub_label, sub_aliases = _extract_flat_sticker_label(f)
+                        alias_to_label.setdefault(sub_label, label)
+                        direct_file_aliases.setdefault(sub_label, f)
+                        for alias in sub_aliases:
+                            alias_to_label.setdefault(alias, label)
+                            direct_file_aliases.setdefault(alias, f)
             elif entry.is_file() and entry.suffix.lower() in _STICKER_EXTENSIONS:
                 label, aliases = _extract_flat_sticker_label(entry)
                 categories.setdefault(label, []).append(entry)
                 alias_to_label[label] = label
+                direct_file_aliases.setdefault(label, entry)
                 for alias in aliases:
                     alias_to_label.setdefault(alias, label)
+                    direct_file_aliases.setdefault(alias, entry)
 
+        return categories, alias_to_label, direct_file_aliases
+
+    def scan_catalog(self) -> tuple[dict[str, list[Path]], dict[str, str]]:
+        """返回 (主标签 -> 图片路径列表, 别名 -> 主标签)。"""
+        categories, alias_to_label, _ = self._scan_all()
         return categories, alias_to_label
 
     def scan_categories(self) -> dict[str, list[Path]]:
         categories, _ = self.scan_catalog()
         return categories
 
-    def list_available_categories(self) -> list[str]:
+    def list_available_categories(self, *, include_rule_buckets: bool = False) -> list[str]:
+        """返回可用表情包标签列表；默认排除 `_` 前缀的规则触发桶以精简日常 Prompt。"""
         categories, _ = self.scan_catalog()
-        return list(categories.keys())
+        if include_rule_buckets:
+            return list(categories.keys())
+        return [label for label in categories.keys() if not label.startswith("_")]
+
+    def count_stickers(self) -> tuple[int, int, int]:
+        """返回 `(总图片数, 日常桶数, 规则桶数)`，供 `/详细状态` 准确展示库存。"""
+        categories, _ = self.scan_catalog()
+        total_images = sum(len(files) for files in categories.values())
+        daily_buckets = sum(1 for lbl in categories if not lbl.startswith("_"))
+        rule_buckets = sum(1 for lbl in categories if lbl.startswith("_"))
+        return total_images, daily_buckets, rule_buckets
+
+    @staticmethod
+    def format_candidates_for_prompt(categories: Sequence[str]) -> str:
+        """按本轮实际可用桶动态渲染带释义清单，避免与冷却子集矛盾。"""
+        lines: list[str] = []
+        for label in categories:
+            desc = _STICKER_BUCKET_DESCRIPTIONS.get(label, "")
+            if desc:
+                lines.append(f"- {label}：{desc}")
+            else:
+                lines.append(f"- {label}")
+        return "\n".join(lines)
+
+    def match_rule_bucket_labels(self, text: str) -> list[str]:
+        """0 Token 按当前语境匹配 `_` 前缀规则触发桶，仅命中时返回对应桶标签。"""
+        clean = (text or "").strip()
+        if not clean:
+            return []
+        categories, _ = self.scan_catalog()
+        matched: list[str] = []
+        for bucket_name, keywords in _RULE_BUCKET_KEYWORDS.items():
+            if bucket_name in categories and any(kw in clean for kw in keywords):
+                matched.append(bucket_name)
+        return matched
 
     def get_shuffled_candidates(self, session_id: SessionId | int) -> list[str]:
-        """返回打乱顺序且排除了本会话最近刚用过标签的候选列表。"""
+        """返回打乱顺序且排除了本会话最近刚用过标签的日常候选列表。"""
         sid = normalize_session_id(session_id)
-        all_labels = self.list_available_categories()
+        all_labels = self.list_available_categories(include_rule_buckets=False)
         if not all_labels:
             return []
         recent = set(self._recent_labels.get(sid, ()))
@@ -125,9 +207,38 @@ class StickerManager:
                 return label
         return None
 
+    @staticmethod
+    def _weighted_pick(candidates: list[Path]) -> Path:
+        weights = [
+            _LOW_WEIGHT_STICKER_WEIGHT if f.stem.lower().startswith("low_") else 1.0
+            for f in candidates
+        ]
+        return random.choices(candidates, weights=weights, k=1)[0]
+
     def pick_sticker(self, category: str) -> Path | None:
-        categories, _ = self.scan_catalog()
-        resolved = category if category in categories else self.resolve_label(category)
+        categories, _, direct_file_aliases = self._scan_all()
+        key = (category or "").strip()
+        # 优先处理桶主标签随机抽图（支持 low_ 前缀降权）
+        if key in categories:
+            files = categories[key]
+            if not files:
+                return None
+            if len(files) == 1:
+                choice = files[0]
+            else:
+                last = self._last_picked.get(key)
+                candidates = [f for f in files if f != last] or files
+                choice = self._weighted_pick(candidates)
+            self._last_picked[key] = choice
+            return choice
+
+        # 其次兼容按编号/具体表情名精确指定单张图（如动作工具指定 24 / 馋哭想吃 / 达咩拒绝）
+        if key in direct_file_aliases:
+            choice = direct_file_aliases[key]
+            self._last_picked[key] = choice
+            return choice
+
+        resolved = self.resolve_label(key)
         if not resolved:
             return None
         files = categories.get(resolved)
@@ -138,7 +249,7 @@ class StickerManager:
         else:
             last = self._last_picked.get(resolved)
             candidates = [f for f in files if f != last] or files
-            choice = random.choice(candidates)
+            choice = self._weighted_pick(candidates)
         self._last_picked[resolved] = choice
         return choice
 

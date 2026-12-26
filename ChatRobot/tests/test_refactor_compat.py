@@ -157,8 +157,8 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
                 cfg.allowed_private_users = {"qq:user:10001"}
                 cfg.owner_users = {"qq:user:10001"}
                 cfg.admin_users = {"qq:user:10001"}
-                cfg.bot_name = "及其猫"
-                cfg.bot_aliases = ["及其猫", "暮暮"]
+                cfg.bot_name = "极其猫"
+                cfg.bot_aliases = ["极其猫", "暮暮"]
                 cfg.command_prefix = "暮暮"
                 cfg.random_reply_probability = 0.0
                 cfg.reply_delay_range = (0.0, 0.0)

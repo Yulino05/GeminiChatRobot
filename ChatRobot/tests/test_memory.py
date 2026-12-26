@@ -127,7 +127,7 @@ class TestMemoryStore(unittest.TestCase):
             session_id=sid,
             message_id=502,
             user_id="qq:user:99999",
-            nickname="及其猫",
+            nickname="极其猫",
             role="assistant",
             content="回复1",
         )

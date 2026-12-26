@@ -15,7 +15,7 @@ from core.persona import InstanceManager
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
 _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
-_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
+_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"极其猫|及其猫|暮暮|糖猫")
 
 
 class TestKnowledgeMaintainer(unittest.TestCase):
@@ -29,7 +29,7 @@ class TestKnowledgeMaintainer(unittest.TestCase):
     def test_pipeline_ignore_trust_guard_and_soft_deprecate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             inst_dir = Path(td) / "inst_test"
-            km = KnowledgeMaintainer(inst_dir, KNOWLEDGE_PROMPT_PATH, persona_name="及其猫")
+            km = KnowledgeMaintainer(inst_dir, KNOWLEDGE_PROMPT_PATH, persona_name="极其猫")
 
             # 1. trivial_chat 强制降级为 ignore，零落盘
             async def _mock_trivial(prompt: str, schema: dict) -> dict:
@@ -160,7 +160,7 @@ class TestKnowledgeMaintainer(unittest.TestCase):
             root = Path(td)
             mgr = InstanceManager(PERSONAS_DIR, root / "instances")
             sealed = mgr.seal("jiqimao", "jiqimao_snap_test")
-            km = KnowledgeMaintainer(sealed.instance_dir, KNOWLEDGE_PROMPT_PATH, persona_name="及其猫")
+            km = KnowledgeMaintainer(sealed.instance_dir, KNOWLEDGE_PROMPT_PATH, persona_name="极其猫")
 
             # 创建初始笔记并打快照 1
             dec1 = km.validate(

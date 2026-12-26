@@ -1,8 +1,14 @@
-# 及其猫（暮暮）版本更新日志
+# MUAI（暮暮）版本更新日志
 # 说明：
 # - 本文件支持热读取（修改保存后立即生效，无需重启机器人）。
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
+
+## v0.5.4 | 2026-12-26 | 灵魂深化
+- **「暮暮」新蓝图与全仓品牌统一（`personas/mumu/` + `instances/mumu_main/`）**：新增深度行为化的 `mumu` 人设蓝图（融入乐天精力过剩、顺毛/炸毛反差、小鱼干罐子、AI 姐妹日常与克制诗人底色），默认激活实例切换为 `mumu_main` 并兼容既有 `jiqimao`；同步重写 `catchphrases.txt`、`foods.txt`、`memes.txt` 等热加载词典，新增一键无损重封存工具 `tools/reseal_persona.py`（支持 `--dry-run`、异常自动回滚与 SHA-256 校验，绝不触碰 `memory.db`）
+- **表情包情绪分桶与 0 Token 规则触发（`stickers/` + `core/content_assets.py` + `core/reply_pipeline.py`）**：将 71 张平铺图重整为 **14 个日常情绪桶 + 3 个 `_` 前缀规则触发桶**（`_困了晚安` / `_冷热体感` / `_特殊场景`，日常 0 占用 Prompt、命中关键词即刻激活），支持 `low_` 前缀降权抽图（`0.25x`）、动态子集释义渲染、`[sticker:标签]` / `[表情:标签]` 双格式兼容及动作工具编号直达；`/详细状态` 同步展示日常桶与规则桶明细
+- **全量 8 份提示词规范化**：`dialogue_cue_template.md` 新增高频网感起手式黑名单（禁「好家伙/这波直接/属实是」等）与无前摇直说规则；`llm_prompts.md` 统一「咱/本喵」人称、优化短句去句号节奏，并将静默识图按「表情包 15~25 字 / 文字截图 40~60 字」弹性分级；`summary_prompt.md` 与 `star_citizen_guide.md` 清除 QQ 裸 Markdown `**`；`proactive_prompt.md` / `reflection_prompt.md` / `drift_check_prompt.md` 对齐防营销号、偶发诗意与起手词复读检查；消除 `prompts/skills/video_watcher.md` 孤儿文件并放宽中长视频客观汇总至 `120~260` 字
+- **0 Token 反重复引擎、算力提纯与日志三分流**：`ReplyPipeline` 新增 `extract_reply_opener()`、`build_anti_repetition_hint()` 与 `filter_recent_stickers()`（受 `ENABLE_REPLY_ANTI_REPEAT` / `REPLY_ANTI_REPEAT_WINDOW` 热控制，仅注入动态尾部绝不破坏固定前缀缓存）；`MAX_TONE_CUE_CHARS` 提升至 `45` 字以完整容纳 `mumu` 态势短句；`GeminiLLM.describe_images()` 固定使用 `thinking_level="minimal"` 砍掉静默识图多余思考消耗；`VideoWatcherReader` 长视频字幕（>3500 字）升级为前 1400 + 中 1100 + 尾 1000 均匀抽样、简介放宽至 500 字并热读取 `video_watcher.md`；`main.py` 日志按维度三分流为 `logs/bot.log`（7 天主业务，过滤 httpx/genai INFO 刷屏）、`logs/error.log`（14 天 WARNING+ 告警堆栈）与 `logs/http.log`（3 天底层网络流水），单测环境自动隔离不写生产日志；清理过期 Phase 6 占位测试，全量离线单测 114 个用例全部通过
 
 ## v0.5.2 | 2026-12-25 | 核心超大文件瘦身重构（Pure Refactor）与更新日志更名
 - **斜杠指令路由拆分（`core/commands/`）**：将原 1,323 行的单文件 `core/commands.py` 无损拆分为 `handler.py`（375 行）、`memory_cmds.py`（305 行）、`admin_cmds.py`（413 行）、`bili_cmds.py`（220 行）与 `__init__.py`（16 行），保持 `from core.commands import ...` 全部既有导出符号 100% 兼容且无循环导入

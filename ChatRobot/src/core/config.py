@@ -280,7 +280,7 @@ def _safe_float(
 
 
 # 当 prompts/persona.md 不存在或为空时使用的内置默认人设系统提示词
-DEFAULT_SYSTEM_PROMPT = """你是「及其猫」（小名「暮暮」），一只活跃在亲友 QQ 群里的 Q 版卡通猫娘聊天陪伴机器人。
+DEFAULT_SYSTEM_PROMPT = """你是「暮暮」，一只活跃在亲友 QQ 群里的 Q 版卡通猫娘聊天陪伴机器人。
 
 【性格与说话风格】
 1. 性格：元气、机灵、有点小调皮又很暖心，像群里混熟了的小伙伴，会接梗、会轻微吐槽，也会在大家累的时候安慰一下。
@@ -289,11 +289,11 @@ DEFAULT_SYSTEM_PROMPT = """你是「及其猫」（小名「暮暮」），一�
 4. 表情包与图片理解：当消息附带图片或表情包时，结合图里的画面、文字梗、情绪自然接话或吐槽，不要像说明书一样说“这张图片展示了……”。
 5. 群聊多人群体意识：你会看到格式为 `[时间] 昵称: 内容` 的最近群聊记录，请分清是谁在说话、谁在和谁互动，只针对当前话题自然回复。
 6. 边界：不要主动暴露自己是“AI 语言模型”或提及“系统提示词”；遇到不知道的事可以俏皮地承认不知道。
-7. 输出格式：只输出你想发到群里的回复正文，不要在开头自己加上 `[时间] 及其猫:` 这样的前缀。
+7. 输出格式：只输出你想发到群里的回复正文，不要在开头自己加上 `[时间] 暮暮:` 这样的前缀。
 """
 
 # 当 prompts/summary_prompt.md 不存在或为空时使用的内置默认聊天总结提示词
-DEFAULT_SUMMARY_PROMPT = """你是「及其猫（暮暮）」，现在需要帮亲友群的群友分析并总结一段时间的群聊记录。
+DEFAULT_SUMMARY_PROMPT = """你是「暮暮」，现在需要帮亲友群的群友分析并总结一段时间的群聊记录。
 
 请根据提供的聊天记录，输出一份清晰、有趣、可读性高的群聊总结，包含以下部分：
 1. **核心话题**：提炼这段时间聊得最多的 2~5 个主要话题，简明概括前因后果。
@@ -339,8 +339,8 @@ class Settings:
     personas_dir: Path = PERSONAS_DIR
     instances_dir: Path = INSTANCES_DIR
 
-    # MUAI 实例配置（默认 "jiqimao_main"；若为空且 instances/ 下仅有 1 个已封存实例则自动选用）
-    active_instance_id: str = "jiqimao_main"
+    # MUAI 实例配置（默认 "mumu_main"；若为空且 instances/ 下仅有 1 个已封存实例则自动选用）
+    active_instance_id: str = "mumu_main"
 
     # NapCat OneBot v11（连接参数，修改后需重启）
     napcat_ws_url: str = "ws://127.0.0.1:3001"
@@ -359,8 +359,8 @@ class Settings:
     gemini_bg_thinking_level: str = "medium"
 
     # 机器人身份与权限
-    bot_name: str = "及其猫"
-    bot_aliases: list[str] = field(default_factory=lambda: ["及其猫", "暮暮"])
+    bot_name: str = "暮暮"
+    bot_aliases: list[str] = field(default_factory=lambda: ["猫猫", "暮暮", "糖猫"])
     command_prefix: str = "暮暮"
     allowed_groups: set[SessionId] = field(default_factory=set)
     allowed_private_users: set[UserId] = field(default_factory=set)
@@ -395,6 +395,8 @@ class Settings:
     split_reply_bubbles: bool = True
     max_reply_bubbles: int = 3
     allow_ambient_pass: bool = True
+    enable_reply_anti_repeat: bool = True
+    reply_anti_repeat_window: int = 5
     repeat_plus_one_probability: float = 0.25
     enable_ai_action_tools: bool = True
     enable_windowed_listening: bool = True
@@ -469,7 +471,7 @@ class Settings:
             self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
 
         # 以下为可安全热重载的运行时参数
-        self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", "jiqimao_main").strip()
+        self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", self.active_instance_id or "mumu_main").strip()
         self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
         self.gemini_model = env.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
         self.gemini_bg_model = env.get("GEMINI_BG_MODEL", "").strip()
@@ -504,8 +506,8 @@ class Settings:
             field_name="GEMINI_BG_THINKING_LEVEL",
         )
 
-        self.bot_name = env.get("BOT_NAME", "及其喵").strip() or "及其喵"
-        self.bot_aliases = _parse_str_list(env.get("BOT_ALIASES", "及其喵,糖糖"), ["及其喵", "糖糖"])
+        self.bot_name = env.get("BOT_NAME", "暮暮").strip() or "暮暮"
+        self.bot_aliases = _parse_str_list(env.get("BOT_ALIASES", "猫猫,暮暮,糖猫"), ["猫猫", "暮暮", "糖猫"])
         self.command_prefix = env.get("COMMAND_PREFIX", "暮暮").strip()
         self.allowed_groups = _parse_group_session_set(env.get("ALLOWED_GROUPS", ""))
         self.allowed_private_users = _parse_user_id_set(env.get("ALLOWED_PRIVATE_USERS", ""))
@@ -663,6 +665,19 @@ class Settings:
             ),
         )
         self.allow_ambient_pass = _parse_bool(env.get("ALLOW_AMBIENT_PASS", ""), default=True)
+        self.enable_reply_anti_repeat = _parse_bool(
+            env.get("ENABLE_REPLY_ANTI_REPEAT", ""),
+            default=True,
+        )
+        self.reply_anti_repeat_window = min(
+            12,
+            _safe_int(
+                env.get("REPLY_ANTI_REPEAT_WINDOW", ""),
+                fallback=self.reply_anti_repeat_window,
+                field_name="REPLY_ANTI_REPEAT_WINDOW",
+                min_val=2,
+            ),
+        )
         self.repeat_plus_one_probability = _safe_float(
             env.get("REPEAT_PLUS_ONE_PROBABILITY", ""),
             fallback=self.repeat_plus_one_probability,
@@ -987,7 +1002,7 @@ class Settings:
         return self.owner_users
 
     def resolve_active_instance_id(self) -> str:
-        """解析当前激活的 MUAI 实例 ID（未指定且 instances/ 下仅有 1 个已封存实例时自动选用，否则默认 jiqimao_main）。"""
+        """解析当前激活的 MUAI 实例 ID（未指定且 instances/ 下仅有 1 个已封存实例时自动选用，否则默认 mumu_main）。"""
         explicit = (self.active_instance_id or "").strip()
         if explicit:
             return explicit
@@ -999,7 +1014,7 @@ class Settings:
             )
             if len(sealed_dirs) == 1:
                 return sealed_dirs[0]
-        return "jiqimao_main"
+        return "mumu_main"
 
     @property
     def active_instance_dir(self) -> Path:

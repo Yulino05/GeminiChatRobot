@@ -1,4 +1,4 @@
-# AGENTS.md — GeminiChatRobot 架构地图与开发硬契约
+# AGENTS.md — MUAI 架构地图与开发硬契约
 
 > 所有参与本仓库开发/审查的 Agent 在修改代码前必须先阅读本文档，严格遵守以下分层边界与跨模块契约。
 

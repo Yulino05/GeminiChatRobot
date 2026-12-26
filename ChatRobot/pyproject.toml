@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gemini-chat-robot"
+name = "muai"
 dynamic = ["version"]
-description = "GeminiChatRobot：基于 Google Gemini API 与大脑/外设解耦架构的多平台聊天陪伴机器人"
+description = "MUAI（Multi-platform Unified Agent Interface）：基于 Google Gemini API 与大脑/外设解耦架构的多平台统一智能体陪伴机器人"
 readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "MIT" }

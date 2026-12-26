@@ -1,7 +1,7 @@
 """MUAI P1–P7 张力短句模板池、合成策略与动静分离对话模板渲染器。
 
 设计约束：
-- 单条态势短句严格控制在 `MAX_TONE_CUE_CHARS`（40 字）内，不含数字分值或跨会话诱因；
+- 单条态势短句严格控制在 `MAX_TONE_CUE_CHARS`（45 字）内，不含数字分值或跨会话诱因；
 - 公开只读渠道仅允许输出 `PUBLIC_ALLOWED_CUE_LEVELS`（`P3 / P5 / P7`）中性池，
   并物理剔除所有非公开来源时间线事件；
 - 固定前缀与动态尾部严格分离，保障固定前缀跨轮字节级一致以命中前缀缓存。
@@ -18,7 +18,7 @@ from core.memory.models import TimelineEvent
 from core.persona.instance_manager import PresetData
 
 # 单条态势短句最大字符数红线
-MAX_TONE_CUE_CHARS: int = 40
+MAX_TONE_CUE_CHARS: int = 45
 # 公开只读渠道允许输出的张力档位白名单
 PUBLIC_ALLOWED_CUE_LEVELS: frozenset[str] = frozenset({"P3", "P5", "P7"})
 

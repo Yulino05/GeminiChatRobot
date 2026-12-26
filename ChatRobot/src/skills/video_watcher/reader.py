@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable, Sequence
 
 from PIL import Image
 
+from core.config import VIDEO_WATCHER_PROMPT_PATH
 from core.media import PreparedImage, _to_rgb_white_bg
 from core.memory.asset_store import AssetRepository
 from core.memory.timeline_store import TimelineRepository
@@ -170,25 +171,71 @@ def extract_keyframes_with_ffmpeg(
     return build_keyframe_collage(frame_bytes, max_frames=count)
 
 
+_SUBTITLE_MAX_CHARS: int = 3500
+_SUBTITLE_HEAD_CHARS: int = 1400
+_SUBTITLE_MID_CHARS: int = 1100
+_SUBTITLE_TAIL_CHARS: int = 1000
+_DESCRIPTION_MAX_CHARS: int = 500
+
+
+def sample_long_subtitles(
+    subtitles_text: str,
+    *,
+    max_chars: int = _SUBTITLE_MAX_CHARS,
+    head_chars: int = _SUBTITLE_HEAD_CHARS,
+    mid_chars: int = _SUBTITLE_MID_CHARS,
+    tail_chars: int = _SUBTITLE_TAIL_CHARS,
+) -> str:
+    """长字幕（> 3500 字）按前 1400 + 中段 1100 + 尾段 1000 均匀抽样，覆盖全片脉络且 0 额外 Token。"""
+    text = subtitles_text or ""
+    if len(text) <= max_chars:
+        return text
+    total = len(text)
+    head = text[:head_chars]
+    mid_start = max(head_chars, (total - mid_chars) // 2)
+    mid_end = min(total - tail_chars, mid_start + mid_chars)
+    if mid_end <= mid_start:
+        mid_start = head_chars
+        mid_end = min(total, head_chars + mid_chars)
+    mid = text[mid_start:mid_end]
+    tail = text[-tail_chars:] if tail_chars > 0 else ""
+    return f"{head}\n…（中段抽样）…\n{mid}\n…（尾段抽样）…\n{tail}"
+
+
+def _load_objective_prompt_template(prompt_path: Path | str | None = None) -> str:
+    """热读取 prompts/skills/video_watcher.md，缺失或读取失败时安全回退内置模板。"""
+    path = Path(prompt_path) if prompt_path is not None else VIDEO_WATCHER_PROMPT_PATH
+    try:
+        if path.is_file():
+            content = path.read_text(encoding="utf-8").strip()
+            if content and "{title}" in content and "{subtitles_block}" in content:
+                return content
+    except OSError as exc:
+        logger.debug("读取视频阅读提示词失败，回退内置模板 (%s): %s", path, exc)
+    return _OBJECTIVE_SUMMARY_PROMPT
+
+
 def _format_objective_prompt(
     info: BiliVideoInfo,
     subtitles: Sequence[str],
     comments: Sequence[BiliCommentItem],
+    *,
+    prompt_path: Path | str | None = None,
 ) -> str:
-    sub_block = "\n".join(subtitles) if subtitles else "（无可用字幕）"
-    if len(sub_block) > 3500:
-        sub_block = sub_block[:3500] + "…"
+    raw_sub = "\n".join(subtitles) if subtitles else "（无可用字幕）"
+    sub_block = sample_long_subtitles(raw_sub) if subtitles else raw_sub
     cmt_block = (
         "\n".join(f"- [赞 {c.likes}] {c.content}" for c in comments[:8])
         if comments
         else "（无热评抽样）"
     )
-    return _OBJECTIVE_SUMMARY_PROMPT.format(
+    tpl = _load_objective_prompt_template(prompt_path)
+    return tpl.format(
         title=info.title or info.bvid,
         author=info.author or "未知UP主",
         tname=info.tname or "未分区",
         duration_sec=info.duration_sec,
-        description=(info.description or "无")[:300],
+        description=(info.description or "无")[:_DESCRIPTION_MAX_CHARS],
         subtitles_block=sub_block,
         comments_block=cmt_block,
     )
@@ -216,12 +263,14 @@ class VideoWatcherReader:
         timeline: TimelineRepository | None = None,
         summary_caller: ObjectiveSummaryCaller | None = None,
         llm_timeout_seconds: float = 20.0,
+        prompt_path: Path | str | None = None,
     ) -> None:
         self.client = client
         self.assets = assets
         self.timeline = timeline
         self._summary_caller = summary_caller
         self.llm_timeout_seconds = max(3.0, float(llm_timeout_seconds))
+        self.prompt_path: Path = Path(prompt_path) if prompt_path is not None else VIDEO_WATCHER_PROMPT_PATH
 
     async def read_video(
         self,
@@ -275,7 +324,12 @@ class VideoWatcherReader:
         summary_text = ""
         hooks: tuple[str, ...] = ()
         if self._summary_caller is not None:
-            prompt = _format_objective_prompt(info, subtitles, comments)
+            prompt = _format_objective_prompt(
+                info,
+                subtitles,
+                comments,
+                prompt_path=self.prompt_path,
+            )
             try:
                 raw = await asyncio.wait_for(
                     self._summary_caller(prompt, VIDEO_REPORT_SUMMARY_SCHEMA, keyframe_images),

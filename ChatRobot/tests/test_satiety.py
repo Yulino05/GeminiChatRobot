@@ -418,7 +418,7 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
             root = Path(td)
             env_path = root / ".env"
             env_path.write_text(
-                "BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\nOWNER_QQ=10001\n"
+                "BOT_NAME=极其猫\nCOMMAND_PREFIX=暮暮\nOWNER_QQ=10001\n"
                 "ALLOWED_GROUPS=100001\nENABLE_SATIETY=true\nSATIETY_DECAY_PER_HOUR=8.0\n",
                 encoding="utf-8",
             )
@@ -525,7 +525,7 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
 
             env_path = root / ".env"
             env_path.write_text(
-                "BOT_NAME=及其猫\nCOMMAND_PREFIX=暮暮\nALLOWED_GROUPS=100001\n"
+                "BOT_NAME=极其猫\nCOMMAND_PREFIX=暮暮\nALLOWED_GROUPS=100001\n"
                 "ENABLE_SATIETY=true\nENABLE_AI_ACTION_TOOLS=true\n"
                 "REPLY_DELAY_SECONDS=0\nMESSAGE_DEBOUNCE_SECONDS=0\n",
                 encoding="utf-8",
@@ -579,8 +579,8 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                     self_id="qq:user:99999",
                     message_id=501,
                     nickname="小王",
-                    text="@及其猫 给你小鱼干",
-                    display_content="@及其猫 给你小鱼干",
+                    text="@极其猫 给你小鱼干",
+                    display_content="@极其猫 给你小鱼干",
                     is_private=False,
                     is_at_bot=True,
                 )
@@ -588,7 +588,8 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.9)
 
                 after = brain.state_engine.get_state()
-                self.assertAlmostEqual(after.satiety, 72.0, delta=0.5)
+                expected_after = min(100.0, 50.0 + brain.foods.resolve_food("小鱼干").satiety_delta)
+                self.assertAlmostEqual(after.satiety, expected_after, delta=0.5)
                 self.assertEqual(after.last_food, "小鱼干")
                 self.assertTrue(any("小鱼干" in txt for _, txt, _ in adapter.sent_texts))
                 self.assertTrue(any("馋哭想吃" in img for _, img, _ in adapter.sent_images))

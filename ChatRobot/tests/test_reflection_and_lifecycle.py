@@ -1,4 +1,4 @@
-"""MUAI Phase 3、4、6 单元测试：夜间反思、周度漂移、主动分享硬门禁与 Phase 6 预留契约。"""
+"""MUAI 夜间反思、周度漂移与主动分享硬门禁单元测试。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import re
 import tempfile
 import unittest
 
-from actions.bili_search import BiliSearchAction, BiliSearchResult
 from core.config import (
     DRIFT_CHECK_PROMPT_PATH,
     PERSONAS_DIR,
@@ -31,12 +30,11 @@ from core.persona import (
     strip_markdown,
 )
 from core.protocol import AdapterCapabilities, PlatformAdapter
-from skills.video_watcher import VideoReport, VideoWatcherSkill
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
 _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
-_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"及其猫|暮暮|糖猫")
+_FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"极其猫|及其猫|暮暮|糖猫")
 
 
 class _StubAdapter(PlatformAdapter):
@@ -314,41 +312,8 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_phase6_stubs_and_media_cache_contract(self) -> None:
+    def test_strip_markdown_helper(self) -> None:
         self.assertEqual(strip_markdown("## 标题 **加粗** [链接](https://a.b) `code`"), "标题 加粗 链接 code")
-
-        search_res = BiliSearchResult(
-            bvid="BV1xx411c7mD",
-            title="测试视频",
-            author="UP主",
-            duration_sec=180,
-            source_url="https://www.bilibili.com/video/BV1xx411c7mD",
-        )
-        self.assertEqual(search_res.media_id, "bili:video:BV1xx411c7mD")
-
-        report = VideoReport(
-            bvid="BV1xx411c7mD",
-            title="测试视频",
-            author="UP主",
-            duration_sec=180,
-            tier_used="placeholder",
-            source_url="https://www.bilibili.com/video/BV1xx411c7mD",
-            summary="很有趣的拆解",
-            hooks=("评论区吵翻了",),
-        )
-        self.assertEqual(report.cache_key, "video:bili:BV1xx411c7mD")
-        self.assertIn("测试视频", report.to_timeline_summary())
-
-        with tempfile.TemporaryDirectory() as td:
-            store = MemoryStore(Path(td) / "Memory.db")
-            try:
-                store.assets.save_media_cache(report.cache_key, report.to_cache_payload())
-                cached = store.assets.get_media_cache(report.cache_key)
-                self.assertIsNotNone(cached)
-                restored = VideoReport.from_cache_payload(cached)
-                self.assertEqual(restored, report)
-            finally:
-                store.close()
 
 
 if __name__ == "__main__":

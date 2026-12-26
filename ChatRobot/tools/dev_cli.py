@@ -1,4 +1,4 @@
-"""及其猫本地测试与调试入口（无需登录真实 QQ 即可运行测试套件或交互模拟）。
+"""极其猫本地测试与调试入口（无需登录真实 QQ 即可运行测试套件或交互模拟）。
 
 单元测试与联调用例已按职责拆分至 `ChatRobot/tests/` 目录。
 
@@ -70,7 +70,7 @@ async def run_interactive_chat() -> None:
     session_id = "qq:group:100001"
 
     print("=" * 60)
-    print(f"及其猫本地群聊模拟器（测试库: {test_db_path.name}，不影响正式 memory.db）")
+    print(f"极其猫本地群聊模拟器（测试库: {test_db_path.name}，不影响正式 memory.db）")
     print("使用说明：")
     print("  - 直接输入文字：默认以「测试群友」身份和及其喵对话")
     print("  - 切换发言人：  小明: 晚上吃什么")

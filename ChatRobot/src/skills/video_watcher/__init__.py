@@ -58,11 +58,13 @@ class VideoWatcherSkill(BaseSkill):
             assets = memory.assets if memory is not None else None
             timeline = memory.timeline if memory is not None else None
             summary_caller = self._make_objective_llm_caller() if llm is not None else None
+            prompt_path = getattr(cfg, "video_watcher_prompt_path", None) if cfg is not None else None
             self.reader = VideoWatcherReader(
                 client=client,
                 assets=assets,
                 timeline=timeline,
                 summary_caller=summary_caller,
+                prompt_path=prompt_path,
             )
         self._search_action = BiliSearchAction(client=self.reader.client)
 

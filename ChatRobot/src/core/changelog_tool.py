@@ -25,7 +25,7 @@ from typing import Sequence
 # === 更新日志模板、意图识别与 Git 同步常数 ===
 # 新建 UPDATELOG.md 时写入的文件头注释说明
 _DEFAULT_HEADER: str = (
-    "# 及其猫（暮暮）版本更新日志\n"
+    "# MUAI（暮暮）版本更新日志\n"
     "# 说明：\n"
     "# - 本文件支持热读取（修改保存后立即生效，无需重启机器人）。\n"
     "# - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。\n"
@@ -65,7 +65,7 @@ _UPDATE_QUERY_KEYWORDS: tuple[str, ...] = (
 _UPDATE_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(最近|刚刚|这次|今天|上次).{0,6}(更新|升级|改动|优化|修复|新增|加了|改版)"),
     re.compile(r"(更新|升级|改版|迭代).{0,6}(什么|啥|哪些|了吗|日志|记录|内容)"),
-    re.compile(r"(你|暮暮|及其猫|机器人).{0,6}(变了|进化|多了|新增|学会).{0,4}(什么|啥|哪些)"),
+    re.compile(r"(你|暮暮|极其猫|及其猫|机器人).{0,6}(变了|进化|多了|新增|学会).{0,4}(什么|啥|哪些)"),
 )
 # 解析语义化版本号（如 `v0.1.6`）用于自动递增补丁位
 _SEMVER_RE = re.compile(r"^(v?)(\d+)\.(\d+)\.(\d+)$", re.IGNORECASE)
@@ -418,7 +418,7 @@ __version__: str = get_current_version()
 
 def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="及其猫（暮暮）版本更新日志管理工具（修改后机器人无需重启即可热感知）",
+        description="MUAI（暮暮）版本更新日志管理工具（修改后机器人无需重启即可热感知）",
     )
     parser.add_argument(
         "--file",

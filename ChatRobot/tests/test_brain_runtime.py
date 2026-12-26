@@ -65,7 +65,7 @@ class TestBrainRuntime(unittest.TestCase):
         try:
             root = Path(td)
             env_file = root / ".env"
-            env_file.write_text("BOT_NAME=及其猫\n", encoding="utf-8")
+            env_file.write_text("BOT_NAME=极其猫\n", encoding="utf-8")
             instances_dir = root / "instances"
 
             cfg = Settings(
@@ -99,7 +99,7 @@ class TestBrainRuntime(unittest.TestCase):
             env_file.write_text(
                 "\n".join(
                     [
-                        "BOT_NAME=及其猫",
+                        "BOT_NAME=极其猫",
                         "COMMAND_PREFIX=暮暮",
                         "ALLOWED_GROUPS=100001",
                         "ALLOWED_PRIVATE_USERS=10001",

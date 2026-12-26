@@ -163,7 +163,7 @@ class LLMErrorReporter:
     def set_notify_callback(self, callback: Callable[[LLMErrorEvent], Awaitable[bool]] | None) -> None:
         self._notify_callback = callback
 
-    def format_owner_dm(self, event: LLMErrorEvent, bot_name: str = "及其猫") -> str:
+    def format_owner_dm(self, event: LLMErrorEvent, bot_name: str = "暮暮") -> str:
         """格式化发送给主人的 QQ 私聊告警文本。"""
         short_summary = event.summary.replace("\r", " ").replace("\n", " ").strip()
         if len(short_summary) > _MAX_DM_SUMMARY_CHARS:

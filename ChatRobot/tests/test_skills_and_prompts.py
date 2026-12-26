@@ -58,7 +58,7 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8",
             )
             env_file = root / ".env"
-            env_file.write_text("BOT_NAME=及其猫\nKB_AUTO_SEARCH=true\nKB_MIN_SCORE=0.2\n", encoding="utf-8")
+            env_file.write_text("BOT_NAME=极其猫\nKB_AUTO_SEARCH=true\nKB_MIN_SCORE=0.2\n", encoding="utf-8")
 
             cfg = Settings(
                 env_path=env_file,

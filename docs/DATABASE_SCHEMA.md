@@ -1,4 +1,4 @@
-# GeminiChatRobot 数据库结构与自动构建说明
+# MUAI 数据库结构与自动构建说明
 
 > **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 4`），无需手动导入 `.sql` 文件。  
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
@@ -9,13 +9,13 @@
 
 由于 `ChatRobot/instances/` 与 `ChatRobot/runtime/` 默认位于 `.gitignore`（不随 Git 提交个人记忆数据），新拉取仓库后只需先执行一次**人设蓝图封存**，再启动机器人即可自动初始化全部数据库：
 
-```powershell
+```bash
 cd ChatRobot
-python -c "import sys; sys.path.insert(0, 'src'); from core.config import PERSONAS_DIR, INSTANCES_DIR; from core.persona import InstanceManager; InstanceManager(PERSONAS_DIR, INSTANCES_DIR).seal('jiqimao', 'jiqimao_main'); print('实例封存完成')"
+python tools/reseal_persona.py
 ```
 
-封存完成后会生成只读快照 `ChatRobot/instances/jiqimao_main/id_snapshot.md`；随后启动机器人（`python src/main.py` 或 `start.bat`），系统会自动创建：
-- `ChatRobot/instances/jiqimao_main/memory.db`（主记忆与 MUAI 状态库，WAL 模式）
+封存完成后会生成只读快照 `ChatRobot/instances/mumu_main/id_snapshot.md`；随后启动机器人（`python src/main.py` 或 `start.bat`），系统会自动创建：
+- `ChatRobot/instances/mumu_main/memory.db`（主记忆与 MUAI 状态库，WAL 模式）
 - `ChatRobot/runtime/knowledge.db`（本地共享攻略 RAG 向量索引库，WAL 模式）
 
 ---
@@ -23,9 +23,9 @@ python -c "import sys; sys.path.insert(0, 'src'); from core.config import PERSON
 ## 二、统一命名空间 ID 契约
 
 主库中所有会话与用户主键均采用跨平台命名空间字符串（由 `core/identifiers.py` 规范化）：
-- **群聊 / 频道**：`{platform}:group:{raw_id}`（例如 `qq:group:100001`、`bilibili:group:896365496`）
+- **群聊 / 频道**：`{platform}:group:{raw_id}`（例如 `qq:group:100001`、`bilibili:group:90001`）
 - **私聊**：`{platform}:dm:{raw_id}`（例如 `qq:dm:10001`）
-- **用户**：`{platform}:user:{raw_id}`（例如 `qq:user:10001`、`bilibili:user:333147736`）
+- **用户**：`{platform}:user:{raw_id}`（例如 `qq:user:10001`、`bilibili:user:100000001`）
 
 ---
 
