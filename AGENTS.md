@@ -8,7 +8,7 @@
 - 首轮检索默认跳过 `logs/`、`instances/`、`knowledge/`、`runtime/`、`stickers/`、`personas/`。这些目录包含运行数据、静态资源或人设正文，不是代码导航入口。
 - 配置键以 `ChatRobot/.env.example` 和 `src/core/config.py` 为唯一事实来源。不要凭记忆新增同义键或修改本地 `ChatRobot/.env`。
 - 变更涉及三个以上文件、核心状态机、并发、风控或持久化时，先列出目标、边界、文件清单和验收用例，再落盘。
-- 版本计划书只承载阶段性文件清单、协议细节和迁移步骤；本文件只保留跨版本稳定的硬契约。实施时按对应 `docs/v0.5.6`、`docs/v0.5.7` 或 `docs/v0.5.8` 计划逐阶段执行。
+- 版本计划书只承载阶段性文件清单、协议细节和迁移步骤；本文件只保留跨版本稳定的硬契约。实施时按对应的活跃版本计划逐阶段执行，已完成版本参考 `docs/archive/` 中的归档计划。
 
 ## 1. 目录与四层解耦边界
 
@@ -22,14 +22,20 @@ ChatRobot/
 ├── logs/                  # 三分流日志（bot.log 7天主业务 / error.log 14天告警 / http.log 3天网络；单测隔离不落盘）
 └── src/
     ├── core/              # 核心大脑与领域层（严禁直接 import integrations/* 或具体平台适配器）
-    │   ├── brain.py           # 主装配器与入站分发（仅依赖 core/protocol.py 抽象契约）
+    │   ├── brain.py           # 主装配器与公共入站编排（仅依赖 core/protocol.py 抽象契约）
+    │   ├── brain_dispatch.py  # 私聊指令、动作与回复调度分支
+    │   ├── brain_runtime.py   # 去重、会话锁、后台任务和主动调度状态
     │   ├── learning_scheduler.py # 长期学习、watched_video 闭环、自主探索与主动陪伴调度器
     │   ├── trigger_policy.py  # 群聊门控、物理信号、触发仲裁与自省/主人记忆上下文拼装
     │   ├── reply_pipeline.py  # 连发聚合、上下文筛选、模型生成与多气泡派发管线
+    │   ├── reply_context.py   # 纯历史上下文、多轮内容和回复去重辅助
+    │   ├── llm_context.py     # 纯提示词组装、响应提取和格式化辅助
+    │   ├── protocol.py        # 跨层协议、会话范围、执行结果、发布门禁与频道适配器契约
+    │   ├── config_values.py   # 纯配置值对象与环境变量解析
     │   ├── commands/          # 斜杠指令路由包（handler / memory_cmds / admin_cmds / bili_cmds，公开渠道一律跳过）
     │   ├── config.py          # 热重载配置 + update_env_key() 原子写回
     │   ├── listening_window.py# 群聊动态监听窗口（0 Token，仅作用于非公开群聊）
-    │   ├── persona/           # MUAI 单一生命体：state.py / cue_renderer.py / interests.py / reflection.py / lifecycle.py
+    │   ├── persona/           # MUAI 单一生命体：state.py / state_math.py / cue_renderer.py / interests.py / reflection.py / lifecycle.py
     │   ├── memory/            # SQLite 持久化（instances/<id>/memory.db，文件名保持与代码一致）
     │   └── knowledge/         # 外部领域知识库与自我知识库（两者职责隔离）
     ├── adapters/
@@ -73,6 +79,7 @@ ChatRobot/
 11. **身份映射默认关闭**：`identity_links` 只能通过独立 repository 访问，默认不参与跨平台记忆合并；不得按相同昵称、裸 ID 或模型推断自动创建或验证映射。SQLite 迁移和备份必须使用 `sqlite3.Connection.backup()`，测试不得写入生产实例数据库。
 12. **平台字段隔离**：B 站 `aid`、`cid`、`oid`、`rpid`、`root_rpid`、`parent_rpid` 只能存在于 B 站 integration DTO 或线程存储中；通用视频模型、时间线、消息协议和持久化只使用 `source_platform`、`source_id`、`source_ref_id` 等平台无关字段。
 13. **QQ / OneBot 分层与回滚**：`integrations/onebot_v11` 和 NapCat transport 不得依赖 `core`；QQ 适配器只能通过 `QQGateway` 工作。停止接收事件后才能取消 dispatch、关闭 API client 和 transport，关闭必须幂等。模块化切换必须保留 `legacy` 回滚入口，不能通过删库或删除兼容入口回滚。
+14. **核心公共协议收口**。`core/protocol.py` 是 `SessionScope`、`ExecutionResult`、`PublishGate`、`TaskSchedule` 和 `ChannelAdapter` 的唯一公共定义位置。`SessionScope` 提供不可变会话边界快照，`ExecutionResult` 区分完成值与失败信息，`PublishGate` 负责发布与拆泡门禁，`TaskSchedule` 使用单调时钟管理任务间隔，`ChannelAdapter` 作为结构化频道适配器协议。`PlatformAdapter` 继续保留为兼容基类。
 
 ## 3. 测试、安全与提交规范
 

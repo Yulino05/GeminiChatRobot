@@ -4,6 +4,14 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.5.6 | 2026-12-27 | 工程护栏、身份映射预留与核心渐进拆分
+- **工程门禁与测试分层**：固定显式包路径的增量 ruff/mypy 门禁，新增离线验收入口，并将测试按模块职责与主进程生命周期迁移到 `tests/modules/` 和 `tests/main_process/`
+- **schema v5 身份映射与文本消息 ID**：新增默认关闭的 `identity_links` repository 和 `Connection.backup()` 迁移回滚链路，统一外部消息 ID 的 `str | int | None` 输入与字符串存储边界，保持平台命名空间隔离
+- **核心大文件渐进拆分**：抽离配置值对象、回复上下文、LLM 上下文、状态数学、BotBrain 运行时与私聊分发协作者，保留既有公开导出与兼容入口
+- **公共协议契约**：落地 `SessionScope`、`ExecutionResult`、`PublishGate`、`TaskSchedule` 和 `ChannelAdapter`，接入回复发布门禁与主动任务调度，维持 QQ、B 站现有运行行为
+- **跨版本交接**：完成 QQ/NapCat 到 v0.5.8、B 站到 v0.5.7 的边界核对，未创建未来平台占位源码，未开启真实公开互动或触碰生产数据
+- **离线验收**：模块测试 142 项、主进程测试 22 项、根目录测试 164 项全部通过，Phase 6 收尾时无新增 Python 文件需要增量静态检查
+
 ## v0.5.5 | 2026-12-26 | V2 Harness 架构升级：精简人设与 Lorebook、原生多轮、按需记忆召回与运行期加固
 - **核心人设瘦身与按需设定库（`personas/mumu/persona.md` + `prompts/lexicon/persona_lore.txt` + `core/content_assets.py`）**：将常驻核心人设精简为纯 Markdown（旧全量版归档为 `persona_full_legacy.md`），将低频背景与梗设定拆入 `persona_lore.txt` 按近期语境动态召回（支持 `PROMPT_PROFILE`、`ENABLE_PERSONA_LORE`、`PERSONA_LORE_MAX_ITEMS`、`PERSONA_LORE_SCAN_MESSAGES`、`PERSONA_LORE_TIME_COOLDOWN_SEC` 热重载），显著压低常驻系统提示词负担并减少跨语境误触发；同步修复 `InstanceManager` 对无 YAML frontmatter 的纯 Markdown `id_snapshot.md` 封存与指纹校验
 - **原生 `user/model` 多轮轨迹与纯时间序上下文（`core/reply_pipeline.py` + `core/llm.py` + `core/config.py`）**：新增 `ENABLE_NATIVE_MULTITURN` 与 `CONTEXT_MODE=chronological`（配套 `CONTEXT_WINDOW_SIZE`、`CONTEXT_STALE_MEDIA_HOURS`、跨日 `--- MM-DD ---` 分隔线与 `slim` 精简尾部），保留 `legacy_split` 与开关无损回退；同步精简回复管线、人设状态提示渲染与主人记忆提炼流程，兼容表情包反引号清理并调宽后台结构化 JSON 输出预算

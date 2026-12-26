@@ -119,3 +119,97 @@ Protocol boundary, compatibility, reply pipeline, listening window, and Brain
 runtime tests passed. The full offline suite passed 164 tests. Ruff and mypy
 passed for the changed production modules and compatibility test, and no
 protected configuration, instance, persona, log, or runtime path changed.
+
+## Phase 4 and Phase 5 handoff review record
+
+This review records the v0.5.6 handoff boundary for QQ/NapCat and Bilibili.
+It does not create future-version source directories, adapters, integrations,
+configuration keys, credentials, logs, or platform interaction entry points.
+
+### QQ/NapCat handoff to v0.5.8
+
+The current compatibility entry points remain `src/adapters/napcat.py` and
+`src/adapters/napcat_parser.py`. `NapCatAdapter` still owns the existing
+OneBot v11 WebSocket lifecycle and standard message conversion path. The
+current `core.protocol` adapter contract and external message ID normalization
+remain the shared boundary.
+
+The following v0.5.8 locations are intentionally absent and must be created
+only by the v0.5.8 implementation phases:
+
+- `src/adapters/qq/`
+- `src/integrations/onebot_v11/`
+- `src/integrations/napcat/`
+- `tests/modules/test_onebot_gateway.py`
+- `tests/modules/test_qq_adapter.py`
+- `tests/main_process/test_qq_adapter_lifecycle.py`
+
+The planned ownership boundary is recorded for the next version. OneBot DTOs,
+events, parser logic, API echo handling, heartbeat and transport belong under
+`integrations/onebot_v11/` and `integrations/napcat/`. `QQGateway` is the
+adapter-facing facade. A future `adapters/qq/` implementation owns conversion
+between OneBot DTOs and `IncomingMessage`, capability declarations, and QQ
+send operations. `main.py` will remain the lifecycle assembly point. The
+legacy NapCat entry points and QQ namespace IDs must remain available during
+the migration and rollback window.
+
+No QQ or NapCat production file, configuration, WebSocket behavior, or test
+logic changed during this handoff review.
+
+### Bilibili handoff to v0.5.7
+
+The existing read-only components remain in place. They are
+`src/adapters/bilibili/adapter.py`, `src/integrations/bilibili/`,
+`src/skills/video_watcher/`, `src/core/learning_scheduler.py`,
+`src/core/brain.py`, `src/core/config.py`, and
+`src/core/commands/bili_cmds.py`. Existing tests remain under
+`tests/modules/test_bili_adapter.py` and `tests/modules/test_video_watcher.py`.
+
+The future `src/adapters/bilibili/thread_store.py` file is intentionally absent.
+No public comment, road-user reply, `reply_and_at` thread implementation,
+credential renewal flow, owner notification flow, or new Bilibili log file was
+added by v0.5.6.
+
+The v0.5.7 boundary is recorded as follows. Bilibili integration owns platform
+credentials, thread storage, Bilibili-specific identifiers, and client DTOs.
+The video skill consumes injected platform-neutral protocols such as
+`VideoSourceClient` and `browse_once()`. The scheduler consumes the public
+browse port instead of adapter internals. Generic video reports, timelines,
+media cache metadata, and core protocols continue to use platform-neutral
+source fields. Existing `video:bili:<bvid>` cache keys and `watched_video`
+source references remain unchanged.
+
+The v0.5.7 public interaction gate remains a future-version concern. It must
+require explicit comment mode, a whitelist, thread ownership, healthy limits,
+an open 412 breaker, and an approved `BILI_DRY_RUN=false` window. The common
+public-channel reply path remains isolated from this future Bilibili-specific
+entry point.
+
+No Bilibili adapter, integration, video skill, credential, log, local `.env`,
+or test logic changed during this handoff review.
+
+### Handoff acceptance
+
+The expected future directories and test placeholders are absent. Existing
+legacy compatibility entries and current read-only Bilibili paths are present.
+The three offline discovery commands passed with 142 module tests, 22 main
+process tests, and 164 root tests. No protected path changed, and no real QQ,
+NapCat, Bilibili, HTTP, WebSocket, credential, or LLM operation was used.
+
+## Phase 6 release closure result record
+
+The final offline gate completed successfully. `tools/verify_offline.py` passed
+the offline unittest suite with 164 tests. Its incremental ruff and mypy step
+reported no changed Python files because this phase changed documentation only.
+The preceding Phase 3 production and compatibility files already passed the
+incremental ruff and mypy gate.
+
+The read-only review confirmed that identity links remain opt-in and repository
+isolated, public-channel owner memory remains blocked, the v4 to v5 migration
+keeps its backup and rollback path, and no future QQ/NapCat or Bilibili public
+interaction placeholder was created. The protected path scan remained empty.
+
+`AGENTS.md` now records the stable core protocol contracts and the split core
+module map. `docs/UPDATELOG.md` now contains the v0.5.6 release entry. The
+completed v0.5.6 plan is archived under `docs/archive/` and the active v0.5.7
+plan now points to that archived prerequisite.
