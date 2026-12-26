@@ -17,6 +17,32 @@ from core.memory import StoredMessage
 
 
 class TestContextAttention(unittest.TestCase):
+    def test_chronological_mode_preserves_order_and_marks_self(self) -> None:
+        now = int(time.time())
+        sid = "qq:group:1"
+        messages = [
+            StoredMessage(1, sid, 1, "qq:user:1", "甲", "user", "前因", [], "", now - 20),
+            StoredMessage(2, sid, 2, "qq:user:0", "暮暮", "assistant", "接住", [], "", now - 10),
+            StoredMessage(3, sid, 3, "qq:user:2", "乙", "user", "后果", [], "", now),
+        ]
+        engine = ContextAttentionEngine()
+        result = engine.select(candidates=messages, current_user_ids={"qq:user:2"}, context_mode="chronological")
+        rendered = engine.format_for_prompt(result, chronological=True)
+        self.assertLess(rendered.index("前因"), rendered.index("接住"))
+        self.assertIn("暮暮(你自己)", rendered)
+
+    def test_chronological_mode_filters_stale_media(self) -> None:
+        now = int(time.time())
+        sid = "qq:group:1"
+        messages = [
+            StoredMessage(1, sid, 1, "qq:user:1", "甲", "user", "[图片/表情包]", [], "", now - 6 * 3600),
+            StoredMessage(2, sid, 2, "qq:user:1", "甲", "user", "新消息", [], "", now),
+        ]
+        result = ContextAttentionEngine().select(
+            candidates=messages, current_user_ids={"qq:user:1"}, context_mode="chronological", stale_media_hours=4
+        )
+        self.assertEqual([m.id for m in result.selected_messages], [2])
+
     def test_context_budget_and_layered_selection(self) -> None:
         now_ts = int(time.time())
         sid = "qq:group:100001"

@@ -11,6 +11,120 @@ from typing import Any, Sequence
 
 from core.identifiers import SessionId, normalize_session_id
 
+
+@dataclass(frozen=True)
+class PersonaLoreEntry:
+    keywords: tuple[str, ...]
+    time_window: tuple[int, int] | None
+    content: str
+
+
+def in_time_window(hour: int, window: tuple[int, int]) -> bool:
+    start, end = window
+    if start <= end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+class PersonaLoreManager:
+    """按 mtime 热加载人设彩蛋词典，未命中时保持 0 字符注入。"""
+
+    def __init__(self, file_path: Path | str) -> None:
+        self.file_path = Path(file_path)
+        self._cached_sig: tuple[int, int] | None = None
+        self._cached_entries: list[PersonaLoreEntry] = []
+
+    def _signature(self) -> tuple[int, int] | None:
+        try:
+            stat = self.file_path.stat()
+            return stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
+
+    def load_entries(self) -> list[PersonaLoreEntry]:
+        sig = self._signature()
+        if sig is None:
+            self._cached_sig, self._cached_entries = None, []
+            return []
+        if sig == self._cached_sig:
+            return list(self._cached_entries)
+        try:
+            lines = self.file_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        entries: list[PersonaLoreEntry] = []
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#") or "|" not in line:
+                continue
+            left, content = (part.strip() for part in line.split("|", 1))
+            if not content:
+                continue
+            keywords: list[str] = []
+            time_window: tuple[int, int] | None = None
+            for token in re.split(r"[,，、]", left):
+                token = token.strip()
+                match = re.fullmatch(r"\[TIME:(\d{1,2})-(\d{1,2})\]", token, re.IGNORECASE)
+                if match:
+                    start, end = int(match.group(1)), int(match.group(2))
+                    if start < 24 and end < 24:
+                        time_window = (start, end)
+                    continue
+                if token:
+                    keywords.append(token.lower())
+            entries.append(PersonaLoreEntry(tuple(keywords), time_window, content))
+        self._cached_sig, self._cached_entries = sig, entries
+        return list(entries)
+
+    def match(
+        self,
+        trigger_text: str,
+        recent_user_texts: Sequence[str],
+        *,
+        now_hour: int,
+        max_items: int = 2,
+    ) -> list[str]:
+        current = (trigger_text or "").lower()
+        history = [(text or "").lower() for text in recent_user_texts]
+        current_hits: list[str] = []
+        history_hits: list[str] = []
+        for entry in self.load_entries():
+            if entry.time_window is not None and not in_time_window(now_hour, entry.time_window):
+                continue
+            if not entry.keywords:
+                continue
+            current_match = any(keyword in current for keyword in entry.keywords)
+            history_match = any(any(keyword in text for keyword in entry.keywords) for text in history)
+            if current_match:
+                current_hits.append(entry.content)
+            elif history_match:
+                history_hits.append(entry.content)
+        return (current_hits + history_hits)[: max(0, int(max_items))]
+
+
+def match_persona_lore(
+    trigger_text: str,
+    recent_user_texts: list[str],
+    entries: list[PersonaLoreEntry],
+    now_hour: int,
+    max_items: int = 2,
+) -> list[str]:
+    """纯函数版本，供离线测试和调用方使用。"""
+    current = (trigger_text or "").lower()
+    history = [(text or "").lower() for text in recent_user_texts]
+    current_hits: list[str] = []
+    history_hits: list[str] = []
+    for entry in entries:
+        if entry.time_window is not None and not in_time_window(now_hour, entry.time_window):
+            continue
+        if not entry.keywords:
+            continue
+        if any(k in current for k in entry.keywords):
+            current_hits.append(entry.content)
+        elif any(any(k in text for k in entry.keywords) for text in history):
+            history_hits.append(entry.content)
+    return (current_hits + history_hits)[: max(0, int(max_items))]
+
 # 支持自动扫描入库的本地表情包图片文件扩展名集合
 _STICKER_EXTENSIONS: set[str] = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 # 提取回复末尾表情包标签的正则（兼容 [sticker:xxx]、[表情:xxx]、[发了表情包:xxx]、裸 [表情包] 及可选反引号包裹）

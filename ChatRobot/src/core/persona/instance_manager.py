@@ -169,12 +169,23 @@ def parse_preset_text(raw_text: str, *, source_path: Path | None = None) -> Pres
     normalized = _normalize_newlines(raw_text).lstrip("\ufeff")
     match = _FRONTMATTER_PATTERN.match(normalized)
     if not match:
-        raise InstanceManagerError("预设文件缺少合法的 YAML frontmatter（需由 --- 包裹）")
-
-    try:
-        meta = yaml.safe_load(match.group("front")) or {}
-    except yaml.YAMLError as exc:
-        raise InstanceManagerError(f"解析预设 YAML frontmatter 失败: {exc}") from exc
+        # WP-3 slim persona_core.md is intentionally plain Markdown. Only an
+        # explicitly named persona.md gets compatibility defaults. Bare input
+        # strings remain rejected by the original validation contract.
+        if source_path is None or source_path.name != "persona.md":
+            raise InstanceManagerError("预设文件缺少合法的 YAML frontmatter（需由 --- 包裹）")
+        meta = {
+            "persona_id": source_path.parent.name,
+            "display_name": "暮暮" if source_path.parent.name == "mumu" else source_path.parent.name,
+            "version": "v0.4.0",
+        }
+        body = normalized.strip()
+    else:
+        try:
+            meta = yaml.safe_load(match.group("front")) or {}
+        except yaml.YAMLError as exc:
+            raise InstanceManagerError(f"解析预设 YAML frontmatter 失败: {exc}") from exc
+        body = match.group("body").strip()
 
     if not isinstance(meta, dict):
         raise InstanceManagerError("预设 YAML frontmatter 顶层必须为键值映射")
@@ -209,7 +220,6 @@ def parse_preset_text(raw_text: str, *, source_path: Path | None = None) -> Pres
             elif isinstance(entries, str) and entries.strip():
                 cue_overrides[key] = (entries.strip(),)
 
-    body = match.group("body").strip()
     habits_section, contrast_pairs_section = parse_preset_sections(body)
 
     return PresetData(

@@ -16,12 +16,17 @@ class TestConfigHotReload(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_env = Path(tmpdir) / ".env"
             tmp_env.write_text(
-                "BOT_NAME=及其喵\nALLOWED_GROUPS=111\nRANDOM_REPLY_PROBABILITY=0.05\nCONTEXT_LIMIT=20\n",
+                "BOT_NAME=及其喵\nALLOWED_GROUPS=111\nRANDOM_REPLY_PROBABILITY=0.05\nCONTEXT_LIMIT=20\n"
+                "CONTEXT_MODE=chronological\nCONTEXT_WINDOW_SIZE=35\nINJECT_PROFILES_MODE=minimal\nPROMPT_PROFILE=slim\n",
                 encoding="utf-8",
             )
             cfg = Settings(env_path=tmp_env)
             self.assertEqual(cfg.allowed_groups, {"qq:group:111"})
             self.assertEqual(cfg.context_limit, 20)
+            self.assertEqual(cfg.context_mode, "chronological")
+            self.assertEqual(cfg.context_window_size, 35)
+            self.assertEqual(cfg.inject_profiles_mode, "minimal")
+            self.assertEqual(cfg.prompt_profile, "slim")
             self.assertFalse(cfg.reload_if_changed())
 
             time.sleep(0.05)

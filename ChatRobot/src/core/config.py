@@ -60,6 +60,7 @@ MEMES_PATH: Path = LEXICON_DIR / "memes.txt"
 FOODS_PATH: Path = LEXICON_DIR / "foods.txt"
 KEYWORD_STICKERS_PATH: Path = LEXICON_DIR / "keyword_stickers.txt"
 ATTENTION_KEYWORDS_PATH: Path = LEXICON_DIR / "attention_keywords.txt"
+PERSONA_LORE_PATH: Path = LEXICON_DIR / "persona_lore.txt"
 # 可插拔技能提示词与配置目录
 SKILL_PROMPTS_DIR: Path = PROMPTS_DIR / "skills"
 STAR_CITIZEN_SKILL_PATH: Path = SKILL_PROMPTS_DIR / "star_citizen_guide.md"
@@ -332,6 +333,7 @@ class Settings:
     foods_path: Path = FOODS_PATH
     keyword_stickers_path: Path = KEYWORD_STICKERS_PATH
     attention_keywords_path: Path = ATTENTION_KEYWORDS_PATH
+    persona_lore_path: Path = PERSONA_LORE_PATH
     changelog_path: Path = CHANGELOG_PATH
     stickers_dir: Path = STICKERS_DIR
     knowledge_dir: Path = KNOWLEDGE_DIR
@@ -373,7 +375,10 @@ class Settings:
 
     # 上下文、节奏与风控
     context_limit: int = 25
+    context_mode: str = "chronological"
+    context_window_size: int = 35
     context_max_age_hours: float = 24.0
+    context_stale_media_hours: float = 4.0
     enable_context_attention: bool = True
     enable_attention_activation: bool = True
     attention_wake_threshold: float = 0.72
@@ -404,7 +409,13 @@ class Settings:
     random_listen_window_range: tuple[float, float] = (90.0, 180.0)
     random_listen_roll_cooldown_seconds: float = 90.0
     listen_max_duty_cycle: float = 0.15
-    dormant_ring_buffer_size: int = 15
+    dormant_ring_buffer_size: int = 35
+    inject_profiles_mode: str = "minimal"
+    prompt_profile: str = "slim"
+    enable_persona_lore: bool = True
+    persona_lore_max_items: int = 2
+    persona_lore_scan_messages: int = 3
+    persona_lore_time_cooldown_sec: float = 1800.0
     enable_satiety: bool = True
     satiety_decay_per_hour: float = 8.0
     enable_video_watcher: bool = True
@@ -540,6 +551,16 @@ class Settings:
             fallback=self.context_limit,
             field_name="CONTEXT_LIMIT",
             min_val=1,
+        )
+        raw_context_mode = env.get("CONTEXT_MODE", self.context_mode).strip().lower()
+        self.context_mode = raw_context_mode if raw_context_mode in {"chronological", "legacy_split"} else self.context_mode
+        self.context_window_size = _safe_int(
+            env.get("CONTEXT_WINDOW_SIZE", ""), fallback=self.context_window_size,
+            field_name="CONTEXT_WINDOW_SIZE", min_val=1,
+        )
+        self.context_stale_media_hours = _safe_float(
+            env.get("CONTEXT_STALE_MEDIA_HOURS", ""), fallback=self.context_stale_media_hours,
+            field_name="CONTEXT_STALE_MEDIA_HOURS", min_val=0.0,
         )
         self.context_max_age_hours = _safe_float(
             env.get("CONTEXT_MAX_AGE_HOURS", ""),
@@ -721,6 +742,23 @@ class Settings:
             fallback=self.dormant_ring_buffer_size,
             field_name="DORMANT_RING_BUFFER_SIZE",
             min_val=0,
+        )
+        raw_profiles_mode = env.get("INJECT_PROFILES_MODE", self.inject_profiles_mode).strip().lower()
+        self.inject_profiles_mode = raw_profiles_mode if raw_profiles_mode in {"minimal", "full", "off"} else self.inject_profiles_mode
+        raw_prompt_profile = env.get("PROMPT_PROFILE", self.prompt_profile).strip().lower()
+        self.prompt_profile = raw_prompt_profile if raw_prompt_profile in {"slim", "full"} else self.prompt_profile
+        self.enable_persona_lore = _parse_bool(env.get("ENABLE_PERSONA_LORE", ""), default=True)
+        self.persona_lore_max_items = _safe_int(
+            env.get("PERSONA_LORE_MAX_ITEMS", ""), fallback=self.persona_lore_max_items,
+            field_name="PERSONA_LORE_MAX_ITEMS", min_val=0,
+        )
+        self.persona_lore_scan_messages = _safe_int(
+            env.get("PERSONA_LORE_SCAN_MESSAGES", ""), fallback=self.persona_lore_scan_messages,
+            field_name="PERSONA_LORE_SCAN_MESSAGES", min_val=0,
+        )
+        self.persona_lore_time_cooldown_sec = _safe_float(
+            env.get("PERSONA_LORE_TIME_COOLDOWN_SEC", ""), fallback=self.persona_lore_time_cooldown_sec,
+            field_name="PERSONA_LORE_TIME_COOLDOWN_SEC", min_val=0.0,
         )
         self.enable_satiety = _parse_bool(env.get("ENABLE_SATIETY", ""), default=True)
         self.satiety_decay_per_hour = _safe_float(
@@ -961,6 +999,9 @@ class Settings:
     @property
     def system_prompt(self) -> str:
         """从当前激活实例的只读 `id_snapshot.md` 渲染固定系统前缀（确保 /查梗 等路径与主对话人设一致）。"""
+        if self.prompt_profile == "slim":
+            slim_path = self.personas_dir / self.active_instance_id.removesuffix("_main") / "persona.md"
+            return self._read_prompt_file(slim_path, DEFAULT_SYSTEM_PROMPT)
         snapshot_path = self.active_instance_dir / "id_snapshot.md"
         if snapshot_path.is_file():
             try:

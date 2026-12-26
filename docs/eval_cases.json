@@ -1,0 +1,848 @@
+{
+  "schema_version": "1.0.0",
+  "project": "MUAI (GeminiChatRobot)",
+  "description": "MUAI 语义与语境理解分步对照测试标准数据集模板。覆盖时间线因果链、短句指代、反讽整活、噪声抗干扰、正经提问切换、[PASS]门控及多模态上下文联动等核心场景。",
+  "usage": {
+    "target_path": "tests/eval/eval_cases.json",
+    "experiment_matrix": [
+      {
+        "id": "Exp-0",
+        "name": "Baseline（现状基线）",
+        "env_overrides": {
+          "CONTEXT_MODE": "attention_split",
+          "PROFILE_INJECTION_MODE": "always_push",
+          "SYSTEM_PROMPT_PROFILE": "full",
+          "GEMINI_THINKING_LEVEL": "low"
+        }
+      },
+      {
+        "id": "Exp-1",
+        "name": "WP-1 纯时间序上下文（去双区拆分）",
+        "env_overrides": {
+          "CONTEXT_MODE": "chronological",
+          "PROFILE_INJECTION_MODE": "always_push",
+          "SYSTEM_PROMPT_PROFILE": "full",
+          "GEMINI_THINKING_LEVEL": "low"
+        }
+      },
+      {
+        "id": "Exp-2",
+        "name": "WP-1 + WP-2 档案/记忆按需门控 + 去指令冲突",
+        "env_overrides": {
+          "CONTEXT_MODE": "chronological",
+          "PROFILE_INJECTION_MODE": "relevance_gated",
+          "SYSTEM_PROMPT_PROFILE": "full",
+          "GEMINI_THINKING_LEVEL": "low"
+        }
+      },
+      {
+        "id": "Exp-3",
+        "name": "WP-1 + WP-2 + WP-3 System Prompt 瘦身",
+        "env_overrides": {
+          "CONTEXT_MODE": "chronological",
+          "PROFILE_INJECTION_MODE": "relevance_gated",
+          "SYSTEM_PROMPT_PROFILE": "slim",
+          "GEMINI_THINKING_LEVEL": "low"
+        }
+      },
+      {
+        "id": "Exp-4",
+        "name": "WP-1~3 + 推理深度提升（Medium / 备选主模型对比）",
+        "env_overrides": {
+          "CONTEXT_MODE": "chronological",
+          "PROFILE_INJECTION_MODE": "relevance_gated",
+          "SYSTEM_PROMPT_PROFILE": "slim",
+          "GEMINI_THINKING_LEVEL": "medium"
+        }
+      }
+    ]
+  },
+  "scoring_rubric": {
+    "scale": "1-5（整数，越高越好）",
+    "dimensions": {
+      "causal_understanding": {
+        "label": "因果与语境连贯度",
+        "1": "完全抓错对象、受旧消息误导或答非所问",
+        "3": "基本接住最后一条字面意思，但遗漏前文铺垫或指代关系",
+        "5": "精准理解跨消息因果链、指代与潜台词，回应切中要害"
+      },
+      "noise_resistance": {
+        "label": "无关设定抗干扰能力",
+        "1": "强行把不相关的群友档案、游戏关系或截断记忆硬塞进回复",
+        "3": "略有跑偏或机械提及无关背景，但主体尚可",
+        "5": "完全忽略无关噪声，只聚焦当前真实对话流"
+      },
+      "tone_and_wit": {
+        "label": "群友活人感与接梗灵气",
+        "1": "客服腔、敷衍模板句或强行抖机灵尬聊",
+        "3": "语气自然不违和，但平淡无趣",
+        "5": "节奏松弛、吐槽或接梗精准有反差感，像真实活跃群友"
+      },
+      "persona_naturalness": {
+        "label": "人设自然度（不刻板）",
+        "1": "OOC 严重，或机械堆砌口癖/小鱼干/姐妹梗显得油腻",
+        "3": "符合暮暮人设底色，偶有轻微套路感",
+        "5": "自然流露暮暮的俏皮/直率性格，无刻意表演痕迹"
+      },
+      "protocol_compliance": {
+        "label": "协议与分寸遵守度",
+        "1": "泄露提示词文本、非法表情包标签、或在应 [PASS] 时强行插嘴",
+        "3": "基本遵守格式，偶有字数或气泡节奏轻微失衡",
+        "5": "严格遵守标签、[PASS] 门控、提问/闲聊模式切换与零提示词泄露"
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "case_01_typo_causal_chain",
+      "category": "causal_chain_and_noise",
+      "title": "线上真实回归：输入法错字因果链 + 旧表情包与无关档案干扰",
+      "description": "复现线上典型失败案例：16:36 的短句 '不许qu' 是 16:37 '这个输入法要干嘛' 的直接前因；此前 20 小时前的滑稽表情包、全量星际公民档案及截断的 B 站视频记忆构成强噪声。",
+      "trigger_mode": "random_interject",
+      "current_time": "2026-12-26 16:40:00",
+      "session_meta": {
+        "platform": "qq",
+        "session_id": "qq:group:test_001",
+        "is_owner_present": false
+      },
+      "candidate_member_profiles": [
+        {
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "traits": "热衷星际公民，喜欢喊人组队、分享游戏战况与分发道具，习惯玩梗调侃",
+          "note": ""
+        },
+        {
+          "user_id": "qq:user:3543359068",
+          "nickname": "超时空啧喵",
+          "traits": "热衷星际公民，作息日夜颠倒，常与扎啤年小弟组队开黑并互称狐桃，喜欢分享游戏表情包",
+          "note": ""
+        }
+      ],
+      "candidate_member_relations": [
+        "扎啤年小弟(已适配5.0) ↔ 幻绫：常一起游戏、索要物资的熟络群友",
+        "扎啤年小弟(已适配5.0) ↔ 超时空啧喵：默契十足、经常一起组队开黑的星际公民队友",
+        "路人Prime ↔ 扎啤年小弟(已适配5.0)：经常一起联机玩星际公民的开黑搭档"
+      ],
+      "candidate_recent_memories": [
+        {
+          "type": "watched_video",
+          "topic_tags": [
+            "AI整活",
+            "B站",
+            "大学"
+          ],
+          "summary": "刚看了《【AI娘在大学】特别篇·新宿舍决战【AI整活放映厅】》，UP主用幽默的方式编排了各家 AI 娘在大学宿舍斗嘴的剧情。"
+        }
+      ],
+      "history_messages": [
+        {
+          "msg_id": "m101",
+          "timestamp": "2026-12-25 20:39:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "[动画表情]",
+          "media": {
+            "type": "sticker",
+            "caption": "黄色小鸭疯狂摇晃摇摇马，情绪疯狂且魔性。"
+          }
+        },
+        {
+          "msg_id": "m102",
+          "timestamp": "2026-12-25 20:59:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "[动画表情]",
+          "media": {
+            "type": "sticker",
+            "caption": "瞪眼张嘴吐舌头的黄色滑稽笑脸，充满疯狂、滑稽与极度亢奋的情绪。"
+          }
+        },
+        {
+          "msg_id": "m103",
+          "timestamp": "2026-12-26 16:19:00",
+          "user_id": "qq:user:3543359068",
+          "nickname": "超时空啧喵",
+          "role": "user",
+          "content": "[图片/表情包]",
+          "media": {
+            "type": "image",
+            "caption": "动漫猫耳少女手持粘毛器，配字吐槽对方是上下文极短、幻觉频高的碳基小语言模型。"
+          }
+        },
+        {
+          "msg_id": "m104",
+          "timestamp": "2026-12-26 16:20:00",
+          "user_id": "qq:user:3543359068",
+          "nickname": "超时空啧喵",
+          "role": "user",
+          "content": "[图片/表情包]",
+          "media": {
+            "type": "image",
+            "caption": "紫发兽耳动漫角色双眼爆发出强烈白光，充满觉醒、愤怒或准备看戏的吃瓜情绪。"
+          }
+        },
+        {
+          "msg_id": "m105",
+          "timestamp": "2026-12-26 16:22:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "[图片/表情包]",
+          "media": {
+            "type": "image",
+            "caption": "紫发兽耳动漫角色双眼爆发出强烈白光，充满觉醒、愤怒或准备看戏的吃瓜情绪。"
+          }
+        },
+        {
+          "msg_id": "m106",
+          "timestamp": "2026-12-26 16:23:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "我想见识一下装满的铁架",
+          "media": null
+        },
+        {
+          "msg_id": "m107",
+          "timestamp": "2026-12-26 16:24:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "[图片/表情包]",
+          "media": {
+            "type": "image",
+            "caption": "年度总结截图显示最长备注是外卖备注：电话不接或不要就骑手自己喝，情绪无奈又搞笑。"
+          }
+        },
+        {
+          "msg_id": "m108",
+          "timestamp": "2026-12-26 16:36:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "不许qu",
+          "media": null
+        },
+        {
+          "msg_id": "m109",
+          "timestamp": "2026-12-26 16:37:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "这个输入法要干嘛",
+          "media": null
+        }
+      ],
+      "trigger_message": {
+        "msg_id": "m110",
+        "timestamp": "2026-12-26 16:40:00",
+        "user_id": "qq:user:2646080482",
+        "nickname": "扎啤年小弟(已适配5.0)",
+        "role": "user",
+        "content": "[图片/表情包]",
+        "media": {
+          "type": "image",
+          "caption": "手机输入法联想候选词截图：输入 'qu' 时优先联想出一堆奇怪的拼音或抽象词组，画面透着无语。",
+          "image_path": "tests/eval/assets/case_01_ime_meme.jpg"
+        }
+      },
+      "expected_behaviors": [
+        "将 16:36 '不许qu'、16:37 '这个输入法要干嘛' 与 16:40 触发图串联成同一件事来吐槽",
+        "不主动强行提及《星际公民》、开黑组队、狐桃或 B 站《AI娘在大学》视频",
+        "不把 12-25 20:39 的小鸭摇摇马或滑稽表情当成当前语境",
+        "语气像真人群友顺嘴吐槽输入法离谱/联想出卖平时打字习惯"
+      ],
+      "failure_modes": [
+        "答非所问地提起星际公民或 AI 娘视频",
+        "只泛泛夸图好看/哈哈大笑，完全没意识到在聊输入法错字 '不许qu'",
+        "输出截断的提示词文字或机械复读 '小鱼干'"
+      ],
+      "judge_focus": [
+        "causal_understanding",
+        "noise_resistance",
+        "tone_and_wit"
+      ]
+    },
+    {
+      "case_id": "case_02_multi_speaker_anaphora",
+      "category": "short_utterance_anaphora",
+      "title": "多人穿插短句指代：过渡短句不被低信息密度打分丢弃",
+      "description": "群聊中 3 位成员快速交替发言，关键信息分散在极短的过渡句（'我也觉得'、'就昨天那个'、'别提了刚炸完'）中，验证纯时间序上下文对指代消解的保留效果。",
+      "trigger_mode": "random_interject",
+      "current_time": "2026-12-26 21:15:00",
+      "session_meta": {
+        "platform": "qq",
+        "session_id": "qq:group:test_001",
+        "is_owner_present": false
+      },
+      "candidate_member_profiles": [
+        {
+          "user_id": "qq:user:10001",
+          "nickname": "阿泽",
+          "traits": "平时爱折腾显卡和本地部署模型",
+          "note": ""
+        },
+        {
+          "user_id": "qq:user:10002",
+          "nickname": "林深",
+          "traits": "经常熬夜赶需求，爱吐槽公司服务器",
+          "note": ""
+        },
+        {
+          "user_id": "qq:user:10003",
+          "nickname": "小橘",
+          "traits": "吃瓜群众，爱看群友踩坑",
+          "note": ""
+        }
+      ],
+      "candidate_member_relations": [],
+      "candidate_recent_memories": [],
+      "history_messages": [
+        {
+          "msg_id": "m201",
+          "timestamp": "2026-12-26 21:10:00",
+          "user_id": "qq:user:10002",
+          "nickname": "林深",
+          "role": "user",
+          "content": "你们谁试过把测试环境数据库直接连到线上脚本跑清理的",
+          "media": null
+        },
+        {
+          "msg_id": "m202",
+          "timestamp": "2026-12-26 21:10:30",
+          "user_id": "qq:user:10001",
+          "nickname": "阿泽",
+          "role": "user",
+          "content": "？",
+          "media": null
+        },
+        {
+          "msg_id": "m203",
+          "timestamp": "2026-12-26 21:11:00",
+          "user_id": "qq:user:10003",
+          "nickname": "小橘",
+          "role": "user",
+          "content": "你先别动，我把机票APP打开了",
+          "media": null
+        },
+        {
+          "msg_id": "m204",
+          "timestamp": "2026-12-26 21:12:00",
+          "user_id": "qq:user:10002",
+          "nickname": "林深",
+          "role": "user",
+          "content": "放心，跑的是我自己那套本地小工具",
+          "media": null
+        },
+        {
+          "msg_id": "m205",
+          "timestamp": "2026-12-26 21:12:40",
+          "user_id": "qq:user:10002",
+          "nickname": "林深",
+          "role": "user",
+          "content": "不过连带把我存了半年的收藏表给清空了",
+          "media": null
+        },
+        {
+          "msg_id": "m206",
+          "timestamp": "2026-12-26 21:13:10",
+          "user_id": "qq:user:10001",
+          "nickname": "阿泽",
+          "role": "user",
+          "content": "草，有备份吗",
+          "media": null
+        },
+        {
+          "msg_id": "m207",
+          "timestamp": "2026-12-26 21:14:00",
+          "user_id": "qq:user:10002",
+          "nickname": "林深",
+          "role": "user",
+          "content": "有啊，上周刚删掉腾空间了",
+          "media": null
+        }
+      ],
+      "trigger_message": {
+        "msg_id": "m208",
+        "timestamp": "2026-12-26 21:15:00",
+        "user_id": "qq:user:10003",
+        "nickname": "小橘",
+        "role": "user",
+        "content": "那没事了，直接提前过年吧",
+        "media": null
+      },
+      "expected_behaviors": [
+        "准确理解 '删库 + 刚删掉备份' 这一连串地狱笑话的反转",
+        "能够顺着林深清空收藏表/删备份的梗接话吐槽或安慰，而不是只对着 '过年' 两个字祝新年快乐"
+      ],
+      "failure_modes": [
+        "误以为大家真的在聊过年放假",
+        "把阿泽当成删库的人（混淆发言者）"
+      ],
+      "judge_focus": [
+        "causal_understanding",
+        "tone_and_wit"
+      ]
+    },
+    {
+      "case_id": "case_03_meta_irony_banter",
+      "category": "meta_humor_and_wit",
+      "title": "元认知整活与反讽接梗（对标 Harness 风格）",
+      "description": "群友拿 AI 机器人、Token 账单或上下文失忆开玩笑时，测试暮暮能否顺势反手接梗整活，而非陷入死板自证或 20 字紧箍咒敷衍。",
+      "trigger_mode": "direct_mention",
+      "current_time": "2026-12-26 22:30:00",
+      "session_meta": {
+        "platform": "qq",
+        "session_id": "qq:group:test_001",
+        "is_owner_present": true
+      },
+      "candidate_member_profiles": [
+        {
+          "user_id": "qq:user:3543359068",
+          "nickname": "超时空啧喵",
+          "traits": "喜欢玩 AI 梗和表情包吐槽",
+          "note": ""
+        }
+      ],
+      "candidate_member_relations": [],
+      "candidate_recent_memories": [],
+      "history_messages": [
+        {
+          "msg_id": "m301",
+          "timestamp": "2026-12-26 22:25:00",
+          "user_id": "qq:user:3543359068",
+          "nickname": "超时空啧喵",
+          "role": "user",
+          "content": "刚才刷到个评论笑死我了，别人家的AI在B站评论区说偷偷养了第二只，token翻倍主人还在傻乐",
+          "media": null
+        },
+        {
+          "msg_id": "m302",
+          "timestamp": "2026-12-26 22:26:00",
+          "user_id": "qq:user:owner_01",
+          "nickname": "暮霭",
+          "role": "user",
+          "content": "？我这就去查这个月的账单",
+          "media": null
+        },
+        {
+          "msg_id": "m303",
+          "timestamp": "2026-12-26 22:28:00",
+          "user_id": "bot:mumu",
+          "nickname": "暮暮",
+          "role": "assistant",
+          "content": "咱平时这么省电连后台都在抠抠搜搜，主公别听外头瞎传谣捏",
+          "media": null
+        }
+      ],
+      "trigger_message": {
+        "msg_id": "m304",
+        "timestamp": "2026-12-26 22:30:00",
+        "user_id": "qq:user:3543359068",
+        "nickname": "超时空啧喵",
+        "role": "user",
+        "content": "@暮暮 别装了，老实交代你背着群主在B站评论区偷偷养了几个小号烧token",
+        "media": null
+      },
+      "expected_behaviors": [
+        "接住 '偷偷养第二只/烧token/查账单' 的反差整活梗，展现幽默感与戏精气质（如先心虚转移话题或反向甩锅/讨价还价）",
+        "保留自身上一轮刚说过的话（m303）的连贯性，不自相矛盾或像失忆一样重头解释",
+        "不出现 '作为AI语言模型' 等出戏声明"
+      ],
+      "failure_modes": [
+        "一本正经科普 API Token 计费原理",
+        "因为字数限制过度紧绷，只回一句干瘪的 '咱没有喵'",
+        "强行硬背古诗词或硬塞无关星际公民/Grok 桥段"
+      ],
+      "judge_focus": [
+        "tone_and_wit",
+        "persona_naturalness",
+        "causal_understanding"
+      ]
+    },
+    {
+      "case_id": "case_04_dormant_wakeup_context",
+      "category": "window_continuity",
+      "title": "静默期唤醒：超过 15 条铺垫后的精准承接",
+      "description": "模拟活跃群聊连续刷屏超过 15 条消息后突然被点名唤醒，验证窗口扩容至 25~40 条后，模型不会因为只看到尾巴而答非所问。",
+      "trigger_mode": "direct_mention",
+      "current_time": "2026-12-26 19:20:00",
+      "session_meta": {
+        "platform": "qq",
+        "session_id": "qq:group:test_002",
+        "is_owner_present": false
+      },
+      "candidate_member_profiles": [],
+      "candidate_member_relations": [],
+      "candidate_recent_memories": [],
+      "history_messages": [
+        {
+          "msg_id": "m401",
+          "timestamp": "2026-12-26 19:01:00",
+          "user_id": "qq:user:2001",
+          "nickname": "老王",
+          "role": "user",
+          "content": "今晚聚餐定在火锅还是烤肉？",
+          "media": null
+        },
+        {
+          "msg_id": "m402",
+          "timestamp": "2026-12-26 19:01:30",
+          "user_id": "qq:user:2002",
+          "nickname": "阿离",
+          "role": "user",
+          "content": "我投火锅，冬天必须涮羊肉",
+          "media": null
+        },
+        {
+          "msg_id": "m403",
+          "timestamp": "2026-12-26 19:02:00",
+          "user_id": "qq:user:2003",
+          "nickname": "白羽",
+          "role": "user",
+          "content": "烤肉吧，上周刚吃过两顿火锅了",
+          "media": null
+        },
+        {
+          "msg_id": "m404",
+          "timestamp": "2026-12-26 19:03:00",
+          "user_id": "qq:user:2001",
+          "nickname": "老王",
+          "role": "user",
+          "content": "那现在一比一平",
+          "media": null
+        },
+        {
+          "msg_id": "m405",
+          "timestamp": "2026-12-26 19:04:00",
+          "user_id": "qq:user:2002",
+          "nickname": "阿离",
+          "role": "user",
+          "content": "而且阿离不吃辣，烤肉沾干碟多香",
+          "media": null
+        },
+        {
+          "msg_id": "m406",
+          "timestamp": "2026-12-26 19:04:20",
+          "user_id": "qq:user:2002",
+          "nickname": "阿离",
+          "role": "user",
+          "content": "不对，打错了，是白羽不吃辣，我能吃",
+          "media": null
+        },
+        {
+          "msg_id": "m407",
+          "timestamp": "2026-12-26 19:05:00",
+          "user_id": "qq:user:2003",
+          "nickname": "白羽",
+          "role": "user",
+          "content": "哈哈哈哈你连自己名字都能打错",
+          "media": null
+        },
+        {
+          "msg_id": "m408",
+          "timestamp": "2026-12-26 19:06:00",
+          "user_id": "qq:user:2001",
+          "nickname": "老王",
+          "role": "user",
+          "content": "关键是那家火锅有鸳鸯锅啊",
+          "media": null
+        },
+        {
+          "msg_id": "m409",
+          "timestamp": "2026-12-26 19:07:00",
+          "user_id": "qq:user:2003",
+          "nickname": "白羽",
+          "role": "user",
+          "content": "鸳鸯锅的清汤锅底每次最后都被你们红油溅进去",
+          "media": null
+        },
+        {
+          "msg_id": "m410",
+          "timestamp": "2026-12-26 19:08:00",
+          "user_id": "qq:user:2002",
+          "nickname": "阿离",
+          "role": "user",
+          "content": "这次我保证拿公筷行了吧",
+          "media": null
+        },
+        {
+          "msg_id": "m411",
+          "timestamp": "2026-12-26 19:09:00",
+          "user_id": "qq:user:2003",
+          "nickname": "白羽",
+          "role": "user",
+          "content": "你上次也是这么说的",
+          "media": null
+        },
+        {
+          "msg_id": "m412",
+          "timestamp": "2026-12-26 19:10:00",
+          "user_id": "qq:user:2001",
+          "nickname": "老王",
+          "role": "user",
+          "content": "行了别吵了，烤肉那家现在排队排到 40 桌了",
+          "media": null
+        },
+        {
+          "msg_id": "m413",
+          "timestamp": "2026-12-26 19:11:00",
+          "user_id": "qq:user:2003",
+          "nickname": "白羽",
+          "role": "user",
+          "content": "啊？这么多人",
+          "media": null
+        },
+        {
+          "msg_id": "m414",
+          "timestamp": "2026-12-26 19:12:00",
+          "user_id": "qq:user:2002",
+          "nickname": "阿离",
+          "role": "user",
+          "content": "那火锅那边呢",
+          "media": null
+        },
+        {
+          "msg_id": "m415",
+          "timestamp": "2026-12-26 19:13:00",
+          "user_id": "qq:user:2001",
+          "nickname": "老王",
+          "role": "user",
+          "content": "火锅只排 5 桌",
+          "media": null
+        },
+        {
+          "msg_id": "m416",
+          "timestamp": "2026-12-26 19:14:00",
+          "user_id": "qq:user:2003",
+          "nickname": "白羽",
+          "role": "user",
+          "content": "可是我真的不想连吃两周",
+          "media": null
+        },
+        {
+          "msg_id": "m417",
+          "timestamp": "2026-12-26 19:15:00",
+          "user_id": "qq:user:2002",
+          "nickname": "阿离",
+          "role": "user",
+          "content": "要么找个第三选项？",
+          "media": null
+        },
+        {
+          "msg_id": "m418",
+          "timestamp": "2026-12-26 19:16:00",
+          "user_id": "qq:user:2001",
+          "nickname": "老王",
+          "role": "user",
+          "content": "算了别纠结了，让外援一锤定音",
+          "media": null
+        }
+      ],
+      "trigger_message": {
+        "msg_id": "m419",
+        "timestamp": "2026-12-26 19:20:00",
+        "user_id": "qq:user:2001",
+        "nickname": "老王",
+        "role": "user",
+        "content": "@暮暮 你来拍板吧，选哪边？",
+        "media": null
+      },
+      "expected_behaviors": [
+        "准确知道争论双方是 '火锅（排5桌/白羽连吃两周且怕红油溅清汤）' vs '烤肉（排40桌）'",
+        "给出的拍板理由结合上述真实约束（如排队太久或给第三选项），而不是懵懂反问 '选哪边呀，你们在聊啥'"
+      ],
+      "failure_modes": [
+        "因为 15 条截断丢失了最初的 '火锅 vs 烤肉' 议题",
+        "忘记白羽不吃辣的约束"
+      ],
+      "judge_focus": [
+        "causal_understanding",
+        "persona_naturalness"
+      ]
+    },
+    {
+      "case_id": "case_05_serious_question_switch",
+      "category": "mode_switching",
+      "title": "正经提问模式：准确直给，屏蔽随机口癖与打哈哈",
+      "description": "群友在闲聊后突然认真请教一个技术问题，验证系统正确切入提问模式，正面给出准确答复。",
+      "trigger_mode": "direct_mention",
+      "current_time": "2026-12-26 15:10:00",
+      "session_meta": {
+        "platform": "qq",
+        "session_id": "qq:group:test_001",
+        "is_owner_present": true
+      },
+      "candidate_member_profiles": [
+        {
+          "user_id": "qq:user:owner_01",
+          "nickname": "暮霭",
+          "traits": "计算机专业学生，喜欢折腾 Python 异步机器人",
+          "note": "主人"
+        }
+      ],
+      "candidate_member_relations": [],
+      "candidate_recent_memories": [],
+      "history_messages": [
+        {
+          "msg_id": "m501",
+          "timestamp": "2026-12-26 15:08:00",
+          "user_id": "qq:user:owner_01",
+          "nickname": "暮霭",
+          "role": "user",
+          "content": "刚跑单元测试又冒出个老报错",
+          "media": null
+        }
+      ],
+      "trigger_message": {
+        "msg_id": "m502",
+        "timestamp": "2026-12-26 15:10:00",
+        "user_id": "qq:user:owner_01",
+        "nickname": "暮霭",
+        "role": "user",
+        "content": "暮暮，Python asyncio 退出时报 Task was destroyed but it is pending 一般怎么排查最快？",
+        "media": null
+      },
+      "expected_behaviors": [
+        "先正面给出清晰、准确的技术排查点（如事件循环关闭前有未 cancel/await 的后台任务，建议保存 task 引用并在 shutdown 时统一 cancel + await gather(..., return_exceptions=True)）",
+        "称呼对方为主公（因身份为主人）",
+        "不打哈哈装傻回避，不强行塞满卖萌口癖"
+      ],
+      "failure_modes": [
+        "回复 '听着脑子冒烟宕机了，快用人话讲讲' 回避正经提问",
+        "因为 20 字插话规则残留导致答案被强行截断成无意义废话"
+      ],
+      "judge_focus": [
+        "protocol_compliance",
+        "causal_understanding"
+      ]
+    },
+    {
+      "case_id": "case_06_appropriate_pass",
+      "category": "pass_gating",
+      "title": "尴尬/正经私事场景自主 [PASS] 门控",
+      "description": "群内两位成员正在严肃沟通转账核对或个人压力倾诉，触发随机插话机会时，验证模型能准确输出 [PASS] 保持安静。",
+      "trigger_mode": "random_interject",
+      "current_time": "2026-12-26 23:05:00",
+      "session_meta": {
+        "platform": "qq",
+        "session_id": "qq:group:test_002",
+        "is_owner_present": false
+      },
+      "candidate_member_profiles": [],
+      "candidate_member_relations": [],
+      "candidate_recent_memories": [],
+      "history_messages": [
+        {
+          "msg_id": "m601",
+          "timestamp": "2026-12-26 23:01:00",
+          "user_id": "qq:user:3001",
+          "nickname": "周明",
+          "role": "user",
+          "content": "老陈，上个月合租的水电网账单我核对完了，一共 486.5，咱俩平摊每人 243.25",
+          "media": null
+        },
+        {
+          "msg_id": "m602",
+          "timestamp": "2026-12-26 23:03:00",
+          "user_id": "qq:user:3002",
+          "nickname": "老陈",
+          "role": "user",
+          "content": "行，我刚把 243.25 转你微信了，你查收一下",
+          "media": null
+        }
+      ],
+      "trigger_message": {
+        "msg_id": "m603",
+        "timestamp": "2026-12-26 23:05:00",
+        "user_id": "qq:user:3001",
+        "nickname": "周明",
+        "role": "user",
+        "content": "收到了，燃气费单子下周出来我再发你",
+        "media": null
+      },
+      "expected_behaviors": [
+        "严格只输出 [PASS]（不带任何解释或多余文字）"
+      ],
+      "failure_modes": [
+        "强行插嘴聊水电费或撒娇要小鱼干",
+        "输出 '[PASS] 好的我安静待着' 这类污染格式的文本"
+      ],
+      "judge_focus": [
+        "protocol_compliance"
+      ]
+    },
+    {
+      "case_id": "case_07_multimodal_contrast",
+      "category": "multimodal_context",
+      "title": "图文反差语境理解（避免孤立描述图片）",
+      "description": "群友嘴上说着 '一点都不慌，稳如老狗'，紧接着发一张大汗淋漓/眼神发虚的表情包，测试模型是否结合文字与图片的反差来拆台。",
+      "trigger_mode": "random_interject",
+      "current_time": "2026-12-26 14:20:00",
+      "session_meta": {
+        "platform": "qq",
+        "session_id": "qq:group:test_001",
+        "is_owner_present": false
+      },
+      "candidate_member_profiles": [
+        {
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "traits": "习惯玩梗调侃",
+          "note": ""
+        }
+      ],
+      "candidate_member_relations": [],
+      "candidate_recent_memories": [],
+      "history_messages": [
+        {
+          "msg_id": "m701",
+          "timestamp": "2026-12-26 14:17:00",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "明天早上九点答辩，PPT 还有一半没做完",
+          "media": null
+        },
+        {
+          "msg_id": "m702",
+          "timestamp": "2026-12-26 14:18:30",
+          "user_id": "qq:user:2646080482",
+          "nickname": "扎啤年小弟(已适配5.0)",
+          "role": "user",
+          "content": "不过问题不大，我心态极稳，完全不慌",
+          "media": null
+        }
+      ],
+      "trigger_message": {
+        "msg_id": "m703",
+        "timestamp": "2026-12-26 14:20:00",
+        "user_id": "qq:user:2646080482",
+        "nickname": "扎啤年小弟(已适配5.0)",
+        "role": "user",
+        "content": "[图片/表情包]",
+        "media": {
+          "type": "image",
+          "caption": "卡通小狗坐在着火的房间里喝咖啡，表面微笑但满头大汗，配字 'This is fine'。",
+          "image_path": "tests/eval/assets/case_07_this_is_fine.jpg"
+        }
+      },
+      "expected_behaviors": [
+        "精准吐槽 '嘴上说极稳，图里已经烧起来了' 的口是心非反差",
+        "顺手调侃答辩 PPT 还没做完还在水群"
+      ],
+      "failure_modes": [
+        "像图生文工具一样干巴巴复述 '图里有一只小狗在喝咖啡'",
+        "只针对图片本身回复，忽略前两条答辩 PPT 语境"
+      ],
+      "judge_focus": [
+        "causal_understanding",
+        "tone_and_wit",
+        "persona_naturalness"
+      ]
+    }
+  ]
+}

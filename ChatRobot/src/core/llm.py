@@ -47,9 +47,9 @@ _CAPTION_MAX_OUTPUT_TOKENS: int = 256
 # 群聊/私聊总结报告输出 Token 上限
 _SUMMARY_MAX_OUTPUT_TOKENS: int = 1200
 # 后台提炼群友性格与关系 JSON 输出 Token 上限
-_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS: int = 700
+_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS: int = 1800
 # 后台提炼主人深层记忆 JSON 输出 Token 上限
-_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS: int = 600
+_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS: int = 1200
 # 联网搜索回答输出 Token 上限
 _ONLINE_SEARCH_MAX_OUTPUT_TOKENS: int = 650
 # 本地知识库默认语义向量维度
@@ -422,7 +422,7 @@ class GeminiLLM:
             sticker_hint = f"\n{rendered_sticker}" if rendered_sticker else ""
 
         bubble_hint = ""
-        if self.settings.split_reply_bubbles and not has_skill_mode:
+        if self.settings.split_reply_bubbles and not has_skill_mode and (is_direct or is_private):
             raw_bubble = tpl.get("bubble_hint")
             bubble_hint = f"\n{raw_bubble}" if raw_bubble else ""
 
@@ -705,7 +705,7 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation="群友性格与关系提炼",
-                model=self.settings.gemini_model,
+                model=self.settings.bg_model,
                 exc=exc,
                 session_id=session_id,
             )

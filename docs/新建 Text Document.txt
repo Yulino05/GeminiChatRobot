@@ -1,0 +1,86 @@
+3. 代码改造清单
+3.1 src/core/content_assets.py：热加载 persona_lore.txt
+
+复用现有 memes.txt / foods.txt 的文件 mtime 热重载机制，新增数据模型与加载函数：
+
+@dataclass(frozen=True)
+class PersonaLoreEntry:
+    keywords: tuple[str, ...]          # 小写化后的关键词列表
+    time_window: tuple[int, int] | None # 如 (23, 5)，None 表示全天可触发
+    content: str                        # 注入给模型的设定片段
+
+解析规则：
+
+按行读取 prompts/lexicon/persona_lore.txt（UTF-8），忽略空行与 # 开头注释行。
+按第一个 | 分割为 left, right，去除首尾空白；若缺少 | 或 right 为空则跳过并记录 warning 日志。
+将 left 按中文/英文逗号拆分：
+若 token 匹配 ^\\[TIME:(\\d{1,2})-(\\d{1,2})\\]$，解析为 time_window = (start_hour, end_hour)；
+其余非空 token 统一 .lower() 加入 keywords。
+跨零点时段判断函数：
+def in_time_window(hour: int, window: tuple[int, int]) -> bool:
+    start, end = window
+    if start <= end:
+        return start <= hour < end
+    return hour >= start or hour < end
+3.2 新增匹配器：match_persona_lore(...)
+
+建议放在 src/core/content_assets.py 或 src/core/trigger_policy.py 中：
+
+def match_persona_lore(
+    trigger_text: str,
+    recent_user_texts: list[str],
+    entries: list[PersonaLoreEntry],
+    now_hour: int,
+    max_items: int = 2,
+) -> list[str]:
+    ...
+
+匹配与防污染规则（严格执行）：
+
+只扫描人类消息：recent_user_texts 必须过滤掉机器人自己的历史发言，防止机器人提了一句“小鱼干”后下一轮又自触发。
+时段门控：
+若条目同时包含 time_window 和 keywords：必须同时满足 in_time_window(now_hour, time_window) 且命中任一关键词；
+若条目仅有 keywords：全天命中关键词即可触发；
+若条目仅有 time_window（无关键词）：默认不触发，或仅在超过 PERSONA_LORE_TIME_COOLDOWN_SEC 后作为最低优先级候选。
+优先级排序：
+优先级 1：命中 trigger_text（当前触发消息）的条目；
+优先级 2：命中 recent_user_texts（最近 3 条非机器人消息）的条目；
+同优先级按文件声明顺序稳定截断，最多返回 max_items（默认 2）条。
+未命中返回空列表：未命中时 0 字符注入。
+3.3 src/core/reply_pipeline.py：尾部轻量注入（不破坏前缀缓存）
+绝对不要把命中的彩蛋拼进 systemInstruction 或历史多轮消息里（会击穿 Gemini Prefix Caching）。
+仅当 matched_lore 非空且 ENABLE_PERSONA_LORE=true 时，将其拼在最后一条 user 消息的动态尾注区：
+[可自然呼应的个人小设定（仅贴合当下语境时顺嘴用，不贴合请忽略）]
+- <matched_lore[0]>
+- <matched_lore[1]>
+4. 单元测试要求（tests/test_persona_lore.py）
+
+Antigravity 施工完成后需补充并跑通以下离线单元测试（不依赖外网与 API Key）：
+
+解析测试：正确解析注释、空行、全天关键词、跨零点 [TIME:23-05] 与非法行容错。
+0 污染测试：输入日常无关消息（如 "这个输入法要干嘛"），断言返回 []（0 字符注入）。
+优先级与上限测试：单条消息同时触发 4 个设定时，仅返回最多 max_items=2 条，且当前触发消息命中的条目排在历史消息之前。
+时段门控测试：[TIME:23-05] 条目在 16:00 输入 "好困" 时不触发，在 01:00 输入 "好困" 时正常触发。
+防自触发测试：确保机器人自己历史回复中出现 "Grok" 或 "小鱼干" 不会被纳入 recent_user_texts 引发连续自触发。
+热重载测试：修改临时 persona_lore.txt 后无需重启即可加载最新词条。
+"""
+
+with open("persona_core.md", "w", encoding="utf-8") as f:
+f.write(persona_core_md.strip() + "\n")
+
+with open("persona_lore.txt", "w", encoding="utf-8") as f:
+f.write(persona_lore_txt.strip() + "\n")
+
+with open("PERSONA_LORE_INTEGRATION.md", "w", encoding="utf-8") as f:
+f.write(integration_md.strip() + "\n")
+
+print(f"persona_core.md: {len(persona_core_md.strip())} chars")
+print(f"persona_lore.txt: {len(persona_lore_txt.strip())} chars, {sum(1 for l in persona_lore_txt.splitlines() if l.strip() and not l.strip().startswith('#'))} lore entries")
+print(f"PERSONA_LORE_INTEGRATION.md: {len(integration_md.strip())} chars")
+
+```text?code_stdout&code_event_index=1
+persona_core.md: 730 chars
+persona_lore.txt: 1592 chars, 8 lore entries
+PERSONA_LORE_INTEGRATION.md: 3555 chars
+
+三份成品文件已生成，可直接下载并连同之前的施工档案一起交给 Antigravity 落盘施工：

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 import logging
 import random
 import re
@@ -323,10 +324,17 @@ class ReplyPipeline:
                 is_private=is_private,
                 has_images=has_images,
                 max_context_limit=b.cfg.context_limit,
+                context_mode=b.cfg.context_mode,
+                context_window_size=b.cfg.context_window_size,
+                stale_media_hours=b.cfg.context_stale_media_hours,
             )
             return (
                 attn_result.selected_messages,
-                b.attention.format_for_prompt(attn_result, is_private=is_private),
+                b.attention.format_for_prompt(
+                    attn_result,
+                    is_private=is_private,
+                    chronological=b.cfg.context_mode == "chronological",
+                ),
             )
         return candidate_history[-b.cfg.context_limit :], ""
 
@@ -481,12 +489,19 @@ class ReplyPipeline:
                 | {uid for it in items for uid in it.at_user_ids}
                 | {m.user_id for m in recent_without_current if m.role == "user"}
             )
-            profiles = b.memory.get_profiles_for_users(session_id, list(active_uids))
+            profile_uids = set(active_uids)
+            if b.cfg.inject_profiles_mode == "off":
+                profile_uids = set()
+            elif b.cfg.inject_profiles_mode == "minimal":
+                recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
+                profile_uids = ({it.user_id for it in items} | recent_uids)
+            profiles = b.memory.get_profiles_for_users(session_id, list(profile_uids))
+            relation_uids = profile_uids
             relations = (
                 []
-                if is_private
+                if is_private or b.cfg.inject_profiles_mode != "full"
                 else b.memory.get_relations_for_users(
-                    session_id, list(active_uids), limit=_GROUP_RELATIONS_LIMIT
+                    session_id, list(relation_uids), limit=_GROUP_RELATIONS_LIMIT
                 )
             )
             owner_memory_context = (
@@ -513,6 +528,22 @@ class ReplyPipeline:
             recent_snippet = "\n".join(
                 m.content for m in recent_without_current[-_MEME_SCAN_RECENT_MESSAGES:]
             )
+            lore_context = ""
+            if b.cfg.enable_persona_lore and not suppress_casual_extras and not adapter.capabilities.is_public_channel:
+                recent_user_texts = [
+                    m.content for m in recent_without_current[-b.cfg.persona_lore_scan_messages:]
+                    if m.role == "user"
+                ]
+                matched_lore = b.persona_lore.match(
+                    query_text,
+                    recent_user_texts,
+                    now_hour=datetime.now().hour,
+                    max_items=b.cfg.persona_lore_max_items,
+                )
+                if matched_lore:
+                    lore_context = "【可自然呼应的个人小设定（仅贴合语境时使用）】\n" + "\n".join(
+                        f"- {item}" for item in matched_lore
+                    )
             meme_hits, _ = b.memes.match_text(
                 f"{query_text}\n{recent_snippet}",
                 session_memes=b.memory.get_session_memes(session_id),
@@ -573,6 +604,8 @@ class ReplyPipeline:
                         if dynamic_tail_cue
                         else anti_repeat_hint
                     )
+            if lore_context:
+                dynamic_tail_cue = f"{dynamic_tail_cue}\n{lore_context}" if dynamic_tail_cue else lore_context
             changelog_context = (
                 b.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
                 if (is_direct and b.changelog.is_update_query(query_text))

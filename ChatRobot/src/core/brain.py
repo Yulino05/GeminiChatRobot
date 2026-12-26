@@ -30,6 +30,7 @@ from core.content_assets import (
     CatchphraseManager,
     FoodLexiconManager,
     MemeManager,
+    PersonaLoreManager,
     StickerManager,
     extract_sticker_tag,
 )
@@ -108,8 +109,10 @@ class BotBrain:
         self.memory = MemoryStore(self.instance_dir / "memory.db")
         self.llm = GeminiLLM(cfg)
         self.dialogue_renderer = DialogueCueRenderer(cfg.dialogue_cue_template_path)
-        self.fixed_system_prefix: str = self.dialogue_renderer.render_fixed_prefix(
-            self.sealed_snapshot.preset
+        self.fixed_system_prefix: str = (
+            cfg.system_prompt
+            if cfg.prompt_profile == "slim"
+            else self.dialogue_renderer.render_fixed_prefix(self.sealed_snapshot.preset)
         )
         self.state_engine = StateEngine(
             self.memory.db,
@@ -167,6 +170,7 @@ class BotBrain:
         self.attention_keywords = AttentionKeywordManager(cfg.attention_keywords_path)
         self.stickers = StickerManager(cfg.stickers_dir)
         self.foods = FoodLexiconManager(cfg.foods_path)
+        self.persona_lore = PersonaLoreManager(cfg.persona_lore_path)
         self.actions = ActionRegistry()
         self.actions.register(
             KeywordStickerAction(

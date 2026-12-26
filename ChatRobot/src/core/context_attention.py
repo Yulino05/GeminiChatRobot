@@ -259,6 +259,9 @@ class ContextAttentionEngine:
         has_images: bool = False,
         max_context_limit: int = 25,
         now_ts: int | None = None,
+        context_mode: str = "legacy_split",
+        context_window_size: int = 35,
+        stale_media_hours: float = 4.0,
     ) -> AttentionContextResult:
         norm_current_uids = {normalize_user_id(u) for u in current_user_ids}
         norm_mentioned_uids = {normalize_user_id(u) for u in mentioned_user_ids}
@@ -281,6 +284,26 @@ class ContextAttentionEngine:
             )
 
         now = int(now_ts if now_ts is not None else time.time())
+        if context_mode == "chronological":
+            ordered = sorted(candidates, key=lambda m: (m.created_at, m.id))
+            window = ordered[-max(1, int(context_window_size)):]
+            if stale_media_hours > 0:
+                cutoff = now - int(stale_media_hours * 3600)
+                window = [
+                    m for m in window
+                    if not (
+                        int(m.created_at) < cutoff
+                        and (m.image_caption or "图片" in (m.content or "") or "表情包" in (m.content or ""))
+                    )
+                ]
+            return AttentionContextResult(
+                focus_messages=window,
+                background_messages=[],
+                dropped_count=len(candidates) - len(window),
+                total_candidates=len(candidates),
+                budget_total=len(window),
+                scored_all=[ScoredContextMessage(message=m, score=1.0, tier="focus") for m in window],
+            )
         query_tokens = _extract_topic_tokens(current_text)
         total = len(candidates)
 
@@ -396,7 +419,7 @@ class ContextAttentionEngine:
         if msg.image_caption:
             cap = msg.image_caption[:40] + "..." if (compact and len(msg.image_caption) > 40) else msg.image_caption
             text = f"{text}（图：{cap}）" if compact else f"{text}（图片/表情包内容：{cap}）"
-        speaker = f"{msg.nickname}(ID:{msg.user_id})" if msg.role == "user" else msg.nickname
+        speaker = f"{msg.nickname}(ID:{msg.user_id})" if msg.role == "user" else f"{msg.nickname}(你自己)"
         return f"[{ts}] {speaker}: {text}"
 
     @classmethod
@@ -405,8 +428,12 @@ class ContextAttentionEngine:
         result: AttentionContextResult,
         *,
         is_private: bool = False,
+        chronological: bool = False,
     ) -> str:
         """将分层筛选后的上下文格式化为高/中注意力区块，引导大模型区分主次。"""
+        if chronological:
+            lines = [cls._format_line(m, compact=False) for m in result.selected_messages]
+            return "【按时间顺序的最近对话】\n" + "\n".join(lines) if lines else ""
         sections: list[str] = []
         if result.focus_messages:
             focus_title = (
