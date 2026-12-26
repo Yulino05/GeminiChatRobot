@@ -4,6 +4,13 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.5.5 | 2026-12-26 | V2 Harness 架构升级：精简人设与 Lorebook、原生多轮、按需记忆召回与运行期加固
+- **核心人设瘦身与按需设定库（`personas/mumu/persona.md` + `prompts/lexicon/persona_lore.txt` + `core/content_assets.py`）**：将常驻核心人设精简为纯 Markdown（旧全量版归档为 `persona_full_legacy.md`），将低频背景与梗设定拆入 `persona_lore.txt` 按近期语境动态召回（支持 `PROMPT_PROFILE`、`ENABLE_PERSONA_LORE`、`PERSONA_LORE_MAX_ITEMS`、`PERSONA_LORE_SCAN_MESSAGES`、`PERSONA_LORE_TIME_COOLDOWN_SEC` 热重载），显著压低常驻系统提示词负担并减少跨语境误触发；同步修复 `InstanceManager` 对无 YAML frontmatter 的纯 Markdown `id_snapshot.md` 封存与指纹校验
+- **原生 `user/model` 多轮轨迹与纯时间序上下文（`core/reply_pipeline.py` + `core/llm.py` + `core/config.py`）**：新增 `ENABLE_NATIVE_MULTITURN` 与 `CONTEXT_MODE=chronological`（配套 `CONTEXT_WINDOW_SIZE`、`CONTEXT_STALE_MEDIA_HOURS`、跨日 `--- MM-DD ---` 分隔线与 `slim` 精简尾部），保留 `legacy_split` 与开关无损回退；同步精简回复管线、人设状态提示渲染与主人记忆提炼流程，兼容表情包反引号清理并调宽后台结构化 JSON 输出预算
+- **按需只读记忆召回工具与隐私边界加固（`actions/memory_recall.py` + `core/brain.py`）**：新增 `recall_member`、`search_memory`、`search_knowledge` 三个零副作用 Function Calling 工具（受 `ENABLE_MEMORY_PULL_TOOLS` 热控制，开启后自动将每轮顶部静态档案推式注入 `INJECT_PROFILES_MODE` 切为 `off`）；会话 ID、平台与私聊身份全部由后端 `ActionContext` 强制注入，公开渠道自动禁用，群聊主人记忆双重过滤 `[仅私聊]`，`self` 检索限定公开事件白名单，并支持全词优先排序与 8s 超时静默降级
+- **运行期稳定性加固与离线评测回放工具（`adapters/` + `core/learning_scheduler.py` + `tools/eval_replay.py`）**：强化 NapCat、B 站适配器/协议客户端、视频阅读、学习调度器与 `main.py` 入口的边界容错与失败重试能力；将评测用例迁至 `ChatRobot/tests/eval/eval_cases.json`，新增 `tools/eval_replay.py` 离线回放与体积统计工具
+- **协作规范与单测扩充**：同步更新 `AGENTS.md` 与 `AGENTS_PLAN_STANDARD.md` 对齐 V2 Harness 架构契约；新增 `test_memory_recall.py`、`test_llm_tools.py`、`test_reply_pipeline.py`、`test_runtime_hardening.py`、`test_eval_replay.py` 等测试模块，全量离线单测扩充至 153 个用例并全部通过
+
 ## v0.5.4 | 2026-12-26 | 灵魂深化
 - **「暮暮」新蓝图与全仓品牌统一（`personas/mumu/` + `instances/mumu_main/`）**：新增深度行为化的 `mumu` 人设蓝图（融入乐天精力过剩、顺毛/炸毛反差、小鱼干罐子、AI 姐妹日常与克制诗人底色），默认激活实例切换为 `mumu_main` 并兼容既有 `jiqimao`；同步重写 `catchphrases.txt`、`foods.txt`、`memes.txt` 等热加载词典，新增一键无损重封存工具 `tools/reseal_persona.py`（支持 `--dry-run`、异常自动回滚与 SHA-256 校验，绝不触碰 `memory.db`）
 - **表情包情绪分桶与 0 Token 规则触发（`stickers/` + `core/content_assets.py` + `core/reply_pipeline.py`）**：将 71 张平铺图重整为 **14 个日常情绪桶 + 3 个 `_` 前缀规则触发桶**（`_困了晚安` / `_冷热体感` / `_特殊场景`，日常 0 占用 Prompt、命中关键词即刻激活），支持 `low_` 前缀降权抽图（`0.25x`）、动态子集释义渲染、`[sticker:标签]` / `[表情:标签]` 双格式兼容及动作工具编号直达；`/详细状态` 同步展示日常桶与规则桶明细
