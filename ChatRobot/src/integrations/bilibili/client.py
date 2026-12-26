@@ -106,6 +106,8 @@ class BiliAtNotification:
     sender_name: str
     content: str
     created_at: int
+    root_content: str = ""
+    parent_content: str = ""
 
 
 @dataclass(frozen=True)
@@ -385,6 +387,8 @@ class BilibiliClient:
             sender_mid = str(user.get("mid") or "").strip()
             sender_name = str(user.get("nickname") or "").strip() or f"B站用户({sender_mid})"
             content = str(item.get("source_content") or "").strip()
+            root_content = str(item.get("root_reply_content") or "").strip()
+            parent_content = str(item.get("target_reply_content") or "").strip()
             uri = str(item.get("uri") or "").strip()
             bvid = extract_bvid(uri) or ""
             notifications.append(
@@ -400,6 +404,8 @@ class BilibiliClient:
                     sender_name=sender_name,
                     content=content,
                     created_at=int(entry.get("at_time") or 0),
+                    root_content=root_content,
+                    parent_content=parent_content,
                 )
             )
             if len(notifications) >= limit:

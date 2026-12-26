@@ -85,6 +85,7 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                                         "source_id": 777001,
                                         "target_id": 0,
                                         "source_content": "@暮暮 这个视频你怎么看？",
+                                        "root_reply_content": "Pyro 星系这波风险太高了",
                                         "title": "Pyro 星系实测",
                                         "uri": "https://www.bilibili.com/video/BV1xx411c7mD",
                                     },
@@ -253,6 +254,8 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(captured_llm_kwargs[0]["available_stickers"], [])
                     self.assertIn("避免提及求赞", captured_llm_kwargs[0]["skill_guidance"])
                     self.assertIn("视频客观摘要", captured_llm_kwargs[0]["current_content"])
+                    self.assertIn("UP主:星际老舰长", captured_llm_kwargs[0]["current_content"])
+                    self.assertIn("所在主评: Pyro 星系这波风险太高了", captured_llm_kwargs[0]["current_content"])
 
                     # 4. 模拟重启重建 Adapter：rpid=777001 已持久化去重，不会重复处理
                     adapter_restarted = BilibiliAdapter(

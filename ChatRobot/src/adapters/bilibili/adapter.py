@@ -166,19 +166,34 @@ class BilibiliAdapter(PlatformAdapter):
         return True, ""
 
     async def _build_objective_display_content(self, notif: BiliAtNotification) -> str:
-        prefix = ""
+        parts: list[str] = []
         if notif.bvid and self._video_reader is not None:
             try:
                 report = await self._video_reader.read_video(
                     notif.bvid,
                     record_timeline=True,
                 )
-                prefix = f"[视频客观摘要: 《{report.title}》{report.summary}] "
+                author_part = f"（UP主:{report.author}）" if report.author else ""
+                hooks_clean = [h.strip() for h in (report.hooks or ()) if h and h.strip()][:3]
+                hooks_part = f"；关键看点: {'；'.join(hooks_clean)}" if hooks_clean else ""
+                parts.append(
+                    f"[视频客观摘要: 《{report.title}》{author_part}{report.summary}{hooks_part}]"
+                )
             except Exception as exc:
                 logger.debug("B 站评论区拉取视频摘要失败 (%s): %s", notif.bvid, exc)
-        if not prefix and notif.video_title:
-            prefix = f"[视频标题: 《{notif.video_title}》] "
-        return f"{prefix}{notif.content}".strip()
+        if not parts and notif.video_title:
+            parts.append(f"[视频标题: 《{notif.video_title}》]")
+
+        root_text = (notif.root_content or "").strip()
+        parent_text = (notif.parent_content or "").strip()
+        if root_text and root_text != notif.content:
+            parts.append(f"[所在主评: {root_text[:120]}]")
+        if parent_text and parent_text != notif.content and parent_text != root_text:
+            parts.append(f"[被回复评论: {parent_text[:120]}]")
+
+        if notif.content:
+            parts.append(notif.content)
+        return " ".join(parts).strip()
 
     def _store_pending_reply_meta(self, rpid: int, meta: dict[str, Any]) -> None:
         if len(self._pending_reply_meta) >= _MAX_PENDING_REPLY_META:
