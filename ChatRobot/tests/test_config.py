@@ -55,6 +55,20 @@ class TestConfigHotReload(unittest.TestCase):
             self.assertTrue(cfg.auto_caption_images)
             self.assertFalse(cfg.reload_if_changed())
 
+    def test_v2_harness_switches_and_pull_mode_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = Path(tmpdir) / ".env"
+            env.write_text(
+                "ENABLE_NATIVE_MULTITURN=false\n"
+                "ENABLE_MEMORY_PULL_TOOLS=true\n"
+                "INJECT_PROFILES_MODE=full\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env)
+            self.assertFalse(cfg.enable_native_multiturn)
+            self.assertTrue(cfg.enable_memory_pull_tools)
+            self.assertEqual(cfg.inject_profiles_mode, "off")
+
 
 if __name__ == "__main__":
     unittest.main()

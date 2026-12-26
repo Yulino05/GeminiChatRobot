@@ -1,0 +1,134 @@
+"""Gemini Function Calling 回合上限、降级和 systemInstruction 结构测试。"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import tempfile
+import unittest
+
+import tests  # noqa: F401
+from core.config import Settings
+from core.llm import GeminiLLM, ToolCallRequest
+
+
+class _FakeFunctionCall:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.args = {"query": "测试"}
+
+
+class _FakePart:
+    def __init__(self, *, text: str = "", function_call: object | None = None) -> None:
+        self.text = text
+        self.function_call = function_call
+        self.thought = False
+
+
+class _FakeContent:
+    def __init__(self, parts: list[_FakePart]) -> None:
+        self.parts = parts
+
+
+class _FakeCandidate:
+    def __init__(self, content: _FakeContent) -> None:
+        self.content = content
+
+
+class _FakeResponse:
+    def __init__(self, parts: list[_FakePart]) -> None:
+        self.candidates = [_FakeCandidate(_FakeContent(parts))]
+        self.usage_metadata = None
+
+
+class _FakeModels:
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[object, object]] = []
+
+    async def generate_content(self, *, model: str, contents: object, config: object) -> _FakeResponse:
+        self.calls.append((contents, config))
+        if not self.responses:
+            return _FakeResponse([_FakePart(text="兜底回复")])
+        return self.responses.pop(0)
+
+
+class _FakeAio:
+    def __init__(self, models: _FakeModels) -> None:
+        self.models = models
+
+
+class _FakeClient:
+    def __init__(self, models: _FakeModels) -> None:
+        self.aio = _FakeAio(models)
+
+
+class TestLLMToolRounds(unittest.TestCase):
+    def _llm(self, models: _FakeModels) -> GeminiLLM:
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as fh:
+            fh.write("GEMINI_API_KEY=test-key\n")
+            env_path = Path(fh.name)
+        settings = Settings(env_path=env_path)
+        llm = GeminiLLM(settings)
+        llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
+        return llm
+
+    def test_tool_rounds_are_capped_at_two(self) -> None:
+        models = _FakeModels(
+            [
+                _FakeResponse([_FakePart(function_call=_FakeFunctionCall("search_memory"))]),
+                _FakeResponse([_FakePart(function_call=_FakeFunctionCall("search_memory"))]),
+                _FakeResponse([_FakePart(function_call=_FakeFunctionCall("search_memory"))]),
+            ]
+        )
+        llm = self._llm(models)
+        executed: list[ToolCallRequest] = []
+
+        async def execute(call: ToolCallRequest) -> dict[str, object]:
+            executed.append(call)
+            return {"ok": True, "result": "结果"}
+
+        result = asyncio.run(
+            llm.chat_reply_with_tools(
+                recent_messages=[],
+                current_sender="甲",
+                current_content="查一下",
+                function_declarations=[],
+                tool_executor=execute,
+                max_tool_rounds=99,
+                system_instruction_override={
+                    "role": "user",
+                    "parts": [{"text": "固定前缀"}],
+                },
+            )
+        )
+        self.assertEqual(len(executed), 2)
+        self.assertEqual(len(models.calls), 3)
+        self.assertIn("固定前缀", str(getattr(models.calls[0][1], "system_instruction", "")))
+        self.assertNotIn("role", str(getattr(models.calls[0][1], "system_instruction", "")))
+        self.assertFalse(result.tool_calls)
+
+    def test_empty_tool_result_returns_without_looping(self) -> None:
+        models = _FakeModels(
+            [_FakeResponse([_FakePart(function_call=_FakeFunctionCall("search_memory"))])]
+        )
+        llm = self._llm(models)
+
+        async def execute(_call: ToolCallRequest) -> None:
+            return None
+
+        result = asyncio.run(
+            llm.chat_reply_with_tools(
+                recent_messages=[],
+                current_sender="甲",
+                current_content="查一下",
+                tool_executor=execute,
+            )
+        )
+        self.assertEqual(len(models.calls), 1)
+        self.assertFalse(result.tool_calls)
+        self.assertTrue(result.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

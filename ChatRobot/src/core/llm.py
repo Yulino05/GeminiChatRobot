@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import asyncio
 import json
 import logging
 import time
-from typing import Any, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from google import genai
 from google.genai import types
@@ -54,6 +55,8 @@ _OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS: int = 1200
 _ONLINE_SEARCH_MAX_OUTPUT_TOKENS: int = 650
 # 本地知识库默认语义向量维度
 _DEFAULT_EMBED_DIM: int = 768
+# 单次 Function Calling 最多允许两轮工具回合，防止模型死循环拖慢群聊响应。
+MAX_TOOL_ROUNDS: int = 2
 # gemini-helium 思考 token 计入 max_output_tokens：按 thinking_level 设定最低输出预算防正文被截断
 _THINKING_LEVEL_MIN_OUTPUT_TOKENS: dict[str, int] = {
     "minimal": 512,
@@ -77,6 +80,9 @@ class ChatReplyResult:
     thinking_level: str = ""
     latency_sec: float = 0.0
     thinking_tokens: int | None = None
+
+
+ToolExecutor = Callable[[ToolCallRequest], Awaitable[dict[str, Any] | None]]
 
 
 class GeminiLLM:
@@ -251,6 +257,7 @@ class GeminiLLM:
         is_question_mode: bool = False,
         system_instruction_override: str = "",
         dynamic_tail_cue: str = "",
+        native_contents: Sequence[dict[str, Any]] | None = None,
         session_id: str = "",
     ) -> str:
         """兼容纯文本调用入口：返回生成的回复文本。"""
@@ -282,6 +289,7 @@ class GeminiLLM:
             system_instruction_override=system_instruction_override,
             dynamic_tail_cue=dynamic_tail_cue,
             function_declarations=(),
+            native_contents=native_contents,
             session_id=session_id,
         )
         return result.text
@@ -317,11 +325,17 @@ class GeminiLLM:
         system_instruction_override: str = "",
         dynamic_tail_cue: str = "",
         function_declarations: Sequence[types.FunctionDeclaration] = (),
+        native_contents: Sequence[dict[str, Any]] | None = None,
+        tool_executor: ToolExecutor | None = None,
+        max_tool_rounds: int = 2,
         session_id: str = "",
     ) -> ChatReplyResult:
         """结合上下文、身份卡片、成员档案、技能注入上下文与多模态图片生成回复。"""
         tpl = self._templates()
-        prompt_sections: list[str] = [f"【当前时间】\n{format_current_time()}"]
+        native_mode = bool(native_contents)
+        prompt_sections: list[str] = []
+        if not native_mode:
+            prompt_sections.append(f"【当前时间】\n{format_current_time()}")
 
         if owner_memory_context:
             prompt_sections.append(owner_memory_context)
@@ -335,13 +349,14 @@ class GeminiLLM:
         if relation_block and not is_private:
             prompt_sections.append(f"【本群在场成员之间的关系】\n{relation_block}")
 
-        if attention_context_block:
-            prompt_sections.append(attention_context_block)
-        else:
-            history_block = self._format_history(recent_messages)
-            if history_block:
-                history_title = "【最近的私聊记录】" if is_private else "【最近的群聊记录】"
-                prompt_sections.append(f"{history_title}\n{history_block}")
+        if not native_mode:
+            if attention_context_block:
+                prompt_sections.append(attention_context_block)
+            else:
+                history_block = self._format_history(recent_messages)
+                if history_block:
+                    history_title = "【最近的私聊记录】" if is_private else "【最近的群聊记录】"
+                    prompt_sections.append(f"{history_title}\n{history_block}")
 
         if quoted_context:
             prompt_sections.append(f"【当前消息引用的原消息】\n{quoted_context}")
@@ -446,15 +461,47 @@ class GeminiLLM:
         if dynamic_tail_cue:
             prompt_sections.append(dynamic_tail_cue.strip())
 
-        prompt_sections.append(
-            f"【当前触发消息】\n{trigger_hint}：\n{current_sender}: {current_content}{image_hint}\n\n"
-            f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
-            f"请以「{self.settings.bot_name}」的身份直接回复："
-        )
+        if native_mode:
+            trigger_guidance = (
+                f"【回复场景】\n{trigger_hint}{image_hint}\n\n"
+                f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
+                f"请以「{self.settings.bot_name}」的身份直接回复："
+            )
+        else:
+            trigger_guidance = (
+                f"【当前触发消息】\n{trigger_hint}：\n{current_sender}: {current_content}{image_hint}\n\n"
+                f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
+                f"请以「{self.settings.bot_name}」的身份直接回复："
+            )
 
-        contents: list[types.Part | str] = ["\n\n".join(prompt_sections)]
-        for img in images:
-            contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
+        if native_mode:
+            # 历史 user/model 轮次由 ReplyPipeline 折叠完成。其余动态上下文
+            # 追加到最后一条 user，避免在历史前缀中混入当前时间或状态。
+            native_tail = "\n\n".join([*prompt_sections, trigger_guidance]).strip()
+            contents: list[Any] = [
+                {
+                    "role": str(item.get("role", "user")),
+                    "parts": [
+                        dict(part) if isinstance(part, Mapping) else part
+                        for part in item.get("parts", [])
+                    ],
+                }
+                for item in (native_contents or [])
+            ]
+            if contents and native_tail:
+                last_parts = contents[-1].setdefault("parts", [])
+                text_part = next(
+                    (part for part in last_parts if isinstance(part, dict) and "text" in part),
+                    None,
+                )
+                if text_part is None:
+                    last_parts.insert(0, {"text": native_tail})
+                else:
+                    text_part["text"] = f"{text_part.get('text', '').rstrip()}\n\n{native_tail}"
+        else:
+            contents = ["\n\n".join([*prompt_sections, trigger_guidance])]
+            for img in images:
+                contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
 
         chat_temp = getattr(self.settings, "gemini_chat_temperature", _TEMP_CHAT)
         temperature = (
@@ -463,8 +510,19 @@ class GeminiLLM:
             else (_TEMP_SKILL_DEFAULT if has_skill_mode else chat_temp)
         )
         chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
+        raw_system_instruction: Any = system_instruction_override
+        if isinstance(raw_system_instruction, Mapping):
+            # systemInstruction 是独立配置字段，不接受 role=user 的 contents 形状。
+            raw_parts = raw_system_instruction.get("parts", [])
+            system_instruction: Any = "\n".join(
+                str(part.get("text", ""))
+                for part in raw_parts
+                if isinstance(part, Mapping)
+            ).strip()
+        else:
+            system_instruction = str(raw_system_instruction or "").strip() or self.settings.system_prompt
         config_kwargs: dict[str, Any] = {
-            "system_instruction": system_instruction_override.strip() or self.settings.system_prompt,
+            "system_instruction": str(system_instruction),
             "temperature": temperature,
             "max_output_tokens": self._apply_thinking_token_floor(max_tokens, chat_thinking_level),
         }
@@ -482,11 +540,78 @@ class GeminiLLM:
                 config=types.GenerateContentConfig(**config_kwargs),
             )
             latency_sec = max(0.0, time.monotonic() - t0)
+            tool_calls = self._extract_function_calls(response)
+            reply = self._extract_text(response)
+
+            # 只有显式传入只读 executor 时才进入工具回合。动作类工具仍由
+            # BotBrain 的确定性路径处理，避免副作用动作被重复执行。
+            rounds = 0
+            max_rounds = max(0, min(MAX_TOOL_ROUNDS, int(max_tool_rounds)))
+            deferred_action_seen = False
+            while tool_executor is not None and tool_calls and rounds < max_rounds:
+                round_results: list[tuple[ToolCallRequest, dict[str, Any]]] = []
+                deferred_action = False
+                failed_result = False
+                for call in tool_calls:
+                    try:
+                        result = await asyncio.wait_for(tool_executor(call), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        logger.warning("Function Calling 工具 %s 超时，静默回退", call.name)
+                        result = None
+                    except Exception as exc:
+                        logger.warning("Function Calling 工具 %s 失败，静默回退: %s", call.name, exc)
+                        result = None
+                    if result is None:
+                        failed_result = True
+                        break
+                    if not isinstance(result, dict) or not result:
+                        logger.warning("Function Calling 工具 %s 返回空结果，静默回退", call.name)
+                        failed_result = True
+                        break
+                    if result.get("_defer"):
+                        deferred_action = True
+                        break
+                    round_results.append((call, result))
+                if deferred_action:
+                    deferred_action_seen = True
+                    break
+                if failed_result or not round_results:
+                    tool_calls = []
+                    reply = reply or tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
+                    break
+
+                model_content = getattr(getattr(response, "candidates", [None])[0], "content", None)
+                if model_content is not None and isinstance(contents, list):
+                    contents.append(model_content)
+                    contents.append(
+                        types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_function_response(
+                                    name=call.name,
+                                    response=result,
+                                )
+                                for call, result in round_results
+                            ],
+                        )
+                    )
+                response = await self._get_client().aio.models.generate_content(
+                    model=self.settings.gemini_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+                rounds += 1
+                tool_calls = self._extract_function_calls(response)
+                reply = self._extract_text(response)
+
+            if tool_executor is not None and tool_calls and not deferred_action_seen and rounds >= max_rounds:
+                logger.warning("Function Calling 达到 max_tool_rounds=%d，截断后续工具调用", max_rounds)
+                tool_calls = []
+                reply = reply or tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
+
             usage = getattr(response, "usage_metadata", None)
             raw_thoughts = getattr(usage, "thoughts_token_count", None) if usage is not None else None
             thinking_tokens = int(raw_thoughts) if isinstance(raw_thoughts, int) and raw_thoughts > 0 else None
-            tool_calls = self._extract_function_calls(response)
-            reply = self._extract_text(response)
             if not reply and not tool_calls:
                 return ChatReplyResult(
                     text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name),

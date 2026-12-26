@@ -233,6 +233,28 @@ class TestInstanceManager(unittest.TestCase):
             self.assertEqual(cfg.gemini_thinking_level, "low")
             self.assertEqual(cfg.gemini_bg_thinking_level, "medium")
 
+    def test_seal_and_verify_plain_markdown_persona(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            personas_dir = root / "personas"
+            instances_dir = root / "instances"
+            persona_file = personas_dir / "mumu" / "persona.md"
+            persona_file.parent.mkdir(parents=True, exist_ok=True)
+            persona_file.write_text("你是「暮暮」，纯 Markdown 核心人设。\n", encoding="utf-8")
+
+            mgr = InstanceManager(personas_dir, instances_dir)
+            sealed = mgr.seal("mumu", "mumu_main")
+            try:
+                self.assertEqual(sealed.preset.preset_id, "mumu")
+                self.assertEqual(sealed.preset.display_name, "暮暮")
+                verified = mgr.verify_snapshot("mumu_main")
+                self.assertEqual(verified.sha256, sealed.sha256)
+                self.assertEqual(verified.preset.preset_id, "mumu")
+                self.assertEqual(verified.preset.display_name, "暮暮")
+            finally:
+                if sealed.snapshot_path.exists():
+                    os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+
 
 if __name__ == "__main__":
     unittest.main()

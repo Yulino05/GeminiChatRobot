@@ -9,6 +9,13 @@ from actions.keyword_sticker import (
     KeywordStickerAction,
 )
 from actions.repeat_plus_one import RepeatDetector, RepeatPlusOneAction
+from actions.memory_recall import (
+    MEMORY_RECALL_TOOL_NAMES,
+    RECALL_MEMBER_TOOL_NAME,
+    SEARCH_KNOWLEDGE_TOOL_NAME,
+    SEARCH_MEMORY_TOOL_NAME,
+    MemoryRecallAction,
+)
 
 __all__ = [
     "AI_ACTION_TOOL_NAME",
@@ -22,4 +29,9 @@ __all__ = [
     "KeywordStickerAction",
     "RepeatDetector",
     "RepeatPlusOneAction",
+    "MEMORY_RECALL_TOOL_NAMES",
+    "RECALL_MEMBER_TOOL_NAME",
+    "SEARCH_KNOWLEDGE_TOOL_NAME",
+    "SEARCH_MEMORY_TOOL_NAME",
+    "MemoryRecallAction",
 ]

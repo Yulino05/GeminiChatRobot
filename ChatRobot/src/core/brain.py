@@ -21,6 +21,7 @@ from actions import (
     ActionRegistry,
     FeedBotAction,
     KeywordStickerAction,
+    MemoryRecallAction,
     RepeatPlusOneAction,
 )
 from core.changelog_tool import ChangelogManager
@@ -46,7 +47,7 @@ from core.identifiers import (
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
 from core.learning_scheduler import LearningScheduler
 from core.listening_window import BufferedTextItem, GroupListeningWindowManager
-from core.llm import ChatReplyResult, GeminiLLM
+from core.llm import MAX_TOOL_ROUNDS, ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import PreparedImage, download_and_prepare_images
 from core.memory import MemoryStore, StoredMessage
@@ -200,6 +201,15 @@ class BotBrain:
             stickers=self.stickers,
         )
         self.skills.register(self._sc_guide_skill)
+        self.actions.register(
+            MemoryRecallAction(
+                memory=self.memory,
+                knowledge=self._sc_guide_skill.kb,
+                knowledge_maintainer=self.knowledge_maintainer,
+                owner_user_ids=cfg.owner_users,
+                is_enabled=lambda: self.cfg.enable_memory_pull_tools,
+            )
+        )
 
         self.debouncer: MessageDebouncer[_PendingMessageItem] = MessageDebouncer(
             on_flush=self._flush_burst,
@@ -679,13 +689,23 @@ class BotBrain:
             is_direct_signal=is_direct,
         )
         handled = False
-        for idx, call in enumerate(reply_result.tool_calls):
-            res = await self.actions.execute_ai_tool(
-                call.name,
-                call.args,
-                tool_ctx,
-                fallback_text=(fallback_comment if idx == 0 else ""),
-            )
+        for idx, call in enumerate(reply_result.tool_calls[:MAX_TOOL_ROUNDS]):
+            try:
+                res = await asyncio.wait_for(
+                    self.actions.execute_ai_tool(
+                        call.name,
+                        call.args,
+                        tool_ctx,
+                        fallback_text=(fallback_comment if idx == 0 else ""),
+                    ),
+                    timeout=8.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("[%s] Function Calling 工具 %s 超时，静默降级", last_item.session_id, call.name)
+                continue
+            if not isinstance(res, dict) or not res:
+                logger.warning("[%s] Function Calling 工具 %s 返回空结果，静默降级", last_item.session_id, call.name)
+                continue
             if res.get("ok"):
                 handled = True
         return handled

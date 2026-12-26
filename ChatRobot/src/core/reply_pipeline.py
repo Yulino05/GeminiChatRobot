@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -10,7 +11,7 @@ import logging
 import random
 import re
 import time
-from typing import TYPE_CHECKING, Sequence
+from typing import Any, TYPE_CHECKING, Mapping, Sequence
 
 from core.content_assets import extract_sticker_tag
 from core.identifiers import SessionId, UserId
@@ -41,6 +42,123 @@ _OPENER_DELIM_RE = re.compile(r"[,，!！?？。.~～、…：:；;\s]")
 _LEADING_STRIP_CHARS: str = " \t\r\n“”\"'‘’「」『』()（）【】[]…—-·~～!！?？,，.。:：;；"
 _TRAILING_PUNCT_STRIP_CHARS: str = " \t\r\n!！?？。.,，…—-”\"'’」』)）"
 _TAIL_TONE_CHARS: frozenset[str] = frozenset({"喵", "捏", "~", "～"})
+_SILENT_REPLY_MARKERS: tuple[str, ...] = ("[PASS]", "[SKIP]", "静默跳过")
+
+
+def _message_value(message: Mapping[str, Any] | object, key: str, default: Any = "") -> Any:
+    if isinstance(message, Mapping):
+        return message.get(key, default)
+    return getattr(message, key, default)
+
+
+def _raw_identifier(value: Any) -> str:
+    text = str(value or "").strip()
+    return text.rsplit(":", 1)[-1] if text else ""
+
+
+def _is_model_history_message(message: Mapping[str, Any] | object) -> bool:
+    role = str(_message_value(message, "role", "")).strip().lower()
+    return role in {"assistant", "model", "bot"}
+
+
+def _history_timestamp(message: Mapping[str, Any] | object, fallback: int) -> tuple[int, int]:
+    raw_ts = _message_value(message, "created_at", _message_value(message, "timestamp", fallback))
+    try:
+        return int(raw_ts), fallback
+    except (TypeError, ValueError):
+        return fallback, fallback
+
+
+def _format_native_history_user_line(
+    message: Mapping[str, Any] | object,
+    *,
+    owner_qq: str,
+) -> str:
+    created_at, _ = _history_timestamp(message, 0)
+    try:
+        clock = datetime.fromtimestamp(created_at).strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
+        clock = "00:00"
+    nickname = str(_message_value(message, "nickname", "群友") or "群友").strip()
+    uid = _raw_identifier(_message_value(message, "user_id", ""))
+    owner_raw = _raw_identifier(owner_qq)
+    if owner_raw and uid and uid == owner_raw:
+        nickname = f"{nickname}(主公)"
+    content = str(_message_value(message, "content", "") or "").strip()
+    if not content:
+        content = "[图片/表情包]"
+    caption = str(_message_value(message, "image_caption", "") or "").strip()
+    if caption:
+        content = f"{content}（图片/表情包内容：{caption}）"
+    return f"[{clock}] {nickname}: {content}"
+
+
+def build_native_multiturn_contents(
+    history_messages: list[dict] | Sequence[object],
+    trigger_message: dict,
+    *,
+    current_time_str: str,
+    owner_qq: str,
+    meme_hints: list[str] | None = None,
+    somatic_cue: str | None = None,
+    media_parts: list[dict] | None = None,
+) -> list[dict]:
+    """将时间正序流水折叠为 Gemini 原生 user/model 交替 contents。
+
+    历史动态内容只出现在最后一条 ``user`` 的尾部。连续 user 消息会合并，
+    连续机器人消息（例如拆分气泡）会合并为换行文本。含 ``[PASS]`` 的机器人
+    历史整条丢弃，避免把静默标记作为 Few-shot 样本送入模型。
+    """
+
+    ordered = sorted(
+        list(history_messages or []),
+        key=lambda item: _history_timestamp(item, 0),
+    )
+    grouped: list[dict[str, Any]] = []
+    for item in ordered:
+        raw_content = str(_message_value(item, "content", "") or "").strip()
+        if _is_model_history_message(item):
+            if not raw_content or any(marker in raw_content for marker in _SILENT_REPLY_MARKERS):
+                continue
+            role = "model"
+            text = raw_content
+        else:
+            role = "user"
+            text = _format_native_history_user_line(item, owner_qq=owner_qq)
+        if grouped and grouped[-1]["role"] == role:
+            grouped[-1]["parts"][0]["text"] += "\n" + text
+        else:
+            grouped.append({"role": role, "parts": [{"text": text}]})
+
+    # Gemini contents 必须从 user 开始。窗口截断后孤立的 model 直接丢弃。
+    while grouped and grouped[0]["role"] == "model":
+        grouped.pop(0)
+
+    trigger_line = _format_native_history_user_line(trigger_message or {}, owner_qq=owner_qq)
+    tail_lines: list[str] = [
+        f"【当前时间】\n{str(current_time_str or '').strip()}",
+        f"【当前触发消息】\n{trigger_line}",
+    ]
+    hints = [str(h).strip() for h in (meme_hints or []) if str(h).strip()]
+    if hints:
+        tail_lines.append("【命中的词典提示】\n" + "\n".join(hints))
+    cue = str(somatic_cue or "").strip()
+    if cue:
+        tail_lines.append(cue)
+    tail_text = "\n\n".join(tail_lines)
+
+    if grouped and grouped[-1]["role"] == "user":
+        grouped[-1]["parts"][0]["text"] += "\n" + trigger_line + "\n\n" + tail_text
+    else:
+        grouped.append({"role": "user", "parts": [{"text": trigger_line + "\n\n" + tail_text}]})
+
+    final_parts = grouped[-1]["parts"]
+    for media in media_parts or []:
+        if isinstance(media, Mapping):
+            # Callers pass the Gemini JSON shape {"inlineData": {...}}. Keep the
+            # part untouched so tests and the SDK see the same inlineData payload.
+            final_parts.append(dict(media))
+    return grouped
 
 
 def extract_reply_opener(text: str) -> str:
@@ -490,16 +608,19 @@ class ReplyPipeline:
                 | {m.user_id for m in recent_without_current if m.role == "user"}
             )
             profile_uids = set(active_uids)
-            if b.cfg.inject_profiles_mode == "off":
+            effective_profiles_mode = (
+                "off" if b.cfg.enable_memory_pull_tools else b.cfg.inject_profiles_mode
+            )
+            if effective_profiles_mode == "off":
                 profile_uids = set()
-            elif b.cfg.inject_profiles_mode == "minimal":
+            elif effective_profiles_mode == "minimal":
                 recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
                 profile_uids = ({it.user_id for it in items} | recent_uids)
             profiles = b.memory.get_profiles_for_users(session_id, list(profile_uids))
             relation_uids = profile_uids
             relations = (
                 []
-                if is_private or b.cfg.inject_profiles_mode != "full"
+                if is_private or effective_profiles_mode != "full"
                 else b.memory.get_relations_for_users(
                     session_id, list(relation_uids), limit=_GROUP_RELATIONS_LIMIT
                 )
@@ -663,10 +784,60 @@ class ReplyPipeline:
                     is_direct
                     and not suppress_casual_extras
                     and not adapter.capabilities.is_public_channel
-                    and b.cfg.enable_ai_action_tools
+                    and (b.cfg.enable_ai_action_tools or b.cfg.enable_memory_pull_tools)
                 )
                 else []
             )
+            native_contents: list[dict[str, Any]] | None = None
+            if b.cfg.enable_native_multiturn:
+                media_parts = [
+                    {
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": base64.b64encode(img.data).decode("ascii"),
+                        }
+                    }
+                    for img in prepared_images
+                ]
+                owner_qq = next(iter(b.cfg.owner_users), "") if b.cfg.owner_users else ""
+                native_contents = build_native_multiturn_contents(
+                    recent_without_current,
+                    {
+                        "created_at": int(time.time()),
+                        "user_id": last_item.user_id,
+                        "nickname": last_item.nickname,
+                        "content": summary.current_content,
+                    },
+                    current_time_str=datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    owner_qq=str(owner_qq),
+                    media_parts=media_parts,
+                )
+
+            tool_executor = None
+            if b.cfg.enable_memory_pull_tools and ai_tool_decls:
+                from actions import MEMORY_RECALL_TOOL_NAMES
+
+                tool_ctx = b._build_action_context(
+                    adapter,
+                    platform=last_item.platform,
+                    session_id=last_item.session_id,
+                    target_id=last_item.target_id,
+                    user_id=last_item.user_id,
+                    self_id=last_item.self_id,
+                    text=summary.current_content,
+                    is_private=is_private,
+                    at_user_ids=[uid for it in items for uid in it.at_user_ids],
+                    is_at_bot=is_direct,
+                    has_images=bool(prepared_images),
+                    is_direct_signal=is_direct,
+                )
+
+                async def _execute_pull_tool(call: Any) -> dict[str, Any] | None:
+                    if call.name not in MEMORY_RECALL_TOOL_NAMES:
+                        return {"_defer": True}
+                    return await b.actions.execute_ai_tool(call.name, call.args, tool_ctx)
+
+                tool_executor = _execute_pull_tool
             effective_skill_guidance = skill_injection.length_guidance if skill_injection else ""
             if adapter.capabilities.is_public_channel:
                 public_hint = "当前为公开评论区，请用简短自然的纯文本回复，避免提及求赞、三连、关注、私信、外链或引流词。"
@@ -705,6 +876,9 @@ class ReplyPipeline:
                 system_instruction_override=b.fixed_system_prefix,
                 dynamic_tail_cue=dynamic_tail_cue,
                 function_declarations=ai_tool_decls,
+                native_contents=native_contents,
+                tool_executor=tool_executor,
+                max_tool_rounds=2,
                 session_id=session_id,
             )
 

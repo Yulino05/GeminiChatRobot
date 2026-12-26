@@ -164,19 +164,25 @@ def parse_preset_sections(body: str) -> tuple[str, str]:
     return habits, contrast
 
 
-def parse_preset_text(raw_text: str, *, source_path: Path | None = None) -> PresetData:
+def parse_preset_text(
+    raw_text: str,
+    *,
+    source_path: Path | None = None,
+    fallback_preset_id: str | None = None,
+) -> PresetData:
     """解析 `preset.md` 原文（YAML frontmatter + Markdown 正文）。"""
     normalized = _normalize_newlines(raw_text).lstrip("\ufeff")
     match = _FRONTMATTER_PATTERN.match(normalized)
     if not match:
         # WP-3 slim persona_core.md is intentionally plain Markdown. Only an
-        # explicitly named persona.md gets compatibility defaults. Bare input
-        # strings remain rejected by the original validation contract.
-        if source_path is None or source_path.name != "persona.md":
+        # explicitly named persona.md or sealed id_snapshot.md gets compatibility
+        # defaults. Bare input strings remain rejected by the original contract.
+        if source_path is None or source_path.name not in {"persona.md", "id_snapshot.md"}:
             raise InstanceManagerError("预设文件缺少合法的 YAML frontmatter（需由 --- 包裹）")
+        inferred_id = (fallback_preset_id or source_path.parent.name).strip()
         meta = {
-            "persona_id": source_path.parent.name,
-            "display_name": "暮暮" if source_path.parent.name == "mumu" else source_path.parent.name,
+            "persona_id": inferred_id,
+            "display_name": "暮暮" if inferred_id == "mumu" else inferred_id,
             "version": "v0.4.0",
         }
         body = normalized.strip()
@@ -343,7 +349,11 @@ class InstanceManager:
             snapshot_path=snapshot_path,
             sealed_at=sealed_at,
             sha256=digest,
-            preset=parse_preset_text(raw_payload, source_path=snapshot_path),
+            preset=parse_preset_text(
+                raw_payload,
+                source_path=snapshot_path,
+                fallback_preset_id=preset.preset_id,
+            ),
         )
 
     def verify_snapshot(self, instance_id_or_path: str | Path) -> SealedSnapshot:
@@ -395,7 +405,11 @@ class InstanceManager:
                 f"检测到 id_snapshot.md 被篡改（期望={recorded_sha[:12]}..., 实际={actual_sha[:12]}...）"
             )
 
-        preset = parse_preset_text(payload, source_path=snapshot_path)
+        preset = parse_preset_text(
+            payload,
+            source_path=snapshot_path,
+            fallback_preset_id=meta.get("preset_id") or None,
+        )
         return SealedSnapshot(
             instance_id=recorded_id or expected_id,
             instance_dir=instance_dir,

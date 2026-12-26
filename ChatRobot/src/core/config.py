@@ -404,6 +404,10 @@ class Settings:
     reply_anti_repeat_window: int = 5
     repeat_plus_one_probability: float = 0.25
     enable_ai_action_tools: bool = True
+    # 原生 Gemini user/model 会话轨迹。关闭后回退到旧版单轮文本拼装。
+    enable_native_multiturn: bool = True
+    # 按需召回成员/记忆/知识工具。开启后停止每轮顶部推式档案注入。
+    enable_memory_pull_tools: bool = False
     enable_windowed_listening: bool = True
     direct_listen_window_seconds: float = 300.0
     random_listen_window_range: tuple[float, float] = (90.0, 180.0)
@@ -707,6 +711,14 @@ class Settings:
             max_val=1.0,
         )
         self.enable_ai_action_tools = _parse_bool(env.get("ENABLE_AI_ACTION_TOOLS", ""), default=True)
+        self.enable_native_multiturn = _parse_bool(
+            env.get("ENABLE_NATIVE_MULTITURN", env.get("USE_NATIVE_MULTITURN", "")),
+            default=True,
+        )
+        self.enable_memory_pull_tools = _parse_bool(
+            env.get("ENABLE_MEMORY_PULL_TOOLS", ""),
+            default=False,
+        )
         self.enable_windowed_listening = _parse_bool(
             env.get("ENABLE_WINDOWED_LISTENING", ""),
             default=True,
@@ -745,6 +757,8 @@ class Settings:
         )
         raw_profiles_mode = env.get("INJECT_PROFILES_MODE", self.inject_profiles_mode).strip().lower()
         self.inject_profiles_mode = raw_profiles_mode if raw_profiles_mode in {"minimal", "full", "off"} else self.inject_profiles_mode
+        if self.enable_memory_pull_tools:
+            self.inject_profiles_mode = "off"
         raw_prompt_profile = env.get("PROMPT_PROFILE", self.prompt_profile).strip().lower()
         self.prompt_profile = raw_prompt_profile if raw_prompt_profile in {"slim", "full"} else self.prompt_profile
         self.enable_persona_lore = _parse_bool(env.get("ENABLE_PERSONA_LORE", ""), default=True)
