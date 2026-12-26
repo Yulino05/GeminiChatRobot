@@ -21,8 +21,17 @@ class BilibiliCommandsMixin:
 
         if cmd == "/看视频" or cmd.startswith("/看视频 "):
             arg = cmd[len("/看视频") :].strip()
+            if not arg and ctx.reply_message_id is not None and ctx.resolve_quoted_text is not None:
+                try:
+                    arg = (await ctx.resolve_quoted_text(ctx.reply_message_id)).strip()
+                except Exception as exc:
+                    logger.debug("/看视频 拉取引用消息失败 (reply_id=%s): %s", ctx.reply_message_id, exc)
+                    arg = ""
             if not arg:
-                await self._reply(ctx, f"用法：{pfx}/看视频 <BV号或B站视频链接>")
+                await self._reply(
+                    ctx,
+                    f"用法：{pfx}/看视频 <BV号或B站视频链接>（也可直接引用含 B 站链接的消息发 {pfx}/看视频）",
+                )
                 return True
             skill = self.skills.get_skill("video_watcher")
             if skill is None:

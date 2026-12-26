@@ -425,6 +425,10 @@ class TriggerPolicy:
             async def _cmd_send_text(**kwargs: Any) -> int | None:
                 return await b._send_via_adapter_text(adapter, **kwargs)
 
+            async def _cmd_resolve_quoted(rid: int) -> str:
+                text, _ = await b._resolve_quoted_message(adapter, msg.session_id, rid, msg.self_id)
+                return text
+
             if await b.commands.handle(
                 CommandContext(
                     session_id=msg.session_id, target_id=msg.target_id,
@@ -432,7 +436,8 @@ class TriggerPolicy:
                     message_id=msg.message_id, nickname=msg.nickname,
                     text=msg.text, at_user_ids=msg.at_user_ids,
                     is_private=False, is_at_bot=msg.is_at_bot,
-                    is_public_channel=False, send_text=_cmd_send_text,
+                    is_public_channel=False, reply_message_id=msg.reply_message_id,
+                    send_text=_cmd_send_text, resolve_quoted_text=_cmd_resolve_quoted,
                 )
             ):
                 if use_window_gate:

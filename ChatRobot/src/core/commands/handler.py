@@ -47,7 +47,9 @@ class CommandContext:
     is_private: bool
     is_at_bot: bool = False
     is_public_channel: bool = False
+    reply_message_id: int | None = None
     send_text: Callable[..., Awaitable[int | None]] | None = None
+    resolve_quoted_text: Callable[[int], Awaitable[str]] | None = None
 
     def __post_init__(self) -> None:
         self.session_id = normalize_session_id(self.session_id, is_private=self.is_private)

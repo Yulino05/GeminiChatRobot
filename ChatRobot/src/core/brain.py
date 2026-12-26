@@ -883,6 +883,10 @@ class BotBrain:
         async def _cmd_send_text(**kwargs: Any) -> int | None:
             return await self._send_via_adapter_text(adapter, **kwargs)
 
+        async def _cmd_resolve_quoted(rid: int) -> str:
+            text, _ = await self._resolve_quoted_message(adapter, session_id, rid, msg.self_id)
+            return text
+
         if await self.commands.handle(
             CommandContext(
                 session_id=session_id,
@@ -895,7 +899,9 @@ class BotBrain:
                 at_user_ids=[],
                 is_private=True,
                 is_public_channel=bool(adapter.capabilities.is_public_channel),
+                reply_message_id=msg.reply_message_id,
                 send_text=_cmd_send_text,
+                resolve_quoted_text=_cmd_resolve_quoted,
             )
         ):
             return
