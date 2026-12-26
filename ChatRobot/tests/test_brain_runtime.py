@@ -162,10 +162,12 @@ class TestBrainRuntime(unittest.TestCase):
 
                     status_text = adapter.sent_texts[1][1]
                     self.assertNotIn(secret_note, status_text)
+                    self.assertNotIn("社交电量", status_text)
                     expected_order = [
                         "- 当前版本：",
                         "- 模型：",
                         "- 当前情绪：",
+                        "- 当前饱食度：",
                         "- 本会话记录：",
                         "- 本次启动累计回复：",
                         "- 识图缓存：",
@@ -178,6 +180,8 @@ class TestBrainRuntime(unittest.TestCase):
                     self.assertNotIn(secret_note, detail_text)
                     self.assertIn("MUAI 实例：jiqimao_main", detail_text)
                     self.assertIn("LLM 异常监控：", detail_text)
+                    self.assertIn("- 当前情绪：", detail_text)
+                    self.assertIn("社交电量", detail_text)
 
                     brain._muted_sessions.discard("qq:group:100001")
 

@@ -497,16 +497,20 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await handler.handle(_ctx("暮暮 /帮助")))
                 self.assertIn("/投喂", replies[-1])
 
-                # /状态 保持 7 项精简结构且在「当前情绪」行展示饱食度档位
+                # /状态 保持 8 项精简结构（当前情绪与当前饱食度同级，隐藏情绪/精力/社交电量数值）
                 self.assertTrue(await handler.handle(_ctx("暮暮 /状态", uid="qq:user:10001")))
                 status_text = replies[-1]
                 bullet_lines = [ln for ln in status_text.splitlines() if ln.startswith("- ")]
-                self.assertEqual(len(bullet_lines), 7)
-                self.assertIn("吃撑了", status_text)
+                self.assertEqual(len(bullet_lines), 8)
+                self.assertIn("- 当前饱食度：吃撑了", status_text)
+                self.assertNotIn("社交电量", status_text)
+                self.assertNotIn("精力 ", status_text)
 
-                # /详细状态 展示精确数值、档位、上次食物与时长
+                # /详细状态 展示当前情绪详细数值、精确饱食度、档位、上次食物与时长
                 self.assertTrue(await handler.handle(_ctx("暮暮 /详细状态", uid="qq:user:10001")))
                 detail_text = replies[-1]
+                self.assertIn("- 当前情绪：", detail_text)
+                self.assertIn("社交电量", detail_text)
                 self.assertIn("饱食度：", detail_text)
                 self.assertIn("100.0/100", detail_text)
                 self.assertIn("火锅", detail_text)

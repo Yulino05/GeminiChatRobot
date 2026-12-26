@@ -310,23 +310,21 @@ class AdminCommandsMixin:
 
         if self._state_engine is not None:
             st = self._state_engine.advance_time(int(time.time()), update_last_active=False)
-            satiety_part = (
-                f" · {self._state_engine.get_satiety_label(st.satiety)}"
-                if self.cfg.enable_satiety
-                else ""
-            )
-            mood_line = (
-                f"- 当前情绪：{st.activity_mode}{satiety_part}"
-                f"（情绪 {st.mood:.0f} / 精力 {st.energy:.0f} / 社交电量 {st.social_battery:.0f}）"
-            )
+            mood_line = f"- 当前情绪：{st.activity_mode}"
+            if self.cfg.enable_satiety:
+                satiety_line = f"- 当前饱食度：{self._state_engine.get_satiety_label(st.satiety)}"
+            else:
+                satiety_line = "- 当前饱食度：已关闭"
         else:
             mood_line = "- 当前情绪：未初始化"
+            satiety_line = "- 当前饱食度：未初始化"
 
         lines = [
             f"【{self.cfg.bot_name} 运行状态】",
             f"- 当前版本：{self.changelog.get_current_version_label()}",
             f"- 模型：{self.cfg.gemini_model}（话量：{self.cfg.reply_verbosity}）",
             mood_line,
+            satiety_line,
             f"- 本会话记录：{msg_count} 条",
             f"- 本次启动累计回复：{reply_count} 次",
             f"- 识图缓存：{cache_count} 张（本次启动命中 {cache_hit_count} 次）",
@@ -360,6 +358,11 @@ class AdminCommandsMixin:
             f"【{self.cfg.bot_name} 详细运行状态】",
             f"- 当前会话：{ctx.session_id}（{muted_text}）",
             f"- MUAI 实例：{self._instance_id or 'default'}",
+            (
+                f"- 模型分级：主 {self.cfg.gemini_model}"
+                f" / 后台 {self.cfg.bg_model}"
+                f" / 反思 {self.cfg.reflection_model}"
+            ),
             err_line,
             (
                 f"- 主人深层记忆：{'开' if self.cfg.enable_owner_memory else '关'}"
@@ -375,6 +378,7 @@ class AdminCommandsMixin:
                 f" | +1复读({self.cfg.repeat_plus_one_probability:.0%})"
                 f" | 上下文注意力({'开' if self.cfg.enable_context_attention else '关'})"
                 f" | 关键词唤醒({'开' if self.cfg.enable_attention_activation else '关'}/阈值{self.cfg.attention_wake_threshold:.2f})"
+                f" | 表达避重({'开' if self.cfg.enable_reply_anti_repeat else '关'}/近{self.cfg.reply_anti_repeat_window}条)"
             ),
             (
                 f"- 互动工具：{', '.join(self.actions.list_tool_names())}"
@@ -391,6 +395,10 @@ class AdminCommandsMixin:
         if self._state_engine is not None:
             now_ts = int(time.time())
             st = self._state_engine.advance_time(now_ts, update_last_active=False)
+            lines.append(
+                f"- 当前情绪：{st.activity_mode}"
+                f"（情绪 {st.mood:.0f} / 精力 {st.energy:.0f} / 社交电量 {st.social_battery:.0f}）"
+            )
             if self.cfg.enable_satiety:
                 sat_label = self._state_engine.get_satiety_label(st.satiety)
                 last_food_text = st.last_food or "暂无"

@@ -691,7 +691,7 @@ class ReplyPipeline:
             llm_tail = ""
             if reply_result.thinking_level and reply_result.latency_sec > 0:
                 if reply_result.thinking_tokens:
-                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s · 思{reply_result.thinking_tokens})"
+                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s · Token: {reply_result.thinking_tokens})"
                 else:
                     llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s)"
 
