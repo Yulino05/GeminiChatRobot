@@ -13,9 +13,9 @@ from core.identifiers import SessionId, normalize_session_id
 
 # 支持自动扫描入库的本地表情包图片文件扩展名集合
 _STICKER_EXTENSIONS: set[str] = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-# 提取回复末尾表情包标签的正则（兼容 [sticker:xxx]、[表情:xxx]、[发了表情包:xxx] 及裸 [表情包]）
+# 提取回复末尾表情包标签的正则（兼容 [sticker:xxx]、[表情:xxx]、[发了表情包:xxx]、裸 [表情包] 及可选反引号包裹）
 _STICKER_TAG_RE = re.compile(
-    r"\[(?:sticker|发了表情包|发送表情包|表情包|发表情|表情)(?:[:：]\s*([^\]\s]+))?\s*\]",
+    r"`*\[(?:sticker|发了表情包|发送表情包|表情包|发表情|表情)(?:[:：]\s*([^\]\s]+))?\s*\]`*",
     re.IGNORECASE,
 )
 # 带 low_ 前缀表情包的相对抽图权重（普通图为 1.0）

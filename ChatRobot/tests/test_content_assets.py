@@ -54,6 +54,11 @@ class TestContentAssets(unittest.TestCase):
             clean_bad, chosen_bad = extract_sticker_tag("哼哼 [表情:不存在的情绪]", cats, sticker_manager=mgr)
             self.assertEqual((clean_bad, chosen_bad), ("哼哼", None))
 
+            clean_backtick, chosen_backtick = extract_sticker_tag(
+                "主公又在调教设定捏 `[sticker:开心]`", cats, sticker_manager=mgr
+            )
+            self.assertEqual((clean_backtick, chosen_backtick), ("主公又在调教设定捏", "开心"))
+
             first_pick = mgr.pick_sticker("开心")
             second_pick = mgr.pick_sticker("开心")
             self.assertIsNotNone(first_pick)
