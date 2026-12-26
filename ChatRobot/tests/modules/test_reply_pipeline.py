@@ -7,6 +7,7 @@ from datetime import datetime
 
 import tests  # noqa: F401
 from core.memory import StoredMessage
+from core.reply_context import build_native_multiturn_contents as extracted_native_builder
 from core.reply_pipeline import (
     _strip_orphan_backticks,
     build_native_multiturn_contents,
@@ -36,6 +37,10 @@ def _message(
 
 
 class TestNativeMultiturnContents(unittest.TestCase):
+    def test_context_builder_is_reexported_from_pipeline(self) -> None:
+        self.assertIs(build_native_multiturn_contents, extracted_native_builder)
+        self.assertEqual(build_native_multiturn_contents.__module__, "core.reply_context")
+
     def test_folds_historical_image_captions_compactly(self) -> None:
         history = [
             _message(1, "user", "[图片/表情包]", 100, image_caption="猫猫举爪"),

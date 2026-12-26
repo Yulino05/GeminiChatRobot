@@ -6,6 +6,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 from core.identifiers import (
     ExternalMessageId,
@@ -17,6 +18,162 @@ from core.identifiers import (
     make_user_id,
     normalize_external_message_id,
 )
+
+
+@dataclass(frozen=True)
+class SessionScope:
+    """跨平台会话与频道边界的不可变快照。"""
+
+    platform: str
+    session_id: SessionId
+    target_id: str
+    is_private: bool = False
+    is_public_channel: bool = False
+
+    @property
+    def is_group(self) -> bool:
+        return not self.is_private
+
+    @classmethod
+    def from_message(
+        cls,
+        message: IncomingMessage,
+        *,
+        is_public_channel: bool = False,
+    ) -> SessionScope:
+        return cls(
+            platform=message.platform,
+            session_id=message.session_id,
+            target_id=message.target_id,
+            is_private=message.is_private,
+            is_public_channel=is_public_channel,
+        )
+
+
+@dataclass(frozen=True)
+class ExecutionResult[T]:
+    """确定性执行结果，区分完成状态与业务返回值。"""
+
+    ok: bool
+    value: T | None = None
+    error: str | None = None
+
+    @classmethod
+    def completed(cls, value: T | None = None) -> ExecutionResult[T]:
+        return cls(ok=True, value=value)
+
+    @classmethod
+    def failed(cls, error: str) -> ExecutionResult[T]:
+        return cls(ok=False, error=error)
+
+    @property
+    def success(self) -> bool:
+        return self.ok
+
+
+@dataclass(frozen=True)
+class PublishDecision:
+    """回复发布门禁的确定性决策。"""
+
+    allowed: bool
+    split_bubbles: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class PublishGate:
+    """根据会话边界和回复内容决定是否发布及是否允许拆泡。"""
+
+    def evaluate(
+        self,
+        scope: SessionScope,
+        *,
+        has_reply_text: bool,
+        has_sticker: bool = False,
+        allow_pass: bool = False,
+        is_pass_reply: bool = False,
+        split_enabled: bool = False,
+        skill_disables_split: bool = False,
+    ) -> ExecutionResult[PublishDecision]:
+        if allow_pass and is_pass_reply:
+            return ExecutionResult.completed(
+                PublishDecision(allowed=False, split_bubbles=False, reason="pass")
+            )
+        if not has_reply_text and not has_sticker:
+            return ExecutionResult.completed(
+                PublishDecision(allowed=False, split_bubbles=False, reason="empty")
+            )
+        split_bubbles = bool(
+            split_enabled and not scope.is_public_channel and not skill_disables_split
+        )
+        return ExecutionResult.completed(
+            PublishDecision(allowed=True, split_bubbles=split_bubbles)
+        )
+
+
+@dataclass
+class TaskSchedule:
+    """基于单调时钟的轻量任务间隔状态。"""
+
+    interval_seconds: float
+    last_run_monotonic: float | None = None
+
+    def __post_init__(self) -> None:
+        self.interval_seconds = max(0.0, float(self.interval_seconds))
+
+    def due(self, now_monotonic: float) -> bool:
+        if self.last_run_monotonic is None:
+            return True
+        return (float(now_monotonic) - self.last_run_monotonic) >= self.interval_seconds
+
+    def mark_run(self, now_monotonic: float) -> None:
+        self.last_run_monotonic = float(now_monotonic)
+
+    def reset(self) -> None:
+        self.last_run_monotonic = None
+
+
+@runtime_checkable
+class ChannelAdapter(Protocol):
+    """核心层依赖的频道适配器结构协议。"""
+
+    platform_name: str
+    capabilities: AdapterCapabilities
+
+    async def send_text(
+        self,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> ExternalMessageId | None:
+        ...
+
+    async def send_image(
+        self,
+        *,
+        target_id: str,
+        image_path: Path,
+        is_private: bool,
+        at_user_ids: Sequence[UserId] = (),
+    ) -> ExternalMessageId | None:
+        ...
+
+    async def fetch_quoted_message(
+        self,
+        *,
+        session_id: SessionId,
+        reply_message_id: ExternalMessageIdInput,
+        self_id: UserId,
+    ) -> tuple[str, list[str]]:
+        ...
+
+    async def run_forever(self) -> None:
+        ...
+
+    async def close(self) -> None:
+        ...
 
 
 @dataclass
@@ -55,6 +212,12 @@ class IncomingMessage:
         """群聊/会话键别名（与触发判断、冷却追踪接口统一使用命名空间 SessionId）。"""
         return self.session_id
 
+    def scope_for(self, adapter: ChannelAdapter | None = None) -> SessionScope:
+        return SessionScope.from_message(
+            self,
+            is_public_channel=bool(adapter and adapter.capabilities.is_public_channel),
+        )
+
 
 @dataclass(frozen=True)
 class AdapterCapabilities:
@@ -66,7 +229,7 @@ class AdapterCapabilities:
     is_public_channel: bool = False
 
 
-class PlatformAdapter:
+class PlatformAdapter(ChannelAdapter):
     """外设适配器抽象基类：接入新平台（如 B站 / 微信 / Discord / Telegram）只需继承并实现下列方法。"""
 
     platform_name: str = "generic"

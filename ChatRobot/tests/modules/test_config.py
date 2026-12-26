@@ -9,9 +9,42 @@ from pathlib import Path
 
 import tests  # noqa: F401
 from core.config import Settings
+from core.config_values import (
+    LLMConfig,
+    MemoryConfig,
+    PathConfig,
+    PlatformConfig,
+    SafetyConfig,
+    read_env_file,
+)
 
 
 class TestConfigHotReload(unittest.TestCase):
+    def test_config_values_read_env_file_and_settings_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_env = Path(tmpdir) / ".env"
+            tmp_env.write_text(
+                '# comment\nGEMINI_MODEL="snapshot-model"\nENABLE_BILI_AUTO_BROWSE=true\n'
+                "ENABLE_CROSS_PLATFORM_IDENTITY_LINKS=true\nCONTEXT_LIMIT=18\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(read_env_file(tmp_env)["GEMINI_MODEL"], "snapshot-model")
+            cfg = Settings(env_path=tmp_env)
+
+            self.assertIsInstance(cfg.path_config, PathConfig)
+            self.assertIsInstance(cfg.llm_config, LLMConfig)
+            self.assertIsInstance(cfg.platform_config, PlatformConfig)
+            self.assertIsInstance(cfg.memory_config, MemoryConfig)
+            self.assertIsInstance(cfg.safety_config, SafetyConfig)
+            self.assertEqual(cfg.path_config.env_path, tmp_env)
+            self.assertEqual(cfg.llm_config.model, "snapshot-model")
+            self.assertEqual(cfg.platform_config.enable_bili_auto_browse, cfg.enable_bili_auto_browse)
+            self.assertEqual(
+                cfg.memory_config.enable_cross_platform_identity_links,
+                cfg.enable_cross_platform_identity_links,
+            )
+            self.assertEqual(cfg.safety_config.context_limit, cfg.context_limit)
+
     def test_env_example_documents_temperature_switches(self) -> None:
         example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
         self.assertIn("GEMINI_CHAT_TEMPERATURE=", example)

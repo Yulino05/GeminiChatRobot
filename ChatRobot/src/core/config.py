@@ -9,11 +9,29 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core.config_values import (
+    LLMConfig,
+    MemoryConfig,
+    PathConfig,
+    PlatformConfig,
+    SafetyConfig,
+    _parse_bool,
+    _parse_float_range,
+    _parse_group_float_map,
+    _parse_group_session_set,
+    _parse_reply_verbosity,
+    _parse_str_list,
+    _parse_thinking_level,
+    _parse_user_id_set,
+    _safe_float,
+    _safe_int,
+    _split_list,
+)
+from core.config_values import read_env_file as _parse_env_file
 from core.identifiers import (
     SessionId,
     UserId,
     normalize_session_id,
-    normalize_user_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,213 +90,14 @@ CHANGELOG_PATH: Path = REPO_ROOT / "docs" / "UPDATELOG.md"
 _INITIAL_OS_ENV: dict[str, str] = dict(os.environ)
 
 
-def _parse_env_file(env_path: Path) -> dict[str, str]:
-    """解析 .env 文件内容（优先 python-dotenv，未安装时回退到内置解析）。"""
-    if not env_path.is_file():
-        return {}
-    try:
-        from dotenv import dotenv_values
-
-        raw = dotenv_values(env_path)
-        return {k: (v if v is not None else "") for k, v in raw.items() if k}
-    except ImportError:
-        pass
-
-    result: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key:
-            result[key] = value
-    return result
-
-
 def _bootstrap_process_env(env_path: Path) -> None:
-    """启动时将代理等进程级环境变量写入 os.environ（供 httpx / google-genai 读取）。"""
+    """启动时将代理等进程级环境变量写入 os.environ。"""
     for key, value in _parse_env_file(env_path).items():
         if key not in os.environ and value:
             os.environ[key] = value
 
 
 _bootstrap_process_env(ENV_PATH)
-
-
-def _split_list(raw: str) -> list[str]:
-    normalized = (
-        raw.replace("\r", ",")
-        .replace("\n", ",")
-        .replace("，", ",")
-        .replace("、", ",")
-        .replace("；", ",")
-        .replace(";", ",")
-    )
-    return [item.strip() for item in normalized.split(",") if item.strip()]
-
-
-def _parse_group_session_set(raw: str) -> set[SessionId]:
-    """解析群聊白名单（兼容纯数字 QQ 群号 `100001` 与完整命名空间 `qq:group:100001`）。"""
-    result: set[SessionId] = set()
-    for item in _split_list(raw):
-        if ":" in item or item.isdigit():
-            norm = normalize_session_id(item, is_private=False)
-            if norm:
-                result.add(norm)
-        else:
-            logger.warning(".env 中群会话项 %r 格式无效，已忽略", item)
-    return result
-
-
-def _parse_user_id_set(raw: str) -> set[UserId]:
-    """解析用户白名单/管理员集合（兼容纯数字 QQ 号 `12345` 与完整命名空间 `qq:user:12345`）。"""
-    result: set[UserId] = set()
-    for item in _split_list(raw):
-        if ":" in item or item.isdigit():
-            norm = normalize_user_id(item)
-            if norm:
-                result.add(norm)
-        else:
-            logger.warning(".env 中用户 ID 项 %r 格式无效，已忽略", item)
-    return result
-
-
-def _parse_str_list(raw: str, default: list[str]) -> list[str]:
-    items = _split_list(raw)
-    return items or default
-
-
-def _parse_bool(raw: str, default: bool = False) -> bool:
-    if not raw:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _parse_float_range(
-    raw: str,
-    fallback: tuple[float, float],
-    field_name: str,
-) -> tuple[float, float]:
-    """解析单个秒数或区间（如 `2`、`1.0-3.0`、`1~2.5`）。"""
-    cleaned = raw.strip()
-    if not cleaned:
-        return fallback
-    normalized = cleaned.replace("~", "-").replace("～", "-")
-    if "-" in normalized:
-        parts = [p.strip() for p in normalized.split("-", 1)]
-        try:
-            low = max(0.0, float(parts[0]))
-            high = max(0.0, float(parts[1]))
-            return (min(low, high), max(low, high))
-        except ValueError:
-            logger.warning(".env 中 %s=%r 不是有效秒数区间，保留旧值 %s", field_name, raw, fallback)
-            return fallback
-    try:
-        val = max(0.0, float(normalized))
-        return (val, val)
-    except ValueError:
-        logger.warning(".env 中 %s=%r 不是有效秒数，保留旧值 %s", field_name, raw, fallback)
-        return fallback
-
-
-_VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
-
-
-def _parse_thinking_level(raw: str, fallback: str, field_name: str) -> str:
-    """解析 Gemini thinking_level（支持 minimal / low / medium / high / xhigh）。"""
-    val = (raw or "").strip().lower()
-    if not val:
-        return fallback
-    if val in _VALID_THINKING_LEVELS:
-        return val
-    logger.warning(
-        ".env 中 %s=%r 无效（可选 minimal/low/medium/high/xhigh），保留旧值 %s",
-        field_name,
-        raw,
-        fallback,
-    )
-    return fallback
-
-
-def _parse_reply_verbosity(raw: str, fallback: str = "auto") -> str:
-    val = raw.strip().lower()
-    if not val:
-        return fallback
-    alias_map = {
-        "auto": "auto",
-        "自动": "auto",
-        "自适应": "auto",
-        "short": "short",
-        "brief": "short",
-        "简短": "short",
-        "极简": "short",
-        "normal": "normal",
-        "正常": "normal",
-    }
-    if val in alias_map:
-        return alias_map[val]
-    logger.warning(".env 中 REPLY_VERBOSITY=%r 无效（可选 auto/short/normal），保留旧值 %s", raw, fallback)
-    return fallback
-
-
-def _parse_group_float_map(
-    raw: str,
-    field_name: str,
-    min_val: float = 0.0,
-    max_val: float | None = None,
-) -> dict[SessionId, float]:
-    """解析按群配置的浮点映射，兼容 `100001:0.05` 与 `qq:group:100001:0.05`。"""
-    result: dict[SessionId, float] = {}
-    for item in _split_list(raw):
-        normalized = item.replace("：", ":")
-        if ":" not in normalized:
-            logger.warning(".env 中 %s 项 %r 缺少冒号，已忽略", field_name, item)
-            continue
-        gid_str, val_str = normalized.rsplit(":", 1)
-        gid_str, val_str = gid_str.strip(), val_str.strip()
-        if not gid_str or (":" not in gid_str and not gid_str.isdigit()):
-            logger.warning(".env 中 %s 群标识 %r 无效，已忽略", field_name, gid_str)
-            continue
-        try:
-            val = max(min_val, float(val_str))
-            if max_val is not None:
-                val = min(max_val, val)
-            result[normalize_session_id(gid_str, is_private=False)] = val
-        except ValueError:
-            logger.warning(".env 中 %s 数值 %r 无效，已忽略", field_name, val_str)
-    return result
-
-
-def _safe_int(raw: str, fallback: int, field_name: str, min_val: int = 1) -> int:
-    if not raw.strip():
-        return fallback
-    try:
-        return max(min_val, int(raw.strip()))
-    except ValueError:
-        logger.warning(".env 中 %s=%r 不是有效整数，保留旧值 %d", field_name, raw, fallback)
-        return fallback
-
-
-def _safe_float(
-    raw: str,
-    fallback: float,
-    field_name: str,
-    min_val: float = 0.0,
-    max_val: float | None = None,
-) -> float:
-    if not raw.strip():
-        return fallback
-    try:
-        val = max(min_val, float(raw.strip()))
-        if max_val is not None:
-            val = min(max_val, val)
-        return val
-    except ValueError:
-        logger.warning(".env 中 %s=%r 不是有效小数，保留旧值 %s", field_name, raw, fallback)
-        return fallback
-
 
 # 当 prompts/persona.md 不存在或为空时使用的内置默认人设系统提示词
 DEFAULT_SYSTEM_PROMPT = """你是「暮暮」，一只活跃在亲友 QQ 群里的 Q 版卡通猫娘聊天陪伴机器人。
@@ -461,6 +280,102 @@ class Settings:
 
     def __post_init__(self) -> None:
         self.reload_if_changed(force=True, quiet=True)
+
+    @property
+    def path_config(self) -> PathConfig:
+        """返回路径域的只读配置快照。"""
+        return PathConfig(
+            env_path=self.env_path,
+            runtime_dir=self.runtime_dir,
+            knowledge_db_path=self.knowledge_db_path,
+            logs_dir=self.logs_dir,
+            knowledge_dir=self.knowledge_dir,
+            personas_dir=self.personas_dir,
+            instances_dir=self.instances_dir,
+        )
+
+    @property
+    def llm_config(self) -> LLMConfig:
+        """返回模型域的只读配置快照。"""
+        return LLMConfig(
+            api_key=self.gemini_api_key,
+            model=self.gemini_model,
+            bg_model=self.bg_model,
+            reflection_model=self.reflection_model,
+            summary_model=self.summary_model,
+            embedding_model=self.gemini_embedding_model,
+            chat_temperature=self.gemini_chat_temperature,
+            bg_temperature=self.gemini_bg_temperature,
+            thinking_level=self.gemini_thinking_level,
+            bg_thinking_level=self.gemini_bg_thinking_level,
+        )
+
+    @property
+    def platform_config(self) -> PlatformConfig:
+        """返回平台域的只读配置快照。"""
+        return PlatformConfig(
+            napcat_ws_url=self.napcat_ws_url,
+            napcat_access_token=self.napcat_access_token,
+            enable_video_watcher=self.enable_video_watcher,
+            enable_bilibili_adapter=self.enable_bilibili_adapter,
+            bili_comment_mode=self.bili_comment_mode,
+            bili_dry_run=self.bili_dry_run,
+            bili_allowed_video_oids=frozenset(self.bili_allowed_video_oids),
+            bili_allowed_user_mids=frozenset(self.bili_allowed_user_mids),
+            enable_bili_auto_browse=self.enable_bili_auto_browse,
+            bili_auto_browse_interval_hours=self.bili_auto_browse_interval_hours,
+        )
+
+    @property
+    def memory_config(self) -> MemoryConfig:
+        """返回记忆与学习域的只读配置快照。"""
+        return MemoryConfig(
+            enable_cross_platform_identity_links=self.enable_cross_platform_identity_links,
+            enable_memory_pull_tools=self.enable_memory_pull_tools,
+            enable_owner_memory=self.enable_owner_memory,
+            owner_memory_sync_interval=self.owner_memory_sync_interval,
+            enable_auto_learning_loop=self.enable_auto_learning_loop,
+            learning_tick_seconds=self.learning_tick_seconds,
+            enable_interest_evolution=self.enable_interest_evolution,
+            interest_evolution_interval_messages=self.interest_evolution_interval_messages,
+            qq_interest_weight=self.qq_interest_weight,
+            enable_daily_reflection=self.enable_daily_reflection,
+            reflection_trigger_hour=self.reflection_trigger_hour,
+            enable_weekly_drift_check=self.enable_weekly_drift_check,
+            enable_self_knowledge_maintenance=self.enable_self_knowledge_maintenance,
+            self_knowledge_interval_messages=self.self_knowledge_interval_messages,
+            kb_auto_search=self.kb_auto_search,
+            kb_min_score=self.kb_min_score,
+            auto_profile_growth=self.auto_profile_growth,
+            profile_growth_interval=self.profile_growth_interval,
+        )
+
+    @property
+    def safety_config(self) -> SafetyConfig:
+        """返回上下文、监听窗口与风控域的只读配置快照。"""
+        return SafetyConfig(
+            context_limit=self.context_limit,
+            context_mode=self.context_mode,
+            context_window_size=self.context_window_size,
+            context_max_age_hours=self.context_max_age_hours,
+            context_stale_media_hours=self.context_stale_media_hours,
+            group_cooldown_seconds=self.group_cooldown_seconds,
+            at_cooldown_seconds=self.at_cooldown_seconds,
+            random_reply_probability=self.random_reply_probability,
+            idle_reply_multiplier=self.idle_reply_multiplier,
+            owner_reply_multiplier=self.owner_reply_multiplier,
+            streak_reply_multiplier=self.streak_reply_multiplier,
+            active_chat_window_seconds=self.active_chat_window_seconds,
+            max_consecutive_ambient_replies=self.max_consecutive_ambient_replies,
+            enable_reply_anti_repeat=self.enable_reply_anti_repeat,
+            reply_anti_repeat_window=self.reply_anti_repeat_window,
+            enable_windowed_listening=self.enable_windowed_listening,
+            direct_listen_window_seconds=self.direct_listen_window_seconds,
+            random_listen_window_range=self.random_listen_window_range,
+            random_listen_roll_cooldown_seconds=self.random_listen_roll_cooldown_seconds,
+            listen_max_duty_cycle=self.listen_max_duty_cycle,
+            dormant_ring_buffer_size=self.dormant_ring_buffer_size,
+        )
 
     def _get_env_mtime_ns(self) -> int:
         try:

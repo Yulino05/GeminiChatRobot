@@ -26,6 +26,7 @@ if str(SRC) not in sys.path:
 
 from actions.base import ActionRegistry  # noqa: E402
 from actions.memory_recall import MemoryRecallAction  # noqa: E402
+from core.config_values import read_env_file  # noqa: E402
 from core.context_attention import ContextAttentionEngine  # noqa: E402
 from core.identifiers import normalize_external_message_id  # noqa: E402
 from core.memory import StoredMessage  # noqa: E402
@@ -78,14 +79,8 @@ class ReplayResult:
 
 
 def read_env(path: Path = ENV_EXAMPLE) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
+    """兼容旧调用方的回放环境读取入口。"""
+    return read_env_file(path)
 
 
 def load_cases(path: Path = CASES_PATH) -> dict[str, Any]:

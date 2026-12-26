@@ -10,7 +10,6 @@ import asyncio
 import logging
 import random
 import time
-from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,8 +24,10 @@ from actions import (
     MemoryRecallAction,
     RepeatPlusOneAction,
 )
+from core.brain_dispatch import dispatch_private_message
+from core.brain_runtime import BrainRuntime
 from core.changelog_tool import ChangelogManager
-from core.commands import CommandContext, CommandHandler
+from core.commands import CommandHandler
 from core.config import Settings
 from core.content_assets import (
     CatchphraseManager,
@@ -44,8 +45,6 @@ from core.identifiers import (
     UserId,
     extract_platform,
     extract_raw_id,
-    is_owner_dm,
-    normalize_external_message_id,
     normalize_user_id,
 )
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
@@ -84,8 +83,6 @@ logger = logging.getLogger("jiqimao.brain")
 # === 运行时缓存与拟人交互常数 ===
 _MAX_BURST_ITEMS: int = 5
 _HTTP_TIMEOUT_SECONDS: float = 15.0
-_BOT_SENT_MSG_CACHE_SIZE: int = 500
-_SEEN_EVENT_MSG_CACHE_SIZE: int = 1000
 _AUTO_CAPTION_MAX_IMAGES: int = 2
 
 
@@ -234,17 +231,16 @@ class BotBrain:
         self.skills.register(self._video_watcher_skill)
 
         # 单一事实源运行时状态（由 BotBrain 持有，三大协作器通过引用共享）
-        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._runtime = BrainRuntime()
+        self._bg_tasks = self._runtime.bg_tasks
         self._adapters: dict[str, PlatformAdapter] = {}
         self._seen_unallowed_groups: set[SessionId] = set()
         self._seen_unallowed_users: set[UserId] = set()
         self._muted_sessions: set[SessionId] = set()
-        self._session_locks: dict[SessionId, asyncio.Lock] = {}
-        self._bot_sent_msg_ids: deque[ExternalMessageId] = deque(maxlen=_BOT_SENT_MSG_CACHE_SIZE)
-        self._seen_event_msg_queue: deque[tuple[SessionId, ExternalMessageId]] = deque(
-            maxlen=_SEEN_EVENT_MSG_CACHE_SIZE
-        )
-        self._seen_event_msg_set: set[tuple[SessionId, ExternalMessageId]] = set()
+        self._session_locks = self._runtime.session_locks
+        self._bot_sent_msg_ids = self._runtime.bot_sent_msg_ids
+        self._seen_event_msg_queue = self._runtime.seen_event_msg_queue
+        self._seen_event_msg_set = self._runtime.seen_event_msg_set
         self._reply_count: int = 0
         self._cache_hit_count: int = 0
         self._interest_pending_msgs: dict[SessionId, int] = {}
@@ -386,47 +382,19 @@ class BotBrain:
         self, session_id: SessionId, message_id: ExternalMessageIdInput
     ) -> bool:
         """按 `(session_id, message_id)` 去重，防止协议端重复推送导致重复回复。"""
-        if message_id is None:
-            return False
-        normalized_message_id = normalize_external_message_id(message_id)
-        if normalized_message_id is None:
-            return False
-        key = (session_id, normalized_message_id)
-        if key in self._seen_event_msg_set:
-            logger.debug("跳过重复推送的消息 event (session=%s, msg_id=%s)", session_id, normalized_message_id)
-            return True
-        if len(self._seen_event_msg_queue) == self._seen_event_msg_queue.maxlen:
-            oldest = self._seen_event_msg_queue.popleft()
-            self._seen_event_msg_set.discard(oldest)
-        self._seen_event_msg_queue.append(key)
-        self._seen_event_msg_set.add(key)
-        return False
+        return self._runtime.is_duplicate_event_message(session_id, message_id)
 
     def _get_session_lock(self, session_id: SessionId) -> asyncio.Lock:
-        lock = self._session_locks.get(session_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._session_locks[session_id] = lock
-        return lock
+        return self._runtime.get_session_lock(session_id)
 
     def _spawn_task(self, coro: Any) -> asyncio.Task[Any]:
-        task = asyncio.create_task(coro)
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._on_task_done)
-        return task
+        return self._runtime.spawn_task(coro)
 
     def _on_task_done(self, task: asyncio.Task[Any]) -> None:
-        self._bg_tasks.discard(task)
-        if not task.cancelled():
-            exc = task.exception()
-            if exc is not None:
-                logger.exception("后台任务异常: %s", exc)
+        self._runtime.on_task_done(task)
 
     def _remember_bot_sent_id(self, msg_id: ExternalMessageIdInput) -> ExternalMessageId | None:
-        normalized_message_id = normalize_external_message_id(msg_id)
-        if normalized_message_id is not None:
-            self._bot_sent_msg_ids.append(normalized_message_id)
-        return normalized_message_id
+        return self._runtime.remember_bot_sent_id(msg_id)
 
     async def _send_via_adapter_text(
         self,
@@ -895,129 +863,13 @@ class BotBrain:
         await self._trigger_policy.handle_group_incoming(msg, adapter)
 
     async def _handle_private_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
-        if msg.user_id not in self.cfg.allowed_private_users:
-            if msg.user_id not in self._seen_unallowed_users:
-                self._seen_unallowed_users.add(msg.user_id)
-                hint_id = msg.target_id if msg.platform == "qq" else msg.user_id
-                logger.info(
-                    "收到未在私聊白名单中的消息 user_id=%s (%s)，已默认拒绝；如需允许私聊请将 %s 加入 .env 的 ALLOWED_PRIVATE_USERS",
-                    msg.user_id,
-                    msg.nickname,
-                    hint_id,
-                )
-            return
-
-        session_id = msg.session_id
-        self.memory.upsert_user_profile(
-            session_id=session_id,
-            user_id=msg.user_id,
-            nickname=msg.nickname,
-            memo=None,
-        )
-
-        async def _cmd_send_text(**kwargs: Any) -> ExternalMessageId | None:
-            return await self._send_via_adapter_text(adapter, **kwargs)
-
-        async def _cmd_resolve_quoted(rid: ExternalMessageIdInput) -> str:
-            text, _ = await self._resolve_quoted_message(adapter, session_id, rid, msg.self_id)
-            return text
-
-        if await self.commands.handle(
-            CommandContext(
-                session_id=session_id,
-                target_id=msg.target_id,
-                user_id=msg.user_id,
-                self_id=msg.self_id,
-                message_id=msg.message_id,
-                nickname=msg.nickname,
-                text=msg.text,
-                at_user_ids=[],
-                is_private=True,
-                is_public_channel=bool(adapter.capabilities.is_public_channel),
-                reply_message_id=msg.reply_message_id,
-                send_text=_cmd_send_text,
-                resolve_quoted_text=_cmd_resolve_quoted,
-            )
-        ):
-            return
-
-        row_id = self.memory.save_message(
-            session_id=session_id,
-            message_id=msg.message_id,
-            user_id=msg.user_id,
-            nickname=msg.nickname,
-            role="user",
-            content=msg.display_content or "[图片/表情包]",
-            image_urls=msg.image_urls,
-            created_at=msg.created_at,
-        )
-        if self.cfg.auto_caption_images and msg.image_urls:
-            self._spawn_task(
-                self._caption_message_background(row_id, msg.image_urls, session_id=msg.session_id)
-            )
-        self.growth.maybe_schedule(session_id)
-        self.owner_memory.maybe_schedule_from_private(session_id, msg.user_id, msg.text)
-        self.state_engine.observe_signal(
-            self._build_physical_signal(
-                session_id=session_id,
-                user_id=msg.user_id,
-                text=msg.text,
-                now_ts=msg.created_at,
-                adapter=adapter,
-                has_images=bool(msg.image_urls),
-                is_direct_call=True,
-            )
-        )
-        if is_owner_dm(session_id, self.cfg.owner_users):
-            self.lifecycle_scheduler.on_user_reply(msg.created_at)
-
-        if session_id in self._muted_sessions:
-            return
-
-        private_action_ctx = self._build_action_context(
-            adapter,
-            platform=msg.platform,
-            session_id=session_id,
-            target_id=msg.target_id,
-            user_id=msg.user_id,
-            self_id=msg.self_id,
-            text=msg.text,
-            is_private=True,
-            has_images=bool(msg.image_urls),
-            has_pending_burst=self.debouncer.has_pending(session_id),
-            is_direct_signal=True,
-        )
-        if self.actions.dispatch(private_action_ctx):
-            return
-
-        is_followup = self.interjection.is_in_active_window(
-            session_id, self.cfg.active_chat_window_seconds
-        )
-        priv_delay = max(
-            self._effective_debounce_delay(is_followup),
-            self.cooldown.remaining_seconds(session_id, is_direct=True),
-        )
-        self.debouncer.push(
-            session_id,
-            self._make_pending_item(
-                adapter,
-                msg,
-                msg.display_content,
-                row_id,
-                is_direct=True,
-                is_followup=is_followup,
-            ),
-            delay_override=priv_delay,
-        )
+        await dispatch_private_message(self, msg, adapter)
 
     async def shutdown(self) -> None:
         """优雅释放大脑所有后台任务、HTTP 连接、技能句柄与 SQLite 数据库。"""
         await self.debouncer.cancel_all()
         await self.llm.error_reporter.flush_pending_notifications()
-        for task in list(self._bg_tasks):
-            task.cancel()
-        if self._bg_tasks:
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        await self._runtime.cancel_background_tasks()
         await self.http_client.aclose()
         await self.skills.shutdown_all()
         self.memory.close()

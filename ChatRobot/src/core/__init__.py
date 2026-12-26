@@ -14,16 +14,31 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from core.protocol import IncomingMessage, PlatformAdapter
+from core.protocol import (
+    ChannelAdapter,
+    ExecutionResult,
+    IncomingMessage,
+    PlatformAdapter,
+    PublishDecision,
+    PublishGate,
+    SessionScope,
+    TaskSchedule,
+)
 
 __version__: str = get_current_version()
 
 __all__ = [
     "BASE_DIR",
+    "ChannelAdapter",
+    "ExecutionResult",
     "IncomingMessage",
     "PlatformAdapter",
+    "PublishDecision",
+    "PublishGate",
     "SessionId",
+    "SessionScope",
     "Settings",
+    "TaskSchedule",
     "UserId",
     "__version__",
     "extract_platform",

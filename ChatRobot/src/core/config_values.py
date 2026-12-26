@@ -1,0 +1,314 @@
+"""无副作用的配置读取、解析函数与领域配置值对象。
+
+本模块不读取全局配置、不修改进程环境，也不负责热重载或文件写回。
+``core.config.Settings`` 负责运行时生命周期，本模块只提供可复用的解析边界。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+from core.identifiers import (
+    SessionId,
+    UserId,
+    normalize_session_id,
+    normalize_user_id,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def read_env_file(env_path: Path) -> dict[str, str]:
+    """读取 ``.env`` 文件，不改变进程环境。"""
+    if not env_path.is_file():
+        return {}
+    try:
+        from dotenv import dotenv_values
+
+        raw = dotenv_values(env_path)
+        return {key: (value if value is not None else "") for key, value in raw.items() if key}
+    except ImportError:
+        pass
+
+    result: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            result[key] = value
+    return result
+
+
+def _split_list(raw: str) -> list[str]:
+    normalized = (
+        raw.replace("\r", ",")
+        .replace("\n", ",")
+        .replace("，", ",")
+        .replace("、", ",")
+        .replace("；", ",")
+        .replace(";", ",")
+    )
+    return [item.strip() for item in normalized.split(",") if item.strip()]
+
+
+def _parse_group_session_set(raw: str) -> set[SessionId]:
+    """解析群聊白名单，兼容纯数字群号与完整命名空间。"""
+    result: set[SessionId] = set()
+    for item in _split_list(raw):
+        if ":" in item or item.isdigit():
+            normalized = normalize_session_id(item, is_private=False)
+            if normalized:
+                result.add(normalized)
+        else:
+            logger.warning(".env 中群会话项 %r 格式无效，已忽略", item)
+    return result
+
+
+def _parse_user_id_set(raw: str) -> set[UserId]:
+    """解析用户白名单或管理员集合。"""
+    result: set[UserId] = set()
+    for item in _split_list(raw):
+        if ":" in item or item.isdigit():
+            normalized = normalize_user_id(item)
+            if normalized:
+                result.add(normalized)
+        else:
+            logger.warning(".env 中用户 ID 项 %r 格式无效，已忽略", item)
+    return result
+
+
+def _parse_str_list(raw: str, default: list[str]) -> list[str]:
+    items = _split_list(raw)
+    return items or default
+
+
+def _parse_bool(raw: str, default: bool = False) -> bool:
+    if not raw:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_float_range(
+    raw: str,
+    fallback: tuple[float, float],
+    field_name: str,
+) -> tuple[float, float]:
+    """解析单个秒数或区间，例如 ``2``、``1.0-3.0``、``1~2.5``。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        return fallback
+    normalized = cleaned.replace("~", "-").replace("～", "-")
+    if "-" in normalized:
+        parts = [part.strip() for part in normalized.split("-", 1)]
+        try:
+            low = max(0.0, float(parts[0]))
+            high = max(0.0, float(parts[1]))
+            return (min(low, high), max(low, high))
+        except ValueError:
+            logger.warning(".env 中 %s=%r 不是有效秒数区间，保留旧值 %s", field_name, raw, fallback)
+            return fallback
+    try:
+        value = max(0.0, float(normalized))
+        return (value, value)
+    except ValueError:
+        logger.warning(".env 中 %s=%r 不是有效秒数，保留旧值 %s", field_name, raw, fallback)
+        return fallback
+
+
+_VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+
+
+def _parse_thinking_level(raw: str, fallback: str, field_name: str) -> str:
+    """解析 Gemini thinking_level。"""
+    value = (raw or "").strip().lower()
+    if not value:
+        return fallback
+    if value in _VALID_THINKING_LEVELS:
+        return value
+    logger.warning(
+        ".env 中 %s=%r 无效（可选 minimal/low/medium/high/xhigh），保留旧值 %s",
+        field_name,
+        raw,
+        fallback,
+    )
+    return fallback
+
+
+def _parse_reply_verbosity(raw: str, fallback: str = "auto") -> str:
+    value = raw.strip().lower()
+    if not value:
+        return fallback
+    alias_map = {
+        "auto": "auto",
+        "自动": "auto",
+        "自适应": "auto",
+        "short": "short",
+        "brief": "short",
+        "简短": "short",
+        "极简": "short",
+        "normal": "normal",
+        "正常": "normal",
+    }
+    if value in alias_map:
+        return alias_map[value]
+    logger.warning(".env 中 REPLY_VERBOSITY=%r 无效（可选 auto/short/normal），保留旧值 %s", raw, fallback)
+    return fallback
+
+
+def _parse_group_float_map(
+    raw: str,
+    field_name: str,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+) -> dict[SessionId, float]:
+    """解析按群配置的浮点映射。"""
+    result: dict[SessionId, float] = {}
+    for item in _split_list(raw):
+        normalized = item.replace("：", ":")
+        if ":" not in normalized:
+            logger.warning(".env 中 %s 项 %r 缺少冒号，已忽略", field_name, item)
+            continue
+        group_id, value_text = normalized.rsplit(":", 1)
+        group_id, value_text = group_id.strip(), value_text.strip()
+        if not group_id or (":" not in group_id and not group_id.isdigit()):
+            logger.warning(".env 中 %s 群标识 %r 无效，已忽略", field_name, group_id)
+            continue
+        try:
+            value = max(min_val, float(value_text))
+            if max_val is not None:
+                value = min(max_val, value)
+            result[normalize_session_id(group_id, is_private=False)] = value
+        except ValueError:
+            logger.warning(".env 中 %s 数值 %r 无效，已忽略", field_name, value_text)
+    return result
+
+
+def _safe_int(raw: str, fallback: int, field_name: str, min_val: int = 1) -> int:
+    if not raw.strip():
+        return fallback
+    try:
+        return max(min_val, int(raw.strip()))
+    except ValueError:
+        logger.warning(".env 中 %s=%r 不是有效整数，保留旧值 %d", field_name, raw, fallback)
+        return fallback
+
+
+def _safe_float(
+    raw: str,
+    fallback: float,
+    field_name: str,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+) -> float:
+    if not raw.strip():
+        return fallback
+    try:
+        value = max(min_val, float(raw.strip()))
+        if max_val is not None:
+            value = min(max_val, value)
+        return value
+    except ValueError:
+        logger.warning(".env 中 %s=%r 不是有效小数，保留旧值 %s", field_name, raw, fallback)
+        return fallback
+
+
+@dataclass(frozen=True)
+class PathConfig:
+    """运行时路径配置快照。"""
+
+    env_path: Path
+    runtime_dir: Path
+    knowledge_db_path: Path
+    logs_dir: Path
+    knowledge_dir: Path
+    personas_dir: Path
+    instances_dir: Path
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    """模型、温度和推理等级配置快照。"""
+
+    api_key: str
+    model: str
+    bg_model: str
+    reflection_model: str
+    summary_model: str
+    embedding_model: str
+    chat_temperature: float
+    bg_temperature: float
+    thinking_level: str
+    bg_thinking_level: str
+
+
+@dataclass(frozen=True)
+class PlatformConfig:
+    """平台连接与平台功能开关配置快照。"""
+
+    napcat_ws_url: str
+    napcat_access_token: str
+    enable_video_watcher: bool
+    enable_bilibili_adapter: bool
+    bili_comment_mode: str
+    bili_dry_run: bool
+    bili_allowed_video_oids: frozenset[str]
+    bili_allowed_user_mids: frozenset[str]
+    enable_bili_auto_browse: bool
+    bili_auto_browse_interval_hours: float
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    """记忆、学习与知识维护配置快照。"""
+
+    enable_cross_platform_identity_links: bool
+    enable_memory_pull_tools: bool
+    enable_owner_memory: bool
+    owner_memory_sync_interval: int
+    enable_auto_learning_loop: bool
+    learning_tick_seconds: float
+    enable_interest_evolution: bool
+    interest_evolution_interval_messages: int
+    qq_interest_weight: float
+    enable_daily_reflection: bool
+    reflection_trigger_hour: int
+    enable_weekly_drift_check: bool
+    enable_self_knowledge_maintenance: bool
+    self_knowledge_interval_messages: int
+    kb_auto_search: bool
+    kb_min_score: float
+    auto_profile_growth: bool
+    profile_growth_interval: int
+
+
+@dataclass(frozen=True)
+class SafetyConfig:
+    """上下文、监听窗口和回复风控配置快照。"""
+
+    context_limit: int
+    context_mode: str
+    context_window_size: int
+    context_max_age_hours: float
+    context_stale_media_hours: float
+    group_cooldown_seconds: float
+    at_cooldown_seconds: float
+    random_reply_probability: float
+    idle_reply_multiplier: float
+    owner_reply_multiplier: float
+    streak_reply_multiplier: float
+    active_chat_window_seconds: float
+    max_consecutive_ambient_replies: int
+    enable_reply_anti_repeat: bool
+    reply_anti_repeat_window: int
+    enable_windowed_listening: bool
+    direct_listen_window_seconds: float
+    random_listen_window_range: tuple[float, float]
+    random_listen_roll_cooldown_seconds: float
+    listen_max_duty_cycle: float
+    dormant_ring_buffer_size: int

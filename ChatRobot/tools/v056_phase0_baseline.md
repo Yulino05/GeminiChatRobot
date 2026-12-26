@@ -52,3 +52,70 @@ the main-process suite. The module discover command passed 140 tests, the main
 process discover command passed 19 tests, and the root discover command passed
 159 tests without duplication. The final changed-file gate passed ruff and
 mypy on 66 Python files.
+
+## Phase 3 configuration split result record
+
+The first Phase 3 subphase extracted pure `.env` parsing and frozen path,
+LLM, platform, memory, and safety configuration snapshots into
+`src/core/config_values.py`. `Settings` remains the hot-reload and atomic
+write-back entry point. `tools/eval_replay.py` now reuses the same parser while
+keeping its `read_env()` compatibility wrapper. Targeted configuration and
+replay tests passed, the full offline suite passed 160 tests, and the changed
+file gate passed ruff and mypy.
+
+## Phase 3 reply pipeline split result record
+
+The second Phase 3 subphase moved pure history formatting, native multiturn
+content folding, reply opener extraction, anti-repetition hints, sticker
+filtering, and related text helpers into `src/core/reply_context.py`.
+`core.reply_pipeline` continues to re-export the existing helper names and
+retains the `ReplyPipeline` orchestration path. Targeted compatibility tests
+passed, the full offline suite passed 161 tests, and the changed-file gate
+passed ruff and mypy.
+
+## Phase 3 LLM and persona state split result record
+
+The third Phase 3 subphase moved prompt assembly, response extraction, text
+formatting, and thinking-budget helpers into `src/core/llm_context.py`.
+`GeminiLLM` remains the client, tool-round, error-reporting, and background
+orchestration entry point. Pure state constants, `PhysicalSignal`, time and
+satiety calculations, and signal delta calculations now live in
+`src/core/persona/state_math.py`. `StateEngine` retains SQLite persistence,
+window clamps, gates, and lifecycle coordination while re-exporting its
+previous public state symbols.
+
+The compatibility and state/LLM targeted tests passed. The full offline suite
+passed 162 tests. Ruff passed on the changed Python files, mypy passed on the
+four changed production modules, and `tools/verify_offline.py` passed its ruff,
+mypy, and offline unittest gates.
+
+## Phase 3 BotBrain split result record
+
+The fourth Phase 3 subphase extracted the shared no-platform runtime ledger into
+`src/core/brain_runtime.py`. It now owns event de-duplication, session locks,
+background task tracking, cancellation, and bot-sent external message ID
+normalization. `src/core/brain_dispatch.py` now owns the private-message
+dispatch branch, including command routing, local actions, state observation,
+and debounced reply scheduling. `BotBrain` keeps the public entry points,
+collaborator assembly, adapter registration, group delegation, and shutdown
+orchestration.
+
+Compatibility and runtime integration tests passed. The full offline suite
+passed 163 tests. Ruff and mypy passed for the changed production modules and
+compatibility test, and the workspace contains no changes under protected
+configuration, instance, persona, log, or runtime paths.
+
+## Phase 3 runtime contracts result record
+
+The fifth Phase 3 subphase added the protocol contracts `SessionScope`,
+`ExecutionResult`, `PublishGate`, `TaskSchedule`, and `ChannelAdapter`.
+`PlatformAdapter` remains the concrete compatibility base class and now also
+satisfies the structural channel adapter protocol. `PublishGate` is used by
+the reply pipeline for public-channel and skill bubble-splitting decisions.
+`TaskSchedule` is used by the long-running proactive sharing loop, while
+`IncomingMessage.scope_for()` supplies the session boundary snapshot.
+
+Protocol boundary, compatibility, reply pipeline, listening window, and Brain
+runtime tests passed. The full offline suite passed 164 tests. Ruff and mypy
+passed for the changed production modules and compatibility test, and no
+protected configuration, instance, persona, log, or runtime path changed.

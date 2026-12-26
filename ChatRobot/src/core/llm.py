@@ -5,67 +5,46 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import asyncio
 import json
 import logging
 import time
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 from google import genai
 from google.genai import types
 
 from core.config import Settings
+from core.llm_context import CAPTION_MAX_OUTPUT_TOKENS as _CAPTION_MAX_OUTPUT_TOKENS
+from core.llm_context import DEFAULT_EMBED_DIM as _DEFAULT_EMBED_DIM
+from core.llm_context import (
+    MAX_TOOL_ROUNDS,
+    apply_thinking_token_floor,
+    build_chat_prompt,
+    build_thinking_config,
+    extract_text,
+    format_history,
+    format_profiles,
+    format_relations,
+)
+from core.llm_context import ONLINE_SEARCH_MAX_OUTPUT_TOKENS as _ONLINE_SEARCH_MAX_OUTPUT_TOKENS
+from core.llm_context import (
+    OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS as _OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
+)
+from core.llm_context import PROFILE_EXTRACT_MAX_OUTPUT_TOKENS as _PROFILE_EXTRACT_MAX_OUTPUT_TOKENS
+from core.llm_context import SUMMARY_MAX_OUTPUT_TOKENS as _SUMMARY_MAX_OUTPUT_TOKENS
+from core.llm_context import TEMP_ONLINE_LOOKUP as _TEMP_ONLINE_LOOKUP
+from core.llm_context import TEMP_STRUCTURED as _TEMP_STRUCTURED
+from core.llm_context import TEMP_SUMMARY as _TEMP_SUMMARY
+from core.llm_context import extract_function_calls as _extract_function_call_data
 from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
 from core.memory import OwnerMemory, StoredMessage, UserProfile, UserRelation
+from core.pacing import PreparedImage, format_current_time
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
-from core.pacing import (
-    PreparedImage,
-    format_current_time,
-    format_timestamp,
-    resolve_reply_length_profile,
-)
 
 logger = logging.getLogger(__name__)
-
-# === Gemini 生成温度与输出 Token 上限常数 ===
-# 日常闲聊默认采样温度
-_TEMP_CHAT: float = 0.85
-# 技能知识问答默认采样温度（偏低以减少事实与数值幻觉）
-_TEMP_SKILL_DEFAULT: float = 0.6
-# 聊天总结采样温度
-_TEMP_SUMMARY: float = 0.5
-# 联网查梗采样温度（优先忠实搜索结果）
-_TEMP_ONLINE_LOOKUP: float = 0.4
-# 后台图片描述与结构化 JSON 提炼采样温度（要求客观稳定）
-_TEMP_STRUCTURED: float = 0.2
-# 技能知识问答场景默认最小输出 Token 上限
-_SKILL_MIN_MAX_OUTPUT_TOKENS: int = 600
-# 版本更新介绍场景最小输出 Token 上限
-_CHANGELOG_MIN_MAX_OUTPUT_TOKENS: int = 450
-# 后台图片极简描述输出 Token 上限
-_CAPTION_MAX_OUTPUT_TOKENS: int = 256
-# 群聊/私聊总结报告输出 Token 上限
-_SUMMARY_MAX_OUTPUT_TOKENS: int = 1200
-# 后台提炼群友性格与关系 JSON 输出 Token 上限
-_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS: int = 1800
-# 后台提炼主人深层记忆 JSON 输出 Token 上限
-_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS: int = 1200
-# 联网搜索回答输出 Token 上限
-_ONLINE_SEARCH_MAX_OUTPUT_TOKENS: int = 650
-# 本地知识库默认语义向量维度
-_DEFAULT_EMBED_DIM: int = 768
-# 单次 Function Calling 最多允许两轮工具回合，防止模型死循环拖慢群聊响应。
-MAX_TOOL_ROUNDS: int = 2
-# gemini-helium 思考 token 计入 max_output_tokens：按 thinking_level 设定最低输出预算防正文被截断
-_THINKING_LEVEL_MIN_OUTPUT_TOKENS: dict[str, int] = {
-    "minimal": 512,
-    "low": 1024,
-    "medium": 2048,
-    "high": 4096,
-    "xhigh": 8192,
-}
-
 
 @dataclass
 class ToolCallRequest:
@@ -139,94 +118,31 @@ class GeminiLLM:
 
     @staticmethod
     def _build_thinking_config(thinking_level: str) -> types.ThinkingConfig | None:
-        """构造 google-genai 3.x ThinkingConfig（显式传递 thinking_level，兼容旧版 SDK 降级）。"""
-        level = (thinking_level or "").strip().lower()
-        if not level or not hasattr(types, "ThinkingConfig"):
-            return None
-        try:
-            return types.ThinkingConfig(thinking_level=level)
-        except Exception:
-            return None
+        return build_thinking_config(thinking_level)
 
     @staticmethod
     def _apply_thinking_token_floor(max_tokens: int, thinking_level: str) -> int:
-        """为开启 thinking_level 的请求提供最低输出 Token 预算，避免思考 token 挤占正文。"""
-        floor = _THINKING_LEVEL_MIN_OUTPUT_TOKENS.get((thinking_level or "").strip().lower(), 0)
-        return max(int(max_tokens), floor)
+        return apply_thinking_token_floor(max_tokens, thinking_level)
 
     @staticmethod
     def _extract_text(response: types.GenerateContentResponse) -> str:
-        """从响应中安全提取纯文本（忽略 thought_signature 与 function_call 分片）。"""
-        parts_text: list[str] = []
-        candidates = getattr(response, "candidates", None) or []
-        if candidates:
-            content = getattr(candidates[0], "content", None)
-            parts = getattr(content, "parts", None) or []
-            if parts:
-                for part in parts:
-                    if getattr(part, "thought", False):
-                        continue
-                    t = getattr(part, "text", None)
-                    if t:
-                        parts_text.append(t)
-                return "".join(parts_text).strip()
-        return (getattr(response, "text", None) or "").strip()
+        return extract_text(response)
 
     @staticmethod
     def _extract_function_calls(response: types.GenerateContentResponse) -> list[ToolCallRequest]:
-        """从响应中提取 Gemini Function Calling 工具调用列表。"""
-        calls: list[ToolCallRequest] = []
-        candidates = getattr(response, "candidates", None) or []
-        if candidates:
-            content = getattr(candidates[0], "content", None)
-            for part in getattr(content, "parts", None) or []:
-                fc = getattr(part, "function_call", None)
-                if fc is not None and getattr(fc, "name", None):
-                    raw_args = getattr(fc, "args", None)
-                    args_dict = dict(raw_args) if isinstance(raw_args, dict) else {}
-                    calls.append(ToolCallRequest(name=str(fc.name), args=args_dict))
-        return calls
+        return [ToolCallRequest(name=name, args=args) for name, args in _extract_function_call_data(response)]
 
     @staticmethod
     def _format_history(messages: Sequence[StoredMessage]) -> str:
-        lines: list[str] = []
-        for msg in messages:
-            ts = format_timestamp(msg.created_at)
-            text = msg.content or "[非文本消息]"
-            if msg.image_caption:
-                text = f"{text}（图片/表情包内容：{msg.image_caption}）"
-            speaker = (
-                f"{msg.nickname}(ID:{msg.user_id})"
-                if msg.role == "user"
-                else msg.nickname
-            )
-            lines.append(f"[{ts}] {speaker}: {text}")
-        return "\n".join(lines)
+        return format_history(messages)
 
     @staticmethod
     def _format_profiles(profiles: Sequence[UserProfile]) -> str:
-        if not profiles:
-            return ""
-        lines: list[str] = []
-        for p in profiles:
-            parts: list[str] = []
-            if p.traits:
-                parts.append(f"性格/喜好：{p.traits}")
-            if p.memo:
-                parts.append(f"备注：{p.memo}")
-            if parts:
-                lines.append(f"- {p.nickname}(ID:{p.user_id})：{'；'.join(parts)}")
-        return "\n".join(lines)
+        return format_profiles(profiles)
 
     @staticmethod
     def _format_relations(relations: Sequence[UserRelation]) -> str:
-        if not relations:
-            return ""
-        return "\n".join(
-            f"- {r.nick_a}(ID:{r.user_a}) ↔ {r.nick_b}(ID:{r.user_b})：{r.relation}"
-            for r in relations
-            if r.relation
-        )
+        return format_relations(relations)
 
     async def chat_reply(
         self,
@@ -256,7 +172,7 @@ class GeminiLLM:
         changelog_context: str = "",
         self_knowledge_context: str = "",
         is_question_mode: bool = False,
-        system_instruction_override: str = "",
+        system_instruction_override: str | Mapping[str, Any] = "",
         dynamic_tail_cue: str = "",
         native_contents: Sequence[dict[str, Any]] | None = None,
         session_id: str = "",
@@ -325,7 +241,7 @@ class GeminiLLM:
         changelog_context: str = "",
         self_knowledge_context: str = "",
         is_question_mode: bool = False,
-        system_instruction_override: str = "",
+        system_instruction_override: str | Mapping[str, Any] = "",
         dynamic_tail_cue: str = "",
         function_declarations: Sequence[types.FunctionDeclaration] = (),
         native_contents: Sequence[dict[str, Any]] | None = None,
@@ -335,225 +251,43 @@ class GeminiLLM:
     ) -> ChatReplyResult:
         """结合上下文、身份卡片、成员档案、技能注入上下文与多模态图片生成回复。"""
         tpl = self._templates()
-        native_mode = bool(native_contents)
-        prompt_sections: list[str] = []
-        if not native_mode:
-            prompt_sections.append(f"【当前时间】\n{format_current_time()}")
-
-        if owner_memory_context:
-            prompt_sections.append(owner_memory_context)
-
-        profile_block = self._format_profiles(profiles)
-        if profile_block:
-            profile_title = "【你记住的对方性格与备注】" if is_private else "【本群在场成员性格与备注】"
-            prompt_sections.append(f"{profile_title}\n{profile_block}")
-
-        relation_block = self._format_relations(relations)
-        if relation_block and not is_private:
-            prompt_sections.append(f"【本群在场成员之间的关系】\n{relation_block}")
-
-        if not native_mode:
-            if attention_context_block:
-                prompt_sections.append(attention_context_block)
-            else:
-                history_block = self._format_history(recent_messages)
-                if history_block:
-                    history_title = "【最近的私聊记录】" if is_private else "【最近的群聊记录】"
-                    prompt_sections.append(f"{history_title}\n{history_block}")
-
-        if quoted_context:
-            prompt_sections.append(f"【当前消息引用的原消息】\n{quoted_context}")
-
-        if speaker_cards:
-            prompt_sections.append(
-                f"【当前对话对象（请根据用户 ID 准确区分是谁，不要把不同人混为一谈）】\n{speaker_cards}"
-            )
-
-        effective_skill_block = skill_context or (
-            f"【参考知识库资料（请优先依据以下资料准确回答，资料未提及的不要编造）】\n{knowledge_context}"
-            if knowledge_context
-            else ""
-        )
-        has_skill_mode = bool(effective_skill_block or is_knowledge_query or skill_guidance)
-        if effective_skill_block:
-            prompt_sections.append(effective_skill_block)
-
-        if meme_context:
-            prompt_sections.append(
-                "【命中的热梗/谐音/黑话词典（请瞬间听懂并自然接梗，不要生硬背诵词典定义）】\n"
-                f"{meme_context}"
-            )
-
-        if changelog_context:
-            prompt_sections.append(changelog_context)
-
-        if self_knowledge_context:
-            prompt_sections.append(self_knowledge_context)
-
-        slim_native_mode = native_mode and str(getattr(self.settings, "prompt_profile", "full")).lower() == "slim"
-        if current_sender_is_owner:
-            trigger_hint = f"主人「{current_sender}」正在和你对话"
-        elif is_private:
-            trigger_hint = f"好友「{current_sender}」正在和你一对一私聊"
-        elif is_direct:
-            trigger_hint = f"群友「{current_sender}」正在直接和你搭话（或提到了你）"
-        else:
-            trigger_hint = f"群友「{current_sender}」在群里发了消息，你决定自然地插一句嘴互动"
-
-        image_hint = (
-            f"\n本次附带了 {len(images)} 张图片或表情包（若是多格横向拼接图，代表动图表情包的连续关键帧），请结合图里的画面、文字和情绪来接话。"
-            if images
-            else ""
-        )
-
-        length_profile = resolve_reply_length_profile(
-            verbosity=self.settings.reply_verbosity,
-            text=current_content,
+        prompt_data = build_chat_prompt(
+            settings=self.settings,
+            templates=tpl,
+            recent_messages=recent_messages,
+            current_sender=current_sender,
+            current_content=current_content,
+            current_sender_is_owner=current_sender_is_owner,
+            speaker_cards=speaker_cards,
+            skill_context=skill_context,
+            skill_guidance=skill_guidance,
+            skill_temperature=skill_temperature,
+            skill_min_output_tokens=skill_min_output_tokens,
+            knowledge_context=knowledge_context,
+            meme_context=meme_context,
+            is_knowledge_query=is_knowledge_query,
+            images=images,
+            quoted_context=quoted_context,
+            profiles=profiles,
+            relations=relations,
             is_direct=is_direct,
-            has_images=bool(images),
+            is_private=is_private,
+            allow_pass=allow_pass,
+            available_stickers=available_stickers,
+            catchphrase_hint=catchphrase_hint,
+            attention_context_block=attention_context_block,
+            owner_memory_context=owner_memory_context,
+            changelog_context=changelog_context,
+            self_knowledge_context=self_knowledge_context,
+            is_question_mode=is_question_mode,
+            system_instruction_override=system_instruction_override,
+            dynamic_tail_cue=dynamic_tail_cue,
+            function_declarations=function_declarations,
+            native_contents=native_contents,
         )
-        custom_length = tpl.get(f"length_{length_profile.mode}")
-        length_guidance = custom_length or length_profile.guidance
-        max_tokens = length_profile.max_output_tokens
-
-        if has_skill_mode:
-            if skill_guidance:
-                length_guidance = skill_guidance
-            max_tokens = max(
-                max_tokens,
-                skill_min_output_tokens or _SKILL_MIN_MAX_OUTPUT_TOKENS,
-            )
-        elif changelog_context:
-            length_guidance = tpl.get("changelog_guidance")
-            max_tokens = max(max_tokens, _CHANGELOG_MIN_MAX_OUTPUT_TOKENS)
-        elif self_knowledge_context:
-            max_tokens = max(max_tokens, 380)
-
-        sticker_hint = ""
-        if available_stickers:
-            from core.content_assets import StickerManager
-
-            if native_mode and str(getattr(self.settings, "prompt_profile", "full")).lower() == "slim":
-                # 原生多轮 Slim 只需要候选标签，详细释义会把尾部膨胀成 14 行。
-                sticker_hint = f"\n[表情包可用：{'/'.join(str(item) for item in available_stickers)}]"
-            else:
-                cats = StickerManager.format_candidates_for_prompt(available_stickers)
-                sticker_only_note = "" if has_skill_mode else tpl.get("sticker_only_note")
-                rendered_sticker = tpl.render(
-                    "sticker_hint",
-                    categories=cats,
-                    sticker_only_note=sticker_only_note,
-                )
-                sticker_hint = f"\n{rendered_sticker}" if rendered_sticker else ""
-
-        bubble_hint = ""
-        if (
-            self.settings.split_reply_bubbles
-            and not has_skill_mode
-            and (is_direct or is_private)
-            and length_profile.mode not in {"short", "ambient"}
-        ):
-            raw_bubble = tpl.get("bubble_hint")
-            bubble_hint = f"\n{raw_bubble}" if raw_bubble else ""
-
-        pass_hint = ""
-        if allow_pass and not has_skill_mode:
-            raw_pass = tpl.get("pass_hint")
-            pass_hint = f"\n{raw_pass}" if raw_pass else ""
-
-        catchphrase_block = ""
-        if catchphrase_hint:
-            rendered_cp = tpl.render("catchphrase_hint", catchphrase=catchphrase_hint)
-            catchphrase_block = f"\n{rendered_cp}" if rendered_cp else ""
-
-        question_hint = ""
-        if is_question_mode and not has_skill_mode:
-            question_hint = (
-                "\n【当前为提问模式】对方正在认真问你问题：请先正面、准确、清晰地回答核心问题，"
-                "再保持自然口语感；不要用撒娇、卖萌或“才不告诉你”回避问题。"
-            )
-
-        if dynamic_tail_cue:
-            prompt_sections.append(dynamic_tail_cue.strip())
-
-        if native_mode:
-            if slim_native_mode:
-                scene_label = "主人" if current_sender_is_owner else ("好友" if is_private else "群友")
-                trigger_guidance = (
-                    f"【回复场景】{scene_label}{image_hint}\n\n"
-                    f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
-                    f"请以「{self.settings.bot_name}」的身份直接回复："
-                )
-            else:
-                trigger_guidance = (
-                    f"【回复场景】\n{trigger_hint}{image_hint}\n\n"
-                    f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
-                    f"请以「{self.settings.bot_name}」的身份直接回复："
-                )
-        else:
-            trigger_guidance = (
-                f"【当前触发消息】\n{trigger_hint}：\n{current_sender}: {current_content}{image_hint}\n\n"
-                f"{length_guidance}{question_hint}{bubble_hint}{pass_hint}{catchphrase_block}{sticker_hint}\n"
-                f"请以「{self.settings.bot_name}」的身份直接回复："
-            )
-
-        if native_mode:
-            # 历史 user/model 轮次由 ReplyPipeline 折叠完成。其余动态上下文
-            # 追加到最后一条 user，避免在历史前缀中混入当前时间或状态。
-            native_tail = "\n\n".join([*prompt_sections, trigger_guidance]).strip()
-            contents: list[Any] = [
-                {
-                    "role": str(item.get("role", "user")),
-                    "parts": [
-                        dict(part) if isinstance(part, Mapping) else part
-                        for part in item.get("parts", [])
-                    ],
-                }
-                for item in (native_contents or [])
-            ]
-            if contents and native_tail:
-                last_parts = contents[-1].setdefault("parts", [])
-                text_part = next(
-                    (part for part in last_parts if isinstance(part, dict) and "text" in part),
-                    None,
-                )
-                if text_part is None:
-                    last_parts.insert(0, {"text": native_tail})
-                else:
-                    text_part["text"] = f"{text_part.get('text', '').rstrip()}\n\n{native_tail}"
-        else:
-            contents = ["\n\n".join([*prompt_sections, trigger_guidance])]
-            for img in images:
-                contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
-
-        chat_temp = getattr(self.settings, "gemini_chat_temperature", _TEMP_CHAT)
-        temperature = (
-            skill_temperature
-            if skill_temperature is not None
-            else (_TEMP_SKILL_DEFAULT if has_skill_mode else chat_temp)
-        )
-        chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
-        raw_system_instruction: Any = system_instruction_override
-        if isinstance(raw_system_instruction, Mapping):
-            # systemInstruction 是独立配置字段，不接受 role=user 的 contents 形状。
-            raw_parts = raw_system_instruction.get("parts", [])
-            system_instruction: Any = "\n".join(
-                str(part.get("text", ""))
-                for part in raw_parts
-                if isinstance(part, Mapping)
-            ).strip()
-        else:
-            system_instruction = str(raw_system_instruction or "").strip() or self.settings.system_prompt
-        config_kwargs: dict[str, Any] = {
-            "system_instruction": str(system_instruction),
-            "temperature": temperature,
-            "max_output_tokens": self._apply_thinking_token_floor(max_tokens, chat_thinking_level),
-        }
-        thinking_cfg = self._build_thinking_config(chat_thinking_level)
-        if thinking_cfg is not None:
-            config_kwargs["thinking_config"] = thinking_cfg
-        if function_declarations and not has_skill_mode:
-            config_kwargs["tools"] = [types.Tool(function_declarations=list(function_declarations))]
+        contents = prompt_data.contents
+        config_kwargs = prompt_data.config_kwargs
+        chat_thinking_level = prompt_data.thinking_level
 
         t0 = time.monotonic()
         try:
@@ -578,7 +312,7 @@ class GeminiLLM:
                 for call in tool_calls:
                     try:
                         result = await asyncio.wait_for(tool_executor(call), timeout=8.0)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         logger.warning("Function Calling 工具 %s 超时，静默回退", call.name)
                         result = None
                     except Exception as exc:
@@ -847,8 +581,18 @@ class GeminiLLM:
             data = json.loads(cleaned)
             if not isinstance(data, dict):
                 return {"profiles": [], "relations": []}
-            profiles = data.get("profiles") if isinstance(data.get("profiles"), list) else []
-            relations = data.get("relations") if isinstance(data.get("relations"), list) else []
+            raw_profiles = data.get("profiles")
+            raw_relations = data.get("relations")
+            profiles: list[dict[str, Any]] = (
+                [item for item in raw_profiles if isinstance(item, dict)]
+                if isinstance(raw_profiles, list)
+                else []
+            )
+            relations: list[dict[str, Any]] = (
+                [item for item in raw_relations if isinstance(item, dict)]
+                if isinstance(raw_relations, list)
+                else []
+            )
             return {"profiles": profiles, "relations": relations}
         except Exception as exc:
             ev = self._report_error(

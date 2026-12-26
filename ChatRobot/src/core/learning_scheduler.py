@@ -25,7 +25,6 @@ logger = logging.getLogger("jiqimao.brain")
 _LEARNING_INITIAL_DELAY_SECONDS: float = 60.0
 _LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
 _BILI_BROWSE_FAILURE_BACKOFF_SECONDS: int = 15 * 60
-_PROACTIVE_TICK_INTERVAL_SECONDS: float = 1200.0
 _LEARNING_SNIPPET_MAX_MESSAGES: int = 25
 _LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
     {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
@@ -461,7 +460,9 @@ class LearningScheduler:
                     except Exception as exc:
                         logger.warning("后台自主刷 B 站异常（已静默降级）: %s", exc)
                 now_mono = time.monotonic()
-                if (now_mono - b._last_proactive_loop_ts) >= _PROACTIVE_TICK_INTERVAL_SECONDS:
+                proactive_schedule = b._runtime.proactive_schedule
+                if proactive_schedule.due(now_mono):
+                    proactive_schedule.mark_run(now_mono)
                     b._last_proactive_loop_ts = now_mono
                     try:
                         await b.run_proactive_tick()

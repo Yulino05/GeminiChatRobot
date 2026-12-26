@@ -19,6 +19,8 @@ from core.brain import (
     _PendingMessageItem,
     _TriggerDecision,
 )
+from core.brain_dispatch import dispatch_private_message
+from core.brain_runtime import BrainRuntime
 from core.commands import (
     _ADMIN_CMDS,
     _OWNER_MEMORY_CMDS,
@@ -29,7 +31,8 @@ from core.commands import (
 from core.config import PERSONAS_DIR, Settings
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.learning_scheduler import LearningScheduler
-from core.llm import ChatReplyResult
+from core.llm import ChatReplyResult, GeminiLLM
+from core.llm_context import format_history, format_profiles, format_relations
 from core.persona import DEFAULT_CUE_POOL as PERSONA_DEFAULT_CUE_POOL
 from core.persona import DialogueCueRenderer as PersonaDialogueCueRenderer
 from core.persona import InstanceManager
@@ -47,11 +50,22 @@ from core.persona.state import (
     SATIETY_HUNGRY_CUES,
     SATIETY_STUFFED_CUES,
     DialogueCueRenderer,
+    PhysicalSignal,
     StateEngine,
     StateSlots,
     ToneCueResult,
 )
-from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
+from core.persona.state_math import PhysicalSignal as StateMathPhysicalSignal
+from core.protocol import (
+    AdapterCapabilities,
+    ChannelAdapter,
+    ExecutionResult,
+    IncomingMessage,
+    PlatformAdapter,
+    PublishGate,
+    SessionScope,
+    TaskSchedule,
+)
 from core.reply_pipeline import ReplyPipeline
 from core.trigger_policy import TriggerPolicy
 
@@ -132,6 +146,71 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
         self.assertTrue(SATIETY_HUNGRY_CUES)
         self.assertTrue(SATIETY_STUFFED_CUES)
 
+    def test_phase3_pure_helper_exports_remain_compatible(self) -> None:
+        self.assertIs(PhysicalSignal, StateMathPhysicalSignal)
+        self.assertEqual(GeminiLLM._format_history([]), format_history([]))
+        self.assertEqual(GeminiLLM._format_profiles([]), format_profiles([]))
+        self.assertEqual(GeminiLLM._format_relations([]), format_relations([]))
+
+    def test_phase3_brain_runtime_helpers_keep_contract(self) -> None:
+        runtime = BrainRuntime(bot_sent_cache_size=2, seen_event_cache_size=2)
+        self.assertFalse(runtime.is_duplicate_event_message("qq:group:100001", 42))
+        self.assertTrue(runtime.is_duplicate_event_message("qq:group:100001", "42"))
+        self.assertFalse(runtime.is_duplicate_event_message("qq:group:100002", "42"))
+        self.assertEqual(runtime.remember_bot_sent_id(99), "99")
+        self.assertIs(runtime.get_session_lock("qq:group:100001"), runtime.get_session_lock("qq:group:100001"))
+        self.assertTrue(callable(dispatch_private_message))
+
+    def test_phase3_runtime_contracts_keep_protocol_boundaries(self) -> None:
+        adapter = _SmokeAdapter()
+        self.assertIsInstance(adapter, ChannelAdapter)
+        message = IncomingMessage(
+            platform="qq",
+            session_id="qq:dm:10001",
+            target_id="10001",
+            user_id="10001",
+            self_id="999999",
+            message_id="m-1",
+            nickname="主公",
+            text="你好",
+            display_content="你好",
+            is_private=True,
+        )
+        scope = message.scope_for(adapter)
+        self.assertIsInstance(scope, SessionScope)
+        self.assertTrue(scope.is_private)
+        self.assertFalse(scope.is_group)
+
+        completed: ExecutionResult[str] = ExecutionResult.completed("ok")
+        failed: ExecutionResult[None] = ExecutionResult.failed("offline")
+        self.assertTrue(completed.ok)
+        self.assertEqual(completed.value, "ok")
+        self.assertFalse(failed.success)
+        self.assertEqual(failed.error, "offline")
+
+        public_scope = SessionScope(
+            platform="bilibili",
+            session_id="bilibili:group:1",
+            target_id="1",
+            is_public_channel=True,
+        )
+        publish = PublishGate().evaluate(
+            public_scope,
+            has_reply_text=True,
+            split_enabled=True,
+        )
+        self.assertTrue(publish.ok)
+        self.assertIsNotNone(publish.value)
+        self.assertFalse(publish.value.split_bubbles if publish.value else True)
+
+        schedule = TaskSchedule(interval_seconds=10)
+        self.assertTrue(schedule.due(0))
+        schedule.mark_run(0)
+        self.assertFalse(schedule.due(9))
+        self.assertTrue(schedule.due(10))
+        schedule.reset()
+        self.assertTrue(schedule.due(0))
+
     def test_end_to_end_collaborators_pipeline_with_real_sqlite(self) -> None:
         """串联验证：BotBrain 装配三大协作器 -> 群聊直呼触发 TriggerPolicy -> ReplyPipeline 生成记录 -> LearningScheduler 调度学习。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,8 +279,8 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
                         ]
                     return []
 
-                brain.llm.chat_reply_with_tools = _fake_chat_reply 
-                brain.llm.generate_structured_json = _fake_structured_json 
+                setattr(brain.llm, "chat_reply_with_tools", _fake_chat_reply)  # noqa: B010
+                setattr(brain.llm, "generate_structured_json", _fake_structured_json)  # noqa: B010
 
                 async def _run() -> None:
                     try:
