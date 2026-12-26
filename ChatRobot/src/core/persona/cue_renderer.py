@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import random
+import re
 from typing import Sequence
 
 from core.memory.models import TimelineEvent
@@ -33,7 +34,7 @@ DEFAULT_CUE_POOL: dict[str, tuple[str, ...]] = {
         "社交电量不大够，外面懒得凑热闹，这边就松弛搭个腔",
     ),
     "P3": (
-        "对这事其实挺来劲，但眼下对面兴致一般或时段偏晚，收住半句别硬聊",
+        "对这事其实挺来劲，但眼下对面兴致一般，收住半句别硬聊",
         "心里攒了点吐槽欲，怕说多了显得吵，挑最实在的一句抛出来",
     ),
     "P4": (
@@ -212,6 +213,9 @@ class DialogueCueRenderer:
         recent_events: Sequence[TimelineEvent] = (),
         *,
         is_public_channel: bool = False,
+        slim: bool = False,
+        somatic_cue: str = "",
+        include_recent_memory: bool = True,
     ) -> str:
         """渲染紧贴最新一条消息前的动态尾部（公开渠道物理剔除私密/非公开事件）。"""
         _, dynamic_tpl = self._load_sections()
@@ -221,14 +225,41 @@ class DialogueCueRenderer:
                 continue
             summary = (ev.first_person_summary or "").strip()
             if summary:
-                safe_events.append(summary[:40])
+                safe_events.append(_complete_sentence(summary))
             if len(safe_events) >= 2:
                 break
 
+        if slim:
+            lines: list[str] = []
+            if (somatic_cue or "").strip():
+                lines.append(f"[此刻体感] {somatic_cue.strip()}")
+            if safe_events:
+                lines.append("[顺嘴可提的近期记忆] " + "；".join(safe_events))
+            return "\n".join(lines).strip()
+
         events_text = "；".join(safe_events) if safe_events else "无"
+        if not include_recent_memory:
+            dynamic_tpl = re.sub(r"(?m)^\[顺嘴可提的近期记忆\].*\n?", "", dynamic_tpl)
         return (
             dynamic_tpl.replace("{{synthesized_tone_cue}}", cue.synthesized_tone_cue)
             .replace("{{length_and_energy_tendency}}", cue.length_and_energy_tendency)
             .replace("{{optional_1_or_2_short_events_or_none}}", events_text)
             .strip()
         )
+
+
+def _complete_sentence(summary: str, *, max_chars: int = 120) -> str:
+    """优先按完整句边界取摘要，避免尾部出现半截残句。"""
+    clean = (summary or "").strip()
+    if len(clean) <= max_chars:
+        return clean
+    sentence_endings = "。！？!?；;"
+    before = [idx + 1 for idx, char in enumerate(clean[:max_chars]) if char in sentence_endings]
+    if before:
+        return clean[: before[-1]].strip()
+    after_limit = min(len(clean), max_chars * 2)
+    after = [idx + 1 for idx, char in enumerate(clean[max_chars:after_limit], start=max_chars) if char in sentence_endings]
+    if after:
+        return clean[: after[0]].strip()
+    # 时间线字段本身有长度上限。没有句号时保留完整摘要，不制造新的残句。
+    return clean

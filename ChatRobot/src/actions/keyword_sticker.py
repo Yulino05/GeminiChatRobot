@@ -22,6 +22,22 @@ AI_ACTION_TOOL_NAME: str = "trigger_action_sticker"
 # 先发吐槽文字再紧接发表情包时的拟人停顿区间（秒）
 _ACTION_COMMENT_DELAY_RANGE: tuple[float, float] = (0.35, 0.7)
 
+# 工具描述只保留动作判定所需的最小语义，详细人设统一由 persona_lore 提供。
+_COMPACT_TRIGGER_HINTS: dict[str, str] = {
+    "攻击": "攻击请求",
+    "红温": "被惹红温",
+    "顺毛": "安抚贴贴",
+    "求投喂": "明确讨吃",
+    "装乖": "要求装乖",
+    "蔫了": "受挫求哄",
+    "收到": "催后答应",
+    "晚安": "互道晚安",
+    "热化了": "天气炎热",
+    "冷到发抖": "天气寒冷",
+    "财迷": "红包暴富",
+    "玄学许愿": "明确求好运",
+}
+
 
 @dataclass
 class ActionStickerRule:
@@ -107,11 +123,8 @@ class KeywordStickerAction(ActionTool):
         for rule in rules:
             primary = rule.actions[0]
             action_names.append(primary)
-            aliases = "/".join(rule.actions)
-            if rule.description:
-                rule_hints.append(f"「{aliases}」：{rule.description}")
-            else:
-                rule_hints.append(f"「{aliases}」：当群友让你执行该互动动作时调用")
+            trigger = _COMPACT_TRIGGER_HINTS.get(primary, "明确要求该动作")
+            rule_hints.append(f"{primary}={trigger}")
 
         actions_list_str = "、".join(action_names)
         rules_summary = "；".join(rule_hints)
@@ -119,9 +132,8 @@ class KeywordStickerAction(ActionTool):
             types.FunctionDeclaration(
                 name=AI_ACTION_TOOL_NAME,
                 description=(
-                    "互动表情包执行工具。仅当用户用自然语言明确要求你对某位群友执行以下互动动作时调用，"
-                    f"会自动 @ 目标群友并发送对应的专属表情包。当前可用动作：{rules_summary}。"
-                    "普通闲聊、知识问答或未要求执行这些动作时不要调用。"
+                    "互动图工具。明确要求才调用，自动发图并按需@目标。"
+                    f"动作/条件：{rules_summary}。普通闲聊或问答勿用。"
                 ),
                 parameters=types.Schema(
                     type=types.Type.OBJECT,

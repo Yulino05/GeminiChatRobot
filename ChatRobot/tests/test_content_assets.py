@@ -105,6 +105,29 @@ class TestContentAssets(unittest.TestCase):
             self.assertFalse(trig3)
             self.assertEqual(hits3, [])
 
+    def test_meme_matching_uses_boundaries_and_rejects_short_words(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meme_file = Path(tmpdir) / "memes.txt"
+            meme_file.write_text(
+                "30k | 断线梗 | 静默\n"
+                "大熊座呱呱坠地 | 剖腹产梗 | 静默\n"
+                "猫 | 单字不应误撞 | 静默\n",
+                encoding="utf-8",
+            )
+            mgr = MemeManager(meme_file)
+
+            hits, _ = mgr.match_text("刚刚又遇到 30K 断线了")
+            self.assertEqual([item.matched_keyword for item in hits], ["30k"])
+
+            hits, _ = mgr.match_text("今天是 130k 不是 30kkitty")
+            self.assertEqual(hits, [])
+
+            hits, _ = mgr.match_text("大熊座呱呱坠地")
+            self.assertEqual([item.matched_keyword for item in hits], ["大熊座呱呱坠地"])
+
+            hits, _ = mgr.match_text("日常聊点猫粮和天气")
+            self.assertEqual(hits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

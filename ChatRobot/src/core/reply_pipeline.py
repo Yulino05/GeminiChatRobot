@@ -17,6 +17,7 @@ from core.content_assets import extract_sticker_tag
 from core.identifiers import SessionId, UserId
 from core.media import PreparedImage, download_and_prepare_images
 from core.memory import StoredMessage
+from core.persona.state import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
 from core.pacing import (
     compute_bubble_typing_delay,
     is_pass_reply,
@@ -43,6 +44,12 @@ _LEADING_STRIP_CHARS: str = " \t\r\n“”\"'‘’「」『』()（）【】[]�
 _TRAILING_PUNCT_STRIP_CHARS: str = " \t\r\n!！?？。.,，…—-”\"'’」』)）"
 _TAIL_TONE_CHARS: frozenset[str] = frozenset({"喵", "捏", "~", "～"})
 _SILENT_REPLY_MARKERS: tuple[str, ...] = ("[PASS]", "[SKIP]", "静默跳过")
+_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"[图片/表情包]", "[动画表情]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
+)
+_MEMORY_RELATION_STOPWORDS: frozenset[str] = frozenset(
+    {"今天", "现在", "这个", "那个", "一下", "出来", "一个", "什么", "怎么", "我们", "你们", "主公", "暮暮"}
+)
 
 
 def _message_value(message: Mapping[str, Any] | object, key: str, default: Any = "") -> Any:
@@ -89,8 +96,35 @@ def _format_native_history_user_line(
         content = "[图片/表情包]"
     caption = str(_message_value(message, "image_caption", "") or "").strip()
     if caption:
-        content = f"{content}（图片/表情包内容：{caption}）"
+        if content in _MEDIA_PLACEHOLDERS:
+            content = f"[图片: {caption}]"
+        else:
+            content = f"{content} [图片: {caption}]"
     return f"[{clock}] {nickname}: {content}"
+
+
+def _memory_event_is_related(query_text: str, summary: str) -> bool:
+    """用轻量词面交集筛掉与当前消息无关的时间线提示。"""
+    query = (query_text or "").strip().lower()
+    event = (summary or "").strip().lower()
+    if not query or not event:
+        return False
+    latin_terms = set(re.findall(r"[a-z0-9]{2,}", query))
+    cjk_terms = {
+        query[i : i + 2]
+        for i in range(max(0, len(query) - 1))
+        if re.fullmatch(r"[\u4e00-\u9fff]{2}", query[i : i + 2])
+    }
+    terms = (latin_terms | cjk_terms) - _MEMORY_RELATION_STOPWORDS
+    return any(term in event for term in terms if len(term) >= 2)
+
+
+def _strip_orphan_backticks(text: str) -> str:
+    """移除模型偶发输出的孤立反引号，保留成对 Markdown 代码标记。"""
+    cleaned = str(text or "")
+    cleaned = re.sub(r"(?m)^\s*`{1,3}\s*$", "", cleaned)
+    cleaned = re.sub(r"\s+`{1,3}\s*$", "", cleaned)
+    return cleaned.strip()
 
 
 def build_native_multiturn_contents(
@@ -477,6 +511,7 @@ class ReplyPipeline:
         last_item = items[-1]
         target_id = last_item.target_id
 
+        raw_reply = _strip_orphan_backticks(raw_reply)
         if allow_pass and is_pass_reply(raw_reply):
             logger.info("[%s] 随机插话命中但 AI 判断无需插嘴 ([PASS])，默默潜水", session_id)
             return
@@ -617,6 +652,10 @@ class ReplyPipeline:
                 recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
                 profile_uids = ({it.user_id for it in items} | recent_uids)
             profiles = b.memory.get_profiles_for_users(session_id, list(profile_uids))
+            if not is_private:
+                # 当前对话对象已在 speaker_cards 展开，群成员档案区只保留其余成员，避免完整重复。
+                current_speaker_uids = {it.user_id for it in items}
+                profiles = [p for p in profiles if p.user_id not in current_speaker_uids]
             relation_uids = profile_uids
             relations = (
                 []
@@ -646,9 +685,11 @@ class ReplyPipeline:
                 skill_injection and skill_injection.disable_stickers_and_tools
             )
 
-            recent_snippet = "\n".join(
-                m.content for m in recent_without_current[-_MEME_SCAN_RECENT_MESSAGES:]
-            )
+            recent_human_texts = [
+                m.content
+                for m in recent_without_current
+                if m.role == "user" and (m.content or "").strip()
+            ][-_MEME_SCAN_RECENT_MESSAGES:]
             lore_context = ""
             if b.cfg.enable_persona_lore and not suppress_casual_extras and not adapter.capabilities.is_public_channel:
                 recent_user_texts = [
@@ -665,21 +706,43 @@ class ReplyPipeline:
                     lore_context = "【可自然呼应的个人小设定（仅贴合语境时使用）】\n" + "\n".join(
                         f"- {item}" for item in matched_lore
                     )
-            meme_hits, _ = b.memes.match_text(
-                f"{query_text}\n{recent_snippet}",
-                session_memes=b.memory.get_session_memes(session_id),
-            )
+            session_memes = b.memory.get_session_memes(session_id)
+            meme_hits: list[Any] = []
+            seen_meme_meanings: set[str] = set()
+            for scan_text in [summary.current_content, *recent_human_texts]:
+                if not (scan_text or "").strip():
+                    continue
+                remaining = max(0, 6 - len(meme_hits))
+                if remaining <= 0:
+                    break
+                current_hits, _ = b.memes.match_text(
+                    scan_text,
+                    session_memes=session_memes,
+                    max_hits=remaining,
+                )
+                for hit in current_hits:
+                    meaning = str(getattr(hit, "meaning", ""))
+                    if meaning in seen_meme_meanings:
+                        continue
+                    seen_meme_meanings.add(meaning)
+                    meme_hits.append(hit)
+                    if len(meme_hits) >= 6:
+                        break
             meme_context = b.memes.format_matches_for_prompt(meme_hits)
             # 合并 Phase 5 自我知识库中的 memes（尊重 deprecated 标记并按标题去重）
-            auto_memes = b.knowledge_maintainer.search(
-                query_text,
-                limit=3,
-                include_deprecated=False,
-                category="memes",
+            auto_memes = (
+                b.knowledge_maintainer.search(
+                    query_text,
+                    limit=3,
+                    include_deprecated=False,
+                    category="memes",
+                )
+                if meme_hits
+                else []
             )
             if auto_memes:
                 existing_kw_lower = {
-                    (getattr(m, "keyword", "") or "").strip().lower() for m in meme_hits
+                    (getattr(m, "matched_keyword", "") or "").strip().lower() for m in meme_hits
                 }
                 extra_lines = [
                     f"- {note.title}：{note.content[:120]}"
@@ -709,12 +772,37 @@ class ReplyPipeline:
                 b.state_engine.observe_signal(burst_signal, engaged=True)
             tone_cue = b.state_engine.synthesize_tone_cue(burst_signal)
             recent_timeline = b.memory.timeline.get_recent_events(limit=4)
-            dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
-                tone_cue,
-                recent_timeline,
-                is_public_channel=bool(adapter.capabilities.is_public_channel),
+            recent_event_is_allowed = (not b.cfg.enable_memory_pull_tools) and (
+                not recent_without_current
+                or any(_memory_event_is_related(summary.current_content, ev.first_person_summary) for ev in recent_timeline)
             )
-            if b.cfg.enable_reply_anti_repeat:
+            relevant_timeline = recent_timeline if recent_event_is_allowed else []
+            slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
+            state_snapshot = b.state_engine.get_state()
+            somatic_cue = ""
+            if slim_prompt:
+                if state_snapshot.satiety < SATIETY_HUNGRY_THRESHOLD:
+                    somatic_cue = "有点饿"
+                elif state_snapshot.satiety >= SATIETY_FULL_THRESHOLD:
+                    somatic_cue = "吃撑了"
+                elif state_snapshot.activity_mode in {"休眠", "犯困"} or state_snapshot.energy <= 35.0:
+                    somatic_cue = "困意明显"
+                dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
+                    tone_cue,
+                    relevant_timeline,
+                    is_public_channel=bool(adapter.capabilities.is_public_channel),
+                    slim=True,
+                    somatic_cue=somatic_cue,
+                )
+            else:
+                dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
+                    tone_cue,
+                    relevant_timeline,
+                    is_public_channel=bool(adapter.capabilities.is_public_channel),
+                    include_recent_memory=bool(relevant_timeline),
+                )
+            anti_repeat_enabled = bool(b.cfg.enable_reply_anti_repeat) or not slim_prompt
+            if anti_repeat_enabled:
                 anti_repeat_hint = build_anti_repetition_hint(
                     recent_without_current,
                     scan_limit=b.cfg.reply_anti_repeat_window,

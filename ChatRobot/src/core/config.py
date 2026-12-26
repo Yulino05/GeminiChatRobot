@@ -400,7 +400,8 @@ class Settings:
     split_reply_bubbles: bool = True
     max_reply_bubbles: int = 3
     allow_ambient_pass: bool = True
-    enable_reply_anti_repeat: bool = True
+    # Slim 提示词默认不注入负向避重块，可通过 ENABLE_REPLY_ANTI_REPEAT=true 热开启。
+    enable_reply_anti_repeat: bool = False
     reply_anti_repeat_window: int = 5
     repeat_plus_one_probability: float = 0.25
     enable_ai_action_tools: bool = True
@@ -692,7 +693,7 @@ class Settings:
         self.allow_ambient_pass = _parse_bool(env.get("ALLOW_AMBIENT_PASS", ""), default=True)
         self.enable_reply_anti_repeat = _parse_bool(
             env.get("ENABLE_REPLY_ANTI_REPEAT", ""),
-            default=True,
+            default=False,
         )
         self.reply_anti_repeat_window = min(
             12,

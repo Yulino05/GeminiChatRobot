@@ -6,10 +6,21 @@ import unittest
 
 import tests  # noqa: F401
 from core.memory import StoredMessage
-from core.reply_pipeline import build_native_multiturn_contents
+from core.reply_pipeline import (
+    _format_native_history_user_line,
+    _strip_orphan_backticks,
+    build_native_multiturn_contents,
+)
 
 
-def _message(row_id: int, role: str, content: str, created_at: int, user_id: str = "qq:user:2") -> StoredMessage:
+def _message(
+    row_id: int,
+    role: str,
+    content: str,
+    created_at: int,
+    user_id: str = "qq:user:2",
+    image_caption: str = "",
+) -> StoredMessage:
     return StoredMessage(
         id=row_id,
         session_id="qq:group:100001",
@@ -19,12 +30,35 @@ def _message(row_id: int, role: str, content: str, created_at: int, user_id: str
         role=role,
         content=content,
         image_urls=[],
-        image_caption="",
+        image_caption=image_caption,
         created_at=created_at,
     )
 
 
 class TestNativeMultiturnContents(unittest.TestCase):
+    def test_folds_historical_image_captions_compactly(self) -> None:
+        history = [
+            _message(1, "user", "[图片/表情包]", 100, image_caption="猫猫举爪"),
+            _message(2, "user", "[动画表情]", 101, image_caption="连续挥手帧"),
+            _message(3, "user", "看图", 102, image_caption="屏幕上写着测试通过"),
+        ]
+        contents = build_native_multiturn_contents(
+            history,
+            {"created_at": 103, "user_id": "qq:user:2", "nickname": "群友", "content": "收到"},
+            current_time_str="2026-12-26 18:00",
+            owner_qq="",
+        )
+        folded = contents[0]["parts"][0]["text"]
+        self.assertIn("[图片: 猫猫举爪]", folded)
+        self.assertIn("[图片: 连续挥手帧]", folded)
+        self.assertIn("看图 [图片: 屏幕上写着测试通过]", folded)
+        self.assertNotIn("图片/表情包内容", folded)
+
+    def test_orphan_backticks_are_removed_after_model_reply(self) -> None:
+        self.assertEqual(_strip_orphan_backticks("主公好呀 ``"), "主公好呀")
+        self.assertEqual(_strip_orphan_backticks("主公好呀\n``"), "主公好呀")
+        self.assertEqual(_strip_orphan_backticks("使用 `代码`"), "使用 `代码`")
+
     def test_folds_users_merges_model_bubbles_and_filters_pass(self) -> None:
         history = [
             _message(1, "assistant", "孤立开头", 100),

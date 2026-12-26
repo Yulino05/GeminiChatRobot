@@ -118,6 +118,9 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(decls), 1)
                 self.assertEqual(decls[0].name, AI_ACTION_TOOL_NAME)
                 self.assertIn("攻击", decls[0].description or "")
+                self.assertLessEqual(len(decls[0].description or ""), 150)
+                for private_lore in ("Grok", "GPT", "Claude", "千问", "小鱼干", "拆家"):
+                    self.assertNotIn(private_lore, decls[0].description or "")
 
                 res = await registry.execute_ai_tool(
                     AI_ACTION_TOOL_NAME,

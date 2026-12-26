@@ -61,6 +61,7 @@ _SECRET_GUARD_CUES: tuple[str, ...] = (
 )
 # 用于判定相对日期（如「今天/明天」）是否对应纪念日条目的关键词
 _ANNIVERSARY_CUES: tuple[str, ...] = ("生日", "纪念日", "周年")
+_ANNIVERSARY_NEAR_DAYS: int = 2
 # 匹配中文月日表达（如 `12月23日`、`5月1号`）的正则表达式
 _CN_DATE_RE = re.compile(r"(?<!\d)(1[0-2]|0?[1-9])\s*月\s*(3[01]|[12]\d|0?[1-9])\s*[日号]?")
 # 匹配数字月日表达（如 `12-23`、`12/23`）的正则表达式
@@ -121,6 +122,17 @@ def infer_owner_memory_category(text: str, event_mmdd: str = "") -> str:
     if any(cue in clean for cue in ("生病", "感冒", "发烧", "出差", "考试", "放假", "旅游", "搬家", "最近", "这周")):
         return "近况"
     return "偏好"
+
+
+def _anniversary_distance_days(now_ts: int, event_mmdd: str) -> int | None:
+    """返回纪念日距当前日期的最近天数，兼容跨年边界。"""
+    try:
+        month, day = (int(part) for part in str(event_mmdd).split("-", 1))
+        now_date = datetime.fromtimestamp(now_ts).date()
+        candidates = [datetime(year, month, day).date() for year in (now_date.year - 1, now_date.year, now_date.year + 1)]
+    except (TypeError, ValueError):
+        return None
+    return min(abs((candidate - now_date).days) for candidate in candidates)
 
 
 class OwnerMemoryService:
@@ -302,13 +314,28 @@ class OwnerMemoryService:
             return ""
 
         today_mmdd = datetime.fromtimestamp(now).strftime("%m-%d")
+        anniversary_near: dict[int, bool] = {}
+        for memory in memories:
+            distance = _anniversary_distance_days(now, memory.event_mmdd) if memory.event_mmdd else None
+            anniversary_near[id(memory)] = distance is not None and distance <= _ANNIVERSARY_NEAR_DAYS
         has_today_anniversary = any(m.event_mmdd == today_mmdd for m in memories)
 
         if not is_private:
             mentioned_owner = ("主人" in current_text) or any(
                 nick and nick in current_text for nick in owner_nicknames
             )
-            if not (owner_present or has_today_anniversary or mentioned_owner):
+            anniversary_related = any(cue in (current_text or "") for cue in _ANNIVERSARY_CUES)
+            slim_prompt = str(getattr(self.cfg, "prompt_profile", "slim")).lower() == "slim"
+            if slim_prompt:
+                memories = [
+                    m
+                    for m in memories
+                    if not m.event_mmdd or anniversary_near.get(id(m), False) or anniversary_related
+                ]
+                if not memories:
+                    return ""
+                has_today_anniversary = any(m.event_mmdd == today_mmdd for m in memories)
+            if not (owner_present or has_today_anniversary or mentioned_owner or anniversary_related):
                 return ""
 
         lines: list[str] = []

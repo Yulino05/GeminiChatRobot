@@ -126,6 +126,15 @@ class TestOwnerMemory(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("12月23日是主人的生日", ctx_owner_in_group)
                 self.assertNotIn("加班很累", ctx_owner_in_group)
 
+                ctx_three_days_later = om_svc.build_prompt_context(
+                    [owner_uid],
+                    is_private=False,
+                    owner_present=True,
+                    current_text="我上线了",
+                    now_ts=int(datetime(2026, 12, 26, 12, 0, 0).timestamp()),
+                )
+                self.assertEqual(ctx_three_days_later, "")
+
                 ctx_private = om_svc.build_prompt_context(
                     [owner_uid],
                     is_private=True,

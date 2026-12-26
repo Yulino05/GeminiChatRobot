@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import math
 import random
@@ -985,6 +985,13 @@ class StateEngine:
             last_cue_id=state.last_cue_id,
             rng=self._rng,
         )
+        # 仅在真实晚间才允许态势短句提到“偏晚”。人设覆盖池可能沿用旧措辞，
+        # 白天渲染时去掉该词，避免 19:03 等正常时段被误导成深夜。
+        local_hour = signal.resolved_hour()
+        if 5 <= local_hour < 23 and "偏晚" in result.synthesized_tone_cue:
+            neutral_cue = result.synthesized_tone_cue.replace("时段偏晚", "").replace("或偏晚", "")
+            neutral_cue = neutral_cue.replace("偏晚", "").replace("，，", "，").strip("， ")
+            result = replace(result, synthesized_tone_cue=neutral_cue[:MAX_TONE_CUE_CHARS])
         if commit_last_cue:
             state.last_cue_id = result.cue_id
             state.updated_at = int(signal.now_ts)

@@ -20,6 +20,7 @@ from core.persona import (
     PhysicalSignal,
     StateEngine,
 )
+from core.persona.cue_renderer import _complete_sentence
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -39,6 +40,40 @@ class TestStateAndTimeline(unittest.TestCase):
             rng=random.Random(seed),
         )
         return store, engine
+
+    def test_recent_memory_keeps_sentence_boundary_and_slim_tail_is_minimal(self) -> None:
+        summary = "刚看了一个时长约5分钟的视频；看到有趣的AI整活视频，忍不住想分享给主人"
+        self.assertEqual(_complete_sentence(summary, max_chars=18), "刚看了一个时长约5分钟的视频；")
+
+        with tempfile.TemporaryDirectory() as td:
+            store, engine = self._make_engine(td)
+            try:
+                event_id = store.timeline.add_event(
+                    event_type="watched_video",
+                    first_person_summary=summary,
+                    sanitized_source_platform="qq",
+                )
+                cue = engine.synthesize_tone_cue(
+                    PhysicalSignal(
+                        session_id="qq:group:100001",
+                        user_id="qq:user:10001",
+                        text="视频",
+                        now_ts=1_700_000_100,
+                        local_hour=19,
+                    )
+                )
+                tail = DialogueCueRenderer(DIALOGUE_CUE_TEMPLATE_PATH).render_dynamic_tail(
+                    cue,
+                    store.timeline.get_recent_events(limit=1),
+                    slim=True,
+                    somatic_cue="",
+                )
+                self.assertNotIn("[此刻状态]", tail)
+                self.assertIn("时长约5分钟的视频；", tail)
+                self.assertNotIn("时长约5分钟的；", tail)
+                self.assertGreater(event_id, 0)
+            finally:
+                store.close()
 
     def test_single_group_spam_window_clamping(self) -> None:
         with tempfile.TemporaryDirectory() as td:

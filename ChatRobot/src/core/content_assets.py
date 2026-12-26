@@ -468,6 +468,36 @@ class MemeMatch:
     auto_trigger: bool
 
 
+_MEME_LATIN_OR_DIGIT_RE = re.compile(r"[a-z0-9]", re.IGNORECASE)
+
+
+def _keyword_matches_text(keyword: str, text: str) -> bool:
+    """匹配热梗关键词，避免拉丁短词和单字词被普通子串误撞。"""
+    kw = str(keyword or "").strip().lower()
+    raw_text = str(text or "")
+    if not kw or not raw_text:
+        return False
+
+    # 一字关键词信息量不足，直接跳过。中文词保留至少三个字，降低日常短词误命中。
+    compact_kw = re.sub(r"\s+", "", kw)
+    if len(compact_kw) < (2 if _MEME_LATIN_OR_DIGIT_RE.search(compact_kw) else 3):
+        return False
+
+    if _MEME_LATIN_OR_DIGIT_RE.search(compact_kw):
+        # 英文、数字梗需要词边界，30k 不应命中 130k 或 30kitty。
+        return bool(
+            re.search(
+                rf"(?<![a-z0-9]){re.escape(compact_kw)}(?![a-z0-9])",
+                raw_text.lower(),
+                flags=re.IGNORECASE,
+            )
+        )
+
+    # 中文没有空格边界，使用紧凑短语匹配。长度门槛已过滤低信息量单字词。
+    compact_text = re.sub(r"\s+", "", raw_text.lower())
+    return compact_kw in compact_text
+
+
 class MemeManager:
     """热读取 prompts/memes.txt 并合并本群学到的梗，实现 0 Token 本地关键词命中与按需注入。"""
 
@@ -511,7 +541,6 @@ class MemeManager:
         cleaned = text.strip()
         if not cleaned:
             return [], False
-        text_lower = cleaned.lower()
 
         rules: list[MemeRule] = []
         for sm in session_memes:
@@ -535,7 +564,7 @@ class MemeManager:
         for rule in rules:
             matched_kw = ""
             for kw in rule.keywords:
-                if kw.lower() in text_lower:
+                if _keyword_matches_text(kw, cleaned):
                     matched_kw = kw
                     break
             if not matched_kw:

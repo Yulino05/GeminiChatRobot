@@ -129,6 +129,23 @@ class TestLLMToolRounds(unittest.TestCase):
         self.assertFalse(result.tool_calls)
         self.assertTrue(result.text)
 
+    def test_native_slim_sticker_hint_is_one_line(self) -> None:
+        models = _FakeModels([_FakeResponse([_FakePart(text="收到")])])
+        llm = self._llm(models)
+        asyncio.run(
+            llm.chat_reply_with_tools(
+                recent_messages=[],
+                current_sender="甲",
+                current_content="你好",
+                available_stickers=["委屈", "贴贴", "震惊"],
+                native_contents=[{"role": "user", "parts": [{"text": "你好"}]}],
+                system_instruction_override="固定前缀",
+            )
+        )
+        rendered = str(models.calls[0][0])
+        self.assertIn("[表情包可用：委屈/贴贴/震惊]", rendered)
+        self.assertNotIn("顺毛呼噜", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

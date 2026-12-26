@@ -427,14 +427,18 @@ class GeminiLLM:
         if available_stickers:
             from core.content_assets import StickerManager
 
-            cats = StickerManager.format_candidates_for_prompt(available_stickers)
-            sticker_only_note = "" if has_skill_mode else tpl.get("sticker_only_note")
-            rendered_sticker = tpl.render(
-                "sticker_hint",
-                categories=cats,
-                sticker_only_note=sticker_only_note,
-            )
-            sticker_hint = f"\n{rendered_sticker}" if rendered_sticker else ""
+            if native_mode and str(getattr(self.settings, "prompt_profile", "full")).lower() == "slim":
+                # 原生多轮 Slim 只需要候选标签，详细释义会把尾部膨胀成 14 行。
+                sticker_hint = f"\n[表情包可用：{'/'.join(str(item) for item in available_stickers)}]"
+            else:
+                cats = StickerManager.format_candidates_for_prompt(available_stickers)
+                sticker_only_note = "" if has_skill_mode else tpl.get("sticker_only_note")
+                rendered_sticker = tpl.render(
+                    "sticker_hint",
+                    categories=cats,
+                    sticker_only_note=sticker_only_note,
+                )
+                sticker_hint = f"\n{rendered_sticker}" if rendered_sticker else ""
 
         bubble_hint = ""
         if self.settings.split_reply_bubbles and not has_skill_mode and (is_direct or is_private):
