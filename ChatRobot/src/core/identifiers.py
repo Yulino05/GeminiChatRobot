@@ -10,12 +10,32 @@
 
 from __future__ import annotations
 
-from typing import Iterable
+from collections.abc import Iterable
 
 DEFAULT_PLATFORM: str = "qq"
 
 SessionId = str
 UserId = str
+ExternalMessageIdInput = str | int | None
+ExternalMessageId = str
+
+
+def normalize_external_message_id(value: ExternalMessageIdInput) -> ExternalMessageId | None:
+    """Normalize a platform message identifier at the storage boundary.
+
+    ``bool`` is rejected explicitly because it is an ``int`` subclass but is
+    never a valid platform message identifier.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError("boolean values are not valid external message IDs")
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    raise TypeError(f"unsupported external message ID type: {type(value).__name__}")
 
 
 def _clean_platform(platform: str | None) -> str:

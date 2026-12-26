@@ -9,13 +9,14 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import inspect
 import logging
-from pathlib import Path
 import random
 import time
-from typing import Any, Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -28,7 +29,12 @@ from adapters.common import (
     sanitize_reply_text,
 )
 from core.config import Settings
-from core.identifiers import UserId
+from core.identifiers import (
+    ExternalMessageId,
+    ExternalMessageIdInput,
+    UserId,
+    normalize_external_message_id,
+)
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
 from integrations.bilibili import (
     BILI_RISK_ERROR_CODES,
@@ -117,7 +123,7 @@ class BilibiliAdapter(PlatformAdapter):
         self._on_risk_alert = on_risk_alert
         self._send_delay_range = send_delay_range
         self.max_reply_chars = max(20, int(max_reply_chars))
-        self._pending_reply_meta: dict[int, dict[str, Any]] = {}
+        self._pending_reply_meta: dict[ExternalMessageId, dict[str, Any]] = {}
         self._notification_failures: dict[str, int] = {}
         self._notification_skipped: set[str] = set()
         self.dry_run_records: list[DryRunCommentRecord] = []
@@ -159,11 +165,15 @@ class BilibiliAdapter(PlatformAdapter):
         if self.dedup_store.contains(self.platform_name, notif.rpid):
             return False, "already_processed"
 
-        allowed_users = getattr(self.cfg, "bili_allowed_user_mids", set()) or set()
+        allowed_users: set[str] = set(
+            getattr(self.cfg, "bili_allowed_user_mids", set()) or set()
+        )
         if allowed_users and notif.sender_mid not in allowed_users:
             return False, "user_not_in_whitelist"
 
-        allowed_videos = getattr(self.cfg, "bili_allowed_video_oids", set()) or set()
+        allowed_videos: set[str] = set(
+            getattr(self.cfg, "bili_allowed_video_oids", set()) or set()
+        )
         if allowed_videos:
             oid_match = str(notif.oid) in allowed_videos
             bvid_match = bool(notif.bvid) and (notif.bvid in allowed_videos)
@@ -202,12 +212,15 @@ class BilibiliAdapter(PlatformAdapter):
             parts.append(notif.content)
         return " ".join(parts).strip()
 
-    def _store_pending_reply_meta(self, rpid: int, meta: dict[str, Any]) -> None:
+    def _store_pending_reply_meta(self, rpid: ExternalMessageIdInput, meta: dict[str, Any]) -> None:
+        normalized_rpid = normalize_external_message_id(rpid)
+        if normalized_rpid is None:
+            return
         if len(self._pending_reply_meta) >= _MAX_PENDING_REPLY_META:
             drop_count = len(self._pending_reply_meta) // 2
             for old_key in list(self._pending_reply_meta.keys())[:drop_count]:
                 self._pending_reply_meta.pop(old_key, None)
-        self._pending_reply_meta[rpid] = meta
+        self._pending_reply_meta[normalized_rpid] = meta
 
     async def poll_once(self) -> int:
         """执行一次 `@我的` 通知拉取与分发；返回本次进入大脑处理的通知条数。"""
@@ -332,8 +345,8 @@ class BilibiliAdapter(PlatformAdapter):
         target_id: str,
         text: str,
         is_private: bool,
-        reply_message_id: int | None = None,
-    ) -> int | None:
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> ExternalMessageId | None:
         alert_message: str | None = None
         async with self._send_lock:
             self._risk_alert_message = None
@@ -354,8 +367,8 @@ class BilibiliAdapter(PlatformAdapter):
         target_id: str,
         text: str,
         is_private: bool,
-        reply_message_id: int | None = None,
-    ) -> int | None:
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> ExternalMessageId | None:
         if is_private:
             logger.debug("B 站评论区适配器不支持私聊发送，已忽略。")
             return None
@@ -377,15 +390,20 @@ class BilibiliAdapter(PlatformAdapter):
             )
             return None
 
-        meta = self._pending_reply_meta.get(reply_message_id or -1) or {}
+        normalized_reply_id = normalize_external_message_id(reply_message_id)
+        meta = self._pending_reply_meta.get(normalized_reply_id or "") or {}
         try:
             oid = int(meta.get("oid") or target_id)
         except (TypeError, ValueError):
             logger.warning("无效的 B 站视频 oid=%r，取消发评。", target_id)
             return None
 
-        root = int(meta.get("root") or reply_message_id or 0)
-        parent = int(meta.get("parent") or reply_message_id or 0)
+        try:
+            root = int(meta.get("root") or normalized_reply_id or 0)
+            parent = int(meta.get("parent") or normalized_reply_id or 0)
+        except (TypeError, ValueError):
+            logger.warning("无效的 B 站评论 ID=%r，取消发评。", normalized_reply_id)
+            return None
         sender_mid = str(meta.get("sender_mid") or "")
 
         decision = self.rate_limiter.check(
@@ -419,7 +437,7 @@ class BilibiliAdapter(PlatformAdapter):
             )
             self.dry_run_records.append(rec)
             if reply_message_id is not None:
-                self._pending_reply_meta.pop(reply_message_id, None)
+                self._pending_reply_meta.pop(normalized_reply_id or "", None)
             logger.info(
                 "[BILI_DRY_RUN] 拟回复 B 站评论 oid=%d root=%d parent=%d user=%s: %s",
                 oid,
@@ -428,7 +446,7 @@ class BilibiliAdapter(PlatformAdapter):
                 sender_mid,
                 clean_text,
             )
-            return 900_000_000 + len(self.dry_run_records)
+            return normalize_external_message_id(900_000_000 + len(self.dry_run_records))
 
         low, high = self._send_delay_range
         if high > 0:
@@ -448,7 +466,7 @@ class BilibiliAdapter(PlatformAdapter):
                 thread_id=str(root) if root > 0 else "",
             )
             if reply_message_id is not None:
-                self._pending_reply_meta.pop(reply_message_id, None)
+                self._pending_reply_meta.pop(normalized_reply_id or "", None)
             toast_hint = f" toast={res.success_toast!r}" if res.success_toast else ""
             action_hint = f" action={res.success_action}" if res.success_action else ""
             logger.debug(
@@ -459,7 +477,7 @@ class BilibiliAdapter(PlatformAdapter):
                 action_hint,
                 clean_text,
             )
-            return res.rpid or 1
+            return normalize_external_message_id(res.rpid or 1)
 
         err_code = res.http_status if res.http_status == 412 else res.code
         tripped = self.circuit_breaker.record_failure(
@@ -488,7 +506,7 @@ class BilibiliAdapter(PlatformAdapter):
         image_path: Path,
         is_private: bool,
         at_user_ids: Sequence[UserId] = (),
-    ) -> int | None:
+    ) -> ExternalMessageId | None:
         # B 站评论区暂不支持机器人直接发图，静默忽略
         return None
 

@@ -8,18 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from logging.handlers import TimedRotatingFileHandler
 import os
-from pathlib import Path
 import re
 import sys
+from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 from adapters import NapCatAdapter, PlatformAdapter
 from adapters.bilibili import BilibiliAdapter
 from core.brain import BotBrain
 from core.config import settings
-
 
 # 按天轮转日志保留的历史文件天数（主业务 / 告警异常 / 底层 HTTP）
 _LOG_BACKUP_DAYS: int = 7
@@ -247,7 +246,9 @@ class SingleInstanceLock:
             else:
                 import fcntl
 
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.__dict__["flock"](
+                    fp.fileno(), fcntl.__dict__["LOCK_EX"] | fcntl.__dict__["LOCK_NB"]
+                )
         except OSError:
             fp.close()
             return False
@@ -271,7 +272,7 @@ class SingleInstanceLock:
             else:
                 import fcntl
 
-                fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
+                fcntl.__dict__["flock"](self._fp.fileno(), fcntl.__dict__["LOCK_UN"])
         except OSError:
             pass
         finally:

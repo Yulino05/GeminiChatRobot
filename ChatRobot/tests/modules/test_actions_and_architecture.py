@@ -1,0 +1,142 @@
+"""单实例锁、自然语言 Function Calling 互动工具与「大脑/外设」跨平台命名空间解耦单元测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+import tests  # noqa: F401
+from actions import (
+    AI_ACTION_TOOL_NAME,
+    ActionContext,
+    ActionRegistry,
+    KeywordStickerAction,
+    RepeatPlusOneAction,
+)
+from adapters import NapCatAdapter
+from core.commands import CommandContext, CommandHandler
+from core.content_assets import StickerManager
+from core.memory import MemoryStore
+from core.profile_growth import ProfileGrowthService
+from main import SingleInstanceLock
+
+
+class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
+    def test_module_imports_and_single_instance_lock(self) -> None:
+        self.assertIsNotNone(CommandContext)
+        self.assertIsNotNone(CommandHandler)
+        self.assertIsNotNone(ProfileGrowthService)
+        self.assertIsNotNone(NapCatAdapter)
+
+        with tempfile.TemporaryDirectory() as lock_tmp:
+            lk1 = SingleInstanceLock(Path(lock_tmp) / "bot.lock", Path(lock_tmp) / "bot.pid")
+            lk2 = SingleInstanceLock(Path(lock_tmp) / "bot.lock", Path(lock_tmp) / "bot.pid")
+            self.assertTrue(lk1.acquire())
+            self.assertFalse(lk2.acquire())
+            lk1.release()
+            self.assertTrue(lk2.acquire())
+            lk2.release()
+
+    async def test_function_calling_interactive_sticker_action(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s_dir = Path(tmpdir) / "stickers"
+            s_dir.mkdir()
+            img_24 = s_dir / "24_气到消音_🤬.png"
+            Image.new("RGB", (64, 64), (255, 60, 60)).save(img_24, format="PNG")
+
+            kw_file = Path(tmpdir) / "keyword_stickers.txt"
+            kw_file.write_text(
+                "攻击,立即攻击 | 24 | 当群友让你攻击或教训某位群友时调用\n",
+                encoding="utf-8",
+            )
+
+            mem = MemoryStore(Path(tmpdir) / "action_mem.db")
+            try:
+                sid = "qq:group:100001"
+                target_uid = "qq:user:55555"
+                mem.upsert_user_profile(session_id=sid, user_id=target_uid, nickname="夕小弟", memo="好友")
+                self.assertEqual(mem.find_user_id_by_nickname(sid, "夕小弟"), target_uid)
+                self.assertIsNone(mem.find_user_id_by_nickname("qq:group:100002", "夕小弟"))
+
+                registry = ActionRegistry()
+                registry.register(KeywordStickerAction(rules_path=kw_file, stickers=StickerManager(s_dir)))
+                registry.register(RepeatPlusOneAction())
+
+                sent_texts: list[tuple[str, str]] = []
+                sent_images: list[tuple[str, str, list[str]]] = []
+                saved_replies: list[str] = []
+
+                async def _fake_send_text(
+                    *, target_id: str, text: str, is_private: bool, reply_message_id: int | None = None
+                ) -> int:
+                    sent_texts.append((target_id, text))
+                    return 9001
+
+                async def _fake_send_image(
+                    *, target_id: str, image_path: Path, is_private: bool, at_user_ids: Any = ()
+                ) -> int:
+                    sent_images.append((target_id, image_path.name, list(at_user_ids)))
+                    return 9002
+
+                def _make_ctx(text: str, at_uids: list[str]) -> ActionContext:
+                    return ActionContext(
+                        platform="qq",
+                        session_id=sid,
+                        target_id="100001",
+                        user_id="qq:user:10000001",
+                        self_id="qq:user:99999",
+                        text=text,
+                        is_private=False,
+                        at_user_ids=at_uids,
+                        command_prefix="暮暮",
+                        base_reply_probability=0.5,
+                        repeat_plus_one_probability=0.0,
+                        send_text=_fake_send_text,
+                        send_image=_fake_send_image,
+                        get_session_lock=lambda s: asyncio.Lock(),
+                        is_muted=lambda s: False,
+                        can_reply=lambda s, d: True,
+                        mark_cooldown=lambda s: None,
+                        record_reply_sent=lambda s, d: None,
+                        save_assistant_message=lambda s, mid, uid, content: saved_replies.append(content),
+                        resolve_nickname_to_user_id=mem.find_user_id_by_nickname,
+                    )
+
+                self.assertFalse(registry.dispatch(_make_ctx("暮暮攻击", [target_uid])))
+
+                decls = registry.get_ai_tool_declarations()
+                self.assertEqual(len(decls), 1)
+                self.assertEqual(decls[0].name, AI_ACTION_TOOL_NAME)
+                self.assertIn("攻击", decls[0].description or "")
+                self.assertLessEqual(len(decls[0].description or ""), 150)
+                for private_lore in ("Grok", "GPT", "Claude", "千问", "小鱼干", "拆家"):
+                    self.assertNotIn(private_lore, decls[0].description or "")
+
+                res = await registry.execute_ai_tool(
+                    AI_ACTION_TOOL_NAME,
+                    {"action_name": "攻击", "target_qq": "夕小弟", "comment": "接招吧喵~"},
+                    _make_ctx("暮暮帮我教训一下夕小弟", []),
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["target_at_uids"], [target_uid])
+                self.assertEqual(sent_texts[-1], ("100001", "接招吧喵~"))
+                self.assertEqual(sent_images[-1], ("100001", "24_气到消音_🤬.png", [target_uid]))
+
+                res_at_fallback = await registry.execute_ai_tool(
+                    AI_ACTION_TOOL_NAME,
+                    {"action_name": "攻击"},
+                    _make_ctx("暮暮攻击", [target_uid]),
+                )
+                self.assertTrue(res_at_fallback["ok"])
+                self.assertEqual(res_at_fallback["target_at_uids"], [target_uid])
+            finally:
+                mem.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

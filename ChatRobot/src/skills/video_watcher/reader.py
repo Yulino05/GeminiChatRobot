@@ -12,11 +12,12 @@ import asyncio
 import hashlib
 import io
 import logging
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
@@ -24,7 +25,7 @@ from core.config import VIDEO_WATCHER_PROMPT_PATH
 from core.media import PreparedImage, _to_rgb_white_bg
 from core.memory.asset_store import AssetRepository
 from core.memory.timeline_store import TimelineRepository
-from integrations.bilibili.client import BiliCommentItem, BiliVideoInfo, BilibiliClient
+from integrations.bilibili.client import BilibiliClient, BiliCommentItem, BiliVideoInfo
 from integrations.bilibili.url_parser import normalize_bili_video_url
 from skills.video_watcher.models import VideoReport
 
@@ -101,7 +102,7 @@ def build_keyframe_collage(frame_bytes_list: Sequence[bytes], *, max_frames: int
         cell_h = max(im.height for im in images)
         canvas = Image.new("RGB", (cell_w * 2, cell_h * 2), (255, 255, 255))
         positions = [(0, 0), (cell_w, 0), (0, cell_h), (cell_w, cell_h)]
-        for im, (px, py) in zip(images[:4], positions):
+        for im, (px, py) in zip(images[:4], positions, strict=False):
             canvas.paste(im, (px + (cell_w - im.width) // 2, py + (cell_h - im.height) // 2))
 
     out = io.BytesIO()

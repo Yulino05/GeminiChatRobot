@@ -45,6 +45,7 @@ ignore = ["E501"]
 [tool.mypy]
 python_version = "3.13"
 mypy_path = "src"
+explicit_package_bases = true
 ignore_missing_imports = true
 warn_unused_ignores = true
 

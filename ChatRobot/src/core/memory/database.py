@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 import sqlite3
 import threading
+from pathlib import Path
 
 from core.identifiers import normalize_session_id, normalize_user_id
 from core.memory.migrations import apply_migrations, get_schema_version
@@ -16,7 +16,7 @@ _V2_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
-    message_id INTEGER,
+    message_id TEXT,
     user_id TEXT NOT NULL,
     nickname TEXT NOT NULL,
     role TEXT NOT NULL,

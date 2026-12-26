@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import logging
-from pathlib import Path
 import random
 import time
-from typing import Any, Callable, Sequence
+from collections import deque
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -37,16 +38,19 @@ from core.content_assets import (
 )
 from core.context_attention import AttentionKeywordManager, ContextAttentionEngine
 from core.identifiers import (
+    ExternalMessageId,
+    ExternalMessageIdInput,
     SessionId,
     UserId,
     extract_platform,
     extract_raw_id,
     is_owner_dm,
+    normalize_external_message_id,
     normalize_user_id,
 )
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
 from core.learning_scheduler import LearningScheduler
-from core.listening_window import BufferedTextItem, GroupListeningWindowManager
+from core.listening_window import GroupListeningWindowManager
 from core.llm import MAX_TOOL_ROUNDS, ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import PreparedImage, download_and_prepare_images
@@ -73,7 +77,7 @@ from core.profile_growth import ProfileGrowthService
 from core.protocol import IncomingMessage, PlatformAdapter
 from core.reply_pipeline import ReplyPipeline, _BurstSummary, _PendingMessageItem
 from core.trigger_policy import TriggerPolicy, _TriggerDecision
-from skills import SkillPromptInjection, SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
+from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
 
 logger = logging.getLogger("jiqimao.brain")
 
@@ -236,11 +240,11 @@ class BotBrain:
         self._seen_unallowed_users: set[UserId] = set()
         self._muted_sessions: set[SessionId] = set()
         self._session_locks: dict[SessionId, asyncio.Lock] = {}
-        self._bot_sent_msg_ids: deque[int] = deque(maxlen=_BOT_SENT_MSG_CACHE_SIZE)
-        self._seen_event_msg_queue: deque[tuple[SessionId, int]] = deque(
+        self._bot_sent_msg_ids: deque[ExternalMessageId] = deque(maxlen=_BOT_SENT_MSG_CACHE_SIZE)
+        self._seen_event_msg_queue: deque[tuple[SessionId, ExternalMessageId]] = deque(
             maxlen=_SEEN_EVENT_MSG_CACHE_SIZE
         )
-        self._seen_event_msg_set: set[tuple[SessionId, int]] = set()
+        self._seen_event_msg_set: set[tuple[SessionId, ExternalMessageId]] = set()
         self._reply_count: int = 0
         self._cache_hit_count: int = 0
         self._interest_pending_msgs: dict[SessionId, int] = {}
@@ -372,19 +376,24 @@ class BotBrain:
         return self._sc_guide_skill.kb
 
     @staticmethod
-    async def _noop_send_text(**kwargs: Any) -> int | None:
+    async def _noop_send_text(**kwargs: Any) -> ExternalMessageId | None:
         return None
 
     def _inc_reply_count(self) -> None:
         self._reply_count += 1
 
-    def _is_duplicate_event_message(self, session_id: SessionId, message_id: int | None) -> bool:
+    def _is_duplicate_event_message(
+        self, session_id: SessionId, message_id: ExternalMessageIdInput
+    ) -> bool:
         """按 `(session_id, message_id)` 去重，防止协议端重复推送导致重复回复。"""
         if message_id is None:
             return False
-        key = (session_id, message_id)
+        normalized_message_id = normalize_external_message_id(message_id)
+        if normalized_message_id is None:
+            return False
+        key = (session_id, normalized_message_id)
         if key in self._seen_event_msg_set:
-            logger.debug("跳过重复推送的消息 event (session=%s, msg_id=%d)", session_id, message_id)
+            logger.debug("跳过重复推送的消息 event (session=%s, msg_id=%s)", session_id, normalized_message_id)
             return True
         if len(self._seen_event_msg_queue) == self._seen_event_msg_queue.maxlen:
             oldest = self._seen_event_msg_queue.popleft()
@@ -413,10 +422,11 @@ class BotBrain:
             if exc is not None:
                 logger.exception("后台任务异常: %s", exc)
 
-    def _remember_bot_sent_id(self, msg_id: int | None) -> int | None:
-        if msg_id is not None:
-            self._bot_sent_msg_ids.append(int(msg_id))
-        return msg_id
+    def _remember_bot_sent_id(self, msg_id: ExternalMessageIdInput) -> ExternalMessageId | None:
+        normalized_message_id = normalize_external_message_id(msg_id)
+        if normalized_message_id is not None:
+            self._bot_sent_msg_ids.append(normalized_message_id)
+        return normalized_message_id
 
     async def _send_via_adapter_text(
         self,
@@ -425,8 +435,8 @@ class BotBrain:
         target_id: str,
         text: str,
         is_private: bool,
-        reply_message_id: int | None = None,
-    ) -> int | None:
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> ExternalMessageId | None:
         msg_id = await adapter.send_text(
             target_id=target_id,
             text=text,
@@ -443,7 +453,7 @@ class BotBrain:
         image_path: Path,
         is_private: bool,
         at_user_ids: Sequence[UserId] = (),
-    ) -> int | None:
+    ) -> ExternalMessageId | None:
         msg_id = await adapter.send_image(
             target_id=target_id,
             image_path=image_path,
@@ -462,7 +472,7 @@ class BotBrain:
         self,
         adapter: PlatformAdapter,
         session_id: SessionId,
-        reply_message_id: int | None,
+        reply_message_id: ExternalMessageIdInput,
         self_id: UserId,
     ) -> tuple[str, list[str]]:
         if reply_message_id is None:
@@ -549,7 +559,7 @@ class BotBrain:
     def _save_action_assistant_message(
         self,
         session_id: SessionId,
-        msg_id: int | None,
+        msg_id: ExternalMessageIdInput,
         self_id: UserId,
         content: str,
     ) -> None:
@@ -614,10 +624,10 @@ class BotBrain:
         has_pending_burst: bool = False,
         is_direct_signal: bool = False,
     ) -> ActionContext:
-        async def _send_text(**kwargs: Any) -> int | None:
+        async def _send_text(**kwargs: Any) -> ExternalMessageId | None:
             return await self._send_via_adapter_text(adapter, **kwargs)
 
-        async def _send_image(**kwargs: Any) -> int | None:
+        async def _send_image(**kwargs: Any) -> ExternalMessageId | None:
             return await self._send_via_adapter_image(adapter, **kwargs)
 
         return ActionContext(
@@ -701,7 +711,7 @@ class BotBrain:
                     ),
                     timeout=8.0,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning("[%s] Function Calling 工具 %s 超时，静默降级", last_item.session_id, call.name)
                 continue
             if not isinstance(res, dict) or not res:
@@ -794,7 +804,7 @@ class BotBrain:
     def _is_reply_to_bot(
         self,
         session_id: SessionId,
-        reply_message_id: int | None,
+        reply_message_id: ExternalMessageIdInput,
         self_id: UserId,
     ) -> bool:
         return self._trigger_policy.is_reply_to_bot(session_id, reply_message_id, self_id)
@@ -838,7 +848,7 @@ class BotBrain:
         adapter: PlatformAdapter,
         session_id: SessionId,
         items: list[_PendingMessageItem],
-    ) -> tuple[str, list[PreparedImage], set[int]]:
+    ) -> tuple[str, list[PreparedImage], set[ExternalMessageId]]:
         return await self._reply_pipeline.collect_quoted_and_images(adapter, session_id, items)
 
     def _select_context_history(self, **kwargs: Any) -> tuple[list[StoredMessage], str]:
@@ -905,10 +915,10 @@ class BotBrain:
             memo=None,
         )
 
-        async def _cmd_send_text(**kwargs: Any) -> int | None:
+        async def _cmd_send_text(**kwargs: Any) -> ExternalMessageId | None:
             return await self._send_via_adapter_text(adapter, **kwargs)
 
-        async def _cmd_resolve_quoted(rid: int) -> str:
+        async def _cmd_resolve_quoted(rid: ExternalMessageIdInput) -> str:
             text, _ = await self._resolve_quoted_message(adapter, session_id, rid, msg.self_id)
             return text
 

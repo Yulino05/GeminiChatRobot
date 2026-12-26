@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 import logging
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 from google.genai import types
 
 from core.identifiers import (
+    ExternalMessageId,
     SessionId,
     UserId,
     extract_platform,
@@ -42,14 +44,14 @@ class ActionContext:
     command_prefix: str = "暮暮"
     base_reply_probability: float = 0.0
     repeat_plus_one_probability: float = 0.0
-    send_text: Callable[..., Awaitable[int | None]] | None = None
-    send_image: Callable[..., Awaitable[int | None]] | None = None
+    send_text: Callable[..., Awaitable[ExternalMessageId | None]] | None = None
+    send_image: Callable[..., Awaitable[ExternalMessageId | None]] | None = None
     get_session_lock: Callable[[SessionId], asyncio.Lock] | None = None
     is_muted: Callable[[SessionId], bool] | None = None
     can_reply: Callable[[SessionId, bool], bool] | None = None
     mark_cooldown: Callable[[SessionId], None] | None = None
     record_reply_sent: Callable[[SessionId, bool], None] | None = None
-    save_assistant_message: Callable[[SessionId, int | None, UserId, str], None] | None = None
+    save_assistant_message: Callable[[SessionId, ExternalMessageId | None, UserId, str], None] | None = None
     resolve_nickname_to_user_id: Callable[[SessionId, str], UserId | None] | None = None
     # 兼容旧版回调字段名
     resolve_nickname_to_qq: Callable[[SessionId, str], UserId | None] | None = None

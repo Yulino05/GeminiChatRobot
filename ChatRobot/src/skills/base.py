@@ -6,11 +6,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
-from core.identifiers import SessionId, UserId
+from core.identifiers import ExternalMessageId, ExternalMessageIdInput, SessionId, UserId
 
 logger = logging.getLogger(__name__)
 
@@ -23,13 +23,13 @@ class SkillCommandContext:
     target_id: str
     user_id: UserId
     self_id: UserId
-    message_id: int | None
+    message_id: ExternalMessageIdInput
     nickname: str
     is_private: bool
     is_admin: bool
     command_prefix: str
     speaker_card: str
-    reply: Callable[[str], Awaitable[int | None]]
+    reply: Callable[[str], Awaitable[ExternalMessageId | None]]
     on_reply_increment: Callable[[], None]
 
 

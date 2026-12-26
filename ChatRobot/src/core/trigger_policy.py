@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import logging
 import random
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from core.identifiers import (
+    ExternalMessageId,
+    ExternalMessageIdInput,
     SessionId,
     UserId,
     extract_raw_id,
     is_owner_dm,
+    normalize_external_message_id,
 )
 from core.listening_window import BufferedTextItem
 from core.pacing import should_trigger_reply
@@ -124,15 +127,16 @@ class TriggerPolicy:
     def is_reply_to_bot(
         self,
         session_id: SessionId,
-        reply_message_id: int | None,
+        reply_message_id: ExternalMessageIdInput,
         self_id: UserId,
     ) -> bool:
-        if reply_message_id is None:
+        normalized_reply_id = normalize_external_message_id(reply_message_id)
+        if normalized_reply_id is None:
             return False
         b = self._brain
-        if reply_message_id in b._bot_sent_msg_ids:
+        if normalized_reply_id in b._bot_sent_msg_ids:
             return True
-        stored = b.memory.get_message_by_platform_id(session_id, reply_message_id)
+        stored = b.memory.get_message_by_platform_id(session_id, normalized_reply_id)
         return stored is not None and (stored.role == "assistant" or stored.user_id == self_id)
 
     def effective_debounce_delay(self, is_followup: bool) -> float:
@@ -422,10 +426,10 @@ class TriggerPolicy:
         event_ts = float(msg.created_at if msg.created_at else window_now_ts)
 
         if not is_public:
-            async def _cmd_send_text(**kwargs: Any) -> int | None:
+            async def _cmd_send_text(**kwargs: Any) -> ExternalMessageId | None:
                 return await b._send_via_adapter_text(adapter, **kwargs)
 
-            async def _cmd_resolve_quoted(rid: int) -> str:
+            async def _cmd_resolve_quoted(rid: ExternalMessageIdInput) -> str:
                 text, _ = await b._resolve_quoted_message(adapter, msg.session_id, rid, msg.self_id)
                 return text
 

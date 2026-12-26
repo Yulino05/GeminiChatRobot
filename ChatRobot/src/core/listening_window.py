@@ -10,17 +10,17 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
-from enum import Enum
 import random
 import time
-from typing import Callable
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import Enum
 
-from core.identifiers import SessionId, UserId
+from core.identifiers import ExternalMessageIdInput, SessionId, UserId
 
 
-class ListenMode(str, Enum):
+class ListenMode(str, Enum):  # noqa: UP042 - preserve existing enum string behavior
     """群聊监听窗口三态。"""
 
     DORMANT = "dormant"
@@ -36,7 +36,7 @@ class BufferedTextItem:
     user_id: UserId
     nickname: str
     content: str
-    message_id: int | None = None
+    message_id: ExternalMessageIdInput = None
     created_at: int | None = None
 
 

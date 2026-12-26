@@ -1,0 +1,169 @@
+"""Run the repository's offline validation gates from the ChatRobot directory.
+
+The command discovers changed Python files for incremental ruff and mypy checks,
+then always runs the complete offline unittest suite. It never contacts external
+services or loads production databases.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import subprocess
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+CHATROBOT_ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY_ROOT = CHATROBOT_ROOT.parent
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    name: str
+    status: str
+    returncode: int = 0
+    detail: str = ""
+
+
+def _run_command(name: str, command: Sequence[str]) -> CheckResult:
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=CHATROBOT_ROOT,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        return CheckResult(name, "NOT INSTALLED", detail=f"executable not found: {command[0]}")
+
+    output = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
+    if completed.returncode == 0:
+        return CheckResult(name, "PASS", detail=output)
+    return CheckResult(name, "FAIL", completed.returncode, output)
+
+
+def _module_is_installed(module_name: str) -> bool:
+    return importlib.util.find_spec(module_name) is not None
+
+
+def _git_paths(command: Sequence[str]) -> list[Path]:
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=REPOSITORY_ROOT,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        return []
+    if completed.returncode != 0:
+        return []
+    return [REPOSITORY_ROOT / line for line in completed.stdout.splitlines() if line]
+
+
+def _changed_python_files(explicit_files: Sequence[str] | None) -> list[Path]:
+    if explicit_files:
+        candidates = [CHATROBOT_ROOT / filename for filename in explicit_files]
+    else:
+        candidates = _git_paths(("git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD"))
+        candidates.extend(_git_paths(("git", "ls-files", "--others", "--exclude-standard")))
+
+    result: set[Path] = set()
+    for candidate in candidates:
+        path = candidate.resolve()
+        try:
+            path.relative_to(CHATROBOT_ROOT)
+        except ValueError:
+            continue
+        if path.suffix == ".py" and path.is_file():
+            result.add(path)
+    return sorted(result)
+
+
+def _format_command_result(result: CheckResult) -> str:
+    summary = f"[{result.status}] {result.name}"
+    if result.detail:
+        return f"{summary}\n{result.detail.rstrip()}"
+    return summary
+
+
+def run_validation(explicit_files: Sequence[str] | None = None) -> int:
+    changed_files = _changed_python_files(explicit_files)
+    results: list[CheckResult] = []
+    if not changed_files:
+        results.append(
+            CheckResult("incremental static checks", "SKIPPED", detail="no changed Python files")
+        )
+    else:
+        relative_files = [str(path.relative_to(CHATROBOT_ROOT)) for path in changed_files]
+        if _module_is_installed("ruff"):
+            results.append(
+                _run_command(
+                    "ruff",
+                    (sys.executable, "-m", "ruff", "check", *relative_files),
+                )
+            )
+        else:
+            results.append(CheckResult("ruff", "NOT INSTALLED", detail="python module ruff is unavailable"))
+
+        if _module_is_installed("mypy"):
+            results.append(
+                _run_command(
+                    "mypy",
+                    (
+                        sys.executable,
+                        "-m",
+                        "mypy",
+                        "--explicit-package-bases",
+                        "--follow-imports=skip",
+                        *relative_files,
+                    ),
+                )
+            )
+        else:
+            results.append(CheckResult("mypy", "NOT INSTALLED", detail="python module mypy is unavailable"))
+
+    results.append(
+        _run_command(
+            "offline unittest",
+            (sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"),
+        )
+    )
+
+    for result in results:
+        print(_format_command_result(result))
+
+    failed = [result for result in results if result.status == "FAIL"]
+    unavailable = [result for result in results if result.status == "NOT INSTALLED"]
+    if failed:
+        return max(result.returncode or 1 for result in failed)
+    if unavailable:
+        return 2
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--changed",
+        nargs="*",
+        metavar="PATH",
+        help="Python files relative to ChatRobot to check instead of Git-discovered changes",
+    )
+    args = parser.parse_args(argv)
+    return run_validation(args.changed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,10 +2,17 @@
 
 from core.memory.asset_store import AssetRepository
 from core.memory.database import BaseRepository, SQLiteDatabase
+from core.memory.identity_store import (
+    IdentityLinkConflictError,
+    IdentityLinkError,
+    IdentityLinkNotFoundError,
+    IdentityLinkRepository,
+)
 from core.memory.interest_store import InterestRepository
 from core.memory.message_store import MessageRepository
 from core.memory.migrations import LATEST_SCHEMA_VERSION, apply_migrations, get_schema_version
 from core.memory.models import (
+    IdentityLink,
     InterestItem,
     OwnerMemory,
     StoredMeme,
@@ -24,6 +31,11 @@ __all__ = [
     "BaseRepository",
     "InterestItem",
     "InterestRepository",
+    "IdentityLink",
+    "IdentityLinkConflictError",
+    "IdentityLinkError",
+    "IdentityLinkNotFoundError",
+    "IdentityLinkRepository",
     "LATEST_SCHEMA_VERSION",
     "MemoryStore",
     "MessageRepository",

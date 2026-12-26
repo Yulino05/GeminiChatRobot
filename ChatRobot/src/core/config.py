@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
-from pathlib import Path
 import re
 import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from core.identifiers import (
     SessionId,
@@ -409,6 +409,7 @@ class Settings:
     enable_native_multiturn: bool = True
     # 按需召回成员/记忆/知识工具。开启后停止每轮顶部推式档案注入。
     enable_memory_pull_tools: bool = False
+    enable_cross_platform_identity_links: bool = False
     enable_windowed_listening: bool = True
     direct_listen_window_seconds: float = 300.0
     random_listen_window_range: tuple[float, float] = (90.0, 180.0)
@@ -718,6 +719,10 @@ class Settings:
         )
         self.enable_memory_pull_tools = _parse_bool(
             env.get("ENABLE_MEMORY_PULL_TOOLS", ""),
+            default=False,
+        )
+        self.enable_cross_platform_identity_links = _parse_bool(
+            env.get("ENABLE_CROSS_PLATFORM_IDENTITY_LINKS", ""),
             default=False,
         )
         self.enable_windowed_listening = _parse_bool(

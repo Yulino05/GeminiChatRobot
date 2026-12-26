@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import html
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
-from integrations.bilibili.auth import BiliAuthManager, DEFAULT_BILI_HEADERS, wbi_sign
+from integrations.bilibili.auth import DEFAULT_BILI_HEADERS, BiliAuthManager, wbi_sign
 from integrations.bilibili.url_parser import extract_bvid, normalize_bili_video_url
 
 logger = logging.getLogger(__name__)

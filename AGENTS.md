@@ -8,6 +8,7 @@
 - 首轮检索默认跳过 `logs/`、`instances/`、`knowledge/`、`runtime/`、`stickers/`、`personas/`。这些目录包含运行数据、静态资源或人设正文，不是代码导航入口。
 - 配置键以 `ChatRobot/.env.example` 和 `src/core/config.py` 为唯一事实来源。不要凭记忆新增同义键或修改本地 `ChatRobot/.env`。
 - 变更涉及三个以上文件、核心状态机、并发、风控或持久化时，先列出目标、边界、文件清单和验收用例，再落盘。
+- 版本计划书只承载阶段性文件清单、协议细节和迁移步骤；本文件只保留跨版本稳定的硬契约。实施时按对应 `docs/v0.5.6`、`docs/v0.5.7` 或 `docs/v0.5.8` 计划逐阶段执行。
 
 ## 1. 目录与四层解耦边界
 
@@ -56,6 +57,7 @@ ChatRobot/
 6. **公开渠道物理隔离（`AdapterCapabilities.is_public_channel=True`）**：
    - `BotBrain` 必须跳过斜杠指令、群聊动作（复读/表情包）、AI 工具与拆气泡；
    - 严禁注入 `owner_memory_context` 与私密自省线索；态势短句仅限 `P3 / P5 / P7` 中性池；禁止主动发评。
+   - 通用公开渠道路径始终禁止主动发评。v0.5.7 的 B 站公开互动若启用，只能由 B 站专用适配器触发，并同时满足显式互动模式、视频或用户白名单、线程归属、`BILI_DRY_RUN=false` 的人工审批、限流和 412 熔断。该路径不得调用通用公开渠道的主动发评能力。
 7. **全局单一状态机与边界不对称**：
    - `mood`、`energy`、`social_battery`、`satiety` 统一由 `core/persona/state.py` 的 `StateEngine` 管理（`global_state id=1`）；后台判断精力/休眠前，必须先调用 `state_engine.advance_time(..., update_last_active=False)` 结算自然恢复。
    - 低 `social_battery` 仅对主人私聊被动回复放宽（P2）；低 `energy`/休眠期（P1）及主动分享路径一律不放宽；显式斜杠指令走确定性路由不受休眠拦截，但群聊 `/状态` 须隐藏 `owner_signal_note` 等私密字段。
@@ -67,10 +69,15 @@ ChatRobot/
    - 严禁在源码中硬编码具体模型版本号，统一由 `.env` 配置驱动；主对话与夜间反思（`reflection_model`）走 `GEMINI_MODEL`，高频静默识图、群聊兴趣/笔记、视频客观汇总走 `GEMINI_BG_MODEL`。
    - 推理与温度分流：后台静默识图（`describe_images`）固定使用极简思考（`minimal`）；日常聊天优先低推理（`low`）+ 偏高温度；夜间反思与后台归档整理按需使用中等推理（`medium`）+ 低温。
    - 后台 LLM 调用统一接入 `LLMErrorReporter` 静默降级；调用失败严禁脏写业务状态（不推进退避计数、不标记素材已分享、不标记当日反思已完成）。
+10. **外部消息 ID边界**：入站、引用、去重和发送接口接受 `str | int | None`，进入存储前统一规范化为字符串；本地 `messages.id` 仍是整数自增主键，不把平台消息 ID当作本地主键。
+11. **身份映射默认关闭**：`identity_links` 只能通过独立 repository 访问，默认不参与跨平台记忆合并；不得按相同昵称、裸 ID 或模型推断自动创建或验证映射。SQLite 迁移和备份必须使用 `sqlite3.Connection.backup()`，测试不得写入生产实例数据库。
+12. **平台字段隔离**：B 站 `aid`、`cid`、`oid`、`rpid`、`root_rpid`、`parent_rpid` 只能存在于 B 站 integration DTO 或线程存储中；通用视频模型、时间线、消息协议和持久化只使用 `source_platform`、`source_id`、`source_ref_id` 等平台无关字段。
+13. **QQ / OneBot 分层与回滚**：`integrations/onebot_v11` 和 NapCat transport 不得依赖 `core`；QQ 适配器只能通过 `QQGateway` 工作。停止接收事件后才能取消 dispatch、关闭 API client 和 transport，关闭必须幂等。模块化切换必须保留 `legacy` 回滚入口，不能通过删库或删除兼容入口回滚。
 
 ## 3. 测试、安全与提交规范
 
 - **运行与测试命令**（在 `ChatRobot/` 目录下）：`python -m unittest discover -s tests -v`（必须 100% 离线，零真实网络/LLM 调用）。
+- **测试职责分层**：`tests/modules/` 只放模块、协议、数据和外设测试；`tests/main_process/` 只放 BotBrain 装配、后台任务、适配器生命周期和跨模块隔离测试。两类测试都不得使用真实外网、LLM、WebSocket 或生产数据库。
 - **静态检查命令**：普通交付只检查本轮修改的 Python 文件，例如 `python -m ruff check <changed.py ...>` 和 `python -m mypy --explicit-package-bases --follow-imports=skip <changed.py ...>`。`--follow-imports=skip` 用于避免把未修改的传递依赖纳入本轮门禁。全仓 `python -m ruff check src tests tools` 与 `python -m mypy src` 属于专项债务清理，不作为每次改动的阻断门禁。工具未安装时必须在结果中明确标记为未执行，不能把未执行当作通过。
 - **数据库与 Windows 兼容**：迁移/备份 SQLite 必须使用 `sqlite3.Connection.backup()`（禁止在可能存在 WAL 时裸拷贝）；测试清理含只读 `id_snapshot.md` 的临时目录前须先恢复写权限。
 - **串联测试优先**：跨模块衔接处只 Mock 外部 HTTP 与 Gemini API，内部模块（SQLite / `StateEngine` / `VideoWatcherReader` / `BotBrain`）用真实 `tempfile.TemporaryDirectory` 串联验证。
@@ -92,3 +99,4 @@ ChatRobot/
 3. 对本轮修改的 Python 文件运行 ruff 和 mypy，并记录未执行项。全仓静态检查仅在专项债务清理时运行。
 4. 检查 `git diff --name-only`，确认没有触及本地配置、生产数据库、人设正文和排除目录。
 5. 需要评测回放时使用 `python tools/eval_replay.py --dry-run`，报告必须区分纯文本字符数与整包 JSON 长度，不使用 `chars // 4` 估算 Token。
+6. 多文件或核心状态机施工按计划 Phase 逐阶段交付，一次只执行一个 Phase。Agent 开始前提交文件清单、禁止触碰范围、协议和验收命令，完成后提交测试、静态检查和回滚结果；遇到真实凭证、外网、生产数据库或协议签名漂移时必须停在当前 Phase。

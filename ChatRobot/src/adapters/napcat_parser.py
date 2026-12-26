@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import re
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
-from core.identifiers import SessionId, make_session_id, make_user_id
+from core.identifiers import (
+    ExternalMessageIdInput,
+    SessionId,
+    make_session_id,
+    make_user_id,
+    normalize_external_message_id,
+)
 from core.protocol import IncomingMessage
 
 # === OneBot v11 CQ 码兼容解析正则常数 ===
@@ -21,19 +27,29 @@ _CQ_REPLY_RE = re.compile(r"\[CQ:reply,id=(-?\d+)")
 _CQ_TAG_RE = re.compile(r"\[CQ:[^\]]+\]")
 
 
+def _parse_external_id(value: object) -> ExternalMessageIdInput:
+    """Keep legacy numeric parser outputs while preserving composite IDs."""
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    normalized = normalize_external_message_id(value)
+    if normalized is None:
+        return None
+    return int(normalized) if normalized.lstrip("-").isdigit() else normalized
+
+
 @dataclass
 class ParsedGroupMessage:
     group_id: int
     user_id: int
     self_id: int
-    message_id: int | None
+    message_id: ExternalMessageIdInput
     nickname: str
     text: str
     display_content: str
     image_urls: list[str] = field(default_factory=list)
     at_user_ids: list[int] = field(default_factory=list)
     is_at_bot: bool = False
-    reply_message_id: int | None = None
+    reply_message_id: ExternalMessageIdInput = None
     created_at: int = field(default_factory=lambda: int(time.time()))
 
     @property
@@ -64,12 +80,12 @@ class ParsedGroupMessage:
 class ParsedPrivateMessage:
     user_id: int
     self_id: int
-    message_id: int | None
+    message_id: ExternalMessageIdInput
     nickname: str
     text: str
     display_content: str
     image_urls: list[str] = field(default_factory=list)
-    reply_message_id: int | None = None
+    reply_message_id: ExternalMessageIdInput = None
     created_at: int = field(default_factory=lambda: int(time.time()))
 
     @property
@@ -101,14 +117,14 @@ def parse_segments(
     segments: Any,
     self_id: int,
     raw_message: str = "",
-) -> tuple[str, str, list[str], list[int], bool, int | None]:
+) -> tuple[str, str, list[str], list[int], bool, ExternalMessageIdInput]:
     """解析 OneBot v11 消息段（兼容数组格式与 CQ 码字符串格式）。"""
     text_parts: list[str] = []
     display_parts: list[str] = []
     image_urls: list[str] = []
     at_user_ids: list[int] = []
     is_at_bot = False
-    reply_message_id: int | None = None
+    reply_message_id: ExternalMessageIdInput = None
 
     if isinstance(segments, list):
         for seg in segments:
@@ -136,9 +152,7 @@ def parse_segments(
                     display_parts.append("@全体成员")
 
             elif seg_type == "reply":
-                rid = str(data.get("id", ""))
-                if rid.lstrip("-").isdigit():
-                    reply_message_id = int(rid)
+                reply_message_id = _parse_external_id(data.get("id"))
 
             elif seg_type == "image":
                 url = str(data.get("url") or "")
@@ -178,7 +192,7 @@ def parse_segments(
                 at_user_ids.append(uid)
         reply_match = _CQ_REPLY_RE.search(raw)
         if reply_match:
-            reply_message_id = int(reply_match.group(1))
+            reply_message_id = _parse_external_id(reply_match.group(1))
         for match in _CQ_IMAGE_URL_RE.finditer(raw):
             image_urls.append(match.group(1).replace("&amp;", "&"))
         cleaned = _CQ_TAG_RE.sub("", raw).strip()
@@ -199,7 +213,7 @@ def parse_group_message_event(event: dict[str, Any]) -> ParsedGroupMessage:
     user_id = int(event["user_id"])
     self_id = int(event.get("self_id", 0))
     raw_msg_id = event.get("message_id")
-    message_id = int(raw_msg_id) if raw_msg_id is not None else None
+    message_id = _parse_external_id(raw_msg_id)
 
     sender = event.get("sender") or {}
     nickname = str(sender.get("card") or sender.get("nickname") or user_id).strip()
@@ -232,7 +246,7 @@ def parse_private_message_event(event: dict[str, Any]) -> ParsedPrivateMessage:
     user_id = int(event["user_id"])
     self_id = int(event.get("self_id", 0))
     raw_msg_id = event.get("message_id")
-    message_id = int(raw_msg_id) if raw_msg_id is not None else None
+    message_id = _parse_external_id(raw_msg_id)
 
     sender = event.get("sender") or {}
     nickname = str(sender.get("remark") or sender.get("nickname") or user_id).strip()

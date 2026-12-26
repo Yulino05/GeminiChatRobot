@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
 import re
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
 from actions import ActionRegistry
 from core.changelog_tool import ChangelogManager
@@ -21,8 +22,11 @@ from core.content_assets import (
     StickerManager,
 )
 from core.identifiers import (
+    ExternalMessageId,
+    ExternalMessageIdInput,
     SessionId,
     UserId,
+    normalize_external_message_id,
     normalize_session_id,
     normalize_user_id,
 )
@@ -40,16 +44,16 @@ class CommandContext:
     target_id: str
     user_id: UserId
     self_id: UserId
-    message_id: int | None
+    message_id: ExternalMessageIdInput
     nickname: str
     text: str
     at_user_ids: list[UserId]
     is_private: bool
     is_at_bot: bool = False
     is_public_channel: bool = False
-    reply_message_id: int | None = None
-    send_text: Callable[..., Awaitable[int | None]] | None = None
-    resolve_quoted_text: Callable[[int], Awaitable[str]] | None = None
+    reply_message_id: ExternalMessageIdInput = None
+    send_text: Callable[..., Awaitable[ExternalMessageId | None]] | None = None
+    resolve_quoted_text: Callable[[ExternalMessageIdInput], Awaitable[str]] | None = None
 
     def __post_init__(self) -> None:
         self.session_id = normalize_session_id(self.session_id, is_private=self.is_private)
@@ -57,6 +61,8 @@ class CommandContext:
         self.user_id = normalize_user_id(self.user_id)
         self.self_id = normalize_user_id(self.self_id)
         self.at_user_ids = [normalize_user_id(u) for u in self.at_user_ids]
+        self.message_id = normalize_external_message_id(self.message_id)
+        self.reply_message_id = normalize_external_message_id(self.reply_message_id)
 
 
 class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMixin):
@@ -77,7 +83,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
         owner_memory: OwnerMemoryService,
         changelog: ChangelogManager,
         muted_sessions: set[SessionId],
-        send_text: Callable[..., Awaitable[int | None]],
+        send_text: Callable[..., Awaitable[ExternalMessageId | None]],
         get_runtime_stats: Callable[[], tuple[int, int]],
         on_reply_increment: Callable[[], None],
         state_engine: Any = None,
@@ -134,7 +140,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
         )
         return f"- 昵称：{ctx.nickname} | ID：{ctx.user_id} | 身份：{role_label} | 备注：{memo}"
 
-    async def _reply(self, ctx: CommandContext, text: str) -> int | None:
+    async def _reply(self, ctx: CommandContext, text: str) -> ExternalMessageId | None:
         sender = ctx.send_text or self._send_text
         return await sender(
             target_id=ctx.target_id,

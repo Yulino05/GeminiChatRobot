@@ -6,9 +6,10 @@ import asyncio
 import inspect
 import json
 import logging
-from pathlib import Path
-from typing import Any, Sequence
 import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
 
 import websockets
 
@@ -20,7 +21,14 @@ from adapters.napcat_parser import (
 )
 from core.brain import BotBrain
 from core.config import Settings
-from core.identifiers import SessionId, UserId, extract_raw_id
+from core.identifiers import (
+    ExternalMessageId,
+    ExternalMessageIdInput,
+    SessionId,
+    UserId,
+    extract_raw_id,
+    normalize_external_message_id,
+)
 from core.media import encode_file_to_base64
 
 logger = logging.getLogger("jiqimao.adapter.napcat")
@@ -108,7 +116,7 @@ class NapCatAdapter(PlatformAdapter):
         try:
             await self._ws.send(json.dumps(payload, ensure_ascii=False))
             return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("调用 NapCat API 超时: %s", action)
             return None
         except Exception as exc:
@@ -123,8 +131,8 @@ class NapCatAdapter(PlatformAdapter):
         target_id: str | int,
         text: str,
         is_private: bool,
-        reply_message_id: int | None = None,
-    ) -> int | None:
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> ExternalMessageId | None:
         raw_target_str = extract_raw_id(target_id)
         onebot_target: int | str = int(raw_target_str) if raw_target_str.isdigit() else raw_target_str
 
@@ -139,7 +147,7 @@ class NapCatAdapter(PlatformAdapter):
         if resp and resp.get("status") == "ok":
             data = resp.get("data") or {}
             msg_id = data.get("message_id")
-            return int(msg_id) if msg_id is not None else None
+            return normalize_external_message_id(msg_id)
         logger.warning(
             "发送%s消息失败 (%s=%s): %s",
             "私聊" if is_private else "群",
@@ -156,7 +164,7 @@ class NapCatAdapter(PlatformAdapter):
         image_path: Path,
         is_private: bool,
         at_user_ids: Sequence[UserId | int] = (),
-    ) -> int | None:
+    ) -> ExternalMessageId | None:
         try:
             b64 = await asyncio.to_thread(encode_file_to_base64, image_path)
         except OSError as exc:
@@ -179,7 +187,7 @@ class NapCatAdapter(PlatformAdapter):
         if resp and resp.get("status") == "ok":
             data = resp.get("data") or {}
             msg_id = data.get("message_id")
-            return int(msg_id) if msg_id is not None else None
+            return normalize_external_message_id(msg_id)
         logger.warning(
             "发送%s表情包失败 (%s=%s, file=%s): %s",
             "私聊" if is_private else "群",
@@ -194,10 +202,13 @@ class NapCatAdapter(PlatformAdapter):
         self,
         *,
         session_id: SessionId,
-        reply_message_id: int,
+        reply_message_id: ExternalMessageIdInput,
         self_id: UserId | int,
     ) -> tuple[str, list[str]]:
-        resp = await self.call_api("get_msg", {"message_id": reply_message_id})
+        normalized_reply_id = normalize_external_message_id(reply_message_id)
+        if normalized_reply_id is None:
+            return "", []
+        resp = await self.call_api("get_msg", {"message_id": normalized_reply_id})
         if not resp or resp.get("status") != "ok":
             return "", []
         raw_self = extract_raw_id(self_id)

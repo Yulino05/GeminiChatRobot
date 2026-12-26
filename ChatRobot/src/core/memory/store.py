@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
-from core.identifiers import SessionId, UserId
+from core.identifiers import ExternalMessageIdInput, SessionId, UserId
 from core.memory.asset_store import AssetRepository
 from core.memory.database import SQLiteDatabase
+from core.memory.identity_store import IdentityLinkRepository
 from core.memory.interest_store import InterestRepository
 from core.memory.message_store import MessageRepository
 from core.memory.models import (
-    InterestItem,
     OwnerMemory,
     StoredMeme,
     StoredMessage,
-    TimelineEvent,
     UserProfile,
     UserRelation,
 )
@@ -40,6 +39,7 @@ class MemoryStore:
         self.owners = OwnerMemoryRepository(self.db)
         self.timeline = TimelineRepository(self.db)
         self.interests = InterestRepository(self.db)
+        self.identity_links = IdentityLinkRepository(self.db)
 
     def close(self) -> None:
         self.db.close()
@@ -54,7 +54,7 @@ class MemoryStore:
         nickname: str,
         role: str,
         content: str,
-        message_id: int | None = None,
+        message_id: ExternalMessageIdInput = None,
         image_urls: list[str] | None = None,
         image_caption: str = "",
         created_at: int | None = None,
@@ -123,14 +123,14 @@ class MemoryStore:
     def get_message_by_platform_id(
         self,
         session_id: SessionId | int,
-        message_id: int,
+        message_id: ExternalMessageIdInput,
     ) -> StoredMessage | None:
         return self.messages.get_message_by_platform_id(session_id, message_id)
 
     def get_message_by_onebot_id(
         self,
         session_id: SessionId | int,
-        message_id: int,
+        message_id: ExternalMessageIdInput,
     ) -> StoredMessage | None:
         """向下兼容方法别名。"""
         return self.messages.get_message_by_platform_id(session_id, message_id)

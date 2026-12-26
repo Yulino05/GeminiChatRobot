@@ -4,25 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import deque
-from dataclasses import dataclass, field
-from datetime import datetime
 import logging
 import random
 import re
 import time
-from typing import Any, TYPE_CHECKING, Mapping, Sequence
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from core.content_assets import extract_sticker_tag
-from core.identifiers import SessionId, UserId
+from core.identifiers import (
+    ExternalMessageId,
+    SessionId,
+    UserId,
+    normalize_external_message_id,
+)
 from core.media import PreparedImage, download_and_prepare_images
 from core.memory import StoredMessage
-from core.persona.state import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
 from core.pacing import (
     compute_bubble_typing_delay,
     is_pass_reply,
     split_human_bubbles,
 )
+from core.persona.state import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
 from core.protocol import IncomingMessage, PlatformAdapter
 from skills import SkillPromptInjection
 
@@ -316,11 +322,11 @@ class _PendingMessageItem:
     is_private: bool
     user_id: UserId
     self_id: UserId
-    message_id: int | None
+    message_id: ExternalMessageId | None
     nickname: str
     display_content: str
     image_urls: list[str]
-    reply_message_id: int | None
+    reply_message_id: ExternalMessageId | None
     row_id: int
     is_direct: bool
     received_at: float
@@ -335,7 +341,7 @@ class _BurstSummary:
     unique_senders: list[tuple[UserId, str]]
     current_sender: str
     current_content: str
-    reply_target_msg_id: int | None
+    reply_target_msg_id: ExternalMessageId | None
 
 
 class ReplyPipeline:
@@ -387,11 +393,11 @@ class ReplyPipeline:
             is_private=msg.is_private,
             user_id=msg.user_id,
             self_id=msg.self_id,
-            message_id=msg.message_id,
+            message_id=normalize_external_message_id(msg.message_id),
             nickname=msg.nickname,
             display_content=display_content,
             image_urls=list(msg.image_urls),
-            reply_message_id=msg.reply_message_id,
+            reply_message_id=normalize_external_message_id(msg.reply_message_id),
             row_id=row_id,
             is_direct=is_direct,
             received_at=time.monotonic(),
@@ -435,11 +441,11 @@ class ReplyPipeline:
         adapter: PlatformAdapter,
         session_id: SessionId,
         items: list[_PendingMessageItem],
-    ) -> tuple[str, list[PreparedImage], set[int]]:
+    ) -> tuple[str, list[PreparedImage], set[ExternalMessageId]]:
         b = self._brain
         quoted_texts: list[str] = []
         all_image_urls: list[str] = []
-        seen_reply_ids: set[int] = set()
+        seen_reply_ids: set[ExternalMessageId] = set()
 
         for it in items:
             all_image_urls.extend(it.image_urls)
@@ -465,7 +471,7 @@ class ReplyPipeline:
         *,
         session_id: SessionId,
         items: list[_PendingMessageItem],
-        seen_reply_ids: set[int],
+        seen_reply_ids: set[ExternalMessageId],
         query_text: str,
         is_direct: bool,
         is_private: bool,
@@ -566,7 +572,7 @@ class ReplyPipeline:
         )
 
         await b._wait_reply_delay(started_at, is_followup=is_followup)
-        sent_msg_id: int | None = None
+        sent_msg_id: ExternalMessageId | None = None
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
                 await asyncio.sleep(compute_bubble_typing_delay(bubble))

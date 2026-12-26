@@ -6,7 +6,12 @@ import json
 import sqlite3
 import time
 
-from core.identifiers import SessionId, UserId
+from core.identifiers import (
+    ExternalMessageIdInput,
+    SessionId,
+    UserId,
+    normalize_external_message_id,
+)
 from core.memory.database import BaseRepository
 from core.memory.models import StoredMessage, resolve_session_key, resolve_user_key
 
@@ -25,7 +30,7 @@ class MessageRepository(BaseRepository):
         return StoredMessage(
             id=int(row["id"]),
             session_id=str(row["session_id"]),
-            message_id=int(row["message_id"]) if row["message_id"] is not None else None,
+            message_id=normalize_external_message_id(row["message_id"]),
             user_id=str(row["user_id"]),
             nickname=str(row["nickname"]),
             role=str(row["role"]),
@@ -44,7 +49,7 @@ class MessageRepository(BaseRepository):
         nickname: str,
         role: str,
         content: str,
-        message_id: int | None = None,
+        message_id: ExternalMessageIdInput = None,
         image_urls: list[str] | None = None,
         image_caption: str = "",
         created_at: int | None = None,
@@ -53,6 +58,7 @@ class MessageRepository(BaseRepository):
         uid = resolve_user_key(user_id)
         ts = created_at if created_at is not None else int(time.time())
         urls_json = json.dumps(image_urls or [], ensure_ascii=False)
+        normalized_message_id = normalize_external_message_id(message_id)
         with self._lock, self._conn:
             cursor = self._conn.execute(
                 """
@@ -63,7 +69,7 @@ class MessageRepository(BaseRepository):
                 """,
                 (
                     sid,
-                    message_id,
+                    normalized_message_id,
                     uid,
                     nickname,
                     role,
@@ -73,7 +79,7 @@ class MessageRepository(BaseRepository):
                     ts,
                 ),
             )
-            return int(cursor.lastrowid)
+            return int(cursor.lastrowid or 0)
 
     def update_image_caption(self, row_id: int, caption: str) -> None:
         with self._lock, self._conn:
@@ -202,9 +208,12 @@ class MessageRepository(BaseRepository):
     def get_message_by_platform_id(
         self,
         session_id: SessionId | int,
-        message_id: int,
+        message_id: ExternalMessageIdInput,
     ) -> StoredMessage | None:
         sid = resolve_session_key(session_id)
+        normalized_message_id = normalize_external_message_id(message_id)
+        if normalized_message_id is None:
+            return None
         with self._lock:
             row = self._conn.execute(
                 """
@@ -213,7 +222,7 @@ class MessageRepository(BaseRepository):
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (sid, message_id),
+                (sid, normalized_message_id),
             ).fetchone()
         return self._row_to_message(row) if row else None
 
@@ -236,7 +245,7 @@ class MessageRepository(BaseRepository):
                 """,
                 (sid, start_time, end_time, summary_text, ts),
             )
-            return int(cursor.lastrowid)
+            return int(cursor.lastrowid or 0)
 
     def clear_session_messages(self, session_id: SessionId | int) -> int:
         """清空指定会话的聊天流水并重置成长水位线（保留成员长期印象与图片缓存）。"""

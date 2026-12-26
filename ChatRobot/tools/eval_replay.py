@@ -6,17 +6,17 @@ dry-run 只组装请求，不访问网络。报告同时给出纯文本字符数
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import random
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +27,7 @@ if str(SRC) not in sys.path:
 from actions.base import ActionRegistry  # noqa: E402
 from actions.memory_recall import MemoryRecallAction  # noqa: E402
 from core.context_attention import ContextAttentionEngine  # noqa: E402
+from core.identifiers import normalize_external_message_id  # noqa: E402
 from core.memory import StoredMessage  # noqa: E402
 from core.reply_pipeline import build_native_multiturn_contents  # noqa: E402
 
@@ -124,7 +125,7 @@ def _timestamp(raw: Any, fallback: int = 0) -> int:
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.replace(tzinfo=UTC)
         return int(parsed.timestamp())
     except ValueError:
         return fallback
@@ -154,11 +155,7 @@ def _to_stored_messages(case: dict[str, Any]) -> list[StoredMessage]:
     result: list[StoredMessage] = []
     for index, msg in enumerate(case.get("history_messages", []), 1):
         media = msg.get("media") if isinstance(msg.get("media"), dict) else {}
-        msg_id = msg.get("msg_id")
-        try:
-            numeric_id = int(msg_id)
-        except (TypeError, ValueError):
-            numeric_id = None
+        numeric_id = normalize_external_message_id(msg.get("msg_id"))
         result.append(
             StoredMessage(
                 id=index,
@@ -378,7 +375,7 @@ def _metrics(case_id: str, payload: dict[str, Any]) -> CaseMetrics:
 
 
 def render_report(results: list[ReplayResult], *, live: bool, blind: bool) -> str:
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now = datetime.now(UTC).isoformat(timespec="seconds")
     lines = [
         "# MUAI Eval Replay Report",
         "",
@@ -440,7 +437,7 @@ def render_report(results: list[ReplayResult], *, live: bool, blind: bool) -> st
             lines += ["", "Warnings: " + ", ".join(result.warnings)]
         if live:
             lines += ["", "### Replies", ""]
-            for reply, latency in zip(result.replies, result.latencies):
+            for reply, latency in zip(result.replies, result.latencies, strict=False):
                 lines.append(f"- `{latency:.2f}s` {reply.replace(chr(10), ' ')}")
     return "\n".join(lines) + "\n"
 

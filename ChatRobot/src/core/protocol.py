@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-import time
-from typing import Sequence
 
 from core.identifiers import (
+    ExternalMessageId,
+    ExternalMessageIdInput,
     SessionId,
     UserId,
     extract_raw_id,
     make_session_id,
     make_user_id,
+    normalize_external_message_id,
 )
 
 
@@ -25,7 +28,7 @@ class IncomingMessage:
     target_id: str
     user_id: UserId
     self_id: UserId
-    message_id: int | None
+    message_id: ExternalMessageIdInput
     nickname: str
     text: str
     display_content: str
@@ -33,7 +36,7 @@ class IncomingMessage:
     image_urls: list[str] = field(default_factory=list)
     at_user_ids: list[UserId] = field(default_factory=list)
     is_at_bot: bool = False
-    reply_message_id: int | None = None
+    reply_message_id: ExternalMessageIdInput = None
     created_at: int = field(default_factory=lambda: int(time.time()))
 
     def __post_init__(self) -> None:
@@ -44,6 +47,8 @@ class IncomingMessage:
         self.user_id = make_user_id(plat, self.user_id)
         self.self_id = make_user_id(plat, self.self_id)
         self.at_user_ids = [make_user_id(plat, uid) for uid in self.at_user_ids]
+        self.message_id = normalize_external_message_id(self.message_id)
+        self.reply_message_id = normalize_external_message_id(self.reply_message_id)
 
     @property
     def group_id(self) -> SessionId:
@@ -73,8 +78,8 @@ class PlatformAdapter:
         target_id: str,
         text: str,
         is_private: bool,
-        reply_message_id: int | None = None,
-    ) -> int | None:
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> ExternalMessageId | None:
         raise NotImplementedError
 
     async def send_image(
@@ -84,14 +89,14 @@ class PlatformAdapter:
         image_path: Path,
         is_private: bool,
         at_user_ids: Sequence[UserId] = (),
-    ) -> int | None:
+    ) -> ExternalMessageId | None:
         raise NotImplementedError
 
     async def fetch_quoted_message(
         self,
         *,
         session_id: SessionId,
-        reply_message_id: int,
+        reply_message_id: ExternalMessageIdInput,
         self_id: UserId,
     ) -> tuple[str, list[str]]:
         """可选：从平台拉取本地库未命中的被引用消息，返回 (展示文本, 图片URL列表)。"""

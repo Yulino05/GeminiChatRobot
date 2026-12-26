@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from core.identifiers import (
+    ExternalMessageId,
     SessionId,
     UserId,
     normalize_session_id,
@@ -60,7 +61,7 @@ def resolve_user_key(user_id: UserId | int) -> UserId:
 class StoredMessage:
     id: int
     session_id: SessionId
-    message_id: int | None
+    message_id: ExternalMessageId | None
     user_id: UserId
     nickname: str
     role: str
@@ -152,3 +153,18 @@ class InterestItem:
     stance_note: str
     last_mentioned_ts: int
     updated_at: int
+
+
+@dataclass(frozen=True)
+class IdentityLink:
+    """跨平台身份映射记录。撤销记录保留在表内以支持审计。"""
+
+    link_id: int
+    identity_id: str
+    platform: str
+    user_id: UserId
+    verified: bool
+    source: str
+    created_at: int
+    updated_at: int
+    revoked_at: int | None
