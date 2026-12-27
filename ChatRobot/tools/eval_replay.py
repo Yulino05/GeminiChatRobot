@@ -931,8 +931,10 @@ def run(
                                 provider=str(response.provider or provider_name),
                                 task_type="eval_replay",
                                 model=str(payload.get("model", "")),
+                                input_tokens=usage["input_tokens"],
+                                cached_tokens=usage["cached_tokens"],
+                                output_tokens=usage["output_tokens"],
                                 latency_ms=latency_ms,
-                                **usage,
                             )
                         )
                 else:
