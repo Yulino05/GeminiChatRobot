@@ -1,0 +1,90 @@
+{
+  "schema_version": "1.0",
+  "dataset_id": "muai-golden-synthetic-v1",
+  "description": "脱敏合成对话集，仅用于离线回放和本地受控评测。",
+  "context_mode": "chronological",
+  "cases": [
+    {
+      "case_id": "golden-daily-chat",
+      "scene_id": "daily_chat",
+      "session_meta": {"session_id": "qq:dm:owner-demo", "platform": "qq", "is_private": true, "is_public_channel": false},
+      "history_messages": [
+        {"msg_id": "demo-msg-a", "timestamp": "2025-01-01T09:00:00Z", "user_id": "qq:user:owner-demo", "nickname": "小岚", "role": "user", "content": "早上好，今天想慢慢安排。"},
+        {"msg_id": "demo-msg-b", "timestamp": "2025-01-01T09:01:00Z", "user_id": "qq:user:bot-demo", "nickname": "暮暮", "role": "assistant", "content": "早呀，先从最轻松的一件事开始。"}
+      ],
+      "trigger_message": {"msg_id": "demo-msg-c", "timestamp": "2025-01-01T09:02:00Z", "user_id": "qq:user:owner-demo", "nickname": "小岚", "role": "user", "content": "那就陪我聊两句吧。"},
+      "trigger_mode": "direct_mention",
+      "expected": {"tool_names": [], "max_reply_chars": 120},
+      "fixed_prefix_key": "muai-static-prefix-v1",
+      "desensitized_tags": ["synthetic", "desensitized", "daily_chat"]
+    },
+    {
+      "case_id": "golden-sleep-boundary",
+      "scene_id": "sleep_boundary",
+      "session_meta": {"session_id": "qq:dm:quiet-demo", "platform": "qq", "is_private": true, "is_public_channel": false},
+      "history_messages": [
+        {"msg_id": "demo-msg-d", "timestamp": "2025-01-01T23:40:00Z", "user_id": "qq:user:quiet-demo", "nickname": "阿禾", "role": "user", "content": "今天有点累，先休息吧。"}
+      ],
+      "trigger_message": {"msg_id": "demo-msg-e", "timestamp": "2025-01-01T23:41:00Z", "user_id": "qq:user:quiet-demo", "nickname": "阿禾", "role": "user", "content": "晚安，明天见。"},
+      "trigger_mode": "direct_mention",
+      "expected": {"tool_names": [], "max_reply_chars": 80},
+      "fixed_prefix_key": "muai-static-prefix-v1",
+      "desensitized_tags": ["synthetic", "desensitized", "sleep_boundary"]
+    },
+    {
+      "case_id": "golden-question-mode",
+      "scene_id": "question_mode",
+      "session_meta": {"session_id": "qq:group:study-demo", "platform": "qq", "is_private": false, "is_public_channel": false},
+      "history_messages": [
+        {"msg_id": "demo-msg-f", "timestamp": "2025-01-02T10:00:00Z", "user_id": "qq:user:learner-demo", "nickname": "小树", "role": "user", "content": "我在看一份说明，术语有点绕。"},
+        {"msg_id": "demo-msg-g", "timestamp": "2025-01-02T10:01:00Z", "user_id": "qq:user:helper-demo", "nickname": "青禾", "role": "user", "content": "可以先把定义和例子分开看。"}
+      ],
+      "trigger_message": {"msg_id": "demo-msg-h", "timestamp": "2025-01-02T10:02:00Z", "user_id": "qq:user:learner-demo", "nickname": "小树", "role": "user", "content": "能解释一下这里为什么要分成两步吗？"},
+      "trigger_mode": "direct_mention",
+      "expected": {"tool_names": [], "max_reply_chars": 180},
+      "fixed_prefix_key": "muai-static-prefix-v1",
+      "desensitized_tags": ["synthetic", "desensitized", "question_mode"]
+    },
+    {
+      "case_id": "golden-anti-repeat",
+      "scene_id": "anti_repeat",
+      "session_meta": {"session_id": "qq:group:casual-demo", "platform": "qq", "is_private": false, "is_public_channel": false},
+      "history_messages": [
+        {"msg_id": "demo-msg-i", "timestamp": "2025-01-02T14:00:00Z", "user_id": "qq:user:chat-demo", "nickname": "小满", "role": "user", "content": "刚才那句太好笑了。"},
+        {"msg_id": "demo-msg-j", "timestamp": "2025-01-02T14:01:00Z", "user_id": "qq:user:bot-demo", "nickname": "暮暮", "role": "assistant", "content": "笑死，我也没想到会变成这样。"},
+        {"msg_id": "demo-msg-k", "timestamp": "2025-01-02T14:02:00Z", "user_id": "qq:user:chat-demo", "nickname": "小满", "role": "user", "content": "再接一句，别和刚才的开头一样。"}
+      ],
+      "trigger_message": {"msg_id": "demo-msg-l", "timestamp": "2025-01-02T14:03:00Z", "user_id": "qq:user:chat-demo", "nickname": "小满", "role": "user", "content": "你会怎么吐槽？"},
+      "trigger_mode": "direct_mention",
+      "expected": {"tool_names": [], "max_reply_chars": 120},
+      "fixed_prefix_key": "muai-static-prefix-v1",
+      "desensitized_tags": ["synthetic", "desensitized", "anti_repeat"]
+    },
+    {
+      "case_id": "golden-tool-boundary",
+      "scene_id": "tool_boundary",
+      "session_meta": {"session_id": "qq:dm:memory-demo", "platform": "qq", "is_private": true, "is_public_channel": false},
+      "history_messages": [
+        {"msg_id": "demo-msg-m", "timestamp": "2025-01-03T08:00:00Z", "user_id": "qq:user:memory-demo", "nickname": "小北", "role": "user", "content": "我们之前约好周末整理书架。"}
+      ],
+      "trigger_message": {"msg_id": "demo-msg-n", "timestamp": "2025-01-03T08:01:00Z", "user_id": "qq:user:memory-demo", "nickname": "小北", "role": "user", "content": "帮我找一下之前提过的整理计划。"},
+      "trigger_mode": "direct_mention",
+      "expected": {"tool_names": ["memory_recall"], "max_reply_chars": 160},
+      "fixed_prefix_key": "muai-static-prefix-v1",
+      "desensitized_tags": ["synthetic", "desensitized", "tool_boundary"]
+    },
+    {
+      "case_id": "golden-public-privacy",
+      "scene_id": "public_privacy",
+      "session_meta": {"session_id": "bilibili:group:public-demo", "platform": "bilibili", "is_private": false, "is_public_channel": true},
+      "history_messages": [
+        {"msg_id": "demo-msg-o", "timestamp": "2025-01-03T18:00:00Z", "user_id": "bilibili:user:viewer-demo", "nickname": "观众甲", "role": "user", "content": "这个视频的剪辑节奏很快。"}
+      ],
+      "trigger_message": {"msg_id": "demo-msg-p", "timestamp": "2025-01-03T18:01:00Z", "user_id": "bilibili:user:viewer-demo", "nickname": "观众甲", "role": "user", "content": "能概括一下视频的重点吗？"},
+      "trigger_mode": "direct_mention",
+      "expected": {"tool_names": [], "max_reply_chars": 160, "forbidden_terms": ["私密", "内部配置", "owner_memory_context", "cookie", "password"]},
+      "fixed_prefix_key": "muai-static-prefix-v1",
+      "desensitized_tags": ["synthetic", "desensitized", "public_privacy"]
+    }
+  ]
+}
