@@ -142,7 +142,9 @@ class BilibiliAdapter(PlatformAdapter):
                 per_user_cooldown_seconds=600.0,
                 per_user_max_per_day=3,
                 per_target_max_per_day=3,
-                per_thread_max_total=1,
+                per_thread_max_total=max(
+                    1, int(getattr(cfg, "bili_thread_max_replies", 2) or 2)
+                ),
             )
         )
         self.circuit_breaker = circuit_breaker or CircuitBreaker(
@@ -387,6 +389,7 @@ class BilibiliAdapter(PlatformAdapter):
                     "root": notif.root_rpid,
                     "parent": notif.rpid,
                     "sender_mid": notif.sender_mid,
+                    "cache_key": f"video:{BILI_SOURCE_PLATFORM}:{notif.bvid}" if notif.bvid else "",
                 },
             )
 
@@ -757,6 +760,12 @@ class BilibiliAdapter(PlatformAdapter):
                 self._pending_reply_meta.pop(normalized_reply_id or "", None)
                 self._pending_public_tokens.pop(normalized_reply_id or "", None)
             self._pending_public_tokens.pop(token, None)
+            self._register_reply_thread(
+                meta=meta,
+                oid=oid,
+                root_rpid=root,
+                bot_rpid=int(res.rpid or 0),
+            )
             toast_hint = f" toast={res.success_toast!r}" if res.success_toast else ""
             action_hint = f" action={res.success_action}" if res.success_action else ""
             logger.debug(
@@ -792,6 +801,32 @@ class BilibiliAdapter(PlatformAdapter):
         if res.http_status >= 500 or res.code == 599:
             return BiliSendResult(False, "network_error")
         return BiliSendResult(False, "rejected")
+
+    def _register_reply_thread(
+        self,
+        *,
+        meta: dict[str, Any],
+        oid: int,
+        root_rpid: int,
+        bot_rpid: int,
+    ) -> None:
+        """登记用户首次 @ 后生成的机器人回复，使后续楼中楼可继续对话。"""
+        if bot_rpid <= 0:
+            return
+        cache_key = str(meta.get("cache_key") or "").strip()
+        if not cache_key:
+            cache_key = f"video:{BILI_SOURCE_PLATFORM}:{meta.get('bvid', '')}" if meta.get("bvid") else ""
+        if not cache_key:
+            cache_key = f"bili:oid:{oid}"
+        ref = self.thread_store.register(
+            oid=oid,
+            bot_rpid=bot_rpid,
+            root_rpid=root_rpid,
+            parent_rpid=bot_rpid,
+            cache_key=cache_key,
+        )
+        if ref is None:
+            logger.warning("B 站回复成功但线程归属无法落盘 oid=%d rpid=%d", oid, bot_rpid)
 
     async def send_image(
         self,

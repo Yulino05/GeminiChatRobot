@@ -261,6 +261,7 @@ class PlatformConfig:
     bili_credential_notify_owner: bool
     bili_allowed_video_oids: frozenset[str]
     bili_allowed_user_mids: frozenset[str]
+    bili_thread_max_replies: int
     enable_bili_auto_browse: bool
     bili_auto_browse_interval_hours: float
 
