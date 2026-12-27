@@ -79,7 +79,7 @@
 3. 每条 relation 控制在 25 字以内（例如「经常一起开黑的搭档」「爱互怼的亲友」），只填确实互动明显的两人。
 4. user_id / user_a / user_b 必须原样使用上面聊天记录里真实出现过的用户 ID（如 `qq:user:123456`），绝不可编造。
 5. 若某人或某对关系没有新发现，不必输出。严格输出如下 JSON：
-{{"profiles": [{{"user_id": "qq:user:123456", "traits": "性格与喜好短语"}}], "relations": [{{"user_a": "qq:user:123456", "user_b": "qq:user:654321", "relation": "一句话关系"}}]}}
+严格输出结构化对象，顶层字段为 profiles 与 relations。profiles 的每项必须包含 user_id 与 traits，relations 的每项必须包含 user_a、user_b 与 relation。不要输出解释文字。
 
 ## [owner_memory_extract_prompt]
 你是主人的贴心长期记忆整理助手。请从下面一段【主人与机器人的私聊记录】中，提炼出值得跨群长期记住的「主人重要事实胶囊」。
@@ -103,4 +103,4 @@
 4. 时效设置（ttl_days）：生日、偏好、长期约定填 null（永久有效）；短期近况（如今天感冒、这周出差、明天考试）填 3~14 之间的合理天数。
 5. 与已有记忆完全重复的不要重复输出；每条 content 控制在 40 字以内，客观清晰。
 严格输出如下 JSON：
-{{"memories": [{{"category": "纪念日", "content": "12月23日是主人的生日", "share_in_group": true, "event_mmdd": "12-23", "ttl_days": null}}]}}
+严格输出结构化对象，顶层字段为 memories。memories 的每项必须包含 category、content、share_in_group、event_mmdd 与 ttl_days。没有值得记住的内容时返回空的 memories 数组，不要输出解释文字。

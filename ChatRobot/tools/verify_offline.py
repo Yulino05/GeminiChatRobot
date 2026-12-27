@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -72,12 +73,54 @@ def _git_paths(command: Sequence[str]) -> list[Path]:
     return [REPOSITORY_ROOT / line for line in completed.stdout.splitlines() if line]
 
 
+def _ci_changed_paths() -> list[Path]:
+    """Return the Python paths changed by the current GitHub Actions revision."""
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    head_sha = os.environ.get("GITHUB_SHA", "HEAD")
+    ranges: list[tuple[str, ...]] = []
+
+    if event_name == "pull_request":
+        base_sha = os.environ.get("GITHUB_BASE_SHA", "")
+        if base_sha:
+            ranges.append(
+                ("git", "diff", "--name-only", "--diff-filter=ACMR", f"{base_sha}...{head_sha}")
+            )
+        base_ref = os.environ.get("GITHUB_BASE_REF", "")
+        if base_ref:
+            ranges.append(
+                (
+                    "git",
+                    "diff",
+                    "--name-only",
+                    "--diff-filter=ACMR",
+                    f"origin/{base_ref}...{head_sha}",
+                )
+            )
+    elif event_name == "push":
+        before_sha = os.environ.get("GITHUB_EVENT_BEFORE", "")
+        if before_sha and not set(before_sha) == {"0"}:
+            ranges.append(
+                ("git", "diff", "--name-only", "--diff-filter=ACMR", f"{before_sha}...{head_sha}")
+            )
+        else:
+            ranges.append(
+                ("git", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", head_sha)
+            )
+
+    for command in ranges:
+        paths = _git_paths(command)
+        if paths:
+            return paths
+    return []
+
+
 def _changed_python_files(explicit_files: Sequence[str] | None) -> list[Path]:
     if explicit_files:
         candidates = [CHATROBOT_ROOT / filename for filename in explicit_files]
     else:
         candidates = _git_paths(("git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD"))
         candidates.extend(_git_paths(("git", "ls-files", "--others", "--exclude-standard")))
+        candidates.extend(_ci_changed_paths())
 
     result: set[Path] = set()
     for candidate in candidates:
@@ -114,8 +157,16 @@ def run_validation(explicit_files: Sequence[str] | None = None) -> int:
                     (sys.executable, "-m", "ruff", "check", *relative_files),
                 )
             )
+            results.append(
+                _run_command(
+                    "ruff format",
+                    (sys.executable, "-m", "ruff", "format", "--check", *relative_files),
+                )
+            )
         else:
-            results.append(CheckResult("ruff", "NOT INSTALLED", detail="python module ruff is unavailable"))
+            results.append(
+                CheckResult("ruff", "NOT INSTALLED", detail="python module ruff is unavailable")
+            )
 
         if _module_is_installed("mypy"):
             results.append(
@@ -132,7 +183,9 @@ def run_validation(explicit_files: Sequence[str] | None = None) -> int:
                 )
             )
         else:
-            results.append(CheckResult("mypy", "NOT INSTALLED", detail="python module mypy is unavailable"))
+            results.append(
+                CheckResult("mypy", "NOT INSTALLED", detail="python module mypy is unavailable")
+            )
 
     results.append(
         _run_command(
