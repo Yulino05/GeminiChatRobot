@@ -258,7 +258,9 @@ class Settings:
     bili_auto_browse_pages: int = 1
     bili_auto_browse_page_size: int = 20
     bili_auto_browse_interest_cooldown_seconds: int = 21600
-    bili_credentials_path: Path = field(default_factory=lambda: RUNTIME_DIR / "bili_credentials.json")
+    bili_credentials_path: Path = field(
+        default_factory=lambda: RUNTIME_DIR / "bili_credentials.json"
+    )
     enable_bili_auto_browse: bool = False
     bili_auto_browse_interval_hours: float = 3.0
     sticker_reply_probability: float = 0.35
@@ -281,6 +283,7 @@ class Settings:
     self_knowledge_interval_messages: int = 40
     max_images_per_request: int = 3
     auto_caption_images: bool = False
+    enable_token_ledger: bool = False
     llm_error_notify_owner: bool = True
     llm_error_notify_cooldown_seconds: float = 60.0
 
@@ -317,6 +320,7 @@ class Settings:
             bg_temperature=self.gemini_bg_temperature,
             thinking_level=self.gemini_thinking_level,
             bg_thinking_level=self.gemini_bg_thinking_level,
+            enable_token_ledger=self.enable_token_ledger,
         )
 
     @property
@@ -417,7 +421,9 @@ class Settings:
 
         # 启动首次加载时也读取连接参数
         if force:
-            self.napcat_ws_url = env.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001").strip() or "ws://127.0.0.1:3001"
+            self.napcat_ws_url = (
+                env.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001").strip() or "ws://127.0.0.1:3001"
+            )
             self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
             self.qq_adapter_impl = _parse_qq_adapter_impl(
                 env.get("QQ_ADAPTER_IMPL", ""),
@@ -425,7 +431,9 @@ class Settings:
             )
 
         # 以下为可安全热重载的运行时参数
-        self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", self.active_instance_id or "mumu_main").strip()
+        self.active_instance_id = env.get(
+            "ACTIVE_INSTANCE_ID", self.active_instance_id or "mumu_main"
+        ).strip()
         self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
         self.gemini_model = env.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
         self.gemini_bg_model = env.get("GEMINI_BG_MODEL", "").strip()
@@ -461,7 +469,9 @@ class Settings:
         )
 
         self.bot_name = env.get("BOT_NAME", "暮暮").strip() or "暮暮"
-        self.bot_aliases = _parse_str_list(env.get("BOT_ALIASES", "猫猫,暮暮,糖猫"), ["猫猫", "暮暮", "糖猫"])
+        self.bot_aliases = _parse_str_list(
+            env.get("BOT_ALIASES", "猫猫,暮暮,糖猫"), ["猫猫", "暮暮", "糖猫"]
+        )
         self.command_prefix = env.get("COMMAND_PREFIX", "暮暮").strip()
         self.allowed_groups = _parse_group_session_set(env.get("ALLOWED_GROUPS", ""))
         self.allowed_private_users = _parse_user_id_set(env.get("ALLOWED_PRIVATE_USERS", ""))
@@ -496,14 +506,22 @@ class Settings:
             min_val=1,
         )
         raw_context_mode = env.get("CONTEXT_MODE", self.context_mode).strip().lower()
-        self.context_mode = raw_context_mode if raw_context_mode in {"chronological", "legacy_split"} else self.context_mode
+        self.context_mode = (
+            raw_context_mode
+            if raw_context_mode in {"chronological", "legacy_split"}
+            else self.context_mode
+        )
         self.context_window_size = _safe_int(
-            env.get("CONTEXT_WINDOW_SIZE", ""), fallback=self.context_window_size,
-            field_name="CONTEXT_WINDOW_SIZE", min_val=1,
+            env.get("CONTEXT_WINDOW_SIZE", ""),
+            fallback=self.context_window_size,
+            field_name="CONTEXT_WINDOW_SIZE",
+            min_val=1,
         )
         self.context_stale_media_hours = _safe_float(
-            env.get("CONTEXT_STALE_MEDIA_HOURS", ""), fallback=self.context_stale_media_hours,
-            field_name="CONTEXT_STALE_MEDIA_HOURS", min_val=0.0,
+            env.get("CONTEXT_STALE_MEDIA_HOURS", ""),
+            fallback=self.context_stale_media_hours,
+            field_name="CONTEXT_STALE_MEDIA_HOURS",
+            min_val=0.0,
         )
         self.context_max_age_hours = _safe_float(
             env.get("CONTEXT_MAX_AGE_HOURS", ""),
@@ -649,7 +667,9 @@ class Settings:
             min_val=0.0,
             max_val=1.0,
         )
-        self.enable_ai_action_tools = _parse_bool(env.get("ENABLE_AI_ACTION_TOOLS", ""), default=True)
+        self.enable_ai_action_tools = _parse_bool(
+            env.get("ENABLE_AI_ACTION_TOOLS", ""), default=True
+        )
         self.enable_native_multiturn = _parse_bool(
             env.get("ENABLE_NATIVE_MULTITURN", env.get("USE_NATIVE_MULTITURN", "")),
             default=True,
@@ -698,24 +718,38 @@ class Settings:
             field_name="DORMANT_RING_BUFFER_SIZE",
             min_val=0,
         )
-        raw_profiles_mode = env.get("INJECT_PROFILES_MODE", self.inject_profiles_mode).strip().lower()
-        self.inject_profiles_mode = raw_profiles_mode if raw_profiles_mode in {"minimal", "full", "off"} else self.inject_profiles_mode
+        raw_profiles_mode = (
+            env.get("INJECT_PROFILES_MODE", self.inject_profiles_mode).strip().lower()
+        )
+        self.inject_profiles_mode = (
+            raw_profiles_mode
+            if raw_profiles_mode in {"minimal", "full", "off"}
+            else self.inject_profiles_mode
+        )
         if self.enable_memory_pull_tools:
             self.inject_profiles_mode = "off"
         raw_prompt_profile = env.get("PROMPT_PROFILE", self.prompt_profile).strip().lower()
-        self.prompt_profile = raw_prompt_profile if raw_prompt_profile in {"slim", "full"} else self.prompt_profile
+        self.prompt_profile = (
+            raw_prompt_profile if raw_prompt_profile in {"slim", "full"} else self.prompt_profile
+        )
         self.enable_persona_lore = _parse_bool(env.get("ENABLE_PERSONA_LORE", ""), default=True)
         self.persona_lore_max_items = _safe_int(
-            env.get("PERSONA_LORE_MAX_ITEMS", ""), fallback=self.persona_lore_max_items,
-            field_name="PERSONA_LORE_MAX_ITEMS", min_val=0,
+            env.get("PERSONA_LORE_MAX_ITEMS", ""),
+            fallback=self.persona_lore_max_items,
+            field_name="PERSONA_LORE_MAX_ITEMS",
+            min_val=0,
         )
         self.persona_lore_scan_messages = _safe_int(
-            env.get("PERSONA_LORE_SCAN_MESSAGES", ""), fallback=self.persona_lore_scan_messages,
-            field_name="PERSONA_LORE_SCAN_MESSAGES", min_val=0,
+            env.get("PERSONA_LORE_SCAN_MESSAGES", ""),
+            fallback=self.persona_lore_scan_messages,
+            field_name="PERSONA_LORE_SCAN_MESSAGES",
+            min_val=0,
         )
         self.persona_lore_time_cooldown_sec = _safe_float(
-            env.get("PERSONA_LORE_TIME_COOLDOWN_SEC", ""), fallback=self.persona_lore_time_cooldown_sec,
-            field_name="PERSONA_LORE_TIME_COOLDOWN_SEC", min_val=0.0,
+            env.get("PERSONA_LORE_TIME_COOLDOWN_SEC", ""),
+            fallback=self.persona_lore_time_cooldown_sec,
+            field_name="PERSONA_LORE_TIME_COOLDOWN_SEC",
+            min_val=0.0,
         )
         self.enable_satiety = _parse_bool(env.get("ENABLE_SATIETY", ""), default=True)
         self.satiety_decay_per_hour = _safe_float(
@@ -731,7 +765,9 @@ class Settings:
             default=False,
         )
         raw_bili_mode = env.get("BILI_COMMENT_MODE", "at_only").strip().lower()
-        self.bili_comment_mode = raw_bili_mode if raw_bili_mode in {"at_only", "reply_and_at"} else "at_only"
+        self.bili_comment_mode = (
+            raw_bili_mode if raw_bili_mode in {"at_only", "reply_and_at"} else "at_only"
+        )
         self.bili_dry_run = _parse_bool(env.get("BILI_DRY_RUN", ""), default=True)
         self.bili_owner_uid = env.get("BILI_OWNER_UID", "").strip()
         self.bili_credential_notify_owner = _parse_bool(
@@ -740,12 +776,15 @@ class Settings:
         )
         self.bili_allowed_video_oids = set(_split_list(env.get("BILI_ALLOWED_VIDEO_OIDS", "")))
         self.bili_allowed_user_mids = set(_split_list(env.get("BILI_ALLOWED_USER_MIDS", "")))
-        self.bili_thread_max_replies = min(20, _safe_int(
-            env.get("BILI_THREAD_MAX_REPLIES", ""),
-            fallback=self.bili_thread_max_replies,
-            field_name="BILI_THREAD_MAX_REPLIES",
-            min_val=1,
-        ))
+        self.bili_thread_max_replies = min(
+            20,
+            _safe_int(
+                env.get("BILI_THREAD_MAX_REPLIES", ""),
+                fallback=self.bili_thread_max_replies,
+                field_name="BILI_THREAD_MAX_REPLIES",
+                min_val=1,
+            ),
+        )
         self.bili_auto_browse_min_duration_seconds = _safe_int(
             env.get("BILI_AUTO_BROWSE_MIN_DURATION_SECONDS", ""),
             fallback=self.bili_auto_browse_min_duration_seconds,
@@ -761,18 +800,24 @@ class Settings:
                 min_val=1,
             ),
         )
-        self.bili_auto_browse_pages = min(10, _safe_int(
-            env.get("BILI_AUTO_BROWSE_PAGES", ""),
-            fallback=self.bili_auto_browse_pages,
-            field_name="BILI_AUTO_BROWSE_PAGES",
-            min_val=1,
-        ))
-        self.bili_auto_browse_page_size = min(20, _safe_int(
-            env.get("BILI_AUTO_BROWSE_PAGE_SIZE", ""),
-            fallback=self.bili_auto_browse_page_size,
-            field_name="BILI_AUTO_BROWSE_PAGE_SIZE",
-            min_val=1,
-        ))
+        self.bili_auto_browse_pages = min(
+            10,
+            _safe_int(
+                env.get("BILI_AUTO_BROWSE_PAGES", ""),
+                fallback=self.bili_auto_browse_pages,
+                field_name="BILI_AUTO_BROWSE_PAGES",
+                min_val=1,
+            ),
+        )
+        self.bili_auto_browse_page_size = min(
+            20,
+            _safe_int(
+                env.get("BILI_AUTO_BROWSE_PAGE_SIZE", ""),
+                fallback=self.bili_auto_browse_page_size,
+                field_name="BILI_AUTO_BROWSE_PAGE_SIZE",
+                min_val=1,
+            ),
+        )
         self.bili_auto_browse_interest_cooldown_seconds = _safe_int(
             env.get("BILI_AUTO_BROWSE_INTEREST_COOLDOWN_SECONDS", ""),
             fallback=self.bili_auto_browse_interest_cooldown_seconds,
@@ -888,6 +933,10 @@ class Settings:
             min_val=10,
         )
         self.auto_caption_images = _parse_bool(env.get("AUTO_CAPTION_IMAGES", ""), default=False)
+        self.enable_token_ledger = _parse_bool(
+            env.get("ENABLE_TOKEN_LEDGER", ""),
+            default=False,
+        )
         self.llm_error_notify_owner = _parse_bool(
             env.get("LLM_ERROR_NOTIFY_OWNER", ""),
             default=True,
@@ -996,7 +1045,9 @@ class Settings:
     def system_prompt(self) -> str:
         """从当前激活实例的只读 `id_snapshot.md` 渲染固定系统前缀（确保 /查梗 等路径与主对话人设一致）。"""
         if self.prompt_profile == "slim":
-            slim_path = self.personas_dir / self.active_instance_id.removesuffix("_main") / "persona.md"
+            slim_path = (
+                self.personas_dir / self.active_instance_id.removesuffix("_main") / "persona.md"
+            )
             return self._read_prompt_file(slim_path, DEFAULT_SYSTEM_PROMPT)
         snapshot_path = self.active_instance_dir / "id_snapshot.md"
         if snapshot_path.is_file():

@@ -43,6 +43,7 @@ from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
 from core.memory import OwnerMemory, StoredMessage, UserProfile, UserRelation
 from core.pacing import PreparedImage, format_current_time
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
+from core.token_ledger import TokenLedger, TokenUsageRecord
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,7 @@ OWNER_MEMORIES_SCHEMA: dict[str, Any] = {
     "required": ["memories"],
 }
 
+
 @dataclass
 class ToolCallRequest:
     name: str
@@ -127,6 +129,7 @@ class GeminiLLM:
         self,
         settings: Settings,
         error_reporter: LLMErrorReporter | None = None,
+        token_ledger: TokenLedger | None = None,
     ) -> None:
         self.settings = settings
         self.templates = PromptTemplateManager(
@@ -138,6 +141,11 @@ class GeminiLLM:
             get_api_key=lambda: self.settings.gemini_api_key,
             is_notify_enabled=lambda: self.settings.llm_error_notify_owner,
             get_notify_cooldown=lambda: self.settings.llm_error_notify_cooldown_seconds,
+        )
+        self._token_ledger_managed = token_ledger is None
+        self.token_ledger = token_ledger or TokenLedger(
+            logs_dir=settings.logs_dir,
+            enabled=bool(getattr(settings, "enable_token_ledger", False)),
         )
         self._client: genai.Client | None = None
         self._client_api_key: str = ""
@@ -156,6 +164,138 @@ class GeminiLLM:
             exc=exc,
             session_id=session_id,
         )
+
+    @staticmethod
+    def _usage_value(usage: Any, *names: str) -> int:
+        if usage is None:
+            return 0
+        for name in names:
+            value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+            if value is None:
+                continue
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    @staticmethod
+    def _task_type_for_operation(operation: str) -> str:
+        text = str(operation or "")
+        if "视频" in text:
+            return "video_summary"
+        if "主人" in text or "记忆" in text:
+            return "owner_memory"
+        if "群友" in text or "档案" in text:
+            return "profile_growth"
+        if "兴趣" in text:
+            return "interest"
+        if "反思" in text or "漂移" in text:
+            return "reflection"
+        if "总结" in text:
+            return "summary"
+        return "summary"
+
+    def _record_usage(
+        self,
+        *,
+        task_type: str,
+        model: str,
+        latency_sec: float,
+        response: Any = None,
+        ok: bool,
+        error_category: str = "",
+    ) -> None:
+        if self._token_ledger_managed:
+            self.token_ledger.enabled = bool(getattr(self.settings, "enable_token_ledger", False))
+        usage = getattr(response, "usage_metadata", None) if response is not None else None
+        self.token_ledger.record(
+            TokenUsageRecord(
+                ts=int(time.time()),
+                provider="gemini",
+                task_type=task_type,
+                model=model,
+                input_tokens=self._usage_value(usage, "prompt_token_count", "input_token_count"),
+                cached_tokens=self._usage_value(
+                    usage,
+                    "cached_content_token_count",
+                    "cachedContentTokenCount",
+                ),
+                output_tokens=self._usage_value(
+                    usage,
+                    "candidates_token_count",
+                    "output_token_count",
+                ),
+                latency_ms=max(0, int(round(latency_sec * 1000))),
+                ok=ok,
+                error_category=error_category or (type(response).__name__ if not ok else ""),
+            )
+        )
+
+    async def _generate_content(
+        self,
+        *,
+        model: str,
+        contents: Any,
+        config: Any,
+        task_type: str,
+    ) -> Any:
+        started = time.monotonic()
+        try:
+            response = await self._get_client().aio.models.generate_content(
+                model=model,
+                contents=cast(Any, contents),
+                config=config,
+            )
+        except Exception as exc:
+            self._record_usage(
+                task_type=task_type,
+                model=model,
+                latency_sec=max(0.0, time.monotonic() - started),
+                ok=False,
+                error_category=type(exc).__name__,
+            )
+            raise
+        self._record_usage(
+            task_type=task_type,
+            model=model,
+            latency_sec=max(0.0, time.monotonic() - started),
+            response=response,
+            ok=True,
+        )
+        return response
+
+    async def _embed_content(
+        self,
+        *,
+        model: str,
+        contents: Any,
+        config: Any,
+    ) -> Any:
+        started = time.monotonic()
+        try:
+            response = await self._get_client().aio.models.embed_content(
+                model=model,
+                contents=cast(Any, contents),
+                config=config,
+            )
+        except Exception as exc:
+            self._record_usage(
+                task_type="interest",
+                model=model,
+                latency_sec=max(0.0, time.monotonic() - started),
+                ok=False,
+                error_category=type(exc).__name__,
+            )
+            raise
+        self._record_usage(
+            task_type="interest",
+            model=model,
+            latency_sec=max(0.0, time.monotonic() - started),
+            response=response,
+            ok=True,
+        )
+        return response
 
     def _templates(self) -> PromptTemplateManager:
         if self.templates.file_path != self.settings.llm_prompts_path:
@@ -199,7 +339,10 @@ class GeminiLLM:
 
     @staticmethod
     def _extract_function_calls(response: types.GenerateContentResponse) -> list[ToolCallRequest]:
-        return [ToolCallRequest(name=name, args=args) for name, args in _extract_function_call_data(response)]
+        return [
+            ToolCallRequest(name=name, args=args)
+            for name, args in _extract_function_call_data(response)
+        ]
 
     @staticmethod
     def _format_history(messages: Sequence[StoredMessage]) -> str:
@@ -335,10 +478,11 @@ class GeminiLLM:
 
         t0 = time.monotonic()
         try:
-            response = await self._get_client().aio.models.generate_content(
+            response = await self._generate_content(
                 model=self.settings.gemini_model,
                 contents=cast(Any, contents),
                 config=types.GenerateContentConfig(**config_kwargs),
+                task_type="chat",
             )
             latency_sec = max(0.0, time.monotonic() - t0)
             tool_calls = self._extract_function_calls(response)
@@ -360,7 +504,9 @@ class GeminiLLM:
                         logger.warning("Function Calling 工具 %s 超时，静默回退", call.name)
                         result = None
                     except Exception as exc:
-                        logger.warning("Function Calling 工具 %s 失败，静默回退: %s", call.name, exc)
+                        logger.warning(
+                            "Function Calling 工具 %s 失败，静默回退: %s", call.name, exc
+                        )
                         result = None
                     if result is None:
                         failed_result = True
@@ -378,7 +524,9 @@ class GeminiLLM:
                     break
                 if failed_result or not round_results:
                     tool_calls = []
-                    reply = reply or tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
+                    reply = reply or tpl.render(
+                        "reply_empty_fallback", bot_name=self.settings.bot_name
+                    )
                     break
 
                 model_content = getattr(getattr(response, "candidates", [None])[0], "content", None)
@@ -396,23 +544,35 @@ class GeminiLLM:
                             ],
                         )
                     )
-                response = await self._get_client().aio.models.generate_content(
+                response = await self._generate_content(
                     model=self.settings.gemini_model,
                     contents=contents,
                     config=types.GenerateContentConfig(**config_kwargs),
+                    task_type="chat",
                 )
                 rounds += 1
                 tool_calls = self._extract_function_calls(response)
                 reply = self._extract_text(response)
 
-            if tool_executor is not None and tool_calls and not deferred_action_seen and rounds >= max_rounds:
-                logger.warning("Function Calling 达到 max_tool_rounds=%d，截断后续工具调用", max_rounds)
+            if (
+                tool_executor is not None
+                and tool_calls
+                and not deferred_action_seen
+                and rounds >= max_rounds
+            ):
+                logger.warning(
+                    "Function Calling 达到 max_tool_rounds=%d，截断后续工具调用", max_rounds
+                )
                 tool_calls = []
                 reply = reply or tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
 
             usage = getattr(response, "usage_metadata", None)
-            raw_thoughts = getattr(usage, "thoughts_token_count", None) if usage is not None else None
-            thinking_tokens = int(raw_thoughts) if isinstance(raw_thoughts, int) and raw_thoughts > 0 else None
+            raw_thoughts = (
+                getattr(usage, "thoughts_token_count", None) if usage is not None else None
+            )
+            thinking_tokens = (
+                int(raw_thoughts) if isinstance(raw_thoughts, int) and raw_thoughts > 0 else None
+            )
             if not reply and not tool_calls:
                 return ChatReplyResult(
                     text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name),
@@ -434,7 +594,9 @@ class GeminiLLM:
                 exc=exc,
                 session_id=session_id,
             )
-            logger.error("调用 Gemini 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            logger.error(
+                "调用 Gemini 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
+            )
             return ChatReplyResult(
                 text=tpl.render("reply_error_fallback", bot_name=self.settings.bot_name)
             )
@@ -467,10 +629,11 @@ class GeminiLLM:
             thinking_cfg = self._build_thinking_config(caption_thinking_level)
             if thinking_cfg is not None:
                 cfg_kwargs["thinking_config"] = thinking_cfg
-            response = await self._get_client().aio.models.generate_content(
+            response = await self._generate_content(
                 model=bg_model,
                 contents=cast(Any, contents),
                 config=types.GenerateContentConfig(**cfg_kwargs),
+                task_type="image_caption",
             )
             return self._extract_text(response)
         except Exception as exc:
@@ -510,7 +673,9 @@ class GeminiLLM:
         )
 
         try:
-            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
+            bg_thinking_level = (
+                getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
+            )
             cfg_kwargs: dict[str, Any] = {
                 "system_instruction": self.settings.summary_prompt,
                 "temperature": _TEMP_SUMMARY,
@@ -522,10 +687,11 @@ class GeminiLLM:
             thinking_cfg = self._build_thinking_config(bg_thinking_level)
             if thinking_cfg is not None:
                 cfg_kwargs["thinking_config"] = thinking_cfg
-            response = await self._get_client().aio.models.generate_content(
+            response = await self._generate_content(
                 model=self.settings.summary_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(**cfg_kwargs),
+                task_type="summary",
             )
             result = self._extract_text(response)
             return result or tpl.render("summary_fallback", bot_name=self.settings.bot_name)
@@ -536,7 +702,9 @@ class GeminiLLM:
                 exc=exc,
                 session_id=session_id,
             )
-            logger.error("调用 Gemini 聊天总结接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            logger.error(
+                "调用 Gemini 聊天总结接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
+            )
             return tpl.render("summary_error_fallback", bot_name=self.settings.bot_name)
 
     async def embed_texts(
@@ -550,7 +718,7 @@ class GeminiLLM:
         if not texts:
             return []
         try:
-            resp = await self._get_client().aio.models.embed_content(
+            resp = await self._embed_content(
                 model=self.settings.gemini_embedding_model,
                 contents=cast(Any, list(texts)),
                 config=types.EmbedContentConfig(
@@ -683,7 +851,9 @@ class GeminiLLM:
                 exc=exc,
                 session_id=session_id,
             )
-            logger.warning("主人记忆提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            logger.warning(
+                "主人记忆提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
+            )
             return None
 
     async def search_online(
@@ -722,13 +892,16 @@ class GeminiLLM:
             thinking_cfg = self._build_thinking_config(chat_thinking_level)
             if thinking_cfg is not None:
                 cfg_kwargs["thinking_config"] = thinking_cfg
-            response = await self._get_client().aio.models.generate_content(
+            response = await self._generate_content(
                 model=self.settings.gemini_model,
                 contents="\n\n".join(sections),
                 config=types.GenerateContentConfig(**cfg_kwargs),
+                task_type="chat",
             )
             text = self._extract_text(response)
-            return text or tpl.render("online_lookup_empty", query=query, bot_name=self.settings.bot_name)
+            return text or tpl.render(
+                "online_lookup_empty", query=query, bot_name=self.settings.bot_name
+            )
         except Exception as exc:
             ev = self._report_error(
                 operation=f"联网搜索({query[:24]})",
@@ -762,7 +935,9 @@ class GeminiLLM:
         )
         config_kwargs: dict[str, Any] = {
             "temperature": temp,
-            "max_output_tokens": self._apply_thinking_token_floor(max_output_tokens, effective_level),
+            "max_output_tokens": self._apply_thinking_token_floor(
+                max_output_tokens, effective_level
+            ),
             "response_mime_type": "application/json",
             "response_schema": response_schema,
         }
@@ -774,17 +949,15 @@ class GeminiLLM:
         if images:
             contents = [
                 prompt,
-                *(
-                    types.Part.from_bytes(data=img.data, mime_type=img.mime_type)
-                    for img in images
-                ),
+                *(types.Part.from_bytes(data=img.data, mime_type=img.mime_type) for img in images),
             ]
 
         try:
-            response = await self._get_client().aio.models.generate_content(
+            response = await self._generate_content(
                 model=model_id,
                 contents=contents,
                 config=types.GenerateContentConfig(**config_kwargs),
+                task_type=self._task_type_for_operation(operation),
             )
             self._ensure_structured_response_completed(response)
             raw = self._extract_text(response)

@@ -157,7 +157,9 @@ def _parse_reply_verbosity(raw: str, fallback: str = "auto") -> str:
     }
     if value in alias_map:
         return alias_map[value]
-    logger.warning(".env 中 REPLY_VERBOSITY=%r 无效（可选 auto/short/normal），保留旧值 %s", raw, fallback)
+    logger.warning(
+        ".env 中 REPLY_VERBOSITY=%r 无效（可选 auto/short/normal），保留旧值 %s", raw, fallback
+    )
     return fallback
 
 
@@ -264,6 +266,7 @@ class LLMConfig:
     bg_temperature: float
     thinking_level: str
     bg_thinking_level: str
+    enable_token_ledger: bool
 
 
 @dataclass(frozen=True)

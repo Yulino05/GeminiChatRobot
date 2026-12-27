@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -30,9 +32,10 @@ _SRC_DIR = _CHATROBOT_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from core.config import BASE_DIR, settings  # noqa: E402
 from core.memory import MemoryStore  # noqa: E402
 from core.pacing import PreparedImage, _process_image_sync  # noqa: E402
+
+BASE_DIR = _CHATROBOT_ROOT
 
 
 # === 1. 模块化离线单元与端到端测试套件执行入口 ===
@@ -58,6 +61,7 @@ def run_unit_tests(pattern: str = "test_*.py", verbosity: int = 2) -> bool:
 
 # === 2. 终端交互式模拟群聊（测试 Gemini 人设、本地表情包识别、/总结） ===
 async def run_interactive_chat() -> None:
+    from core.config import settings
     from core.llm import GeminiLLM
 
     if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
@@ -93,7 +97,9 @@ async def run_interactive_chat() -> None:
             if raw.startswith("/总结"):
                 msgs = store.get_recent_messages(session_id, limit=80)
                 print(f"\n[{settings.bot_name}] 正在翻看最近 {len(msgs)} 条记录...")
-                summary = await llm.summarize_chat(messages=msgs, scope_label=f"最近 {len(msgs)} 条消息")
+                summary = await llm.summarize_chat(
+                    messages=msgs, scope_label=f"最近 {len(msgs)} 条消息"
+                )
                 print(f"\n[{settings.bot_name}]:\n{summary}")
                 continue
 
@@ -129,7 +135,9 @@ async def run_interactive_chat() -> None:
                     print(f"找不到图片文件：{img_path}")
                     continue
                 processed = await asyncio.to_thread(_process_image_sync, img_path.read_bytes())
-                images.append(PreparedImage(data=processed, mime_type="image/jpeg", source_url=str(img_path)))
+                images.append(
+                    PreparedImage(data=processed, mime_type="image/jpeg", source_url=str(img_path))
+                )
             else:
                 if content.startswith("~"):
                     silent_only = True
@@ -155,7 +163,9 @@ async def run_interactive_chat() -> None:
                 continue
 
             recent = store.get_recent_messages(session_id, limit=settings.context_limit + 1)
-            recent_without_current = [m for m in recent if m.id != row_id][-settings.context_limit :]
+            recent_without_current = [m for m in recent if m.id != row_id][
+                -settings.context_limit :
+            ]
             profiles = store.get_session_profiles(session_id)
 
             result = await llm.chat_reply_with_tools(
@@ -179,6 +189,206 @@ async def run_interactive_chat() -> None:
         store.close()
 
 
+def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
+    """Build a synthetic prompt report through the production context functions."""
+    from core.config import Settings
+    from core.llm_context import build_chat_prompt, format_history
+    from core.memory.models import StoredMessage
+    from core.persona.cue_renderer import DialogueCueRenderer, StateSlots, ToneCueResult
+    from core.persona.instance_manager import PresetData
+    from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
+
+    scenarios = {"owner_dm_low_battery", "group_normal", "public_bili"}
+    if scenario not in scenarios:
+        raise ValueError(f"未知场景 {scenario}，可选值为 {', '.join(sorted(scenarios))}")
+
+    is_owner_dm = scenario == "owner_dm_low_battery"
+    is_public = scenario == "public_bili"
+    with tempfile.TemporaryDirectory(prefix="muai_prompt_inspect_") as temp_dir:
+        root = Path(temp_dir)
+        env_path = root / ".env"
+        env_path.write_text("# synthetic inspect-prompt environment\n", encoding="utf-8")
+        runtime_dir = root / "runtime"
+        logs_dir = root / "logs"
+        knowledge_dir = root / "knowledge"
+        personas_dir = root / "personas"
+        instances_dir = root / "instances"
+        for directory in (runtime_dir, logs_dir, knowledge_dir, personas_dir, instances_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        persona_dir = personas_dir / "mumu"
+        persona_dir.mkdir(parents=True, exist_ok=True)
+        (persona_dir / "persona.md").write_text(
+            "合成角色，只用于 inspect-prompt 离线透视。\n",
+            encoding="utf-8",
+        )
+
+        from core.config import DIALOGUE_CUE_TEMPLATE_PATH, LLM_PROMPTS_PATH
+
+        settings = Settings(
+            env_path=env_path,
+            runtime_dir=runtime_dir,
+            logs_dir=logs_dir,
+            knowledge_dir=knowledge_dir,
+            knowledge_db_path=runtime_dir / "knowledge.db",
+            personas_dir=personas_dir,
+            instances_dir=instances_dir,
+            llm_prompts_path=LLM_PROMPTS_PATH,
+            dialogue_cue_template_path=DIALOGUE_CUE_TEMPLATE_PATH,
+        )
+        settings.prompt_profile = "slim"
+        templates = PromptTemplateManager(
+            settings.llm_prompts_path,
+            defaults=DEFAULT_LLM_TEMPLATES,
+        )
+        preset = PresetData(
+            preset_id="synthetic_mumu",
+            version="inspect",
+            display_name="合成暮暮",
+            habits_section="- 用简短自然的口语回复。",
+            contrast_pairs_section="- 保持熟人聊天感。",
+        )
+        renderer = DialogueCueRenderer(settings.dialogue_cue_template_path)
+        fixed_prefix = renderer.render_fixed_prefix(preset)
+        relation = (
+            "public_readonly" if is_public else ("owner_dm" if is_owner_dm else "group_normal")
+        )
+        cue = ToneCueResult(
+            level="P7" if is_public else ("P2" if is_owner_dm else "P7"),
+            cue_id="inspect_v1",
+            synthesized_tone_cue="合成态势，保持自然简短",
+            length_and_energy_tendency="1 句自然口语",
+            slots=StateSlots(
+                impulse="mid",
+                drain="social_low" if is_owner_dm else "none",
+                relation=relation,
+                reciprocity="normal",
+            ),
+        )
+        dynamic_tail = renderer.render_dynamic_tail(
+            cue,
+            is_public_channel=is_public,
+            include_recent_memory=False,
+        )
+        history = [
+            StoredMessage(
+                id=1,
+                session_id="qq:dm:synthetic" if is_owner_dm else "qq:group:synthetic",
+                message_id="synthetic-1",
+                user_id="qq:user:synthetic",
+                nickname="合成用户",
+                role="user",
+                content="合成历史消息",
+                image_urls=[],
+                image_caption="",
+                created_at=1_700_000_000,
+            )
+        ]
+        owner_memory_context = (
+            "[合成主人私密记忆] synthetic-private-sentinel" if is_owner_dm else ""
+        )
+        prompt_data = build_chat_prompt(
+            settings=settings,
+            templates=templates,
+            recent_messages=history,
+            current_sender="合成用户",
+            current_content="请展示透视结果",
+            current_sender_is_owner=is_owner_dm,
+            speaker_cards="合成用户（脱敏）",
+            skill_context="",
+            skill_guidance="",
+            skill_temperature=None,
+            skill_min_output_tokens=0,
+            knowledge_context="",
+            meme_context="",
+            is_knowledge_query=False,
+            images=(),
+            quoted_context="",
+            profiles=(),
+            relations=(),
+            is_direct=True,
+            is_private=is_owner_dm,
+            allow_pass=False,
+            available_stickers=(),
+            catchphrase_hint="",
+            attention_context_block="",
+            owner_memory_context=owner_memory_context,
+            changelog_context="",
+            self_knowledge_context="",
+            is_question_mode=False,
+            system_instruction_override=fixed_prefix,
+            dynamic_tail_cue=dynamic_tail,
+            function_declarations=(),
+            native_contents=None,
+        )
+        history_text = format_history(history)
+        contents_text = "\n\n".join(str(item) for item in prompt_data.contents)
+        private_markers = ["synthetic-private-sentinel", "[合成主人私密记忆]"]
+        leaked_markers = [marker for marker in private_markers if marker in contents_text]
+        privacy_ok = (
+            not leaked_markers
+            if is_public
+            else (
+                all(marker in contents_text for marker in private_markers) if is_owner_dm else True
+            )
+        )
+        violations = leaked_markers if is_public else []
+        segments = {
+            "fixed_prefix": fixed_prefix,
+            "history": history_text,
+            "dynamic_tail": dynamic_tail,
+        }
+        wire_payload = {
+            "scenario": scenario,
+            "system_instruction": fixed_prefix,
+            "history": history_text,
+            "dynamic_tail": dynamic_tail,
+            "contents": contents_text,
+        }
+        text_chars = sum(len(text) for text in segments.values())
+        report: dict[str, Any] = {
+            "scenario": scenario,
+            "segments": {
+                name: {
+                    "chars": len(text),
+                    "ratio": (len(text) / text_chars if text_chars else 0.0),
+                    "preview": text[:240],
+                }
+                for name, text in segments.items()
+            },
+            "text_chars": text_chars,
+            "wire_json_chars": len(
+                json.dumps(wire_payload, ensure_ascii=False, separators=(",", ":"))
+            ),
+            "privacy_check": {"ok": privacy_ok, "violations": violations},
+        }
+        return report, privacy_ok
+
+
+def run_inspect_prompt(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="离线透视生产 Prompt 上下文")
+    parser.add_argument(
+        "--scenario",
+        default="group_normal",
+        choices=("owner_dm_low_battery", "group_normal", "public_bili"),
+    )
+    args = parser.parse_args(argv)
+    try:
+        report, privacy_ok = _inspect_prompt_report(args.scenario)
+    except Exception as exc:
+        print(f"inspect-prompt 失败：{type(exc).__name__}")
+        return 2
+
+    print(f"场景：{report['scenario']}")
+    for name, segment in report["segments"].items():
+        print(f"\n[{name}] 字符数={segment['chars']}")
+        print(segment["preview"])
+    print(f"\n纯文本字符数：{report['text_chars']}")
+    print(f"整包 JSON 字符数：{report['wire_json_chars']}")
+    print("隐私边界自检：通过" if privacy_ok else "隐私边界自检：失败")
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if privacy_ok else 1
+
+
 # === 3. 本地假 NapCat OneBot v11 WebSocket 服务器（端到端测试 main.py） ===
 async def run_mock_napcat(group_id: int) -> None:
     import websockets
@@ -191,7 +401,9 @@ async def run_mock_napcat(group_id: int) -> None:
 
     async def handler(ws: Any) -> None:
         connected_clients.add(ws)
-        print(f"\n[MockNapCat] 机器人已连接！当前测试群号={group_id}（请确保 .env 的 ALLOWED_GROUPS 包含 {group_id}）")
+        print(
+            f"\n[MockNapCat] 机器人已连接！当前测试群号={group_id}（请确保 .env 的 ALLOWED_GROUPS 包含 {group_id}）"
+        )
         await ws.send(
             json.dumps(
                 {
@@ -300,8 +512,12 @@ def main() -> None:
     elif mode == "mock-napcat":
         gid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 100001
         asyncio.run(run_mock_napcat(gid))
+    elif mode == "inspect-prompt":
+        raise SystemExit(run_inspect_prompt(sys.argv[2:]))
     else:
-        print("未知模式，请使用: unit [pattern] | chat | mock-napcat")
+        print(
+            "未知模式，请使用: unit [pattern] | chat | mock-napcat | inspect-prompt --scenario public_bili"
+        )
         sys.exit(1)
 
 

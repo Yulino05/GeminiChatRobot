@@ -38,7 +38,9 @@ class TestConfigHotReload(unittest.TestCase):
             self.assertIsInstance(cfg.safety_config, SafetyConfig)
             self.assertEqual(cfg.path_config.env_path, tmp_env)
             self.assertEqual(cfg.llm_config.model, "snapshot-model")
-            self.assertEqual(cfg.platform_config.enable_bili_auto_browse, cfg.enable_bili_auto_browse)
+            self.assertEqual(
+                cfg.platform_config.enable_bili_auto_browse, cfg.enable_bili_auto_browse
+            )
             self.assertEqual(
                 cfg.memory_config.enable_cross_platform_identity_links,
                 cfg.enable_cross_platform_identity_links,
@@ -73,7 +75,8 @@ class TestConfigHotReload(unittest.TestCase):
                 "RANDOM_REPLY_PROBABILITY=0.15\n"
                 "GROUP_REPLY_PROBABILITIES=111：0.02，bilibili:group:90001:0\nGROUP_COOLDOWN_SECONDS=10\n"
                 "DIRECT_COOLDOWN_SECONDS=3.5\nREPLY_DELAY_SECONDS=1.5~4.0\n"
-                "GROUP_COOLDOWNS=qq:group:111：3，222:30\nCONTEXT_LIMIT=abc\nAUTO_CAPTION_IMAGES=true\n",
+                "GROUP_COOLDOWNS=qq:group:111：3，222:30\nCONTEXT_LIMIT=abc\nAUTO_CAPTION_IMAGES=true\n"
+                "ENABLE_TOKEN_LEDGER=true\n",
                 encoding="utf-8",
             )
             self.assertTrue(cfg.reload_if_changed())
@@ -91,6 +94,7 @@ class TestConfigHotReload(unittest.TestCase):
             self.assertEqual(cfg.get_group_cooldown("qq:group:333"), 10.0)
             self.assertEqual(cfg.context_limit, 20)
             self.assertTrue(cfg.auto_caption_images)
+            self.assertTrue(cfg.enable_token_ledger)
             self.assertFalse(cfg.reload_if_changed())
 
     def test_v2_harness_switches_and_pull_mode_override(self) -> None:
