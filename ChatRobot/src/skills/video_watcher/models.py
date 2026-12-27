@@ -38,7 +38,7 @@ class VideoReport:
     @classmethod
     def from_cache_payload(cls, payload: Mapping[str, Any]) -> VideoReport:
         source_platform = str(payload.get("source_platform", BILI_SOURCE_PLATFORM))
-        source_id = str(payload.get("source_id") or payload.get("bvid") or "")
+        source_id = str(payload.get("source_id") or "")
         return cls(
             source_id=source_id,
             title=str(payload.get("title", "")),

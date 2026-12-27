@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 from adapters.qq.adapter import QQAdapter
-from adapters.qq.factory import rollback_qq_adapter
 from core.config import Settings
 from integrations.onebot_v11.protocols import OneBotEvent
 
@@ -60,26 +59,6 @@ class _Gateway:
         self.close_calls += 1
 
 
-class _Factory:
-    def __init__(self, replacement: Any) -> None:
-        self.replacement = replacement
-        self.calls: list[str] = []
-
-    def build(self, cfg: Any, brain: Any, *, impl: str) -> Any:
-        del cfg, brain
-        self.calls.append(impl)
-        return self.replacement
-
-
-class _FailingLegacyFactory(_Factory):
-    def build(self, cfg: Any, brain: Any, *, impl: str) -> Any:
-        self.calls.append(impl)
-        if impl == "legacy":
-            raise RuntimeError("legacy construction failed")
-        del cfg, brain
-        return self.replacement
-
-
 def _settings() -> Settings:
     return Settings(env_path=Path(".env.phase2-lifecycle-missing"))
 
@@ -99,17 +78,6 @@ class TestQQAdapterLifecycle(unittest.IsolatedAsyncioTestCase):
         await adapter.close()
         await adapter.close()
         self.assertEqual(gateway.close_calls, 1)
-
-    async def test_rollback_closes_current_before_building_legacy(self) -> None:
-        gateway = _Gateway()
-        current = QQAdapter(_settings(), _Brain(), gateway)
-        replacement = object()
-        factory = _Factory(replacement)
-        result = await rollback_qq_adapter(current, factory, _settings(), _Brain())
-        self.assertIs(result, replacement)
-        self.assertEqual(factory.calls, ["legacy"])
-        self.assertEqual(gateway.close_calls, 1)
-        self.assertTrue(current.is_stopped)
 
     async def test_modular_event_callback_remains_off_core_gateway_internals(self) -> None:
         brain = _Brain()
@@ -133,12 +101,3 @@ class TestQQAdapterLifecycle(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.sleep(0)
         self.assertEqual(brain.messages[0][0].session_id, "qq:group:100001")
-
-    async def test_rollback_rebuilds_modular_if_legacy_creation_fails(self) -> None:
-        gateway = _Gateway()
-        current = QQAdapter(_settings(), _Brain(), gateway)
-        replacement = object()
-        factory = _FailingLegacyFactory(replacement)
-        result = await rollback_qq_adapter(current, factory, _settings(), _Brain())
-        self.assertIs(result, replacement)
-        self.assertEqual(factory.calls, ["legacy", "modular"])

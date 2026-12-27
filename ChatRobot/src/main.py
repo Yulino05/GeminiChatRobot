@@ -15,7 +15,7 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from adapters import PlatformAdapter
+from adapters import ChannelAdapter
 from adapters.bilibili import BilibiliAdapter
 from adapters.qq.factory import build_qq_adapter
 from core.brain import BotBrain
@@ -29,7 +29,9 @@ _ERROR_LOG_BACKUP_DAYS: int = 14
 _HTTP_LOG_BACKUP_DAYS: int = 3
 # 归入 logs/http.log 且在终端与 logs/bot.log 中过滤常规 INFO 刷屏的第三方底层日志前缀
 _CONSOLE_QUIET_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "google_genai.models")
-_MODEL_TAIL_RE = re.compile(r"(\((?:minimal|low|medium|high|xhigh)\s+\d+(?:\.\d+)?s(?:\s*·\s*思\d+)?\))$")
+_MODEL_TAIL_RE = re.compile(
+    r"(\((?:minimal|low|medium|high|xhigh)\s+\d+(?:\.\d+)?s(?:\s*·\s*思\d+)?\))$"
+)
 
 
 def _enable_windows_ansi() -> bool:
@@ -48,7 +50,9 @@ def _enable_windows_ansi() -> bool:
         handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
         mode = ctypes.c_uint32()
         if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            kernel32.SetConsoleMode(
+                handle, mode.value | 0x0004
+            )  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
         err_handle = kernel32.GetStdHandle(-12)  # STD_ERROR_HANDLE
         if kernel32.GetConsoleMode(err_handle, ctypes.byref(mode)):
             kernel32.SetConsoleMode(err_handle, mode.value | 0x0004)
@@ -173,7 +177,11 @@ def _setup_logging(
         主程序专用 Logger 实例。
     """
     root_logger = target_logger if target_logger is not None else logging.getLogger()
-    write_files = (not _is_running_under_tests()) if enable_file_handlers is None else bool(enable_file_handlers)
+    write_files = (
+        (not _is_running_under_tests())
+        if enable_file_handlers is None
+        else bool(enable_file_handlers)
+    )
 
     if not root_logger.handlers:
         file_fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -333,12 +341,16 @@ async def main() -> None:
         )
         sys.exit(1)
 
-    bili_auth = BiliAuthManager(settings.bili_credentials_path) if settings.enable_bilibili_adapter else None
+    bili_auth = (
+        BiliAuthManager(settings.bili_credentials_path)
+        if settings.enable_bilibili_adapter
+        else None
+    )
     bili_client = BilibiliClient(auth=bili_auth) if bili_auth is not None else None
     brain = BotBrain(settings, video_source_client=bili_client)
     qq_adapter = build_qq_adapter(settings, brain)
     napcat_adapter = cast(_QQStartupAdapter, qq_adapter)
-    adapters: list[PlatformAdapter] = [
+    adapters: list[ChannelAdapter] = [
         qq_adapter,
     ]
     bili_adapter: BilibiliAdapter | None = None

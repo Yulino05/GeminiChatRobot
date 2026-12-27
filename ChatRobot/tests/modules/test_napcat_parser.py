@@ -1,11 +1,15 @@
-"""OneBot v11 消息解析与跨平台命名空间 ID 映射单元测试。"""
+"""OneBot v11 消息解析（Array + CQ 码，保留 D-12）与跨平台命名空间 ID 映射单元测试。"""
 
 from __future__ import annotations
 
 import unittest
 
 import tests  # noqa: F401
-from adapters import parse_group_message_event, parse_private_message_event
+from adapters.qq.adapter import _group_event_to_incoming, _private_event_to_incoming
+from integrations.onebot_v11.parser import (
+    parse_group_message_event,
+    parse_private_message_event,
+)
 
 
 class TestNapCatParser(unittest.TestCase):
@@ -20,19 +24,24 @@ class TestNapCatParser(unittest.TestCase):
                 {"type": "reply", "data": {"id": "501"}},
                 {"type": "at", "data": {"qq": "99999"}},
                 {"type": "text", "data": {"text": " 锐评一下这张图"}},
-                {"type": "image", "data": {"url": "https://example.com/a.png", "summary": "[动画表情]"}},
-                {"type": "mface", "data": {"url": "https://example.com/b.gif", "summary": "[猫猫震惊]"}},
+                {
+                    "type": "image",
+                    "data": {"url": "https://example.com/a.png", "summary": "[动画表情]"},
+                },
+                {
+                    "type": "mface",
+                    "data": {"url": "https://example.com/b.gif", "summary": "[猫猫震惊]"},
+                },
             ],
         }
         parsed = parse_group_message_event(array_event)
         self.assertTrue(parsed.is_at_bot)
-        self.assertEqual(parsed.session_id, "qq:group:100001")
-        self.assertEqual(parsed.reply_message_id, 501)
+        self.assertEqual(parsed.reply_message_id, "501")
         self.assertEqual(parsed.nickname, "卡丘大王")
         self.assertEqual(parsed.text, "锐评一下这张图")
         self.assertEqual(len(parsed.image_urls), 2)
 
-        incoming = parsed.to_incoming()
+        incoming = _group_event_to_incoming(parsed)
         self.assertEqual(incoming.session_id, "qq:group:100001")
         self.assertEqual(incoming.user_id, "qq:user:20001")
         self.assertEqual(incoming.self_id, "qq:user:99999")
@@ -48,7 +57,7 @@ class TestNapCatParser(unittest.TestCase):
         }
         parsed_cq = parse_group_message_event(cq_event)
         self.assertTrue(parsed_cq.is_at_bot)
-        self.assertEqual(parsed_cq.image_urls, ["https://example.com/c.jpg"])
+        self.assertEqual(parsed_cq.image_urls, ("https://example.com/c.jpg",))
 
     def test_parse_private_message(self) -> None:
         private_event = {
@@ -59,10 +68,11 @@ class TestNapCatParser(unittest.TestCase):
             "message": [{"type": "text", "data": {"text": "私聊测试一下"}}],
         }
         parsed_priv = parse_private_message_event(private_event)
-        self.assertEqual(parsed_priv.session_id, "qq:dm:10000001")
         self.assertEqual(parsed_priv.nickname, "主人")
         self.assertEqual(parsed_priv.text, "私聊测试一下")
-        self.assertEqual(parsed_priv.to_incoming().user_id, "qq:user:10000001")
+        incoming = _private_event_to_incoming(parsed_priv)
+        self.assertEqual(incoming.session_id, "qq:dm:10000001")
+        self.assertEqual(incoming.user_id, "qq:user:10000001")
 
 
 if __name__ == "__main__":

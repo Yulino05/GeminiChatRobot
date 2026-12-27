@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from adapters.base import AdapterCapabilities, PlatformAdapter
-from adapters.napcat import NapCatAdapter
+from adapters.qq import QQAdapter
 from core.config import PERSONAS_DIR, Settings
 from core.identifiers import is_owner_dm
 from core.memory import LATEST_SCHEMA_VERSION, MemoryStore, apply_migrations, get_schema_version
@@ -77,25 +77,12 @@ class TestInstanceManager(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 准备一份既有旧库
-            legacy_db = root / "legacy_memory.db"
-            legacy_store = MemoryStore(legacy_db)
-            legacy_store.save_message(
-                session_id="qq:group:100001",
-                user_id="qq:user:20001",
-                nickname="测试群友",
-                role="user",
-                content="历史聊天记录不能丢",
-            )
-            legacy_store.close()
-
             mgr = InstanceManager(personas_dir, instances_dir)
-            sealed = mgr.seal("jiqimao", "jiqimao_main", legacy_db_path=legacy_db)
+            sealed = mgr.seal("jiqimao", "jiqimao_main")
 
             self.assertTrue(sealed.snapshot_path.is_file())
             self.assertTrue((sealed.instance_dir / "knowledge" / "auto_learned").is_dir())
             self.assertTrue((sealed.instance_dir / "snapshots").is_dir())
-            self.assertTrue((sealed.instance_dir / "memory.db").is_file())
             self.assertEqual(len(sealed.sha256), 64)
 
             # 重复封存同一实例必须报错
@@ -104,25 +91,20 @@ class TestInstanceManager(unittest.TestCase):
 
             # 修改源 persona.md 不影响已封存实例
             src_persona_file.write_text(
-                src_persona_file.read_text(encoding="utf-8").replace("mood_baseline: 65", "mood_baseline: 20"),
+                src_persona_file.read_text(encoding="utf-8").replace(
+                    "mood_baseline: 65", "mood_baseline: 20"
+                ),
                 encoding="utf-8",
             )
             verified = mgr.verify_snapshot("jiqimao_main")
             self.assertEqual(verified.sha256, sealed.sha256)
             self.assertAlmostEqual(verified.preset.knobs.mood_baseline, 65.0)
 
-            # 无损继承旧库数据
-            inst_store = MemoryStore(sealed.instance_dir / "memory.db")
-            try:
-                recent = inst_store.get_recent_messages("qq:group:100001", limit=5)
-                self.assertEqual(len(recent), 1)
-                self.assertEqual(recent[0].content, "历史聊天记录不能丢")
-            finally:
-                inst_store.close()
-
             # 篡改 id_snapshot.md 必须触发校验异常
             os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
-            tampered = sealed.snapshot_path.read_text(encoding="utf-8").replace("猫娘伙伴", "机器助手")
+            tampered = sealed.snapshot_path.read_text(encoding="utf-8").replace(
+                "猫娘伙伴", "机器助手"
+            )
             sealed.snapshot_path.write_text(tampered, encoding="utf-8")
             with self.assertRaises(SnapshotTamperedError):
                 mgr.verify_snapshot("jiqimao_main")
@@ -151,7 +133,7 @@ class TestInstanceManager(unittest.TestCase):
         self.assertFalse(default_caps.supports_markdown)
         self.assertIsNone(default_caps.proactive_window_hours)
 
-        qq_caps = NapCatAdapter.capabilities
+        qq_caps = QQAdapter.capabilities
         self.assertTrue(qq_caps.supports_proactive)
         self.assertFalse(qq_caps.is_public_channel)
         self.assertFalse(qq_caps.supports_markdown)
@@ -191,7 +173,13 @@ class TestInstanceManager(unittest.TestCase):
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     ).fetchall()
                 }
-                for expected in ("schema_version", "global_state", "self_timeline", "interests", "media_cache"):
+                for expected in (
+                    "schema_version",
+                    "global_state",
+                    "self_timeline",
+                    "interests",
+                    "media_cache",
+                ):
                     self.assertIn(expected, tables)
 
                 msgs = store2.get_recent_messages("qq:dm:10001", limit=10)
@@ -210,7 +198,7 @@ class TestInstanceManager(unittest.TestCase):
                 "\n".join(
                     [
                         "ACTIVE_INSTANCE_ID=jiqimao_main",
-                        "OWNER_IDS=qq:user:12345,tg:user:888",
+                        "OWNER_QQ=qq:user:12345,tg:user:888",
                         "GEMINI_MODEL=custom-chat-model",
                         "GEMINI_BG_MODEL=custom-bg-model",
                         "GEMINI_CHAT_TEMPERATURE=0.9",

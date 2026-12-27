@@ -27,7 +27,7 @@ from core.pacing import (
     split_human_bubbles,
 )
 from core.persona.state_math import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
-from core.protocol import IncomingMessage, PlatformAdapter, PublishGate, SessionScope
+from core.protocol import ChannelAdapter, IncomingMessage, PublishGate, SessionScope
 from core.reply_context import (
     build_anti_repetition_hint,
     build_native_multiturn_contents,
@@ -49,11 +49,12 @@ _GROUP_RELATIONS_LIMIT: int = 10
 _STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
 _LOG_REPLY_PREVIEW_CHARS: int = 80
 
+
 @dataclass
 class _PendingMessageItem:
     """连发合并缓冲队列中的单条待回复消息快照。"""
 
-    adapter: PlatformAdapter
+    adapter: ChannelAdapter
     platform: str
     session_id: SessionId
     target_id: str
@@ -116,7 +117,7 @@ class ReplyPipeline:
 
     @staticmethod
     def make_pending_item(
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         msg: IncomingMessage,
         display_content: str,
         row_id: int,
@@ -176,7 +177,7 @@ class ReplyPipeline:
 
     async def collect_quoted_and_images(
         self,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         session_id: SessionId,
         items: list[_PendingMessageItem],
     ) -> tuple[str, list[PreparedImage], set[ExternalMessageId]]:
@@ -218,9 +219,7 @@ class ReplyPipeline:
         b = self._brain
         burst_row_ids = {it.row_id for it in items}
         max_age_sec = (
-            int(b.cfg.context_max_age_hours * 3600)
-            if b.cfg.context_max_age_hours > 0
-            else None
+            int(b.cfg.context_max_age_hours * 3600) if b.cfg.context_max_age_hours > 0 else None
         )
         fetch_limit = (
             max(b.cfg.context_limit * 2, _MIN_ATTENTION_FETCH_LIMIT)
@@ -264,7 +263,7 @@ class ReplyPipeline:
     async def deliver_reply_and_record(
         self,
         *,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         session_id: SessionId,
         items: list[_PendingMessageItem],
         summary: _BurstSummary,
@@ -310,9 +309,7 @@ class ReplyPipeline:
             has_reply_text=bool(reply_text),
             has_sticker=bool(sticker_path and sticker_category),
             split_enabled=b.cfg.split_reply_bubbles,
-            skill_disables_split=bool(
-                skill_injection and skill_injection.disable_bubble_split
-            ),
+            skill_disables_split=bool(skill_injection and skill_injection.disable_bubble_split),
         )
         publish_decision = publish_result.value
         disable_split = not bool(publish_decision and publish_decision.split_bubbles)
@@ -362,17 +359,29 @@ class ReplyPipeline:
             replied_user_ids=[uid for uid, _ in summary.unique_senders],
         )
         b.actions.notify_bot_replied(session_id)
-        if not is_private and not adapter.capabilities.is_public_channel and b.cfg.enable_windowed_listening:
+        if (
+            not is_private
+            and not adapter.capabilities.is_public_channel
+            and b.cfg.enable_windowed_listening
+        ):
             b.listening_window.renew_direct_if_active(session_id, now_ts=time.time())
         b._reply_count += 1
-        if not is_private and b.cfg.bot_peer_users and any(it.user_id in b.cfg.bot_peer_users for it in items):
+        if (
+            not is_private
+            and b.cfg.bot_peer_users
+            and any(it.user_id in b.cfg.bot_peer_users for it in items)
+        ):
             rounds, tripped = b.peer_breaker.record_peer_reply(
-                session_id, max_rounds=b.cfg.bot_peer_max_rounds, cooldown_seconds=b.cfg.bot_peer_cooldown_seconds
+                session_id,
+                max_rounds=b.cfg.bot_peer_max_rounds,
+                cooldown_seconds=b.cfg.bot_peer_cooldown_seconds,
             )
             if tripped:
                 logger.info(
                     "[%s] 与友军机器人互聊已达 %d 轮上限，自动进入 %.0fs 互聊冷却",
-                    session_id, rounds, b.cfg.bot_peer_cooldown_seconds,
+                    session_id,
+                    rounds,
+                    b.cfg.bot_peer_cooldown_seconds,
                 )
 
         joined_reply = "\n".join(bubbles)
@@ -380,14 +389,26 @@ class ReplyPipeline:
         if sticker_category and sticker_path is not None:
             log_reply = f"{log_reply} [已发图:{sticker_category}]".strip()
         b.memory.save_message(
-            session_id=session_id, message_id=sent_msg_id, user_id=last_item.self_id,
-            nickname=b.cfg.bot_name, role="assistant", content=joined_reply or "（发了一张表情包）",
+            session_id=session_id,
+            message_id=sent_msg_id,
+            user_id=last_item.self_id,
+            nickname=b.cfg.bot_name,
+            role="assistant",
+            content=joined_reply or "（发了一张表情包）",
         )
         merged_tag = f"合并{len(items)}条/" if len(items) > 1 else ""
         preview = log_reply.replace("\n", " ")[:_LOG_REPLY_PREVIEW_CHARS]
         mode = "私聊" if is_private else ("直呼" if is_direct else "插话")
         tail_suffix = f" {llm_tail}" if llm_tail else ""
-        logger.info("[%s] 回复 %s (%s%s): %s%s", session_id, summary.current_sender, merged_tag, mode, preview, tail_suffix)
+        logger.info(
+            "[%s] 回复 %s (%s%s): %s%s",
+            session_id,
+            summary.current_sender,
+            merged_tag,
+            mode,
+            preview,
+            tail_suffix,
+        )
 
     async def flush_burst(
         self,
@@ -436,7 +457,7 @@ class ReplyPipeline:
                 profile_uids = set()
             elif effective_profiles_mode == "minimal":
                 recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
-                profile_uids = ({it.user_id for it in items} | recent_uids)
+                profile_uids = {it.user_id for it in items} | recent_uids
             profiles = b.memory.get_profiles_for_users(session_id, list(profile_uids))
             if not is_private:
                 # 当前对话对象已在 speaker_cards 展开，群成员档案区只保留其余成员，避免完整重复。
@@ -477,9 +498,14 @@ class ReplyPipeline:
                 if m.role == "user" and (m.content or "").strip()
             ][-_MEME_SCAN_RECENT_MESSAGES:]
             lore_context = ""
-            if b.cfg.enable_persona_lore and not suppress_casual_extras and not adapter.capabilities.is_public_channel:
+            if (
+                b.cfg.enable_persona_lore
+                and not suppress_casual_extras
+                and not adapter.capabilities.is_public_channel
+            ):
                 recent_user_texts = [
-                    m.content for m in recent_without_current[-b.cfg.persona_lore_scan_messages:]
+                    m.content
+                    for m in recent_without_current[-b.cfg.persona_lore_scan_messages :]
                     if m.role == "user"
                 ]
                 matched_lore = b.persona_lore.match(
@@ -560,7 +586,10 @@ class ReplyPipeline:
             recent_timeline = b.memory.timeline.get_recent_events(limit=4)
             recent_event_is_allowed = (not b.cfg.enable_memory_pull_tools) and (
                 not recent_without_current
-                or any(_memory_event_is_related(summary.current_content, ev.first_person_summary) for ev in recent_timeline)
+                or any(
+                    _memory_event_is_related(summary.current_content, ev.first_person_summary)
+                    for ev in recent_timeline
+                )
             )
             relevant_timeline = recent_timeline if recent_event_is_allowed else []
             slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
@@ -571,7 +600,10 @@ class ReplyPipeline:
                     somatic_cue = "有点饿"
                 elif state_snapshot.satiety >= SATIETY_FULL_THRESHOLD:
                     somatic_cue = "吃撑了"
-                elif state_snapshot.activity_mode in {"休眠", "犯困"} or state_snapshot.energy <= 35.0:
+                elif (
+                    state_snapshot.activity_mode in {"休眠", "犯困"}
+                    or state_snapshot.energy <= 35.0
+                ):
                     somatic_cue = "困意明显"
                 dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
                     tone_cue,
@@ -600,7 +632,9 @@ class ReplyPipeline:
                         else anti_repeat_hint
                     )
             if lore_context:
-                dynamic_tail_cue = f"{dynamic_tail_cue}\n{lore_context}" if dynamic_tail_cue else lore_context
+                dynamic_tail_cue = (
+                    f"{dynamic_tail_cue}\n{lore_context}" if dynamic_tail_cue else lore_context
+                )
             changelog_context = (
                 b.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
                 if (is_direct and b.changelog.is_update_query(query_text))

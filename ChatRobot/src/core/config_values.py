@@ -163,10 +163,10 @@ def _parse_reply_verbosity(raw: str, fallback: str = "auto") -> str:
     return fallback
 
 
-_VALID_QQ_ADAPTER_IMPLS: frozenset[str] = frozenset({"legacy", "modular"})
+_VALID_QQ_ADAPTER_IMPLS: frozenset[str] = frozenset({"modular"})
 
 
-def _parse_qq_adapter_impl(raw: str, fallback: str = "legacy") -> str:
+def _parse_qq_adapter_impl(raw: str, fallback: str = "modular") -> str:
     """Parse the startup-only QQ adapter implementation switch."""
 
     value = (raw or "").strip().lower()
@@ -175,7 +175,7 @@ def _parse_qq_adapter_impl(raw: str, fallback: str = "legacy") -> str:
     if value in _VALID_QQ_ADAPTER_IMPLS:
         return value
     logger.warning(
-        ".env 中 QQ_ADAPTER_IMPL=%r 无效（可选 legacy/modular），回退 %s",
+        ".env 中 QQ_ADAPTER_IMPL=%r 无效（当前仅支持 modular），回退 %s",
         raw,
         fallback,
     )

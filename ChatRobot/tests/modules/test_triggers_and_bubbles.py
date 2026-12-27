@@ -6,7 +6,7 @@ import unittest
 
 import tests  # noqa: F401
 from actions import RepeatDetector
-from adapters import parse_group_message_event
+from adapters.qq.adapter import _group_event_to_incoming
 from core.pacing import (
     DynamicInterjectionTracker,
     GroupCooldown,
@@ -17,22 +17,25 @@ from core.pacing import (
     should_trigger_reply,
     split_human_bubbles,
 )
+from integrations.onebot_v11.parser import parse_group_message_event
 
 
 class TestTriggersAndBubbles(unittest.TestCase):
     def _sample_at_event(self):
-        return parse_group_message_event(
-            {
-                "group_id": 100001,
-                "user_id": 20001,
-                "self_id": 99999,
-                "message_id": 601,
-                "sender": {"card": "卡丘大王", "nickname": "卡丘"},
-                "message": [
-                    {"type": "at", "data": {"qq": "99999"}},
-                    {"type": "text", "data": {"text": " 锐评一下"}},
-                ],
-            }
+        return _group_event_to_incoming(
+            parse_group_message_event(
+                {
+                    "group_id": 100001,
+                    "user_id": 20001,
+                    "self_id": 99999,
+                    "message_id": 601,
+                    "sender": {"card": "卡丘大王", "nickname": "卡丘"},
+                    "message": [
+                        {"type": "at", "data": {"qq": "99999"}},
+                        {"type": "text", "data": {"text": " 锐评一下"}},
+                    ],
+                }
+            )
         )
 
     def test_cooldown_and_direct_trigger(self) -> None:
@@ -58,17 +61,19 @@ class TestTriggersAndBubbles(unittest.TestCase):
         self.assertFalse(cd.can_reply(100002, is_direct=False))
 
     def test_reply_to_bot_is_direct_trigger(self) -> None:
-        plain_msg = parse_group_message_event(
-            {
-                "post_type": "message",
-                "message_type": "group",
-                "group_id": 100001,
-                "user_id": 20002,
-                "self_id": 99999,
-                "message_id": 701,
-                "sender": {"nickname": "群友甲"},
-                "message": [{"type": "text", "data": {"text": "那然后呢"}}],
-            }
+        plain_msg = _group_event_to_incoming(
+            parse_group_message_event(
+                {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 100001,
+                    "user_id": 20002,
+                    "self_id": 99999,
+                    "message_id": 701,
+                    "sender": {"nickname": "群友甲"},
+                    "message": [{"type": "text", "data": {"text": "那然后呢"}}],
+                }
+            )
         )
         trig, direct = should_trigger_reply(
             parsed=plain_msg,
@@ -160,12 +165,23 @@ class TestTriggersAndBubbles(unittest.TestCase):
         self.assertFalse(is_pass_reply("这把可以直接 pass 掉啦"))
 
         rep = RepeatDetector()
-        self.assertIsNone(rep.observe_and_should_repeat(group_id=100001, user_id=1, text="草", probability=1.0))
-        self.assertIsNone(rep.observe_and_should_repeat(group_id=100001, user_id=1, text="草", probability=1.0))
-        self.assertEqual(rep.observe_and_should_repeat(group_id=100001, user_id=2, text="草", probability=1.0), "草")
-        self.assertIsNone(rep.observe_and_should_repeat(group_id=100001, user_id=3, text="草", probability=1.0))
         self.assertIsNone(
-            rep.observe_and_should_repeat(group_id=100001, user_id=5, text="[图片/表情包]", probability=1.0)
+            rep.observe_and_should_repeat(group_id=100001, user_id=1, text="草", probability=1.0)
+        )
+        self.assertIsNone(
+            rep.observe_and_should_repeat(group_id=100001, user_id=1, text="草", probability=1.0)
+        )
+        self.assertEqual(
+            rep.observe_and_should_repeat(group_id=100001, user_id=2, text="草", probability=1.0),
+            "草",
+        )
+        self.assertIsNone(
+            rep.observe_and_should_repeat(group_id=100001, user_id=3, text="草", probability=1.0)
+        )
+        self.assertIsNone(
+            rep.observe_and_should_repeat(
+                group_id=100001, user_id=5, text="[图片/表情包]", probability=1.0
+            )
         )
 
 

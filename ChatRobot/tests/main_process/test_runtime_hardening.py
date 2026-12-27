@@ -1,35 +1,42 @@
 from __future__ import annotations
 
 import asyncio
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import patch
+from typing import Any
 
 import tests  # noqa: F401
-from adapters.napcat import NapCatAdapter
-from core.brain import BotBrain
-from core.config import Settings
+from integrations.napcat.gateway import NapCatQQGateway, NapCatTransport
 from main import _run_bili_startup_credential_check
 
 
-class _Brain(BotBrain):
-    def __init__(self) -> None:
-        pass
+class _FakeStartupAdapter:
+    def __init__(self, *, stopped: bool = False) -> None:
+        self._connected = asyncio.Event()
+        self._stopped = stopped
 
-    def register_adapter(self, adapter: object) -> None:
-        return None
+    @property
+    def is_stopped(self) -> bool:
+        return self._stopped
+
+    async def wait_until_connected(self, timeout: float = 15.0) -> bool:
+        if self._stopped:
+            return False
+        try:
+            await asyncio.wait_for(self._connected.wait(), timeout=timeout)
+        except TimeoutError:
+            return False
+        return self._connected.is_set() and not self._stopped
 
 
 class _EmptyWebSocket:
     def __init__(self) -> None:
         self.closed = False
 
-    def __aiter__(self) -> _EmptyWebSocket:
-        return self
+    async def recv(self) -> str:
+        raise ConnectionError("closed")
 
-    async def __anext__(self) -> str:
-        raise StopAsyncIteration
+    async def send(self, payload: str) -> None:
+        del payload
 
     async def close(self) -> None:
         self.closed = True
@@ -47,84 +54,82 @@ class _ConnectionContext:
 
 
 class TestRuntimeHardening(unittest.IsolatedAsyncioTestCase):
-    async def test_napcat_clean_close_uses_backoff_before_reconnect(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env_path = Path(td) / ".env"
-            env_path.write_text("NAPCAT_WS_URL=ws://127.0.0.1:1\n", encoding="utf-8")
-            adapter = NapCatAdapter(Settings(env_path=env_path), _Brain())
-            ws = _EmptyWebSocket()
-            delays: list[float] = []
+    async def test_gateway_clean_close_uses_backoff_before_reconnect(self) -> None:
+        ws = _EmptyWebSocket()
+        transport = NapCatTransport(
+            "ws://127.0.0.1:1",
+            connect_factory=lambda _url, **_kwargs: _ConnectionContext(ws),
+        )
+        gateway = NapCatQQGateway(transport)
+        delays: list[float] = []
+        stop_event = asyncio.Event()
 
-            async def _sleep(delay: float) -> None:
-                delays.append(delay)
-                adapter._stop_event.set()
+        async def _fake_wait_for_stop(_event: asyncio.Event, delay: float) -> bool:
+            delays.append(delay)
+            stop_event.set()
+            return True
 
-            with (
-                patch("adapters.napcat.websockets.connect", return_value=_ConnectionContext(ws)),
-                patch("adapters.napcat.asyncio.sleep", side_effect=_sleep),
-            ):
-                await adapter.run_forever()
+        gateway._wait_for_stop = _fake_wait_for_stop
 
-            self.assertEqual(delays, [2.0])
-            self.assertFalse(adapter._pending_echoes)
+        async def _on_event(event: Any) -> None:
+            del event
 
-    async def test_napcat_close_sets_stop_signal_and_closes_websocket(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env_path = Path(td) / ".env"
-            env_path.write_text("NAPCAT_WS_URL=ws://127.0.0.1:1\n", encoding="utf-8")
-            adapter = NapCatAdapter(Settings(env_path=env_path), _Brain())
-            ws = _EmptyWebSocket()
-            adapter._ws = ws
-            await adapter.close()
-            self.assertTrue(adapter._stop_event.is_set())
-            self.assertTrue(ws.closed)
-            self.assertIsNone(adapter._ws)
+        await gateway.run_forever(_on_event, stop_event=stop_event)
 
-    async def test_bili_startup_credential_check_waits_for_napcat_connection(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env_path = Path(td) / ".env"
-            env_path.write_text("NAPCAT_WS_URL=ws://127.0.0.1:1\n", encoding="utf-8")
-            adapter = NapCatAdapter(Settings(env_path=env_path), _Brain())
-            events: list[str] = []
+        self.assertEqual(delays, [2.0])
+        self.assertTrue(ws.closed)
 
-            class _FakeBiliAdapter:
-                async def refresh_credentials_if_needed(self) -> None:
-                    events.append("bili_refresh")
+    async def test_gateway_close_sets_stop_signal_and_closes_transport(self) -> None:
+        ws = _EmptyWebSocket()
+        transport = NapCatTransport(
+            "ws://127.0.0.1:1",
+            connect_factory=lambda _url, **_kwargs: _ConnectionContext(ws),
+        )
+        await transport.connect()
+        gateway = NapCatQQGateway(transport)
+        await gateway.close()
+        self.assertTrue(gateway.is_stopped)
+        self.assertTrue(ws.closed)
+        self.assertFalse(transport.connected)
 
-            async def _connect_soon() -> None:
-                await asyncio.sleep(0.01)
-                events.append("napcat_connected")
-                adapter._connected_event.set()
+    async def test_bili_startup_credential_check_waits_for_qq_connection(self) -> None:
+        adapter = _FakeStartupAdapter()
+        events: list[str] = []
 
-            await asyncio.gather(
-                _connect_soon(),
-                _run_bili_startup_credential_check(
-                    adapter,
-                    _FakeBiliAdapter(),
-                    timeout=1.0,
-                ),
-            )
-            self.assertEqual(events, ["napcat_connected", "bili_refresh"])
+        class _FakeBiliAdapter:
+            async def refresh_credentials_if_needed(self) -> None:
+                events.append("bili_refresh")
 
-    async def test_bili_startup_credential_check_skips_when_stopped(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env_path = Path(td) / ".env"
-            env_path.write_text("NAPCAT_WS_URL=ws://127.0.0.1:1\n", encoding="utf-8")
-            adapter = NapCatAdapter(Settings(env_path=env_path), _Brain())
-            called = False
+        async def _connect_soon() -> None:
+            await asyncio.sleep(0.01)
+            events.append("qq_connected")
+            adapter._connected.set()
 
-            class _FakeBiliAdapter:
-                async def refresh_credentials_if_needed(self) -> None:
-                    nonlocal called
-                    called = True
-
-            adapter._stop_event.set()
-            await _run_bili_startup_credential_check(
+        await asyncio.gather(
+            _connect_soon(),
+            _run_bili_startup_credential_check(
                 adapter,
                 _FakeBiliAdapter(),
-                timeout=0.5,
-            )
-            self.assertFalse(called)
+                timeout=1.0,
+            ),
+        )
+        self.assertEqual(events, ["qq_connected", "bili_refresh"])
+
+    async def test_bili_startup_credential_check_skips_when_stopped(self) -> None:
+        adapter = _FakeStartupAdapter(stopped=True)
+        called = False
+
+        class _FakeBiliAdapter:
+            async def refresh_credentials_if_needed(self) -> None:
+                nonlocal called
+                called = True
+
+        await _run_bili_startup_credential_check(
+            adapter,
+            _FakeBiliAdapter(),
+            timeout=0.5,
+        )
+        self.assertFalse(called)
 
 
 if __name__ == "__main__":

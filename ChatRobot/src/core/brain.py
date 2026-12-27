@@ -73,7 +73,7 @@ from core.persona import (
     StateEngine,
 )
 from core.profile_growth import ProfileGrowthService
-from core.protocol import IncomingMessage, PlatformAdapter
+from core.protocol import ChannelAdapter, IncomingMessage
 from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
 from core.trigger_policy import TriggerPolicy
 from platform_constants import BILI_PLATFORM_NAME
@@ -238,7 +238,7 @@ class BotBrain:
         # 单一事实源运行时状态（由 BotBrain 持有，三大协作器通过引用共享）
         self._runtime = BrainRuntime()
         self._bg_tasks = self._runtime.bg_tasks
-        self._adapters: dict[str, PlatformAdapter] = {}
+        self._adapters: dict[str, ChannelAdapter] = {}
         self._seen_unallowed_groups: set[SessionId] = set()
         self._seen_unallowed_users: set[UserId] = set()
         self._muted_sessions: set[SessionId] = set()
@@ -342,7 +342,7 @@ class BotBrain:
     def _build_self_knowledge_context(self, *, include_diary: bool = False) -> str:
         return self._trigger_policy.build_self_knowledge_context(include_diary=include_diary)
 
-    def register_adapter(self, adapter: PlatformAdapter) -> None:
+    def register_adapter(self, adapter: ChannelAdapter) -> None:
         """注册平台外设实例（供后台异常告警等主动私聊通知路由使用）。"""
         plat = (getattr(adapter, "platform_name", "") or "qq").strip().lower() or "qq"
         self._adapters[plat] = adapter
@@ -407,7 +407,7 @@ class BotBrain:
 
     async def _send_via_adapter_text(
         self,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         *,
         target_id: str,
         text: str,
@@ -424,7 +424,7 @@ class BotBrain:
 
     async def _send_via_adapter_image(
         self,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         *,
         target_id: str,
         image_path: Path,
@@ -447,7 +447,7 @@ class BotBrain:
 
     async def _resolve_quoted_message(
         self,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         session_id: SessionId,
         reply_message_id: ExternalMessageIdInput,
         self_id: UserId,
@@ -586,7 +586,7 @@ class BotBrain:
 
     def _build_action_context(
         self,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         *,
         platform: str,
         session_id: SessionId,
@@ -644,7 +644,7 @@ class BotBrain:
     async def _try_execute_tool_calls(
         self,
         *,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         reply_result: ChatReplyResult,
         items: list[_PendingMessageItem],
         current_content: str,
@@ -770,7 +770,7 @@ class BotBrain:
         await self._learning_scheduler.learning_loop()
 
     # === 统一入站分发入口 ===
-    async def handle_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
+    async def handle_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None:
         """全平台统一入站消息入口。"""
         self.register_adapter(adapter)
         if self.cfg.reload_if_changed():
@@ -788,12 +788,10 @@ class BotBrain:
         else:
             await self._handle_group_incoming(msg, adapter)
 
-    async def _handle_group_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
+    async def _handle_group_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None:
         await self._trigger_policy.handle_group_incoming(msg, adapter)
 
-    async def _handle_private_incoming(
-        self, msg: IncomingMessage, adapter: PlatformAdapter
-    ) -> None:
+    async def _handle_private_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None:
         await dispatch_private_message(self, msg, adapter)
 
     async def shutdown(self) -> None:

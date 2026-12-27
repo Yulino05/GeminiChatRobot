@@ -4,6 +4,14 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.6.0 | 2026-12-28 | 开源工程护栏、可观测性工具链与双轨模型网关
+- **工程护栏与离线 CI**：新增架构依赖、命名、提示词与模型配置守卫，统一 `ruff`、`mypy`、`unittest` 的离线验收口径，并通过 `tools/verify_offline.py` 与 GitHub Actions 工作流执行；补齐 `.editorconfig`、`.gitattributes` 和缓存忽略规则
+- **可观测性与自助排错**：新增按 UTC 日期写入的脱敏 `TokenLedger`、`dev_cli.py inspect-prompt` Prompt 透视和 `simulate_state.py` 七日状态机仿真器，复用生产上下文与状态机逻辑
+- **双轨模型网关**：抽离供应商无关的 `LLMProvider` 协议与中性 DTO，保持 Gemini 原生通道为默认路径，新增可选的 OpenAI-compatible 通道，统一接入失败静默降级、错误脱敏、Token 账本和幂等关闭
+- **离线评测闭环**：新增脱敏 `golden_dataset.json`，`eval_replay.py` 支持 `--dry-run`、受控 `--live` 和本地 `--compare` 报告，公共 CI 严格不调用真实模型
+- **兼容项与历史债务收口**：在 `QQ_ADAPTER_IMPL=modular` 实机跑稳后，彻底移除 D-05/06/07（`USE_NATIVE_MULTITURN` / `OWNER_IDS` / `CONTEXT_MODE=legacy_split`）、D-01/02（`napcat_legacy.py` / `napcat.py` / `napcat_parser.py` 及旧导入包装）、D-03（核心层与 `main.py` 统一使用 `ChannelAdapter`）及 D-08/09/10/11（旧 `bvid` 缓存回退、`preset.md` / `legacy_db_path` 兼容、旧 v1 整型 ID 迁移与 v1→v4 历史增量迁移，新库直接初始化完整 `schema v5`）；保留 D-12（CQ 码解析）与 D-13（B 站凭证大小写键兼容）
+- **离线验收**：全量离线单测 262 项全部通过；`python tools/verify_offline.py` 下 32 个变更 Python 文件增量 Ruff、Ruff Format 与 Mypy 全部通过
+
 ## v0.5.8 | 2026-12-27 | QQ / NapCat 模块化与旧接口清理收尾
 - **QQ / NapCat 分层落地**：新增 OneBot v11 协议层、NapCat transport/gateway 与 `QQAdapter`，通过唯一工厂装配，默认保留 `QQ_ADAPTER_IMPL=legacy` 并提供 `rollback_qq_adapter()` 回滚入口；适配器生命周期、断线收敛和幂等关闭均由离线测试覆盖
 - **旧接口与重复实现收口**：按五阶段完成已确认死代码、视频链路兼容入口、测试续命接口、重复包装层和 `BotBrain` 残余转发的迁移与清理，统一视频协议、`session_id` 冷却键和公共协作者入口；A-11、D-01～D-13 等仍需迁移或观察周期的兼容边界继续保留

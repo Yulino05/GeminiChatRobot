@@ -18,7 +18,7 @@ from actions import (
     KeywordStickerAction,
     RepeatPlusOneAction,
 )
-from adapters import NapCatAdapter
+from adapters import QQAdapter
 from core.commands import CommandContext, CommandHandler
 from core.content_assets import StickerManager
 from core.memory import MemoryStore
@@ -31,7 +31,7 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(CommandContext)
         self.assertIsNotNone(CommandHandler)
         self.assertIsNotNone(ProfileGrowthService)
-        self.assertIsNotNone(NapCatAdapter)
+        self.assertIsNotNone(QQAdapter)
 
         with tempfile.TemporaryDirectory() as lock_tmp:
             lk1 = SingleInstanceLock(Path(lock_tmp) / "bot.lock", Path(lock_tmp) / "bot.pid")
@@ -59,12 +59,16 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
             try:
                 sid = "qq:group:100001"
                 target_uid = "qq:user:55555"
-                mem.upsert_user_profile(session_id=sid, user_id=target_uid, nickname="夕小弟", memo="好友")
+                mem.upsert_user_profile(
+                    session_id=sid, user_id=target_uid, nickname="夕小弟", memo="好友"
+                )
                 self.assertEqual(mem.find_user_id_by_nickname(sid, "夕小弟"), target_uid)
                 self.assertIsNone(mem.find_user_id_by_nickname("qq:group:100002", "夕小弟"))
 
                 registry = ActionRegistry()
-                registry.register(KeywordStickerAction(rules_path=kw_file, stickers=StickerManager(s_dir)))
+                registry.register(
+                    KeywordStickerAction(rules_path=kw_file, stickers=StickerManager(s_dir))
+                )
                 registry.register(RepeatPlusOneAction())
 
                 sent_texts: list[tuple[str, str]] = []
@@ -72,7 +76,11 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
                 saved_replies: list[str] = []
 
                 async def _fake_send_text(
-                    *, target_id: str, text: str, is_private: bool, reply_message_id: int | None = None
+                    *,
+                    target_id: str,
+                    text: str,
+                    is_private: bool,
+                    reply_message_id: int | None = None,
                 ) -> int:
                     sent_texts.append((target_id, text))
                     return 9001
@@ -103,7 +111,9 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
                         can_reply=lambda s, d: True,
                         mark_cooldown=lambda s: None,
                         record_reply_sent=lambda s, d: None,
-                        save_assistant_message=lambda s, mid, uid, content: saved_replies.append(content),
+                        save_assistant_message=lambda s, mid, uid, content: saved_replies.append(
+                            content
+                        ),
                         resolve_nickname_to_user_id=mem.find_user_id_by_nickname,
                     )
 

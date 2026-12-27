@@ -89,14 +89,20 @@ class TestPhase1PlatformNeutral(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             memory = MemoryStore(Path(td) / "memory.db")
             try:
-                reader = VideoWatcherReader(client=client, assets=memory.assets, timeline=memory.timeline)
-                report = await reader.read_video(SourceVideoRef("demo", "demo-1", "https://example.test/demo-1"))
+                reader = VideoWatcherReader(
+                    client=client, assets=memory.assets, timeline=memory.timeline
+                )
+                report = await reader.read_video(
+                    SourceVideoRef("demo", "demo-1", "https://example.test/demo-1")
+                )
 
                 self.assertEqual(report.source_platform, "demo")
                 self.assertEqual(report.source_id, "demo-1")
                 self.assertEqual(report.cache_key, "video:demo:demo-1")
                 self.assertEqual(report.schema_version, 2)
-                self.assertEqual(memory.timeline.get_recent_events(1)[0].source_ref_id, report.cache_key)
+                self.assertEqual(
+                    memory.timeline.get_recent_events(1)[0].source_ref_id, report.cache_key
+                )
                 self.assertNotIn("bvid", report.to_cache_payload())
             finally:
                 memory.close()
@@ -112,22 +118,25 @@ class TestPhase1PlatformNeutral(unittest.IsolatedAsyncioTestCase):
         self.assertIn("search", client.calls)
 
     def test_old_bvid_cache_reads_and_new_payload_is_platform_neutral(self) -> None:
-        old_payload = MappingProxyType(
+        modern_payload = MappingProxyType(
             {
-                "bvid": "BV-old",
-                "title": "旧缓存",
+                "source_id": "BV-new",
+                "title": "标准缓存",
                 "author": "作者",
                 "duration_sec": 10,
                 "tier_used": "tier0_metadata",
-                "source_url": "https://www.bilibili.com/video/BV-old",
-                "summary": "旧摘要",
+                "source_url": "https://www.bilibili.com/video/BV-new",
+                "summary": "标准摘要",
             }
         )
-        report = VideoReport.from_cache_payload(old_payload)
-        self.assertEqual(report.source_id, "BV-old")
-        self.assertEqual(report.cache_key, "video:bili:BV-old")
+        report = VideoReport.from_cache_payload(modern_payload)
+        self.assertEqual(report.source_id, "BV-new")
+        self.assertEqual(report.cache_key, "video:bili:BV-new")
         self.assertEqual(report.schema_version, 2)
         self.assertNotIn("bvid", report.to_cache_payload())
+
+        legacy_bvid_only = MappingProxyType({"bvid": "BV-old", "title": "旧缓存"})
+        self.assertEqual(VideoReport.from_cache_payload(legacy_bvid_only).source_id, "")
 
     def test_bili_owner_config_is_present_in_settings_and_platform_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -142,4 +151,3 @@ class TestPhase1PlatformNeutral(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(cfg.bili_credential_notify_owner)
             self.assertEqual(cfg.platform_config.bili_owner_uid, "123456")
             self.assertFalse(cfg.platform_config.bili_credential_notify_owner)
-

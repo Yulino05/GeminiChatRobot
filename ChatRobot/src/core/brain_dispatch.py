@@ -17,7 +17,7 @@ from core.identifiers import (
     is_owner_dm,
     normalize_external_message_id,
 )
-from core.protocol import IncomingMessage, PlatformAdapter
+from core.protocol import ChannelAdapter, IncomingMessage
 
 if TYPE_CHECKING:
     from core.brain import BotBrain
@@ -28,7 +28,7 @@ logger = logging.getLogger("jiqimao.brain")
 async def dispatch_private_message(
     brain: BotBrain,
     msg: IncomingMessage,
-    adapter: PlatformAdapter,
+    adapter: ChannelAdapter,
 ) -> None:
     """处理私聊入站消息，保持 BotBrain 原有的命令、动作和回复顺序。"""
     if msg.user_id not in brain.cfg.allowed_private_users:
@@ -145,4 +145,3 @@ async def dispatch_private_message(
         ),
         delay_override=priv_delay,
     )
-

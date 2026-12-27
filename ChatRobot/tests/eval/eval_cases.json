@@ -7,9 +7,9 @@
     "experiment_matrix": [
       {
         "id": "Exp-0",
-        "name": "legacy_split 基线",
+        "name": "chronological 基线",
         "env_overrides": {
-          "CONTEXT_MODE": "legacy_split",
+          "CONTEXT_MODE": "chronological",
           "INJECT_PROFILES_MODE": "full",
           "PROMPT_PROFILE": "full",
           "ENABLE_NATIVE_MULTITURN": "false",

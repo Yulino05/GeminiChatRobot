@@ -21,7 +21,7 @@ from core.identifiers import (
 from core.listening_window import BufferedTextItem
 from core.pacing import should_trigger_reply
 from core.persona import PhysicalSignal
-from core.protocol import IncomingMessage, PlatformAdapter
+from core.protocol import ChannelAdapter, IncomingMessage
 
 if TYPE_CHECKING:
     from core.brain import BotBrain
@@ -31,14 +31,52 @@ logger = logging.getLogger("jiqimao.brain")
 _RECENT_HISTORY_FOR_BOT_TEXTS: int = 8
 _RECENT_BOT_TEXTS_LIMIT: int = 2
 _SELF_REFLECTION_QUERY_CUES: tuple[str, ...] = (
-    "日记", "学了什么", "学了啥", "学到什么", "学到啥",
-    "最近关注", "关注什么", "关注啥", "感兴趣", "兴趣",
-    "记住什么", "记住了什么", "记了什么", "记了啥", "笔记", "反思", "自省", "小本本",
+    "日记",
+    "学了什么",
+    "学了啥",
+    "学到什么",
+    "学到啥",
+    "最近关注",
+    "关注什么",
+    "关注啥",
+    "感兴趣",
+    "兴趣",
+    "记住什么",
+    "记住了什么",
+    "记了什么",
+    "记了啥",
+    "笔记",
+    "反思",
+    "自省",
+    "小本本",
 )
 _QUESTION_MODE_CUES: tuple[str, ...] = (
-    "?", "？", "什么", "啥", "怎么", "怎样", "如何", "为什么", "为啥", "为何",
-    "看看", "说说", "讲讲", "帮我", "能不能", "可不可以", "多少",
-    "哪里", "哪儿", "哪个", "是谁", "有没有", "是不是", "懂不懂", "知道吗", "记得吗",
+    "?",
+    "？",
+    "什么",
+    "啥",
+    "怎么",
+    "怎样",
+    "如何",
+    "为什么",
+    "为啥",
+    "为何",
+    "看看",
+    "说说",
+    "讲讲",
+    "帮我",
+    "能不能",
+    "可不可以",
+    "多少",
+    "哪里",
+    "哪儿",
+    "哪个",
+    "是谁",
+    "有没有",
+    "是不是",
+    "懂不懂",
+    "知道吗",
+    "记得吗",
 )
 
 
@@ -77,7 +115,7 @@ class TriggerPolicy:
         user_id: UserId,
         text: str,
         now_ts: int,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         burst_count: int = 1,
         has_images: bool = False,
         is_reply_or_followup: bool = False,
@@ -166,7 +204,7 @@ class TriggerPolicy:
         self,
         *,
         msg: IncomingMessage,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         meme_hits: list[Any],
         meme_auto_trigger: bool,
         is_direct_signal: bool,
@@ -400,7 +438,7 @@ class TriggerPolicy:
             )
         return len(buffered)
 
-    async def handle_group_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
+    async def handle_group_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None:
         from core.commands import CommandContext
 
         b = self._brain
@@ -411,7 +449,9 @@ class TriggerPolicy:
                 hint_id = msg.target_id if msg.platform == "qq" else msg.session_id
                 logger.info(
                     "收到未在白名单中的群消息 session=%s (发送者: %s)，已默认拒绝；如需启用请将 %s 加入 .env 的 ALLOWED_GROUPS",
-                    msg.session_id, msg.nickname, hint_id,
+                    msg.session_id,
+                    msg.nickname,
+                    hint_id,
                 )
             return
 
@@ -426,6 +466,7 @@ class TriggerPolicy:
         event_ts = float(msg.created_at if msg.created_at else window_now_ts)
 
         if not is_public:
+
             async def _cmd_send_text(**kwargs: Any) -> ExternalMessageId | None:
                 return await b._send_via_adapter_text(adapter, **kwargs)
 
@@ -435,13 +476,20 @@ class TriggerPolicy:
 
             if await b.commands.handle(
                 CommandContext(
-                    session_id=msg.session_id, target_id=msg.target_id,
-                    user_id=msg.user_id, self_id=msg.self_id,
-                    message_id=msg.message_id, nickname=msg.nickname,
-                    text=msg.text, at_user_ids=msg.at_user_ids,
-                    is_private=False, is_at_bot=msg.is_at_bot,
-                    is_public_channel=False, reply_message_id=msg.reply_message_id,
-                    send_text=_cmd_send_text, resolve_quoted_text=_cmd_resolve_quoted,
+                    session_id=msg.session_id,
+                    target_id=msg.target_id,
+                    user_id=msg.user_id,
+                    self_id=msg.self_id,
+                    message_id=msg.message_id,
+                    nickname=msg.nickname,
+                    text=msg.text,
+                    at_user_ids=msg.at_user_ids,
+                    is_private=False,
+                    is_at_bot=msg.is_at_bot,
+                    is_public_channel=False,
+                    reply_message_id=msg.reply_message_id,
+                    send_text=_cmd_send_text,
+                    resolve_quoted_text=_cmd_resolve_quoted,
                 )
             ):
                 if use_window_gate:
@@ -461,29 +509,44 @@ class TriggerPolicy:
                 st = b.state_engine.advance_time(int(event_ts), update_last_active=False)
                 in_rest = b.state_engine.is_in_rest_period(int(event_ts))
                 allowed, _listen_mode = b.listening_window.evaluate_ambient(
-                    msg.session_id, st.activity_mode, window_now_ts,
-                    energy=st.energy, social_battery=st.social_battery, in_rest=in_rest,
+                    msg.session_id,
+                    st.activity_mode,
+                    window_now_ts,
+                    energy=st.energy,
+                    social_battery=st.social_battery,
+                    in_rest=in_rest,
                 )
                 if not allowed:
                     b.listening_window.buffer_dormant_message(
                         msg.session_id,
                         BufferedTextItem(
-                            session_id=msg.session_id, user_id=msg.user_id,
-                            nickname=msg.nickname, content=(display_content or "[图片/表情包]"),
-                            message_id=msg.message_id, created_at=msg.created_at,
+                            session_id=msg.session_id,
+                            user_id=msg.user_id,
+                            nickname=msg.nickname,
+                            content=(display_content or "[图片/表情包]"),
+                            message_id=msg.message_id,
+                            created_at=msg.created_at,
                         ),
                     )
                     return
 
-        b.memory.upsert_user_profile(session_id=msg.session_id, user_id=msg.user_id, nickname=msg.nickname, memo=None)
+        b.memory.upsert_user_profile(
+            session_id=msg.session_id, user_id=msg.user_id, nickname=msg.nickname, memo=None
+        )
         row_id = b.memory.save_message(
-            session_id=msg.session_id, message_id=msg.message_id,
-            user_id=msg.user_id, nickname=msg.nickname, role="user",
+            session_id=msg.session_id,
+            message_id=msg.message_id,
+            user_id=msg.user_id,
+            nickname=msg.nickname,
+            role="user",
             content=display_content or "[图片/表情包]",
-            image_urls=msg.image_urls, created_at=msg.created_at,
+            image_urls=msg.image_urls,
+            created_at=msg.created_at,
         )
         if b.cfg.auto_caption_images and msg.image_urls:
-            b._spawn_task(b._caption_message_background(row_id, msg.image_urls, session_id=msg.session_id))
+            b._spawn_task(
+                b._caption_message_background(row_id, msg.image_urls, session_id=msg.session_id)
+            )
         b.growth.maybe_schedule(msg.session_id)
         b._learning_scheduler.record_group_learning_activity(msg.session_id, display_content)
         if msg.session_id in b._muted_sessions:
@@ -501,7 +564,10 @@ class TriggerPolicy:
             if not peer_allowed:
                 logger.info(
                     "[%s] 友军机器人(%s)互聊熔断拦截 (%s，剩余冷却=%.0fs)，仅记录上下文不回复",
-                    msg.session_id, msg.user_id, peer_reason, b.peer_breaker.remaining_cooldown(msg.session_id),
+                    msg.session_id,
+                    msg.user_id,
+                    peer_reason,
+                    b.peer_breaker.remaining_cooldown(msg.session_id),
                 )
                 return
         else:
@@ -509,23 +575,39 @@ class TriggerPolicy:
 
         b.state_engine.observe_signal(
             self.build_physical_signal(
-                session_id=msg.session_id, user_id=msg.user_id, text=msg.text,
-                now_ts=msg.created_at, adapter=adapter,
-                has_images=bool(msg.image_urls), is_direct_call=is_direct_signal,
+                session_id=msg.session_id,
+                user_id=msg.user_id,
+                text=msg.text,
+                now_ts=msg.created_at,
+                adapter=adapter,
+                has_images=bool(msg.image_urls),
+                is_direct_call=is_direct_signal,
             ),
             engaged=is_direct_signal,
         )
-        is_followup = b.interjection.is_in_active_window(msg.session_id, b.cfg.active_chat_window_seconds)
-        debounce_delay = max(self.effective_debounce_delay(is_followup or is_reply_to_bot), peer_min_delay)
+        is_followup = b.interjection.is_in_active_window(
+            msg.session_id, b.cfg.active_chat_window_seconds
+        )
+        debounce_delay = max(
+            self.effective_debounce_delay(is_followup or is_reply_to_bot), peer_min_delay
+        )
         has_pending = b.debouncer.has_pending(msg.session_id)
 
         if not is_peer_bot and not is_public:
             action_ctx = b._build_action_context(
-                adapter, platform=msg.platform, session_id=msg.session_id,
-                target_id=msg.target_id, user_id=msg.user_id, self_id=msg.self_id,
-                text=msg.text, is_private=False, at_user_ids=msg.at_user_ids,
-                is_at_bot=msg.is_at_bot, has_images=bool(msg.image_urls),
-                has_pending_burst=has_pending, is_direct_signal=is_direct_signal,
+                adapter,
+                platform=msg.platform,
+                session_id=msg.session_id,
+                target_id=msg.target_id,
+                user_id=msg.user_id,
+                self_id=msg.self_id,
+                text=msg.text,
+                is_private=False,
+                at_user_ids=msg.at_user_ids,
+                is_at_bot=msg.is_at_bot,
+                has_images=bool(msg.image_urls),
+                has_pending_burst=has_pending,
+                is_direct_signal=is_direct_signal,
             )
             if b.actions.dispatch(action_ctx):
                 return
@@ -536,7 +618,11 @@ class TriggerPolicy:
                 b.debouncer.push(
                     msg.session_id,
                     b._reply_pipeline.make_pending_item(
-                        adapter, msg, display_content, row_id, is_direct_signal,
+                        adapter,
+                        msg,
+                        display_content,
+                        row_id,
+                        is_direct_signal,
                         is_followup=is_followup or is_reply_to_bot,
                     ),
                     delay_override=debounce_delay,
@@ -544,9 +630,13 @@ class TriggerPolicy:
             return
 
         decision = self.decide_group_trigger(
-            msg=msg, adapter=adapter, meme_hits=meme_hits,
-            meme_auto_trigger=meme_auto_trigger, is_direct_signal=is_direct_signal,
-            is_reply_to_bot=is_reply_to_bot, debounce_delay=debounce_delay,
+            msg=msg,
+            adapter=adapter,
+            meme_hits=meme_hits,
+            meme_auto_trigger=meme_auto_trigger,
+            is_direct_signal=is_direct_signal,
+            is_reply_to_bot=is_reply_to_bot,
+            debounce_delay=debounce_delay,
         )
         if not decision.should_queue:
             return
@@ -554,17 +644,26 @@ class TriggerPolicy:
             if decision.attn_score is not None:
                 logger.info(
                     "[%s] 注意力唤醒命中 (%s, 分数=%.2f, 概率=%.0f%%)",
-                    msg.session_id, decision.interject_mode, decision.attn_score, decision.eff_prob * 100,
+                    msg.session_id,
+                    decision.interject_mode,
+                    decision.attn_score,
+                    decision.eff_prob * 100,
                 )
             else:
                 logger.debug(
                     "[%s] 动态插话命中 (%s, 有效概率=%.0f%%)",
-                    msg.session_id, decision.interject_mode, decision.eff_prob * 100,
+                    msg.session_id,
+                    decision.interject_mode,
+                    decision.eff_prob * 100,
                 )
         b.debouncer.push(
             msg.session_id,
             b._reply_pipeline.make_pending_item(
-                adapter, msg, display_content, row_id, decision.is_direct,
+                adapter,
+                msg,
+                display_content,
+                row_id,
+                decision.is_direct,
                 is_followup=is_followup or is_reply_to_bot,
             ),
             delay_override=decision.debounce_delay,

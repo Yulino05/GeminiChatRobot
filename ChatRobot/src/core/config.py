@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import tempfile
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -161,7 +160,6 @@ class Settings:
     logs_dir: Path = LOGS_DIR
     personas_dir: Path = PERSONAS_DIR
     instances_dir: Path = INSTANCES_DIR
-    _deprecated_warnings_emitted: set[str] = field(default_factory=set, init=False, repr=False)
 
     # MUAI 实例配置（默认 "mumu_main"；若为空且 instances/ 下仅有 1 个已封存实例则自动选用）
     active_instance_id: str = "mumu_main"
@@ -169,7 +167,7 @@ class Settings:
     # NapCat OneBot v11（连接参数，修改后需重启）
     napcat_ws_url: str = "ws://127.0.0.1:3001"
     napcat_access_token: str = ""
-    qq_adapter_impl: str = "legacy"
+    qq_adapter_impl: str = "modular"
 
     # Gemini API（主对话与后台任务双档思考深度路由）
     gemini_api_key: str = ""
@@ -434,17 +432,6 @@ class Settings:
 
         env = {**_INITIAL_OS_ENV, **file_values}
 
-        if "USE_NATIVE_MULTITURN" in env:
-            self._warn_deprecated(
-                "USE_NATIVE_MULTITURN",
-                "USE_NATIVE_MULTITURN 已弃用，请迁移到 ENABLE_NATIVE_MULTITURN。该兼容键将在 v0.7.0 移除。",
-            )
-        if "OWNER_IDS" in env:
-            self._warn_deprecated(
-                "OWNER_IDS",
-                "OWNER_IDS 已弃用，请迁移到 OWNER_QQ。该兼容键将在 v0.7.0 移除。",
-            )
-
         # 启动首次加载时也读取连接参数
         if force:
             self.napcat_ws_url = (
@@ -453,7 +440,7 @@ class Settings:
             self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
             self.qq_adapter_impl = _parse_qq_adapter_impl(
                 env.get("QQ_ADAPTER_IMPL", ""),
-                fallback="legacy",
+                fallback="modular",
             )
             self.llm_provider = _parse_llm_provider(
                 env.get("LLM_PROVIDER", ""),
@@ -514,9 +501,7 @@ class Settings:
         self.command_prefix = env.get("COMMAND_PREFIX", "暮暮").strip()
         self.allowed_groups = _parse_group_session_set(env.get("ALLOWED_GROUPS", ""))
         self.allowed_private_users = _parse_user_id_set(env.get("ALLOWED_PRIVATE_USERS", ""))
-        self.owner_users = _parse_user_id_set(env.get("OWNER_QQ", "")) | _parse_user_id_set(
-            env.get("OWNER_IDS", "")
-        )
+        self.owner_users = _parse_user_id_set(env.get("OWNER_QQ", ""))
         self.admin_users = _parse_user_id_set(env.get("ADMIN_USERS", "")) | self.owner_users
         self.bot_peer_users = _parse_user_id_set(env.get("BOT_PEER_USERS", ""))
         self.bot_peer_max_rounds = _safe_int(
@@ -545,15 +530,8 @@ class Settings:
             min_val=1,
         )
         raw_context_mode = env.get("CONTEXT_MODE", self.context_mode).strip().lower()
-        if raw_context_mode == "legacy_split":
-            self._warn_deprecated(
-                "CONTEXT_MODE=legacy_split",
-                "CONTEXT_MODE=legacy_split 已弃用，请迁移到 CONTEXT_MODE=chronological。该兼容值将在 v0.7.0 移除。",
-            )
         self.context_mode = (
-            raw_context_mode
-            if raw_context_mode in {"chronological", "legacy_split"}
-            else self.context_mode
+            raw_context_mode if raw_context_mode == "chronological" else "chronological"
         )
         self.context_window_size = _safe_int(
             env.get("CONTEXT_WINDOW_SIZE", ""),
@@ -715,7 +693,7 @@ class Settings:
             env.get("ENABLE_AI_ACTION_TOOLS", ""), default=True
         )
         self.enable_native_multiturn = _parse_bool(
-            env.get("ENABLE_NATIVE_MULTITURN", env.get("USE_NATIVE_MULTITURN", "")),
+            env.get("ENABLE_NATIVE_MULTITURN", ""),
             default=True,
         )
         self.enable_memory_pull_tools = _parse_bool(
@@ -1015,12 +993,6 @@ class Settings:
                 self.auto_caption_images,
             )
         return True
-
-    def _warn_deprecated(self, key: str, message: str) -> None:
-        if key in self._deprecated_warnings_emitted:
-            return
-        warnings.warn(message, DeprecationWarning, stacklevel=4)
-        self._deprecated_warnings_emitted.add(key)
 
     def update_env_key(self, key: str, value: str) -> bool:
         """原子更新 .env 中指定键的值（保留原有注释与其余配置），并立即热重载生效。"""

@@ -215,10 +215,12 @@ class TestQQAdapter(unittest.IsolatedAsyncioTestCase):
         await adapter.close()
         self.assertEqual(gateway.closed, 1)
 
-    def test_factory_keeps_legacy_default_and_supports_modular_explicitly(self) -> None:
-        brain = _Brain()
+    def test_factory_defaults_to_modular_and_rejects_removed_impl(self) -> None:
+        brain: Any = _Brain()
         cfg = _settings()
-        legacy = build_qq_adapter(cfg, brain)
-        self.assertEqual(type(legacy).__name__, "NapCatAdapter")
+        default_adapter = build_qq_adapter(cfg, brain)
+        self.assertIsInstance(default_adapter, QQAdapter)
         modular = build_qq_adapter(cfg, brain, impl="modular")
         self.assertIsInstance(modular, QQAdapter)
+        with self.assertRaises(ValueError):
+            build_qq_adapter(cfg, brain, impl="legacy")  # type: ignore[arg-type]

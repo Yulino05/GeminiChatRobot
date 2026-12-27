@@ -107,7 +107,8 @@ class PresetKnobs:
             mild_dissent_level=_clamp_float("mild_dissent_level", 0.40, 0.0, 1.0),
             reply_conciseness=_clamp_float("reply_conciseness", 0.75, 0.0, 1.0),
             diary_tone=str(data.get("diary_tone", "calm_brief")).strip() or "calm_brief",
-            video_focus=str(data.get("video_focus", "details_and_mood")).strip() or "details_and_mood",
+            video_focus=str(data.get("video_focus", "details_and_mood")).strip()
+            or "details_and_mood",
             owner_dm_leniency=_clamp_float("owner_dm_leniency", 0.60, 0.0, 1.0),
         )
 
@@ -199,7 +200,9 @@ def parse_preset_text(
     preset_id = str(meta.get("persona_id") or meta.get("preset_id") or "").strip()
     display_name = str(meta.get("display_name", "")).strip()
     if not preset_id:
-        raise InstanceManagerError("人设 frontmatter 缺少必填字段 persona_id（或兼容字段 preset_id）")
+        raise InstanceManagerError(
+            "人设 frontmatter 缺少必填字段 persona_id（或兼容字段 preset_id）"
+        )
     if not display_name:
         raise InstanceManagerError("人设 frontmatter 缺少必填字段 display_name")
 
@@ -234,7 +237,9 @@ def parse_preset_text(
         display_name=display_name,
         aliases=aliases,
         baseline_model_note=str(meta.get("baseline_model_note", "")).strip(),
-        knobs=PresetKnobs.from_dict(meta.get("knobs") if isinstance(meta.get("knobs"), dict) else None),
+        knobs=PresetKnobs.from_dict(
+            meta.get("knobs") if isinstance(meta.get("knobs"), dict) else None
+        ),
         cue_overrides=cue_overrides,
         body=body,
         habits_section=habits_section,
@@ -248,28 +253,27 @@ class InstanceManager:
 
     def __init__(self, personas_dir: Path | str, instances_dir: Path | str) -> None:
         self.personas_dir = Path(personas_dir)
-        self.presets_dir = self.personas_dir  # 兼容别名
         self.instances_dir = Path(instances_dir)
 
     def _resolve_preset_path(self, persona_ref: str | Path) -> Path:
         if isinstance(persona_ref, Path):
             if persona_ref.is_file():
                 return persona_ref
-            for fname in ("persona.md", "preset.md"):
-                candidate = persona_ref / fname
-                if candidate.is_file():
-                    return candidate
+            candidate = persona_ref / "persona.md"
+            if candidate.is_file():
+                return candidate
             raise FileNotFoundError(f"未找到人设文件: {persona_ref}")
 
         direct = Path(persona_ref)
         if direct.is_file():
             return direct
         name = str(persona_ref).strip()
-        for fname in ("persona.md", "preset.md"):
-            named = self.personas_dir / name / fname
-            if named.is_file():
-                return named
-        raise FileNotFoundError(f"未找到人设 `{persona_ref}`（期望路径: {self.personas_dir / name / 'persona.md'}）")
+        named = self.personas_dir / name / "persona.md"
+        if named.is_file():
+            return named
+        raise FileNotFoundError(
+            f"未找到人设 `{persona_ref}`（期望路径: {self.personas_dir / name / 'persona.md'}）"
+        )
 
     @staticmethod
     def _validate_instance_id(instance_id: str) -> str:
@@ -281,13 +285,13 @@ class InstanceManager:
         return cleaned
 
     def list_presets(self) -> list[str]:
-        """列出 `personas/` 下所有包含 `persona.md`（或兼容 `preset.md`）的人设目录名。"""
+        """列出 `personas/` 下所有包含 `persona.md` 的人设目录名。"""
         if not self.personas_dir.is_dir():
             return []
         return sorted(
             child.name
             for child in self.personas_dir.iterdir()
-            if child.is_dir() and ((child / "persona.md").is_file() or (child / "preset.md").is_file())
+            if child.is_dir() and (child / "persona.md").is_file()
         )
 
     def preview(self, preset_ref: str | Path) -> PresetData:
@@ -300,14 +304,8 @@ class InstanceManager:
         self,
         preset_ref: str | Path,
         instance_id: str,
-        *,
-        legacy_db_path: Path | str | None = None,
     ) -> SealedSnapshot:
-        """正式封存实例：克隆源预设为只读 `id_snapshot.md`，写入时间戳与 SHA-256 指纹。
-
-        若传入存在的 `legacy_db_path`，则使用 SQLite 在线备份 API 无损复制到
-        `instances/<instance_id>/Memory.db`，原库保持不变。
-        """
+        """正式封存实例：克隆源预设为只读 `id_snapshot.md`，写入时间戳与 SHA-256 指纹。"""
         clean_id = self._validate_instance_id(instance_id)
         preset_path = self._resolve_preset_path(preset_ref)
         raw_payload = _normalize_newlines(preset_path.read_text(encoding="utf-8")).lstrip("\ufeff")
@@ -336,12 +334,6 @@ class InstanceManager:
         with snapshot_path.open("w", encoding="utf-8", newline="\n") as fp:
             fp.write(sealed_content)
         self._set_readonly(snapshot_path)
-
-        if legacy_db_path is not None:
-            src_db = Path(legacy_db_path)
-            dst_db = instance_dir / "memory.db"
-            if src_db.is_file() and not dst_db.exists():
-                self._copy_sqlite_losslessly(src_db, dst_db)
 
         return SealedSnapshot(
             instance_id=clean_id,
@@ -378,7 +370,9 @@ class InstanceManager:
         content = _normalize_newlines(snapshot_path.read_text(encoding="utf-8")).lstrip("\ufeff")
         match = _SEAL_HEADER_PATTERN.match(content)
         if not match:
-            raise SnapshotTamperedError(f"快照缺少合法的 MUAI_SEALED_SNAPSHOT 封存头: {snapshot_path}")
+            raise SnapshotTamperedError(
+                f"快照缺少合法的 MUAI_SEALED_SNAPSHOT 封存头: {snapshot_path}"
+            )
 
         meta: dict[str, str] = {}
         for line in match.group("meta").splitlines():

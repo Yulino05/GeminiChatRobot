@@ -111,11 +111,8 @@ ChatRobot/
     │   └── video_watcher/      # 跨平台两段式视频阅读技能（Tier 1 字幕热评 + Tier 2 可选 ffmpeg 关键帧 + media_cache）
     ├── adapters/               # 【Layer 0 & 2 外设】只负责平台协议收发与通用防风控护栏
     │   ├── common/             # 100% 平台无关基础设施（凭证/多维限流/熔断/防重/文本清洗/休眠轮询器）
-    │   ├── base.py             # 外设基类导出与新平台接入说明
-    │   ├── qq/                 # 模块化 QQAdapter、工厂与回滚入口
-    │   ├── napcat.py           # 兼容导出入口，继续指向 legacy QQ 实现
-    │   ├── napcat_legacy.py    # 一个版本周期内保留的旧 QQ 实现
-    │   ├── napcat_parser.py    # 旧 DTO 兼容包装，解析委托 OneBot 协议层
+    │   ├── base.py             # 外设协议/基类导出与新平台接入说明
+    │   ├── qq/                 # 模块化 QQAdapter 与唯一装配工厂（预留后续扩展其他 QQ 协议端）
     │   └── bilibili/           # B 站评论区 `@` 双向外设（极薄胶水层 + DRY_RUN 演练模式）
     └── actions/                # 【可插拔互动工具包】
         ├── base.py             # ActionContext / ActionTool / ActionRegistry
@@ -143,7 +140,7 @@ pip install -r requirements.txt
 复制 `.env.example` 为 `.env`，至少填写以下关键项：
 ```env
 NAPCAT_WS_URL=ws://127.0.0.1:3001
-QQ_ADAPTER_IMPL=legacy
+QQ_ADAPTER_IMPL=modular
 GEMINI_API_KEY=你的_Gemini_API_Key
 GEMINI_MODEL=gemini-helium
 GEMINI_THINKING_LEVEL=low
@@ -153,7 +150,7 @@ ALLOWED_PRIVATE_USERS=你的QQ号
 OWNER_QQ=你的QQ号
 ADMIN_USERS=你的QQ号
 ```
-> `QQ_ADAPTER_IMPL` 只在启动时读取，默认使用 `legacy`。在完成 v0.5.8 观察和人工审批前，不要切换为 `modular`。除 NapCat 连接地址、代理和该适配器实现选择外，其余配置修改保存后都会在下一条消息到来时自动热重载。
+> `QQ_ADAPTER_IMPL` 只在启动时读取，默认使用 `modular`（预留后续切换其他 QQ 协议端）。除 NapCat 连接地址、代理、模型网关驱动与该适配器实现选择外，其余配置修改保存后都会在下一条消息到来时自动热重载。
 
 ### 3. 首次封存与后续人设重封存（MUAI 生命实例）
 由于 `instances/` 默认不随 Git 提交，首次启动或后续修改 `personas/mumu/persona.md` 后，只需运行内置无损封存工具即可刷新只读 `id_snapshot.md` 与 SHA-256 指纹（**绝不触碰已有 `memory.db`**，首次启动会自动建库，表结构见 [docs/DATABASE_SCHEMA.md](../docs/DATABASE_SCHEMA.md)）：

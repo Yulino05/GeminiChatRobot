@@ -126,7 +126,7 @@ class EvalReplayTests(unittest.TestCase):
         data = eval_replay.load_cases()
         matrix = eval_replay.experiment_matrix(data, eval_replay.read_env())
         self.assertEqual(len(matrix), 6)
-        self.assertEqual(matrix[0]["switches"]["CONTEXT_MODE"], "legacy_split")
+        self.assertEqual(matrix[0]["switches"]["CONTEXT_MODE"], "chronological")
         self.assertNotIn("PROFILE_INJECTION_MODE", json.dumps(data))
         self.assertEqual(matrix[4]["switches"]["INJECT_PROFILES_MODE"], "off")
 

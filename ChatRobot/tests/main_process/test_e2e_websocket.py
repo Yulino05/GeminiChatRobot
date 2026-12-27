@@ -21,7 +21,7 @@ from PIL import Image
 
 import tests  # noqa: F401
 from actions import AI_ACTION_TOOL_NAME
-from adapters.napcat import NapCatAdapter
+from adapters.qq import build_qq_adapter
 from core.brain import BotBrain
 from core.config import PERSONAS_DIR, Settings
 from core.llm import ChatReplyResult, ToolCallRequest
@@ -41,8 +41,12 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
             # 构建完全自包含的临时测试资产，避免依赖外部运行时状态
             stickers_dir = tmp / "stickers"
             stickers_dir.mkdir()
-            Image.new("RGB", (48, 48), (255, 210, 80)).save(stickers_dir / "01_元气招手_😄.png", format="PNG")
-            Image.new("RGB", (48, 48), (255, 70, 70)).save(stickers_dir / "24_气到消音_🤬.png", format="PNG")
+            Image.new("RGB", (48, 48), (255, 210, 80)).save(
+                stickers_dir / "01_元气招手_😄.png", format="PNG"
+            )
+            Image.new("RGB", (48, 48), (255, 70, 70)).save(
+                stickers_dir / "24_气到消音_🤬.png", format="PNG"
+            )
 
             prompts_dir = tmp / "prompts"
             prompts_dir.mkdir()
@@ -50,7 +54,9 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
             (prompts_dir / "summary_prompt.md").write_text("请总结聊天。", encoding="utf-8")
             (prompts_dir / "catchphrases.txt").write_text("喵呜~\n", encoding="utf-8")
             (prompts_dir / "memes.txt").write_text("30k | 断线报错 | 静默\n", encoding="utf-8")
-            (prompts_dir / "attention_keywords.txt").write_text("星际公民 | 0.4\n", encoding="utf-8")
+            (prompts_dir / "attention_keywords.txt").write_text(
+                "星际公民 | 0.4\n", encoding="utf-8"
+            )
             (prompts_dir / "changelog.md").write_text(
                 "## v0.2.1 | 2026-12-24 | 测试版本\n- 模块化测试套件拆分\n",
                 encoding="utf-8",
@@ -137,7 +143,9 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                 )
 
                 instances_dir = tmp / "instances"
-                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal(
+                    "jiqimao", "jiqimao_main"
+                )
                 cfg = Settings(
                     env_path=env_file,
                     knowledge_db_path=tmp / "knowledge_e2e.db",
@@ -165,15 +173,17 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                         return next_reply_queue.pop(0)
                     return ChatReplyResult(text="默认测试回复喵~")
 
-                brain.llm.chat_reply_with_tools = stub_chat_reply 
-                adapter = NapCatAdapter(cfg, brain)
+                brain.llm.chat_reply_with_tools = stub_chat_reply
+                adapter = build_qq_adapter(cfg, brain)
                 runner_task = asyncio.create_task(adapter.run_forever())
 
                 async def wait_actions(expected_min: int, timeout: float = 4.0) -> None:
                     deadline = time.monotonic() + timeout
                     while len(recorded_actions) < expected_min:
                         if time.monotonic() > deadline:
-                            self.fail(f"等待动作超时: 期望 >= {expected_min}, 实际 {len(recorded_actions)}")
+                            self.fail(
+                                f"等待动作超时: 期望 >= {expected_min}, 实际 {len(recorded_actions)}"
+                            )
                         await asyncio.sleep(0.03)
 
                 def action_text(act: dict[str, Any]) -> str:
@@ -285,7 +295,11 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                             tool_calls=[
                                 ToolCallRequest(
                                     name=AI_ACTION_TOOL_NAME,
-                                    args={"action_name": "攻击", "target_qq": "小红", "comment": "接招吧喵~"},
+                                    args={
+                                        "action_name": "攻击",
+                                        "target_qq": "小红",
+                                        "comment": "接招吧喵~",
+                                    },
                                 )
                             ],
                         )
@@ -385,4 +399,3 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -15,7 +15,7 @@ from typing import Any
 import websockets
 
 import tests  # noqa: F401
-from adapters.napcat import NapCatAdapter
+from adapters.qq import build_qq_adapter
 from core.brain import BotBrain
 from core.config import PERSONAS_DIR, Settings
 from core.llm_error_reporter import (
@@ -70,7 +70,9 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
             # 连续 3 次同类 429 报错：日志必须全量记录 3 条，但私聊仅推送第 1 条
             for i in range(3):
                 try:
-                    raise RuntimeError(f"429 RESOURCE_EXHAUSTED #{i + 1} key=AIzaSyTestSecretKey1234567890")
+                    raise RuntimeError(
+                        f"429 RESOURCE_EXHAUSTED #{i + 1} key=AIzaSyTestSecretKey1234567890"
+                    )
                 except RuntimeError as exc:
                     reporter.report_error(
                         operation="对话回复",
@@ -139,7 +141,9 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
             prompts_dir.mkdir()
             (prompts_dir / "persona.md").write_text("你是极其猫。", encoding="utf-8")
             (prompts_dir / "summary_prompt.md").write_text("请总结。", encoding="utf-8")
-            (prompts_dir / "changelog.md").write_text("## v0.2.1 | 2026-12-24 | 测试\n- 测试\n", encoding="utf-8")
+            (prompts_dir / "changelog.md").write_text(
+                "## v0.2.1 | 2026-12-24 | 测试\n- 测试\n", encoding="utf-8"
+            )
             (tmp / "stickers").mkdir()
             (tmp / "knowledge").mkdir()
             logs_dir = tmp / "logs"
@@ -207,7 +211,9 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                     encoding="utf-8",
                 )
                 instances_dir = tmp / "instances"
-                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal(
+                    "jiqimao", "jiqimao_main"
+                )
                 cfg = Settings(
                     env_path=env_file,
                     knowledge_db_path=tmp / "knowledge.db",
@@ -225,8 +231,8 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                 def _failing_client():
                     raise RuntimeError(f"429 RESOURCE_EXHAUSTED for key {fake_secret}")
 
-                brain.llm._get_client = _failing_client 
-                adapter = NapCatAdapter(cfg, brain)
+                brain.llm._get_client = _failing_client
+                adapter = build_qq_adapter(cfg, brain)
                 runner = asyncio.create_task(adapter.run_forever())
 
                 try:
@@ -255,14 +261,18 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.04)
 
                     self.assertGreaterEqual(len(recorded_actions), 2)
-                    priv_msgs = [a for a in recorded_actions if a.get("action") == "send_private_msg"]
+                    priv_msgs = [
+                        a for a in recorded_actions if a.get("action") == "send_private_msg"
+                    ]
                     grp_msgs = [a for a in recorded_actions if a.get("action") == "send_group_msg"]
                     self.assertEqual(len(priv_msgs), 1)
                     self.assertEqual(len(grp_msgs), 1)
 
                     priv_params = priv_msgs[0]["params"]
                     self.assertEqual(priv_params["user_id"], owner_qq)
-                    dm_body = "".join(s["data"]["text"] for s in priv_params["message"] if s["type"] == "text")
+                    dm_body = "".join(
+                        s["data"]["text"] for s in priv_params["message"] if s["type"] == "text"
+                    )
                     self.assertIn("LLM 报错告警", dm_body)
                     self.assertIn("429", dm_body)
                     self.assertIn("qq:group:888001", dm_body)
@@ -283,4 +293,3 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

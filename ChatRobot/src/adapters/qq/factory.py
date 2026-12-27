@@ -1,24 +1,21 @@
-"""The single Phase 2 construction and rollback boundary for QQ adapters."""
+"""Single construction boundary for QQ adapters."""
 
 from __future__ import annotations
 
-import logging
 from typing import Literal, Protocol
 
-from adapters.base import PlatformAdapter
-from adapters.napcat_legacy import NapCatAdapter
 from core.brain import BotBrain
 from core.config import Settings
+from core.protocol import ChannelAdapter
 from integrations.napcat.gateway import NapCatQQGateway, NapCatTransport
 
 from .adapter import QQAdapter
 
-logger = logging.getLogger("jiqimao.adapter.qq.factory")
-QQAdapterImpl = Literal["legacy", "modular"]
+QQAdapterImpl = Literal["modular"]
 
 
 class QQAdapterFactory(Protocol):
-    """Factory protocol used by runtime switching and rollback tests."""
+    """Factory protocol reserved for future QQ backend implementations."""
 
     def build(
         self,
@@ -26,7 +23,7 @@ class QQAdapterFactory(Protocol):
         brain: BotBrain,
         *,
         impl: QQAdapterImpl,
-    ) -> PlatformAdapter: ...
+    ) -> ChannelAdapter: ...
 
 
 class _DefaultQQAdapterFactory:
@@ -36,9 +33,8 @@ class _DefaultQQAdapterFactory:
         brain: BotBrain,
         *,
         impl: QQAdapterImpl,
-    ) -> PlatformAdapter:
-        if impl == "legacy":
-            return NapCatAdapter(cfg, brain)
+    ) -> ChannelAdapter:
+        del impl
         gateway = NapCatQQGateway(NapCatTransport(cfg.napcat_ws_url, cfg.napcat_access_token))
         return QQAdapter(cfg, brain, gateway)
 
@@ -48,38 +44,10 @@ def build_qq_adapter(
     brain: BotBrain,
     *,
     impl: QQAdapterImpl | None = None,
-) -> PlatformAdapter:
+) -> ChannelAdapter:
     """Build the configured QQ implementation through the single factory boundary."""
 
-    selected = impl or getattr(cfg, "qq_adapter_impl", "legacy") or "legacy"
-    if selected not in {"legacy", "modular"}:
+    selected = impl or getattr(cfg, "qq_adapter_impl", "modular") or "modular"
+    if selected != "modular":
         raise ValueError(f"unsupported QQ adapter implementation: {selected!r}")
-    return _DefaultQQAdapterFactory().build(cfg, brain, impl=selected)
-
-
-async def rollback_qq_adapter(
-    current: PlatformAdapter,
-    factory: QQAdapterFactory,
-    cfg: Settings,
-    brain: BotBrain,
-) -> PlatformAdapter:
-    """Close the current adapter before rebuilding the retained legacy path.
-
-    This is the supported rollback seam for the compatibility observation
-    cycle.  It must remain available until manual approval permits removal of
-    the legacy implementation.
-    """
-
-    stop_accepting = getattr(current, "stop_accepting", None)
-    if callable(stop_accepting):
-        await stop_accepting()
-    await current.close()
-    try:
-        return factory.build(cfg, brain, impl="legacy")
-    except Exception as legacy_error:
-        logger.error("QQ legacy rollback failed: %s", type(legacy_error).__name__)
-        try:
-            return factory.build(cfg, brain, impl="modular")
-        except Exception as modular_error:
-            logger.error("QQ modular rebuild failed: %s", type(modular_error).__name__)
-            raise
+    return _DefaultQQAdapterFactory().build(cfg, brain, impl="modular")

@@ -1,4 +1,4 @@
-"""模块化记忆层（core/memory/* 四大子仓库 + 命名空间 ID + 旧版整型 SQLite 无损迁移）单元测试。"""
+"""模块化记忆层（core/memory/* 四大子仓库 + 命名空间 ID + schema v5 在线备份）单元测试。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import tests  # noqa: F401
 from core.memory import (
@@ -20,7 +19,12 @@ from core.memory import (
     OwnerMemoryRepository,
     ProfileRepository,
 )
-from core.memory.migrations import get_schema_version, migrate_v4_to_v5
+from core.memory.migrations import (
+    apply_migrations,
+    backup_database,
+    get_schema_version,
+    restore_database_backup,
+)
 
 
 class TestMemoryStore(unittest.TestCase):
@@ -103,12 +107,40 @@ class TestMemoryStore(unittest.TestCase):
         self.assertIsNone(
             self.store.identity_links.get_active_link(platform="qq", user_id="qq:user:alice")
         )
-        self.assertEqual(len(self.store.identity_links.list_links(identity_id, include_revoked=True)), 1)
+        self.assertEqual(
+            len(self.store.identity_links.list_links(identity_id, include_revoked=True)), 1
+        )
 
-    def test_v4_to_v5_failure_restores_external_backup(self) -> None:
+    def test_online_backup_restore_and_rejects_obsolete_schema_versions(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = Path(tmpdir) / "v4.db"
-            conn = sqlite3.connect(db_path)
+            backup_path = Path(tmpdir) / "snapshot.bak"
+            self.store.save_message(
+                session_id="qq:group:1",
+                message_id="7",
+                user_id="qq:user:2",
+                nickname="n",
+                role="user",
+                content="before",
+            )
+            backup_database(self.store.db.conn, backup_path)
+            self.assertTrue(backup_path.is_file())
+
+            self.store.save_message(
+                session_id="qq:group:1",
+                message_id="8",
+                user_id="qq:user:2",
+                nickname="n",
+                role="user",
+                content="after",
+            )
+            self.assertEqual(len(self.store.get_recent_messages("qq:group:1")), 2)
+
+            restore_database_backup(self.store.db.conn, backup_path)
+            restored = self.store.get_recent_messages("qq:group:1")
+            self.assertEqual([m.content for m in restored], ["before"])
+
+            old_db_path = Path(tmpdir) / "obsolete_v4.db"
+            conn = sqlite3.connect(old_db_path)
             conn.executescript(
                 """
                 CREATE TABLE schema_version (
@@ -117,38 +149,11 @@ class TestMemoryStore(unittest.TestCase):
                     applied_at INTEGER NOT NULL
                 );
                 INSERT INTO schema_version VALUES (4, 'v4_satiety_dimension', 1);
-                CREATE TABLE messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id TEXT NOT NULL,
-                    message_id INTEGER,
-                    user_id TEXT NOT NULL,
-                    nickname TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    image_urls TEXT NOT NULL DEFAULT '[]',
-                    image_caption TEXT NOT NULL DEFAULT '',
-                    created_at INTEGER NOT NULL
-                );
-                INSERT INTO messages (
-                    session_id, message_id, user_id, nickname, role, content, created_at
-                ) VALUES ('qq:group:1', 7, 'qq:user:2', 'n', 'user', 'before', 1);
                 """
             )
-            backup_path = Path(tmpdir) / "migration.bak"
-            with patch(
-                "core.memory.migrations._V5_MESSAGES_SQL",
-                "CREATE TABLE messages_v5 (id INTEGER PRIMARY KEY);",
-            ):
-                result = migrate_v4_to_v5(conn, backup_path=backup_path)
-            self.assertTrue(result.rolled_back)
-            self.assertTrue(backup_path.is_file())
+            with self.assertRaises(RuntimeError):
+                apply_migrations(conn)
             self.assertEqual(get_schema_version(conn), 4)
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
-            self.assertIsNone(
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'identity_links'"
-                ).fetchone()
-            )
             conn.close()
 
     def test_messages_and_caption_update_with_namespaced_ids(self) -> None:
@@ -200,7 +205,9 @@ class TestMemoryStore(unittest.TestCase):
 
         # 不同平台即使原始房间号相同也绝对隔离
         self.assertIsNone(self.store.get_user_profile(bili_grp, u1))
-        self.assertEqual(self.store.get_known_nicknames(qq_grp, [u1, "qq:user:99999"]), {u1: "卡丘"})
+        self.assertEqual(
+            self.store.get_known_nicknames(qq_grp, [u1, "qq:user:99999"]), {u1: "卡丘"}
+        )
         self.assertEqual(self.store.get_known_nicknames(bili_grp, [u1]), {})
         self.assertEqual(self.store.find_user_id_by_nickname(qq_grp, "卡丘"), u1)
         self.assertIsNone(self.store.find_user_id_by_nickname(bili_grp, "卡丘"))
@@ -278,107 +285,6 @@ class TestMemoryStore(unittest.TestCase):
         self.assertEqual(self.store.clear_session_messages(sid), 3)
         self.assertEqual(self.store.count_session_messages(sid), 0)
         self.assertEqual(self.store.get_last_growth_msg_id(sid), 0)
-
-    def test_legacy_v1_integer_database_auto_migration(self) -> None:
-        with tempfile.TemporaryDirectory() as mig_tmp:
-            v1_db = Path(mig_tmp) / "LegacyMemory.db"
-            conn = sqlite3.connect(str(v1_db))
-            with conn:
-                conn.executescript(
-                    """
-                    CREATE TABLE messages (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        group_id INTEGER NOT NULL,
-                        message_id INTEGER,
-                        user_id INTEGER NOT NULL,
-                        nickname TEXT NOT NULL,
-                        role TEXT NOT NULL,
-                        content TEXT NOT NULL,
-                        image_urls TEXT NOT NULL DEFAULT '[]',
-                        image_caption TEXT NOT NULL DEFAULT '',
-                        created_at INTEGER NOT NULL
-                    );
-                    CREATE TABLE session_meta (
-                        group_id INTEGER PRIMARY KEY,
-                        last_growth_msg_id INTEGER NOT NULL DEFAULT 0,
-                        last_owner_mem_msg_id INTEGER NOT NULL DEFAULT 0,
-                        updated_at INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE TABLE user_profiles (
-                        group_id INTEGER NOT NULL,
-                        user_id INTEGER NOT NULL,
-                        nickname TEXT NOT NULL,
-                        memo TEXT NOT NULL DEFAULT '',
-                        traits TEXT NOT NULL DEFAULT '',
-                        updated_at INTEGER NOT NULL,
-                        PRIMARY KEY (group_id, user_id)
-                    );
-                    CREATE TABLE user_relations (
-                        group_id INTEGER NOT NULL,
-                        user_a INTEGER NOT NULL,
-                        user_b INTEGER NOT NULL,
-                        relation TEXT NOT NULL,
-                        updated_at INTEGER NOT NULL,
-                        PRIMARY KEY (group_id, user_a, user_b)
-                    );
-                    CREATE TABLE owner_memories (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        owner_id INTEGER NOT NULL,
-                        category TEXT NOT NULL DEFAULT '偏好',
-                        content TEXT NOT NULL,
-                        share_in_group INTEGER NOT NULL DEFAULT 1,
-                        event_mmdd TEXT NOT NULL DEFAULT '',
-                        expires_at INTEGER,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
-                    );
-                    """
-                )
-                conn.execute(
-                    "INSERT INTO messages (id, group_id, message_id, user_id, nickname, role, content, created_at) "
-                    "VALUES (10, 100001, 88, 20001, '老群友', 'user', '旧群聊记录', 1700000000)"
-                )
-                conn.execute(
-                    "INSERT INTO messages (id, group_id, message_id, user_id, nickname, role, content, created_at) "
-                    "VALUES (11, -10000001, 89, 10000001, '主人', 'user', '旧私聊记录', 1700000010)"
-                )
-                conn.execute(
-                    "INSERT INTO session_meta (group_id, last_growth_msg_id, last_owner_mem_msg_id, updated_at) "
-                    "VALUES (-10000001, 0, 11, 1700000010)"
-                )
-                conn.execute(
-                    "INSERT INTO user_profiles (group_id, user_id, nickname, memo, traits, updated_at) "
-                    "VALUES (100001, 20001, '老群友', '老备注', '老性格', 1700000000)"
-                )
-                conn.execute(
-                    "INSERT INTO owner_memories (id, owner_id, category, content, share_in_group, event_mmdd, created_at, updated_at) "
-                    "VALUES (1, 10000001, '纪念日', '12月23日生日', 1, '12-23', 1700000010, 1700000010)"
-                )
-            conn.close()
-
-            migrated = MemoryStore(v1_db)
-            try:
-                self.assertTrue((Path(mig_tmp) / "LegacyMemory.db.v1.bak").is_file())
-                grp_msgs = migrated.get_recent_messages("qq:group:100001")
-                self.assertEqual(len(grp_msgs), 1)
-                self.assertEqual(grp_msgs[0].user_id, "qq:user:20001")
-                self.assertEqual(grp_msgs[0].content, "旧群聊记录")
-
-                dm_msgs = migrated.get_recent_messages("qq:dm:10000001")
-                self.assertEqual(len(dm_msgs), 1)
-                self.assertEqual(dm_msgs[0].user_id, "qq:user:10000001")
-                self.assertEqual(migrated.get_last_owner_mem_msg_id("qq:dm:10000001"), 11)
-
-                prof = migrated.get_user_profile("qq:group:100001", "qq:user:20001")
-                self.assertIsNotNone(prof)
-                assert prof is not None
-                self.assertEqual(prof.memo, "老备注")
-
-                om = migrated.get_owner_memories(["qq:user:10000001"])
-                self.assertEqual(len(om), 1)
-                self.assertEqual(om[0].owner_id, "qq:user:10000001")
-            finally:
-                migrated.close()
 
 
 if __name__ == "__main__":

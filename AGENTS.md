@@ -40,7 +40,7 @@ ChatRobot/
     │   └── knowledge/         # 外部领域知识库与自我知识库（两者职责隔离）
     ├── adapters/
     │   ├── common/            # Layer 0：100% 平台无关外设基础设施（凭证/限流/熔断/去重/清洗/轮询）
-    │   ├── napcat.py          # Layer 2：QQ OneBot v11 适配器胶水层
+    │   ├── qq/                # Layer 2：模块化 QQ 适配器与工厂（依赖 QQGateway 协议）
     │   └── bilibili/          # Layer 2：B 站评论区适配器（极薄胶水层，组合 common + integrations/bilibili）
     ├── integrations/          # Layer 1：第三方平台纯协议层（不依赖 core/brain）
     ├── skills/                # Layer 3：跨平台技能（如 video_watcher 及独立领域技能，与角色人设解耦）
@@ -78,12 +78,16 @@ ChatRobot/
 10. **外部消息 ID边界**：入站、引用、去重和发送接口接受 `str | int | None`，进入存储前统一规范化为字符串；本地 `messages.id` 仍是整数自增主键，不把平台消息 ID当作本地主键。
 11. **身份映射默认关闭**：`identity_links` 只能通过独立 repository 访问，默认不参与跨平台记忆合并；不得按相同昵称、裸 ID 或模型推断自动创建或验证映射。SQLite 迁移和备份必须使用 `sqlite3.Connection.backup()`，测试不得写入生产实例数据库。
 12. **平台字段隔离**：B 站 `aid`、`cid`、`oid`、`rpid`、`root_rpid`、`parent_rpid` 只能存在于 B 站 integration DTO 或线程存储中；通用视频模型、时间线、消息协议和持久化只使用 `source_platform`、`source_id`、`source_ref_id` 等平台无关字段。
-13. **QQ / OneBot 分层与回滚**：`integrations/onebot_v11` 和 NapCat transport 不得依赖 `core`；QQ 适配器只能通过 `QQGateway` 工作。停止接收事件后才能取消 dispatch、关闭 API client 和 transport，关闭必须幂等。模块化切换必须保留 `legacy` 回滚入口，不能通过删库或删除兼容入口回滚。
+13. **QQ / OneBot 分层与生命周期**：`integrations/onebot_v11` 和 NapCat transport 不得依赖 `core`；`QQAdapter` 只能通过 `QQGateway` 工作并经由 `adapters/qq/factory.py` 唯一工厂装配。停止接收事件后才能取消 dispatch，API client 与 transport 的关闭收口在 `QQGateway.close()` 内部顺序执行，且所有关闭步骤必须幂等。
 14. **核心公共协议收口**。`core/protocol.py` 是 `SessionScope`、`ExecutionResult`、`PublishGate`、`TaskSchedule` 和 `ChannelAdapter` 的唯一公共定义位置。`SessionScope` 提供不可变会话边界快照，`ExecutionResult` 区分完成值与失败信息，`PublishGate` 负责发布与拆泡门禁，`TaskSchedule` 使用单调时钟管理任务间隔，`ChannelAdapter` 作为结构化频道适配器协议。`PlatformAdapter` 继续保留为兼容基类。
+15. **双轨模型网关与可观测性边界**：`core/llm_providers/` 只传递供应商无关的 DTO。Gemini、OpenAI-compatible 及第三方 SDK 对象只能留在各自 Provider 实现内，`GeminiLLM` 作为兼容门面统一接入 `LLMProvider`、`LLMErrorReporter` 和 `TokenLedger`。Provider 失败必须返回可判定的失败信息并静默降级，不得脏写业务状态。
+   - `LLM_PROVIDER` 由配置驱动，默认使用 `gemini`，`openai_compat` 仅在显式配置时启用。`TokenLedger` 只按 UTC 日期记录脱敏的供应商、任务、模型、Token、耗时和错误类别，受 `ENABLE_TOKEN_LEDGER` 控制，写入失败不得阻断主流程，也不得写入提示词正文、密钥或 Cookie。
+   - `tools/dev_cli.py inspect-prompt`、`tools/simulate_state.py` 和 `tools/eval_replay.py` 必须复用生产上下文、状态机和 Provider 函数。`--dry-run` 与公共 CI 保持全离线，`--live` 只能由维护者在受控本地环境显式触发。
 
 ## 3. 测试、安全与提交规范
 
 - **运行与测试命令**（在 `ChatRobot/` 目录下）：`python -m unittest discover -s tests -v`（必须 100% 离线，零真实网络/LLM 调用）。
+- **统一离线验收入口**：本地与 CI 使用 `python tools/verify_offline.py` 串联标准测试、受控静态检查和离线回放。该入口不得读取真实 API Key、访问外网、连接 WebSocket 或写入生产数据库。
 - **测试职责分层**：`tests/modules/` 只放模块、协议、数据和外设测试；`tests/main_process/` 只放 BotBrain 装配、后台任务、适配器生命周期和跨模块隔离测试。两类测试都不得使用真实外网、LLM、WebSocket 或生产数据库。
 - **静态检查命令**：普通交付只检查本轮修改的 Python 文件，例如 `python -m ruff check <changed.py ...>` 和 `python -m mypy --explicit-package-bases --follow-imports=skip <changed.py ...>`。`--follow-imports=skip` 用于避免把未修改的传递依赖纳入本轮门禁。全仓 `python -m ruff check src tests tools` 与 `python -m mypy src` 属于专项债务清理，不作为每次改动的阻断门禁。工具未安装时必须在结果中明确标记为未执行，不能把未执行当作通过。
 - **数据库与 Windows 兼容**：迁移/备份 SQLite 必须使用 `sqlite3.Connection.backup()`（禁止在可能存在 WAL 时裸拷贝）；测试清理含只读 `id_snapshot.md` 的临时目录前须先恢复写权限。

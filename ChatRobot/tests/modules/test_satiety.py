@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import random
-import sqlite3
 import stat
 import tempfile
 import time
@@ -119,46 +118,10 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
         )
         return store, engine, preset
 
-    # 1. schema_version v3 -> v4 幂等升级与旧数据保留
-    def test_v3_to_v4_migration_idempotent_and_preserves_data(self) -> None:
+    # 1. schema v5 原生包含饱食度字段且幂等初始化无损数据
+    def test_v5_schema_includes_satiety_columns_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            db_path = Path(td) / "legacy_v3.db"
-            conn = sqlite3.connect(str(db_path))
-            conn.executescript(
-                """
-                CREATE TABLE schema_version (
-                    version INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    applied_at INTEGER NOT NULL
-                );
-                INSERT INTO schema_version (version, name, applied_at)
-                VALUES (2, 'v2_namespaced_core', 1700000000),
-                       (3, 'v3_muai_phase0_core', 1700000001);
-
-                CREATE TABLE global_state (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    mood REAL NOT NULL DEFAULT 60.0,
-                    energy REAL NOT NULL DEFAULT 80.0,
-                    social_battery REAL NOT NULL DEFAULT 80.0,
-                    activity_mode TEXT NOT NULL DEFAULT '活跃',
-                    last_active_ts INTEGER NOT NULL DEFAULT 0,
-                    tomorrow_mood_bias REAL NOT NULL DEFAULT 0.0,
-                    last_cue_id TEXT NOT NULL DEFAULT '',
-                    owner_signal_note TEXT,
-                    owner_signal_expires_ts INTEGER NOT NULL DEFAULT 0,
-                    consecutive_ignored INTEGER NOT NULL DEFAULT 0,
-                    last_proactive_ts INTEGER NOT NULL DEFAULT 0,
-                    last_reflection_ts INTEGER NOT NULL DEFAULT 0,
-                    last_drift_check_ts INTEGER NOT NULL DEFAULT 0,
-                    updated_at INTEGER NOT NULL DEFAULT 0
-                );
-                INSERT INTO global_state (id, mood, energy, social_battery, activity_mode, updated_at)
-                VALUES (1, 77.5, 62.0, 55.0, '摸鱼', 1700000100);
-                """
-            )
-            conn.commit()
-            conn.close()
-
+            db_path = Path(td) / "satiety_v5.db"
             store = MemoryStore(db_path)
             try:
                 self.assertEqual(LATEST_SCHEMA_VERSION, 5)
@@ -176,12 +139,6 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
 
                 engine = StateEngine(store.db)
                 st = engine.get_state()
-                # 原有 v3 数据完整保留
-                self.assertAlmostEqual(st.mood, 77.5)
-                self.assertAlmostEqual(st.energy, 62.0)
-                self.assertAlmostEqual(st.social_battery, 55.0)
-                self.assertEqual(st.activity_mode, "摸鱼")
-                # 新增字段为默认值，首次结算不倒扣
                 self.assertAlmostEqual(st.satiety, 70.0)
                 self.assertEqual(st.satiety_updated_at, 0)
                 engine.apply_satiety_decay(st, 1_700_100_000, local_hour=14)
@@ -442,7 +399,15 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 handler = CommandHandler(
                     cfg=cfg,
                     memory=store,
-                    llm=type("_StubLLM", (), {"error_reporter": type("_ER", (), {"total_errors": 0, "last_event": None})()})(),
+                    llm=type(
+                        "_StubLLM",
+                        (),
+                        {
+                            "error_reporter": type(
+                                "_ER", (), {"total_errors": 0, "last_event": None}
+                            )()
+                        },
+                    )(),
                     skills=SkillRegistry(),
                     stickers=StickerManager(root / "stickers"),
                     catchphrases=CatchphraseManager(root / "cp.txt"),
@@ -464,7 +429,10 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                     instance_id="jiqimao_main",
                     foods=FoodLexiconManager(FOODS_PATH),
                 )
-                def _ctx(text: str, *, uid: str = "qq:user:20001", is_private: bool = False) -> CommandContext:
+
+                def _ctx(
+                    text: str, *, uid: str = "qq:user:20001", is_private: bool = False
+                ) -> CommandContext:
                     return CommandContext(
                         session_id=("qq:dm:10001" if is_private else "qq:group:100001"),
                         target_id=("10001" if is_private else "100001"),
@@ -525,7 +493,12 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
             root = Path(td)
             s_dir = root / "stickers"
             s_dir.mkdir()
-            for fname in ("10_馋哭想吃_🤤.png", "13_贴贴幸福_🥰.png", "46_嫌弃yue了_🤮.png", "58_达咩拒绝_🙂‍↔.png"):
+            for fname in (
+                "10_馋哭想吃_🤤.png",
+                "13_贴贴幸福_🥰.png",
+                "46_嫌弃yue了_🤮.png",
+                "58_达咩拒绝_🙂‍↔.png",
+            ):
                 Image.new("RGB", (32, 32), (240, 200, 180)).save(s_dir / fname, format="PNG")
 
             env_path = root / ".env"
