@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -28,6 +29,30 @@ from skills.video_watcher.reader import (
 logger = logging.getLogger("muai.bili.skill")
 
 _MAX_CANDIDATE_FAILURES = 3
+_TOPIC_SEGMENT_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+
+
+def _extract_topic_terms(topic: str) -> list[str]:
+    """按中英数字边界提取检索相关性词项，避免无空格中文/中英混排短语误杀候选。"""
+    normalized = (topic or "").strip().casefold()
+    if not normalized:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str) -> None:
+        if term and term not in seen:
+            seen.add(term)
+            terms.append(term)
+
+    _add(normalized)
+    for seg in _TOPIC_SEGMENT_RE.findall(normalized):
+        if len(seg) >= 2:
+            _add(seg)
+        if len(seg) >= 4 and seg[0] >= "\u4e00":
+            for idx in range(len(seg) - 1):
+                _add(seg[idx : idx + 2])
+    return terms
 
 
 
@@ -217,11 +242,10 @@ class VideoWatcherSkill(BaseSkill):
                 str(getattr(item, field, "") or "")
                 for field in ("title", "description", "author")
             ).casefold()
-            # 标题相关性优先，短主题词采用子串匹配，避免无关候选消耗阅读配额。
-            if topic_text and topic_text not in searchable:
-                words = [word for word in topic_text.split() if len(word) >= 2]
-                if words and not any(word in searchable for word in words):
-                    continue
+            # 标题相关性优先，按中英边界与中文二字词片匹配，避免无空格短语误杀有效候选。
+            topic_terms = _extract_topic_terms(topic_text)
+            if topic_terms and not any(term in searchable for term in topic_terms):
+                continue
             cache_key = f"video:{self.source_platform}:{source_id}"
             if assets is not None and assets.get_media_cache(cache_key) is not None:
                 continue

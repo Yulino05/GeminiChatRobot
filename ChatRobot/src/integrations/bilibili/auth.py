@@ -140,6 +140,8 @@ class CredentialRefreshResult:
     @property
     def status(self) -> str:
         """旧调用方兼容别名。"""
+        if self.reason_category == "not_needed":
+            return "not_needed"
         if self.ok:
             return "success"
         return self.reason_category.split(":", 1)[0]
@@ -303,15 +305,15 @@ class BiliAuthManager:
         creds = self.load_credentials()
         if creds is None:
             return CredentialRefreshResult(False, "missing_credentials")
-        if not creds.refresh_token:
-            return CredentialRefreshResult(False, "missing_refresh_token")
         if not force:
             try:
                 needed, reason = await self.check_cookie_refresh_needed(http_client)
             except Exception:
                 needed, _reason = True, "check_error"
             if not needed:
-                return CredentialRefreshResult(True, "not_needed", int(time.time()))
+                return CredentialRefreshResult(True, "not_needed", 0)
+        if not creds.refresh_token:
+            return CredentialRefreshResult(False, "missing_refresh_token")
         try:
             resp = await http_client.post(
                 _REFRESH_COOKIE_URL,

@@ -63,6 +63,37 @@ class TestPhase5ControlledFallback(unittest.IsolatedAsyncioTestCase):
         outcome = await skill.browse_by_topic("星际", limit=5)
         self.assertEqual(outcome.status.value, "empty")
 
+    async def test_candidate_filter_matches_unspaced_mixed_cjk_topic_terms(self) -> None:
+        class _Reader:
+            assets = None
+            client = object()
+
+            async def read_video(self, ref: SourceVideoRef, **kwargs: object) -> VideoReport:
+                return VideoReport(
+                    source_id=ref.source_id,
+                    title="2026 AI 大模型趋势实测",
+                    author="科技UP",
+                    duration_sec=180,
+                    tier_used="tier1",
+                    source_url=ref.source_url,
+                    summary="客观总结",
+                )
+
+        skill = VideoWatcherSkill(reader=cast(Any, _Reader()))
+
+        class _Search:
+            async def search_readonly(self, query: str, *, limit: int = 5) -> list[BiliSearchResult]:
+                return [
+                    BiliSearchResult("BVnoise01", "今日美食做饭日常", "厨师", 120, "https://b/1"),
+                    BiliSearchResult("BVai202601", "2026 AI 大模型趋势实测", "科技UP", 180, "https://b/2"),
+                ]
+
+        skill._search_action = cast(Any, _Search())
+        outcome = await skill.browse_by_topic("AI发展", limit=5)
+        self.assertEqual(outcome.status.value, "success")
+        assert outcome.report is not None
+        self.assertEqual(outcome.report.source_id, "BVai202601")
+
 
 if __name__ == "__main__":
     unittest.main()

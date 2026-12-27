@@ -5,9 +5,12 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 
+from adapters.bilibili.adapter import BilibiliAdapter
+from core.config import Settings
 from integrations.bilibili import BiliAuthManager, BiliCredentials
 
 
@@ -61,6 +64,62 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as client:
                 offline_result = await auth.refresh_credentials(client, force=True)
             self.assertEqual(offline_result.status, "network_error")
+
+    async def test_valid_cookie_without_refresh_token_returns_not_needed_when_not_forced(self) -> None:
+        def not_needed_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"code": 0, "data": {"refresh": False}})
+
+        def need_refresh_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"code": 0, "data": {"refresh": True}})
+
+        with tempfile.TemporaryDirectory() as td:
+            auth = BiliAuthManager(Path(td) / "credentials.json")
+            auth.save_credentials(BiliCredentials("valid_sess", "valid_csrf", "42", ""))
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(not_needed_handler)
+            ) as client:
+                res_ok = await auth.refresh_credentials(client, force=False)
+            self.assertTrue(res_ok.ok)
+            self.assertEqual(res_ok.status, "not_needed")
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(need_refresh_handler)
+            ) as client:
+                res_missing = await auth.refresh_credentials(client, force=False)
+            self.assertFalse(res_missing.ok)
+            self.assertEqual(res_missing.status, "missing_refresh_token")
+
+    async def test_adapter_refresh_credentials_if_needed_is_silent_when_not_needed(self) -> None:
+        def not_needed_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"code": 0, "data": {"refresh": False}})
+
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            cred_path = Path(td) / "credentials.json"
+            env_path.write_text(f"BILI_CREDENTIALS_PATH={cred_path}\n", encoding="utf-8")
+            auth = BiliAuthManager(cred_path)
+            auth.save_credentials(BiliCredentials("valid_sess", "valid_csrf", "42", ""))
+            alerts: list[str] = []
+
+            class _Brain:
+                def register_adapter(self, adapter: object) -> None:
+                    return None
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(not_needed_handler)
+            ) as http_client:
+                adapter = BilibiliAdapter(
+                    Settings(env_path=env_path),
+                    cast(Any, _Brain()),
+                    auth=auth,
+                    http_client=http_client,
+                    on_risk_alert=alerts.append,
+                )
+                result = await adapter.refresh_credentials_if_needed(force=False)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.status, "not_needed")
+            self.assertEqual(alerts, [])
 
 
 if __name__ == "__main__":
