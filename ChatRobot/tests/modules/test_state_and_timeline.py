@@ -20,7 +20,7 @@ from core.persona import (
     StateEngine,
 )
 from core.persona.cue_renderer import _complete_sentence
-from core.persona.state import DEFAULT_SATIETY, MAX_GLOBAL_WINDOW_ENERGY_DELTA
+from core.persona.state_math import DEFAULT_SATIETY, MAX_GLOBAL_WINDOW_ENERGY_DELTA
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")

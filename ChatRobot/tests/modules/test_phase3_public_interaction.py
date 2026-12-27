@@ -107,9 +107,10 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             self.assertIs(store.owns(100, 200, 201), ref)
 
             restored = BiliThreadStore(path, max_history=1)
-            self.assertEqual(restored.snapshot(), (ref,))
+            snapshot = restored.snapshot()
+            self.assertEqual(len(snapshot["threads"]), 1)
             self.assertEqual(restored.get(200), ref)
-            self.assertEqual(restored.snapshot()[0].cache_key, "video:bili:BV1xx411c7mD")
+            self.assertEqual(snapshot["threads"][0]["cache_key"], "video:bili:BV1xx411c7mD")
 
     async def test_reply_notifications_parse_thread_fields_and_public_name(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -250,7 +251,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             self.assertIn("@公开主人", adapter.dry_run_records[0].text)
             self.assertIn("这是客观摘要", adapter.dry_run_records[0].text)
             self.assertEqual(client.post_calls, 0)
-            self.assertEqual(adapter.thread_store.snapshot(), ())
+            self.assertEqual(adapter.thread_store.snapshot()["threads"], [])
 
     async def test_real_success_records_thread_and_reply_uses_public_token(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -298,12 +299,12 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             )
             main_id = await adapter.maybe_comment_on_browsed_video(report)
             self.assertEqual(main_id, "701")
-            refs = adapter.thread_store.snapshot()
+            refs = adapter.thread_store.snapshot()["threads"]
             self.assertEqual(len(refs), 1)
-            self.assertEqual(refs[0].bot_rpid, 701)
-            self.assertNotIn("701", refs[0].public_token)
+            self.assertEqual(refs[0]["bot_rpid"], 701)
+            self.assertNotIn("701", refs[0]["public_token"])
             reply_id = await adapter.send_thread_reply(
-                public_token=refs[0].public_token,
+                public_token=refs[0]["public_token"],
                 text="线程内回复",
             )
             self.assertEqual(reply_id, "702")

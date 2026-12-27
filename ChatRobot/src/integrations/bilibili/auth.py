@@ -138,15 +138,6 @@ class CredentialRefreshResult:
     refreshed_at: int = 0
 
     @property
-    def status(self) -> str:
-        """旧调用方兼容别名。"""
-        if self.reason_category == "not_needed":
-            return "not_needed"
-        if self.ok:
-            return "success"
-        return self.reason_category.split(":", 1)[0]
-
-    @property
     def reason(self) -> str:
         return self.reason_category
 

@@ -70,7 +70,7 @@ class TestLLMToolRounds(unittest.TestCase):
             env_path = Path(fh.name)
         settings = Settings(env_path=env_path)
         llm = GeminiLLM(settings)
-        llm._get_client = lambda: _FakeClient(models) 
+        llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
         return llm
 
     def test_tool_rounds_are_capped_at_two(self) -> None:
@@ -128,6 +128,19 @@ class TestLLMToolRounds(unittest.TestCase):
         self.assertEqual(len(models.calls), 1)
         self.assertFalse(result.tool_calls)
         self.assertTrue(result.text)
+
+    def test_empty_function_declarations_do_not_transmit_tools(self) -> None:
+        models = _FakeModels([_FakeResponse([_FakePart(text="收到")])])
+        llm = self._llm(models)
+        asyncio.run(
+            llm.chat_reply_with_tools(
+                recent_messages=[],
+                current_sender="甲",
+                current_content="你好",
+                function_declarations=(),
+            )
+        )
+        self.assertIsNone(getattr(models.calls[0][1], "tools", None))
 
     def test_native_slim_sticker_hint_is_one_line(self) -> None:
         models = _FakeModels([_FakeResponse([_FakePart(text="收到")])])

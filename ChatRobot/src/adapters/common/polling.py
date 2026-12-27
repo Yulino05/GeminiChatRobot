@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
-from core.persona.state import is_in_sleep_hours
+from core.persona.state_math import is_in_sleep_hours
 
 logger = logging.getLogger(__name__)
 

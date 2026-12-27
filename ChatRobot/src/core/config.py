@@ -1001,8 +1001,8 @@ class Settings:
         snapshot_path = self.active_instance_dir / "id_snapshot.md"
         if snapshot_path.is_file():
             try:
+                from core.persona.cue_renderer import DialogueCueRenderer
                 from core.persona.instance_manager import InstanceManager
-                from core.persona.state import DialogueCueRenderer
 
                 sealed = InstanceManager(self.personas_dir, self.instances_dir).verify_snapshot(
                     self.resolve_active_instance_id()
@@ -1032,11 +1032,6 @@ class Settings:
     def reflection_model(self) -> str:
         """夜间反思与日记专用模型（留空默认回退主模型 GEMINI_MODEL，而非 GEMINI_BG_MODEL）。"""
         return self.gemini_reflection_model or self.gemini_model
-
-    @property
-    def owner_ids(self) -> set[UserId]:
-        """跨平台主人 ID 集合别名（与 owner_users 同源）。"""
-        return self.owner_users
 
     def resolve_active_instance_id(self) -> str:
         """解析当前激活的 MUAI 实例 ID（未指定且 instances/ 下仅有 1 个已封存实例时自动选用，否则默认 mumu_main）。"""

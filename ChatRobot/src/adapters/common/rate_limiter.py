@@ -173,29 +173,6 @@ class SlidingWindowRateLimiter:
         if thid:
             self._thread_counts[thid] = self._thread_counts.get(thid, 0) + 1
 
-    def check_and_record(
-        self,
-        *,
-        user_id: str = "",
-        target_id: str = "",
-        thread_id: str = "",
-        now_ts: float | None = None,
-    ) -> RateLimitDecision:
-        dec = self.check(
-            user_id=user_id,
-            target_id=target_id,
-            thread_id=thread_id,
-            now_ts=now_ts,
-        )
-        if dec.allowed:
-            self.record(
-                user_id=user_id,
-                target_id=target_id,
-                thread_id=thread_id,
-                now_ts=now_ts,
-            )
-        return dec
-
     def quota_summary(self, now_ts: float | None = None) -> dict[str, int]:
         """返回全局小时/日已用与剩余配额摘要（供状态面板展示）。"""
         now = float(now_ts if now_ts is not None else time.time())

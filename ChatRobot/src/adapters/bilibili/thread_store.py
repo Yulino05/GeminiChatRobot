@@ -35,24 +35,6 @@ class BiliThreadRef:
     created_at: int
 
 
-class ThreadSnapshot(dict[str, Any]):
-    """Serializable mapping snapshot with a small compatibility view for old callers."""
-
-    def __getitem__(self, key: str | int) -> Any:
-        if isinstance(key, int):
-            refs = self.get("_refs", ())
-            return refs[key]
-        return super().__getitem__(key)
-
-    def __len__(self) -> int:
-        return len(self.get("_refs", ()))
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, tuple):
-            return tuple(self.get("_refs", ())) == other
-        return super().__eq__(other)
-
-
 class BiliThreadStore:
     """以原子 JSON 文件保存有限数量的机器人评论线程。"""
 
@@ -128,14 +110,10 @@ class BiliThreadStore:
         return len(self._threads)
 
     def snapshot(self) -> Mapping[str, Any]:
-        refs = tuple(self._threads)
-        return ThreadSnapshot(
-            {
-                "schema_version": _SCHEMA_VERSION,
-                "threads": [asdict(ref) for ref in refs],
-                "_refs": refs,
-            }
-        )
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "threads": [asdict(ref) for ref in self._threads],
+        }
 
     def _atomic_write(self) -> bool:
         if self.safe_mode:

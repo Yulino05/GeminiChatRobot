@@ -70,8 +70,9 @@ class TestAdapterCommon(unittest.IsolatedAsyncioTestCase):
         t0 = 1_700_000_000.0
 
         # 第 1 次放行
-        d1 = limiter.check_and_record(user_id="u1", target_id="t1", thread_id="th1", now_ts=t0)
+        d1 = limiter.check(user_id="u1", target_id="t1", thread_id="th1", now_ts=t0)
         self.assertTrue(d1.allowed)
+        limiter.record(user_id="u1", target_id="t1", thread_id="th1", now_ts=t0)
 
         # 全局最小间隔拦截
         d_interval = limiter.check(user_id="u2", target_id="t2", thread_id="th2", now_ts=t0 + 20)
@@ -89,17 +90,17 @@ class TestAdapterCommon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d_user_cd.reason, "per_user_cooldown")
 
         # 换用户继续发第 2、3 次，达到小时上限 3
-        self.assertTrue(
-            limiter.check_and_record(user_id="u2", target_id="t1", thread_id="th2", now_ts=t0 + 100).allowed
-        )
+        d_second = limiter.check(user_id="u2", target_id="t1", thread_id="th2", now_ts=t0 + 100)
+        self.assertTrue(d_second.allowed)
+        limiter.record(user_id="u2", target_id="t1", thread_id="th2", now_ts=t0 + 100)
         # 此时 target t1 已达单目标日上限 2
         d_target = limiter.check(user_id="u3", target_id="t1", thread_id="th3", now_ts=t0 + 200)
         self.assertFalse(d_target.allowed)
         self.assertEqual(d_target.reason, "per_target_day_cap")
 
-        self.assertTrue(
-            limiter.check_and_record(user_id="u3", target_id="t2", thread_id="th3", now_ts=t0 + 200).allowed
-        )
+        d_third = limiter.check(user_id="u3", target_id="t2", thread_id="th3", now_ts=t0 + 200)
+        self.assertTrue(d_third.allowed)
+        limiter.record(user_id="u3", target_id="t2", thread_id="th3", now_ts=t0 + 200)
         # 第 4 次触发小时封顶
         d_hour = limiter.check(user_id="u4", target_id="t3", thread_id="th4", now_ts=t0 + 300)
         self.assertFalse(d_hour.allowed)

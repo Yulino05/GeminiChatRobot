@@ -158,7 +158,7 @@ async def run_interactive_chat() -> None:
             recent_without_current = [m for m in recent if m.id != row_id][-settings.context_limit :]
             profiles = store.get_session_profiles(session_id)
 
-            reply = await llm.chat_reply(
+            result = await llm.chat_reply_with_tools(
                 recent_messages=recent_without_current,
                 current_sender=sender,
                 current_content=content,
@@ -166,6 +166,7 @@ async def run_interactive_chat() -> None:
                 profiles=profiles,
                 is_direct=True,
             )
+            reply = result.text
             store.save_message(
                 session_id=session_id,
                 user_id="qq:user:99999",

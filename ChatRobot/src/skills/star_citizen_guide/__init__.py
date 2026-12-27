@@ -232,7 +232,7 @@ class StarCitizenGuideSkill(BaseSkill):
             return True
 
         inj = self._build_injection(formatted)
-        answer = await self.llm.chat_reply(
+        result = await self.llm.chat_reply_with_tools(
             recent_messages=[],
             current_sender=f"{ctx.nickname}(ID:{ctx.user_id})",
             current_content=query,
@@ -245,6 +245,7 @@ class StarCitizenGuideSkill(BaseSkill):
             is_private=ctx.is_private,
             session_id=ctx.session_id,
         )
+        answer = result.text
         clean_answer, _ = extract_sticker_tag(answer, [], sticker_manager=self.stickers)
         final_text = clean_answer or answer
         sent_id = await ctx.reply(final_text)

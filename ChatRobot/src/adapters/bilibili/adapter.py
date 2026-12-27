@@ -198,7 +198,7 @@ class BilibiliAdapter(PlatformAdapter):
                 result = await self.auth.refresh_credentials(client_getter(), force=force)
             except Exception:
                 result = CredentialRefreshResult(False, "network_error")
-        if result.status == "not_needed":
+        if result.reason_category == "not_needed":
             return result
         if result.ok:
             message = "B 站凭证续期成功，后续评论区服务可以继续运行。"

@@ -19,7 +19,7 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             auth = BiliAuthManager(Path(td) / "credentials.json")
             result = await auth.refresh_credentials(httpx.AsyncClient(), force=True)
-            self.assertEqual(result.status, "missing_credentials")
+            self.assertEqual(result.reason_category, "missing_credentials")
             self.assertFalse(result.ok)
 
     async def test_refresh_success_saves_only_complete_result(self) -> None:
@@ -60,10 +60,10 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
             auth.save_credentials(BiliCredentials("s", "c", "42", "refresh"))
             async with httpx.AsyncClient(transport=httpx.MockTransport(rejected)) as client:
                 rejected_result = await auth.refresh_credentials(client, force=True)
-            self.assertEqual(rejected_result.status, "api_rejected")
+            self.assertEqual(rejected_result.reason_category, "api_rejected:-101")
             async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as client:
                 offline_result = await auth.refresh_credentials(client, force=True)
-            self.assertEqual(offline_result.status, "network_error")
+            self.assertEqual(offline_result.reason_category, "network_error")
 
     async def test_valid_cookie_without_refresh_token_returns_not_needed_when_not_forced(self) -> None:
         def not_needed_handler(request: httpx.Request) -> httpx.Response:
@@ -81,14 +81,14 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
             ) as client:
                 res_ok = await auth.refresh_credentials(client, force=False)
             self.assertTrue(res_ok.ok)
-            self.assertEqual(res_ok.status, "not_needed")
+            self.assertEqual(res_ok.reason_category, "not_needed")
 
             async with httpx.AsyncClient(
                 transport=httpx.MockTransport(need_refresh_handler)
             ) as client:
                 res_missing = await auth.refresh_credentials(client, force=False)
             self.assertFalse(res_missing.ok)
-            self.assertEqual(res_missing.status, "missing_refresh_token")
+            self.assertEqual(res_missing.reason_category, "missing_refresh_token")
 
     async def test_adapter_refresh_credentials_if_needed_is_silent_when_not_needed(self) -> None:
         def not_needed_handler(request: httpx.Request) -> httpx.Response:
@@ -118,7 +118,7 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
                 )
                 result = await adapter.refresh_credentials_if_needed(force=False)
             self.assertTrue(result.ok)
-            self.assertEqual(result.status, "not_needed")
+            self.assertEqual(result.reason_category, "not_needed")
             self.assertEqual(alerts, [])
 
 

@@ -36,25 +36,25 @@ from core.llm_context import format_history, format_profiles, format_relations
 from core.persona import DEFAULT_CUE_POOL as PERSONA_DEFAULT_CUE_POOL
 from core.persona import DialogueCueRenderer as PersonaDialogueCueRenderer
 from core.persona import InstanceManager
+from core.persona import PhysicalSignal as PersonaPhysicalSignal
 from core.persona import StateEngine as PersonaStateEngine
-from core.persona.cue_renderer import DEFAULT_CUE_POOL as CUE_DEFAULT_CUE_POOL
-from core.persona.cue_renderer import MAX_TONE_CUE_CHARS as CUE_MAX_TONE_CUE_CHARS
-from core.persona.cue_renderer import PUBLIC_ALLOWED_CUE_LEVELS as CUE_PUBLIC_ALLOWED_CUE_LEVELS
-from core.persona.cue_renderer import DialogueCueRenderer as CueDialogueCueRenderer
-from core.persona.cue_renderer import StateSlots as CueStateSlots
-from core.persona.cue_renderer import ToneCueResult as CueToneCueResult
-from core.persona.state import (
+from core.persona.cue_renderer import (
     DEFAULT_CUE_POOL,
     MAX_TONE_CUE_CHARS,
     PUBLIC_ALLOWED_CUE_LEVELS,
     SATIETY_HUNGRY_CUES,
     SATIETY_STUFFED_CUES,
     DialogueCueRenderer,
-    PhysicalSignal,
-    StateEngine,
     StateSlots,
     ToneCueResult,
 )
+from core.persona.cue_renderer import DEFAULT_CUE_POOL as CUE_DEFAULT_CUE_POOL
+from core.persona.cue_renderer import MAX_TONE_CUE_CHARS as CUE_MAX_TONE_CUE_CHARS
+from core.persona.cue_renderer import PUBLIC_ALLOWED_CUE_LEVELS as CUE_PUBLIC_ALLOWED_CUE_LEVELS
+from core.persona.cue_renderer import DialogueCueRenderer as CueDialogueCueRenderer
+from core.persona.cue_renderer import StateSlots as CueStateSlots
+from core.persona.cue_renderer import ToneCueResult as CueToneCueResult
+from core.persona.state import StateEngine
 from core.persona.state_math import PhysicalSignal as StateMathPhysicalSignal
 from core.protocol import (
     AdapterCapabilities,
@@ -133,7 +133,7 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
         self.assertIsNotNone(TriggerPolicy)
         self.assertIsNotNone(ReplyPipeline)
 
-        # 3. core.persona.state 与 cue_renderer / core.persona 同一对象重导出
+        # 3. core.persona 与 cue_renderer 使用同一组规范实现
         self.assertIs(DialogueCueRenderer, CueDialogueCueRenderer)
         self.assertIs(DialogueCueRenderer, PersonaDialogueCueRenderer)
         self.assertIs(StateEngine, PersonaStateEngine)
@@ -147,7 +147,7 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
         self.assertTrue(SATIETY_STUFFED_CUES)
 
     def test_phase3_pure_helper_exports_remain_compatible(self) -> None:
-        self.assertIs(PhysicalSignal, StateMathPhysicalSignal)
+        self.assertIs(PersonaPhysicalSignal, StateMathPhysicalSignal)
         self.assertEqual(GeminiLLM._format_history([]), format_history([]))
         self.assertEqual(GeminiLLM._format_profiles([]), format_profiles([]))
         self.assertEqual(GeminiLLM._format_relations([]), format_relations([]))

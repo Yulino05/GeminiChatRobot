@@ -10,7 +10,7 @@ from pathlib import Path
 import tests  # noqa: F401
 from core.config import Settings
 from core.content_assets import StickerManager
-from core.llm import GeminiLLM
+from core.llm import ChatReplyResult, GeminiLLM
 from core.memory import MemoryStore
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
 from skills import SkillCommandContext, SkillRegistry, StarCitizenGuideSkill
@@ -74,11 +74,11 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
 
             async def _stub_chat_reply(**kwargs):
                 captured_llm_kwargs.append(kwargs)
-                return "开秃鹫号去主城 TDD 卖 RMC 就好啦~"
+                return ChatReplyResult(text="开秃鹫号去主城 TDD 卖 RMC 就好啦~")
 
-            llm.chat_reply = _stub_chat_reply 
+            llm.chat_reply_with_tools = _stub_chat_reply  # type: ignore[method-assign]
             # 离线测试禁用远程 embedding，走本地词法混合检索
-            llm.embed_texts = lambda *a, **kw: None 
+            llm.embed_texts = lambda *a, **kw: None  # type: ignore[method-assign, assignment]
 
             skill = StarCitizenGuideSkill(
                 cfg=cfg,

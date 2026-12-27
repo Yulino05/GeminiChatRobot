@@ -25,9 +25,9 @@ from core.media import PreparedImage
 from core.memory import StoredMessage
 from core.persona import InstanceManager
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
+from core.reply_context import extract_reply_opener
 from core.reply_pipeline import (
     build_anti_repetition_hint,
-    extract_reply_opener,
     filter_recent_stickers,
 )
 from integrations.bilibili.client import BiliCommentItem, BiliVideoInfo
@@ -233,7 +233,7 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                     models=SimpleNamespace(generate_content=_fake_generate_content)
                 )
             )
-            llm._get_client = lambda: fake_client 
+            llm._get_client = lambda: fake_client  # type: ignore[method-assign]
 
             img = PreparedImage(
                 data=b"\xff\xd8\xff\xd9",

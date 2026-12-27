@@ -24,7 +24,8 @@ from core.identifiers import SessionId, extract_raw_id
 from core.memory.models import TimelineEvent
 from core.memory.timeline_store import TimelineRepository
 from core.persona.instance_manager import PresetData
-from core.persona.state import PhysicalSignal, StateEngine, is_in_meal_time, is_in_sleep_hours
+from core.persona.state import StateEngine
+from core.persona.state_math import PhysicalSignal, is_in_meal_time, is_in_sleep_hours
 from core.protocol import AdapterCapabilities, PlatformAdapter
 
 logger = logging.getLogger(__name__)

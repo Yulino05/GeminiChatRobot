@@ -26,12 +26,11 @@ from core.pacing import (
     is_pass_reply,
     split_human_bubbles,
 )
-from core.persona.state import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
+from core.persona.state_math import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
 from core.protocol import IncomingMessage, PlatformAdapter, PublishGate, SessionScope
 from core.reply_context import (
     build_anti_repetition_hint,
     build_native_multiturn_contents,
-    extract_reply_opener,  # noqa: F401
     filter_recent_stickers,
 )
 from core.reply_context import memory_event_is_related as _memory_event_is_related

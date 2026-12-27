@@ -196,16 +196,7 @@ def _extract_topic_tokens(text: str) -> set[str]:
 
 
 def _is_noise_message(msg: StoredMessage) -> bool:
-    if msg.image_caption:
-        return False
-    cleaned = (msg.content or "").strip().lower()
-    if not cleaned or cleaned in _NOISE_EXACT:
-        return True
-    if len(cleaned) <= 2 and not any(cue in cleaned for cue in _SALIENCE_CUES):
-        return True
-    if re.fullmatch(r"[哈呵嘿笑草6?？!！.。~～]+", cleaned):
-        return True
-    return False
+    return _is_noise_text(msg.content, has_images=bool(msg.image_caption))
 
 
 def compute_context_budget(

@@ -37,17 +37,19 @@ from core.persona.reflection import (
     should_run_reflection,
 )
 from core.persona.state import (
+    FeedResult,
+    GlobalStateSnapshot,
+    ResponseGateDecision,
+    StateEngine,
+)
+from core.persona.state_math import (
     DEFAULT_SATIETY,
     DEFAULT_SATIETY_DECAY_PER_HOUR,
     MAX_GROUP_WINDOW_MOOD_DELTA,
     MAX_GROUP_WINDOW_SOCIAL_DELTA,
     SATIETY_FULL_THRESHOLD,
     SATIETY_HUNGRY_THRESHOLD,
-    FeedResult,
-    GlobalStateSnapshot,
     PhysicalSignal,
-    ResponseGateDecision,
-    StateEngine,
     get_satiety_label,
     is_in_meal_time,
     is_in_sleep_hours,
