@@ -15,9 +15,6 @@ import tests  # noqa: F401
 from core.brain import (
     BotBrain,
     InstanceNotReadyError,
-    _BurstSummary,
-    _PendingMessageItem,
-    _TriggerDecision,
 )
 from core.brain_dispatch import dispatch_private_message
 from core.brain_runtime import BrainRuntime
@@ -66,8 +63,8 @@ from core.protocol import (
     SessionScope,
     TaskSchedule,
 )
-from core.reply_pipeline import ReplyPipeline
-from core.trigger_policy import TriggerPolicy
+from core.reply_pipeline import ReplyPipeline, _BurstSummary, _PendingMessageItem
+from core.trigger_policy import TriggerPolicy, _TriggerDecision
 
 
 class _SmokeAdapter(PlatformAdapter):

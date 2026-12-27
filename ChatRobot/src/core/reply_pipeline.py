@@ -324,7 +324,7 @@ class ReplyPipeline:
             else ([reply_text] if reply_text else [])
         )
 
-        await b._wait_reply_delay(started_at, is_followup=is_followup)
+        await b._trigger_policy.wait_reply_delay(started_at, is_followup=is_followup)
         sent_msg_id: ExternalMessageId | None = None
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
@@ -542,7 +542,7 @@ class ReplyPipeline:
                         else "\n".join(extra_lines)
                     )
 
-            burst_signal = b._build_physical_signal(
+            burst_signal = b._trigger_policy.build_physical_signal(
                 session_id=session_id,
                 user_id=last_item.user_id,
                 text=summary.current_content,

@@ -94,7 +94,7 @@ async def dispatch_private_message(
     brain.growth.maybe_schedule(session_id)
     brain.owner_memory.maybe_schedule_from_private(session_id, msg.user_id, msg.text)
     brain.state_engine.observe_signal(
-        brain._build_physical_signal(
+        brain._trigger_policy.build_physical_signal(
             session_id=session_id,
             user_id=msg.user_id,
             text=msg.text,
@@ -130,12 +130,12 @@ async def dispatch_private_message(
         session_id, brain.cfg.active_chat_window_seconds
     )
     priv_delay = max(
-        brain._effective_debounce_delay(is_followup),
+        brain._trigger_policy.effective_debounce_delay(is_followup),
         brain.cooldown.remaining_seconds(session_id, is_direct=True),
     )
     brain.debouncer.push(
         session_id,
-        brain._make_pending_item(
+        brain._reply_pipeline.make_pending_item(
             adapter,
             msg,
             msg.display_content,

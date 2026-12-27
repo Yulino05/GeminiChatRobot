@@ -234,13 +234,13 @@ def should_trigger_reply(
     is_direct = parsed.is_at_bot or called_by_name or is_reply_to_bot
 
     if is_direct:
-        return cooldown.can_reply(parsed.group_id, is_direct=True), True
+        return cooldown.can_reply(parsed.session_id, is_direct=True), True
 
     if random_probability <= 0:
         return False, False
     if not (parsed.text or parsed.image_urls):
         return False, False
-    if not cooldown.can_reply(parsed.group_id, is_direct=False, cooldown_scale=cooldown_scale):
+    if not cooldown.can_reply(parsed.session_id, is_direct=False, cooldown_scale=cooldown_scale):
         return False, False
 
     return (random.random() < random_probability), False

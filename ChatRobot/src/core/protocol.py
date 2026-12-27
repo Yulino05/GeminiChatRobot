@@ -207,11 +207,6 @@ class IncomingMessage:
         self.message_id = normalize_external_message_id(self.message_id)
         self.reply_message_id = normalize_external_message_id(self.reply_message_id)
 
-    @property
-    def group_id(self) -> SessionId:
-        """群聊/会话键别名（与触发判断、冷却追踪接口统一使用命名空间 SessionId）。"""
-        return self.session_id
-
     def scope_for(self, adapter: ChannelAdapter | None = None) -> SessionScope:
         return SessionScope.from_message(
             self,

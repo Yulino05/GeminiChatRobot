@@ -67,7 +67,6 @@ from core.persona import (
     InstanceManager,
     InterestService,
     LifecycleScheduler,
-    PhysicalSignal,
     ProactiveDecision,
     ReflectionService,
     SealedSnapshot,
@@ -75,8 +74,8 @@ from core.persona import (
 )
 from core.profile_growth import ProfileGrowthService
 from core.protocol import IncomingMessage, PlatformAdapter
-from core.reply_pipeline import ReplyPipeline, _BurstSummary, _PendingMessageItem  # noqa: F401
-from core.trigger_policy import TriggerPolicy, _TriggerDecision
+from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
+from core.trigger_policy import TriggerPolicy
 from platform_constants import BILI_PLATFORM_NAME
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
 from skills.video_watcher.protocols import VideoSourceClient
@@ -215,8 +214,9 @@ class BotBrain:
             )
         )
 
+        self._reply_pipeline = ReplyPipeline(self)
         self.debouncer: MessageDebouncer[_PendingMessageItem] = MessageDebouncer(
-            on_flush=self._flush_burst,
+            on_flush=self._reply_pipeline.flush_burst,
             get_delay=lambda: self.cfg.message_debounce_seconds,
             max_items=_MAX_BURST_ITEMS,
         )
@@ -266,7 +266,6 @@ class BotBrain:
             bili_comment_callback=self._maybe_comment_on_bili_browse,
         )
         self._trigger_policy = TriggerPolicy(self)
-        self._reply_pipeline = ReplyPipeline(self)
 
         self.llm.error_reporter.set_notify_callback(self._notify_owners_on_llm_error)
 
@@ -655,7 +654,7 @@ class BotBrain:
     ) -> bool:
         if not reply_result.tool_calls:
             return False
-        await self._wait_reply_delay(started_at, is_followup=is_followup)
+        await self._trigger_policy.wait_reply_delay(started_at, is_followup=is_followup)
         last_item = items[-1]
         burst_at_uids = [uid for it in items for uid in it.at_user_ids]
         fallback_comment, _ = extract_sticker_tag(
@@ -716,10 +715,6 @@ class BotBrain:
                 self.cfg.enable_self_knowledge_maintenance,
             )
 
-    # === 协作器薄转发入口 ===
-    def _record_group_learning_activity(self, session_id: SessionId, display_content: str) -> None:
-        self._learning_scheduler.record_group_learning_activity(session_id, display_content)
-
     async def run_proactive_tick(
         self,
         *,
@@ -750,11 +745,6 @@ class BotBrain:
         """返回由装配层注入的公开视频技能端口。"""
         return self._video_watcher_skill
 
-    def _build_watched_video_learning_material(self, bvid_ref: str, fallback_summary: str) -> str:
-        return self._learning_scheduler.build_watched_video_learning_material(
-            bvid_ref, fallback_summary
-        )
-
     async def run_bili_auto_browse_tick(
         self,
         *,
@@ -770,54 +760,6 @@ class BotBrain:
 
     async def _learning_loop(self) -> None:
         await self._learning_scheduler.learning_loop()
-
-    def _build_physical_signal(self, **kwargs: Any) -> PhysicalSignal:
-        return self._trigger_policy.build_physical_signal(**kwargs)
-
-    async def _wait_reply_delay(self, started_at: float, *, is_followup: bool = False) -> None:
-        await self._trigger_policy.wait_reply_delay(started_at, is_followup=is_followup)
-
-    def _is_reply_to_bot(
-        self,
-        session_id: SessionId,
-        reply_message_id: ExternalMessageIdInput,
-        self_id: UserId,
-    ) -> bool:
-        return self._trigger_policy.is_reply_to_bot(session_id, reply_message_id, self_id)
-
-    def _effective_debounce_delay(self, is_followup: bool) -> float:
-        return self._trigger_policy.effective_debounce_delay(is_followup)
-
-    def _enrich_at_mentions(
-        self,
-        session_id: SessionId,
-        content: str,
-        at_user_ids: list[UserId],
-    ) -> str:
-        return self._trigger_policy.enrich_at_mentions(session_id, content, at_user_ids)
-
-    def _decide_group_trigger(self, **kwargs: Any) -> _TriggerDecision:
-        return self._trigger_policy.decide_group_trigger(**kwargs)
-
-    @staticmethod
-    def _make_pending_item(
-        adapter: PlatformAdapter,
-        msg: IncomingMessage,
-        display_content: str,
-        row_id: int,
-        is_direct: bool,
-        is_followup: bool = False,
-    ) -> _PendingMessageItem:
-        return ReplyPipeline.make_pending_item(
-            adapter, msg, display_content, row_id, is_direct, is_followup=is_followup
-        )
-
-    async def _flush_burst(
-        self,
-        session_id: SessionId,
-        items: list[_PendingMessageItem],
-    ) -> None:
-        await self._reply_pipeline.flush_burst(session_id, items)
 
     # === 统一入站分发入口 ===
     async def handle_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:

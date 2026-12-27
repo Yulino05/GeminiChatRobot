@@ -530,7 +530,9 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                                 content=f"今天聊聊水群话题第{i + 1}条",
                                 created_at=run_ts - 120 + i * 10,
                             )
-                            brain._record_group_learning_activity("qq:group:100001", f"今天聊聊水群话题第{i + 1}条")
+                            brain._learning_scheduler.record_group_learning_activity(
+                                "qq:group:100001", f"今天聊聊水群话题第{i + 1}条"
+                            )
 
                         # 写入 1 条 watched_video 时间线 + media_cache（权重 1.0 -> +10 -> 初始分 60）
                         brain.memory.assets.save_media_cache(
@@ -551,7 +553,7 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                         )
 
                         # 验证 watched_video 完整缓存键命中（含客观摘要与 hooks，不退回简短 fallback）
-                        mat = brain._build_watched_video_learning_material(
+                        mat = brain._learning_scheduler.build_watched_video_learning_material(
                             "video:bili:BV1TESTVIDEO1",
                             "fallback",
                         )

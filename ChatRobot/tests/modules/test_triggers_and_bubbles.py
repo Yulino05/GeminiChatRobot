@@ -45,6 +45,7 @@ class TestTriggersAndBubbles(unittest.TestCase):
         trigger, is_direct = should_trigger_reply(parsed, ["及其喵", "糖糖"], 0.0, cd)
         self.assertTrue(trigger)
         self.assertTrue(is_direct)
+        self.assertEqual(parsed.session_id, "qq:group:100001")
 
         cd.mark_replied(100001)
         trigger_again, _ = should_trigger_reply(parsed, ["及其喵", "糖糖"], 0.0, cd)

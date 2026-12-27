@@ -416,7 +416,7 @@ class TriggerPolicy:
             return
 
         display_content = (
-            b._enrich_at_mentions(msg.session_id, msg.display_content, msg.at_user_ids)
+            self.enrich_at_mentions(msg.session_id, msg.display_content, msg.at_user_ids)
             if msg.at_user_ids
             else msg.display_content
         )
@@ -451,7 +451,7 @@ class TriggerPolicy:
         session_memes = b.memory.get_session_memes(msg.session_id)
         meme_hits, meme_auto_trigger = b.memes.match_text(msg.text, session_memes=session_memes)
         called_by_name = any(alias and alias in msg.text for alias in b.cfg.bot_aliases)
-        is_reply_to_bot = b._is_reply_to_bot(msg.session_id, msg.reply_message_id, msg.self_id)
+        is_reply_to_bot = self.is_reply_to_bot(msg.session_id, msg.reply_message_id, msg.self_id)
         is_direct_signal = msg.is_at_bot or called_by_name or meme_auto_trigger or is_reply_to_bot
 
         if use_window_gate:
@@ -485,7 +485,7 @@ class TriggerPolicy:
         if b.cfg.auto_caption_images and msg.image_urls:
             b._spawn_task(b._caption_message_background(row_id, msg.image_urls, session_id=msg.session_id))
         b.growth.maybe_schedule(msg.session_id)
-        b._record_group_learning_activity(msg.session_id, display_content)
+        b._learning_scheduler.record_group_learning_activity(msg.session_id, display_content)
         if msg.session_id in b._muted_sessions:
             return
 
@@ -508,7 +508,7 @@ class TriggerPolicy:
             b.peer_breaker.on_human_message(msg.session_id)
 
         b.state_engine.observe_signal(
-            b._build_physical_signal(
+            self.build_physical_signal(
                 session_id=msg.session_id, user_id=msg.user_id, text=msg.text,
                 now_ts=msg.created_at, adapter=adapter,
                 has_images=bool(msg.image_urls), is_direct_call=is_direct_signal,
@@ -516,7 +516,7 @@ class TriggerPolicy:
             engaged=is_direct_signal,
         )
         is_followup = b.interjection.is_in_active_window(msg.session_id, b.cfg.active_chat_window_seconds)
-        debounce_delay = max(b._effective_debounce_delay(is_followup or is_reply_to_bot), peer_min_delay)
+        debounce_delay = max(self.effective_debounce_delay(is_followup or is_reply_to_bot), peer_min_delay)
         has_pending = b.debouncer.has_pending(msg.session_id)
 
         if not is_peer_bot and not is_public:
@@ -535,7 +535,7 @@ class TriggerPolicy:
             if msg.user_id in pending_users or is_direct_signal:
                 b.debouncer.push(
                     msg.session_id,
-                    b._make_pending_item(
+                    b._reply_pipeline.make_pending_item(
                         adapter, msg, display_content, row_id, is_direct_signal,
                         is_followup=is_followup or is_reply_to_bot,
                     ),
@@ -543,7 +543,7 @@ class TriggerPolicy:
                 )
             return
 
-        decision = b._decide_group_trigger(
+        decision = self.decide_group_trigger(
             msg=msg, adapter=adapter, meme_hits=meme_hits,
             meme_auto_trigger=meme_auto_trigger, is_direct_signal=is_direct_signal,
             is_reply_to_bot=is_reply_to_bot, debounce_delay=debounce_delay,
@@ -563,7 +563,7 @@ class TriggerPolicy:
                 )
         b.debouncer.push(
             msg.session_id,
-            b._make_pending_item(
+            b._reply_pipeline.make_pending_item(
                 adapter, msg, display_content, row_id, decision.is_direct,
                 is_followup=is_followup or is_reply_to_bot,
             ),
