@@ -13,10 +13,11 @@ import re
 import sys
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
-from adapters import NapCatAdapter, PlatformAdapter
+from adapters import PlatformAdapter
 from adapters.bilibili import BilibiliAdapter
+from adapters.qq.factory import build_qq_adapter
 from core.brain import BotBrain
 from core.config import settings
 from integrations.bilibili.auth import BiliAuthManager
@@ -78,6 +79,15 @@ class _HttpOnlyFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         return _is_http_noise_logger(record.name)
+
+
+class _QQStartupAdapter(Protocol):
+    """Public QQ lifecycle surface needed by the startup credential check."""
+
+    @property
+    def is_stopped(self) -> bool: ...
+
+    async def wait_until_connected(self, timeout: float = 15.0) -> bool: ...
 
 
 class _CompactConsoleFormatter(logging.Formatter):
@@ -295,14 +305,14 @@ class SingleInstanceLock:
 
 
 async def _run_bili_startup_credential_check(
-    napcat_adapter: NapCatAdapter,
+    napcat_adapter: _QQStartupAdapter,
     bili_adapter: BilibiliAdapter,
     *,
     timeout: float = 15.0,
 ) -> None:
     """等 NapCat 建立 WebSocket 连接后再执行开机 B 站凭证检查，避免主人私聊通知丢失。"""
     await napcat_adapter.wait_until_connected(timeout=timeout)
-    if getattr(napcat_adapter, "_stop_event", None) is not None and napcat_adapter._stop_event.is_set():
+    if napcat_adapter.is_stopped:
         return
     await bili_adapter.refresh_credentials_if_needed()
 
@@ -326,9 +336,10 @@ async def main() -> None:
     bili_auth = BiliAuthManager(settings.bili_credentials_path) if settings.enable_bilibili_adapter else None
     bili_client = BilibiliClient(auth=bili_auth) if bili_auth is not None else None
     brain = BotBrain(settings, video_source_client=bili_client)
-    napcat_adapter = NapCatAdapter(settings, brain)
+    qq_adapter = build_qq_adapter(settings, brain)
+    napcat_adapter = cast(_QQStartupAdapter, qq_adapter)
     adapters: list[PlatformAdapter] = [
-        napcat_adapter,
+        qq_adapter,
     ]
     bili_adapter: BilibiliAdapter | None = None
     if settings.enable_bilibili_adapter:

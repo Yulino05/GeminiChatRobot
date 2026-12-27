@@ -1,13 +1,6 @@
 """多平台外设适配器包（当前内置 QQ NapCat OneBot v11，后续可平级新增 B站/微信/Discord/Telegram）。"""
 
 from adapters.base import IncomingMessage, PlatformAdapter
-from adapters.napcat_parser import (
-    ParsedGroupMessage,
-    ParsedPrivateMessage,
-    parse_group_message_event,
-    parse_private_message_event,
-    parse_segments,
-)
 
 __all__ = [
     "BilibiliAdapter",
@@ -23,11 +16,22 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    """懒加载具体平台适配器，避免导入 adapters.common 时拉起 core.brain / integrations 引发循环导入。"""
+    """Lazy-load platform adapters and parser compatibility symbols."""
     if name == "NapCatAdapter":
+        # Compatibility export only.  New runtime assembly uses adapters.qq.factory.
         from adapters.napcat import NapCatAdapter
 
         return NapCatAdapter
+    if name in {
+        "ParsedGroupMessage",
+        "ParsedPrivateMessage",
+        "parse_group_message_event",
+        "parse_private_message_event",
+        "parse_segments",
+    }:
+        from adapters import napcat_parser
+
+        return getattr(napcat_parser, name)
     if name == "BilibiliAdapter":
         from adapters.bilibili import BilibiliAdapter
 

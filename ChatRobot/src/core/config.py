@@ -19,6 +19,7 @@ from core.config_values import (
     _parse_float_range,
     _parse_group_float_map,
     _parse_group_session_set,
+    _parse_qq_adapter_impl,
     _parse_reply_verbosity,
     _parse_str_list,
     _parse_thinking_level,
@@ -166,6 +167,7 @@ class Settings:
     # NapCat OneBot v11（连接参数，修改后需重启）
     napcat_ws_url: str = "ws://127.0.0.1:3001"
     napcat_access_token: str = ""
+    qq_adapter_impl: str = "legacy"
 
     # Gemini API（主对话与后台任务双档思考深度路由）
     gemini_api_key: str = ""
@@ -324,6 +326,7 @@ class Settings:
         return PlatformConfig(
             napcat_ws_url=self.napcat_ws_url,
             napcat_access_token=self.napcat_access_token,
+            qq_adapter_impl=self.qq_adapter_impl,
             enable_video_watcher=self.enable_video_watcher,
             enable_bilibili_adapter=self.enable_bilibili_adapter,
             bili_comment_mode=self.bili_comment_mode,
@@ -417,6 +420,10 @@ class Settings:
         if force:
             self.napcat_ws_url = env.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001").strip() or "ws://127.0.0.1:3001"
             self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
+            self.qq_adapter_impl = _parse_qq_adapter_impl(
+                env.get("QQ_ADAPTER_IMPL", ""),
+                fallback="legacy",
+            )
 
         # 以下为可安全热重载的运行时参数
         self.active_instance_id = env.get("ACTIVE_INSTANCE_ID", self.active_instance_id or "mumu_main").strip()

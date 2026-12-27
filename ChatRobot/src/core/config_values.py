@@ -161,6 +161,25 @@ def _parse_reply_verbosity(raw: str, fallback: str = "auto") -> str:
     return fallback
 
 
+_VALID_QQ_ADAPTER_IMPLS: frozenset[str] = frozenset({"legacy", "modular"})
+
+
+def _parse_qq_adapter_impl(raw: str, fallback: str = "legacy") -> str:
+    """Parse the startup-only QQ adapter implementation switch."""
+
+    value = (raw or "").strip().lower()
+    if not value:
+        return fallback
+    if value in _VALID_QQ_ADAPTER_IMPLS:
+        return value
+    logger.warning(
+        ".env 中 QQ_ADAPTER_IMPL=%r 无效（可选 legacy/modular），回退 %s",
+        raw,
+        fallback,
+    )
+    return fallback
+
+
 def _parse_group_float_map(
     raw: str,
     field_name: str,
@@ -253,6 +272,7 @@ class PlatformConfig:
 
     napcat_ws_url: str
     napcat_access_token: str
+    qq_adapter_impl: str
     enable_video_watcher: bool
     enable_bilibili_adapter: bool
     bili_comment_mode: str
