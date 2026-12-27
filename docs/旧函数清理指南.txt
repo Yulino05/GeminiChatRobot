@@ -3,3 +3,4 @@ Batch 1,A-03 ~ A-10、A-12（已移除 A-11，并入 D-09）,A-05/A-06：只删 
 Batch 2,C-01、C-02、C-07、B-04,C-07 / D-08：删 VideoReport.bvid 属性并迁测试，但完整保留 from_cache_payload（models.py:43-60）及 test_phase1_platform_neutral.py:114-130 的旧缓存兼容测试。
 Batch 3,C-03、C-04、C-05、C-08（按需）、B-01、B-02、B-03、B-05（已移除 C-09，并入 D-09）,C-08 / D-06：保留 test_instance_manager.py:208-224 的 OWNER_IDS 环境变量注入用例，只把 :227-228 断言目标改为 cfg.owner_users。B-02：合并 chat_reply 时保留 function_declarations=() 默认值，并新增回归断言验证生成配置中不包含 tools 键。
 Batch 4,A-01、A-02、C-06、B-06,先删死转发（A-01、A-02、C-06），再切 trigger_policy / brain_dispatch / reply_pipeline 直连协作者；严禁修改现有核心测试断言语义。
+Batch 5,A-06,先将 should_trigger_reply 的两处冷却读取改为 parsed.session_id，再删除 IncomingMessage.group_id 兼容属性；保留 NapCat / OneBot 原始 DTO 的 group_id 与 GroupCooldown 参数名，补齐命名空间会话回归测试。

@@ -13,7 +13,7 @@
 
 ### 1. MUAI 生命实例与拟人陪伴
 - **蓝图与生命实例分离**：人设蓝图（`personas/<name>/persona.md`）与运行期实例（`instances/<instance_id>/`）严格解耦；支持内存试聊预览与 SHA-256 只读封存校验（`id_snapshot.md`），确保人格底色稳定不漂移（自定义角色与全套提示词说明见 [docs/PERSONA_AND_PROMPTS_GUIDE.md](../docs/PERSONA_AND_PROMPTS_GUIDE.md)）。
-- **全局单一状态机 (`core/persona/state.py`)**：纯本地 0 Token 物理启发情绪/精力/饱食度引擎（SQLite `schema_version=4`），内置单群与全局 20 分钟时间窗双限幅、路过围观不耗精力、低电量 5–15 分钟概率静默休整、2 小时半衰期回弹、常规/饭点/休眠三段饱食度懒衰减、吃撑拦截（`>=95`）、P1–P7 张力短句合成与动静分离对话模板。
+- **全局单一状态机 (`core/persona/state.py`)**：纯本地 0 Token 物理启发情绪/精力/饱食度引擎（SQLite `schema_version=5`），内置单群与全局 20 分钟时间窗双限幅、路过围观不耗精力、低电量 5–15 分钟概率静默休整、2 小时半衰期回弹、常规/饭点/休眠三段饱食度懒衰减、吃撑拦截（`>=95`）、P1–P7 张力短句合成与动静分离对话模板。
 - **投喂交互与食物词典**：热加载 `prompts/lexicon/foods.txt`，支持 `/投喂 <食物>`（0 Token 反馈）与自然语言投喂工具 `FeedBotAction`（Function Calling 自动配表情包）；极端饥饿/刚吃撑时才在动态尾部融合 `<=40` 字体感，正常区间 0 额外文本。
 - **可培养兴趣、夜间反思、周度漂移与自我知识库后台循环**：四大长期学习模块已接入后台定时巡检（全支持 `.env` 热开关），仅读取脱敏群聊素材；自省/学习提问 0 Token 注入真实数据（日记仅主公私聊可见，群聊仅共享兴趣与笔记），并区分「提问模式 / 闲聊模式」自动屏蔽正经提问时的随机口癖。
 - **友军机器人互聊熔断 (`BOT_PEER_USERS`)**：支持配置群内其他机器人 QQ，最多连续互聊 2 轮、每轮强制间隔 8–15s，超限自动进入 4 分钟互聊冷却，杜绝无限刷屏。
@@ -75,11 +75,11 @@ ChatRobot/
 ├── runtime/                    # 运行时锁、凭证、防重表与共享向量索引（bot.lock、knowledge.db 等）
 ├── logs/                       # 运行日志（bot.log 主业务 7 天 / error.log 告警异常 14 天 / http.log 底层网络 3 天；llm_errors.log 归档报错）
 ├── tools/                      # CLI 工具（dev_cli.py 调试；bili_login.py B 站扫码登录；reseal_persona.py 一键无损重封存人设）
-├── tests/                      # 模块化离线单元测试与端到端联调套件（114 用例，兼容 unittest / pytest，自动隔离不写 logs/）
+├── tests/                      # 模块化离线单元测试与端到端联调套件（233 项，兼容 unittest / pytest，自动隔离不写 logs/）
 └── src/                        # 「大脑 (core) + 外设 (adapters) + 协议 (integrations) + 技能 (skills) + 工具 (actions)」解耦架构
     ├── main.py                 # 启动入口：精简彩色终端日志 + 单实例锁 + 组装 BotBrain + 并发挂载外设
     ├── core/                   # 【大脑】全平台通用（零平台协议依赖）
-    │   ├── brain.py            # 大脑主装配器 BotBrain 与入站分发（薄转发至三大平级协作器）
+    │   ├── brain.py            # 大脑主装配器 BotBrain、公共入站编排与后台生命周期入口
     │   ├── learning_scheduler.py # 长期学习、watched_video 闭环、自主刷 B 站与主动陪伴调度器
     │   ├── trigger_policy.py   # 群聊门控、物理信号、触发仲裁与自省/主人记忆上下文拼装
     │   ├── reply_pipeline.py   # 连发聚合、上下文筛选、模型生成与多气泡派发管线
@@ -87,7 +87,7 @@ ChatRobot/
     │   ├── commands/           # 平台无关斜杠指令路由包（handler / memory_cmds / admin_cmds / bili_cmds）
     │   ├── config.py           # .env 解析、容错保护、原子写回与热重载
     │   ├── identifiers.py      # 跨平台命名空间 ID 规范化（qq:group:* / bilibili:group:* / ...）
-    │   ├── protocol.py         # 跨平台统一消息模型 (IncomingMessage) 与外设抽象接口 (PlatformAdapter)
+    │   ├── protocol.py         # 跨平台统一消息模型（以 session_id 为会话键）与外设抽象接口
     │   ├── llm.py              # Gemini 多模态对话、Function Calling、看图、联网搜索与结构化输出
     │   ├── llm_error_reporter.py # LLM 报错诊断分类、Key 脱敏、logs 归档与主人私聊告警
     │   ├── context_attention.py # 0 Token 五维上下文注意力分层 + 关键词唤醒
@@ -99,9 +99,11 @@ ChatRobot/
     │   ├── changelog_tool.py   # 版本更新日志热读、动态版本号与 CLI/Git 同步工具
     │   ├── media.py            # 时间格式化、图片透明底转码与动图抽帧拼接
     │   ├── persona/            # MUAI 人格演化层（instance_manager / state / cue_renderer / interests / reflection / lifecycle）
-    │   ├── memory/             # 模块化 SQLite 记忆层（schema v4 迁移 + 六大领域子仓库）
+    │   ├── memory/             # 模块化 SQLite 记忆层（schema v5 迁移 + 六大领域子仓库）
     │   └── knowledge/          # 通用本地 RAG 检索引擎与实例自我知识库维护（store / maintainer）
     ├── integrations/           # 【Layer 1 纯协议层】不依赖 core/brain
+    │   ├── onebot_v11/         # OneBot DTO、API client、事件解析与协议契约
+    │   ├── napcat/             # NapCat transport 与 QQGateway 组合实现
     │   └── bilibili/           # B 站扫码鉴权、WBI 签名(12h缓存)、URL/短链解析与只读/发评 API 客户端
     ├── skills/                 # 【Layer 3 可插拔领域技能】
     │   ├── base.py             # BaseSkill / SkillRegistry / SkillPromptInjection
@@ -110,8 +112,10 @@ ChatRobot/
     ├── adapters/               # 【Layer 0 & 2 外设】只负责平台协议收发与通用防风控护栏
     │   ├── common/             # 100% 平台无关基础设施（凭证/多维限流/熔断/防重/文本清洗/休眠轮询器）
     │   ├── base.py             # 外设基类导出与新平台接入说明
-    │   ├── napcat.py           # QQ NapCat OneBot v11 WebSocket 外设适配器
-    │   ├── napcat_parser.py    # QQ OneBot v11 Array/CQ 码消息解析
+    │   ├── qq/                 # 模块化 QQAdapter、工厂与回滚入口
+    │   ├── napcat.py           # 兼容导出入口，继续指向 legacy QQ 实现
+    │   ├── napcat_legacy.py    # 一个版本周期内保留的旧 QQ 实现
+    │   ├── napcat_parser.py    # 旧 DTO 兼容包装，解析委托 OneBot 协议层
     │   └── bilibili/           # B 站评论区 `@` 双向外设（极薄胶水层 + DRY_RUN 演练模式）
     └── actions/                # 【可插拔互动工具包】
         ├── base.py             # ActionContext / ActionTool / ActionRegistry
@@ -139,6 +143,7 @@ pip install -r requirements.txt
 复制 `.env.example` 为 `.env`，至少填写以下关键项：
 ```env
 NAPCAT_WS_URL=ws://127.0.0.1:3001
+QQ_ADAPTER_IMPL=legacy
 GEMINI_API_KEY=你的_Gemini_API_Key
 GEMINI_MODEL=gemini-helium
 GEMINI_THINKING_LEVEL=low
@@ -148,7 +153,7 @@ ALLOWED_PRIVATE_USERS=你的QQ号
 OWNER_QQ=你的QQ号
 ADMIN_USERS=你的QQ号
 ```
-> 除 NapCat 连接地址和代理外，其余所有配置修改保存后都会在下一条消息到来时自动热重载。
+> `QQ_ADAPTER_IMPL` 只在启动时读取，默认使用 `legacy`。在完成 v0.5.8 观察和人工审批前，不要切换为 `modular`。除 NapCat 连接地址、代理和该适配器实现选择外，其余配置修改保存后都会在下一条消息到来时自动热重载。
 
 ### 3. 首次封存与后续人设重封存（MUAI 生命实例）
 由于 `instances/` 默认不随 Git 提交，首次启动或后续修改 `personas/mumu/persona.md` 后，只需运行内置无损封存工具即可刷新只读 `id_snapshot.md` 与 SHA-256 指纹（**绝不触碰已有 `memory.db`**，首次启动会自动建库，表结构见 [docs/DATABASE_SCHEMA.md](../docs/DATABASE_SCHEMA.md)）：
