@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
-import httpx
-
-from integrations.bilibili.auth import BiliAuthManager
-from integrations.bilibili.client import BilibiliClient
+from skills.video_watcher.protocols import SourceVideoRef, VideoSourceClient
 
 
 @dataclass(frozen=True)
@@ -26,6 +22,10 @@ class BiliSearchResult:
     def media_id(self) -> str:
         return f"bili:video:{self.bvid}"
 
+    @property
+    def ref(self) -> SourceVideoRef:
+        return SourceVideoRef("bili", self.bvid, self.source_url)
+
 
 class BiliSearchAction:
     """主大脑按需检索 B 站只读视频候选的动作封装（零写操作）。"""
@@ -35,26 +35,22 @@ class BiliSearchAction:
     def __init__(
         self,
         *,
-        client: BilibiliClient | None = None,
-        credentials_path: Path | str | None = None,
-        http_client: httpx.AsyncClient | None = None,
+        client: VideoSourceClient | None = None,
     ) -> None:
-        if client is not None:
-            self.client = client
-        else:
-            auth = BiliAuthManager(credentials_path) if credentials_path is not None else None
-            self.client = BilibiliClient(auth=auth, http_client=http_client)
+        if client is None:
+            raise ValueError("BiliSearchAction 必须由装配层注入 VideoSourceClient")
+        self.client = client
 
     async def search_readonly(self, query: str, *, limit: int = 5) -> list[BiliSearchResult]:
         """按关键词只读搜索 B 站视频，返回标准化 `BiliSearchResult` 列表。"""
-        items = await self.client.search_videos(query, limit=limit)
+        items = await self.client.search(query, limit=limit)
         return [
             BiliSearchResult(
-                bvid=it.bvid,
+                bvid=it.ref.source_id,
                 title=it.title,
                 author=it.author,
                 duration_sec=it.duration_sec,
-                source_url=it.source_url,
+                source_url=it.ref.source_url,
                 description=it.description,
             )
             for it in items

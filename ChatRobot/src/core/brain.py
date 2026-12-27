@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import random
 import time
@@ -76,7 +77,9 @@ from core.profile_growth import ProfileGrowthService
 from core.protocol import IncomingMessage, PlatformAdapter
 from core.reply_pipeline import ReplyPipeline, _BurstSummary, _PendingMessageItem
 from core.trigger_policy import TriggerPolicy, _TriggerDecision
+from platform_constants import BILI_PLATFORM_NAME
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
+from skills.video_watcher.protocols import VideoSourceClient
 
 logger = logging.getLogger("jiqimao.brain")
 
@@ -93,7 +96,7 @@ class InstanceNotReadyError(RuntimeError):
 class BotBrain:
     """跨平台共用大脑（MUAI v2 唯一主路径），统一管理实例状态、记忆、技能、注意力与互动工具。"""
 
-    def __init__(self, cfg: Settings) -> None:
+    def __init__(self, cfg: Settings, *, video_source_client: VideoSourceClient | None = None) -> None:
         self.cfg = cfg
         self.active_instance_id: str = cfg.resolve_active_instance_id()
         self.instance_manager = InstanceManager(cfg.personas_dir, cfg.instances_dir)
@@ -226,7 +229,7 @@ class BotBrain:
             cfg=cfg,
             llm=self.llm,
             memory=self.memory,
-            http_client=self.http_client,
+            client=video_source_client,
         )
         self.skills.register(self._video_watcher_skill)
 
@@ -256,7 +259,12 @@ class BotBrain:
         self._learning_loop_task: asyncio.Task[Any] | None = None
 
         # 装配三大平级协作器
-        self._learning_scheduler = LearningScheduler(self)
+        self._learning_scheduler = LearningScheduler(
+            self,
+            video_watcher_getter=lambda: self.video_watcher,
+            sleep_hours_getter=lambda: self.state_engine.knobs.sleep_hours,
+            bili_comment_callback=self._maybe_comment_on_bili_browse,
+        )
         self._trigger_policy = TriggerPolicy(self)
         self._reply_pipeline = ReplyPipeline(self)
 
@@ -733,8 +741,22 @@ class BotBrain:
             min_interval_seconds=min_interval_seconds,
         )
 
+    async def _maybe_comment_on_bili_browse(self, report: Any) -> Any:
+        """将成功的自主浏览结果交给 B 站专用适配器。"""
+        adapter = self._adapters.get(BILI_PLATFORM_NAME)
+        callback = getattr(adapter, "maybe_comment_on_browsed_video", None)
+        if callback is None:
+            return None
+        result = callback(report)
+        return await result if inspect.isawaitable(result) else result
+
     async def run_learning_tick(self, now_ts: int | None = None) -> dict[str, Any]:
         return await self._learning_scheduler.run_learning_tick(now_ts=now_ts)
+
+    @property
+    def video_watcher(self) -> VideoWatcherSkill:
+        """返回由装配层注入的公开视频技能端口。"""
+        return self._video_watcher_skill
 
     def _build_watched_video_learning_material(self, bvid_ref: str, fallback_summary: str) -> str:
         return self._learning_scheduler.build_watched_video_learning_material(

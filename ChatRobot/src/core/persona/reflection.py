@@ -9,12 +9,13 @@
 
 from __future__ import annotations
 
+import logging
+import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-import logging
 from pathlib import Path
-import time
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any
 
 from core.memory.interest_store import InterestRepository
 from core.memory.timeline_store import TimelineRepository
@@ -306,12 +307,24 @@ class ReflectionService:
             self._last_error_ts = ts
             logger.warning("周度漂移检查调用异常，已静默降级且不标记完成: %s", exc)
             return None
-        if not isinstance(raw, dict):
+        if (
+            not isinstance(raw, dict)
+            or "has_drift" not in raw
+            or "drift_tag" not in raw
+            or not isinstance(raw["has_drift"], bool)
+            or not isinstance(raw["drift_tag"], str)
+            or (
+                "drift_note" in raw
+                and raw["drift_note"] is not None
+                and not isinstance(raw["drift_note"], str)
+            )
+        ):
             self._last_error_ts = ts
+            logger.warning("周度漂移检查返回缺字段或字段类型错误，已静默降级且不标记完成")
             return None
 
-        has_drift = bool(raw.get("has_drift") is True)
-        drift_tag = str(raw.get("drift_tag") or "none").strip()
+        has_drift = raw["has_drift"]
+        drift_tag = raw["drift_tag"].strip()
         if drift_tag not in VALID_DRIFT_TAGS:
             drift_tag = "none"
         raw_note = raw.get("drift_note")

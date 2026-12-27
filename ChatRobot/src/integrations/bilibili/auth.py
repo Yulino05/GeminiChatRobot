@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import logging
-from pathlib import Path
+import os
+import tempfile
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -14,7 +16,7 @@ import httpx
 
 from adapters.common.credentials import JsonCredentialStore
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("muai.bili.auth")
 
 # B 站 WBI 签名官方重排映射表（64 位）
 MIXIN_KEY_ENC_TAB: tuple[int, ...] = (
@@ -29,6 +31,7 @@ _WBI_FILTER_CHARS: str = "!'()*"
 _QRCODE_GENERATE_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
 _QRCODE_POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
 _COOKIE_INFO_URL = "https://passport.bilibili.com/x/passport-login/web/cookie/info"
+_REFRESH_COOKIE_URL = "https://passport.bilibili.com/x/passport-login/web/refresh"
 _NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 
 DEFAULT_BILI_HEADERS: dict[str, str] = {
@@ -72,7 +75,7 @@ def wbi_sign(
 
     ordered = dict(sorted(cleaned.items()))
     query = urlencode(ordered)
-    w_rid = hashlib.md5(f"{query}{mixin_key}".encode("utf-8")).hexdigest()
+    w_rid = hashlib.md5(f"{query}{mixin_key}".encode()).hexdigest()
     ordered["w_rid"] = w_rid
     return ordered
 
@@ -126,6 +129,34 @@ class BiliCredentials:
         )
 
 
+@dataclass(frozen=True)
+class CredentialRefreshResult:
+    """脱敏的凭证续期结果，禁止携带 Cookie、refresh token 或原始 URL。"""
+
+    ok: bool
+    reason_category: str
+    refreshed_at: int = 0
+
+    @property
+    def status(self) -> str:
+        """旧调用方兼容别名。"""
+        if self.ok:
+            return "success"
+        return self.reason_category.split(":", 1)[0]
+
+    @property
+    def reason(self) -> str:
+        return self.reason_category
+
+    @property
+    def refreshed(self) -> bool:
+        return self.refreshed_at > 0
+
+    @property
+    def credentials_present(self) -> bool:
+        return self.reason_category not in {"missing_credentials", "missing_refresh_token"}
+
+
 class BiliAuthManager:
     """管理 B 站扫码凭证读写、Cookie 续期检测与 12 小时 WBI 密钥缓存。"""
 
@@ -144,6 +175,29 @@ class BiliAuthManager:
 
     def save_credentials(self, creds: BiliCredentials) -> None:
         self.store.save(creds.to_dict())
+
+    def set_safe_mode(self, config: Any) -> None:
+        """切换运行时安全模式，不改写用户的 `.env` 文件。"""
+        set_safe_mode(config)
+
+    def restore_credentials(self, snapshot_path: Path | str) -> None:
+        """从受控备份原子恢复凭证文件。"""
+        source = Path(snapshot_path)
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        payload = source.read_bytes()
+        parent = self.store.path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=f".{self.store.path.name}.", suffix=".restore", dir=str(parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.store.path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def build_auth_headers(self) -> dict[str, str]:
         headers = dict(DEFAULT_BILI_HEADERS)
@@ -235,8 +289,63 @@ class BiliAuthManager:
             data = payload.get("data") or {}
             return bool(data.get("refresh", False)), "ok"
         except Exception as exc:
-            logger.warning("检测 B 站凭证状态失败: %s", exc)
-            return False, f"check_error:{exc}"
+            logger.warning("检测 B 站凭证状态失败: %s", type(exc).__name__)
+            return False, f"check_error:{type(exc).__name__.lower()}"
+
+    async def refresh_credentials(
+        self,
+        http_client: httpx.AsyncClient,
+        *,
+        force: bool = False,
+    ) -> CredentialRefreshResult:
+        """按 refresh_token 续期并仅在响应完整时原子保存新凭证。"""
+
+        creds = self.load_credentials()
+        if creds is None:
+            return CredentialRefreshResult(False, "missing_credentials")
+        if not creds.refresh_token:
+            return CredentialRefreshResult(False, "missing_refresh_token")
+        if not force:
+            try:
+                needed, reason = await self.check_cookie_refresh_needed(http_client)
+            except Exception:
+                needed, _reason = True, "check_error"
+            if not needed:
+                return CredentialRefreshResult(True, "not_needed", int(time.time()))
+        try:
+            resp = await http_client.post(
+                _REFRESH_COOKIE_URL,
+                data={"refresh_token": creds.refresh_token, "csrf": creds.bili_jct},
+                headers=self.build_auth_headers(),
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            code = int(payload.get("code", -1))
+            if code != 0:
+                return CredentialRefreshResult(False, f"api_rejected:{code}")
+            data = payload.get("data") or {}
+            cookies = dict(resp.cookies)
+            new_creds = BiliCredentials(
+                sessdata=str(cookies.get("SESSDATA") or data.get("SESSDATA") or creds.sessdata).strip(),
+                bili_jct=str(cookies.get("bili_jct") or data.get("bili_jct") or creds.bili_jct).strip(),
+                dede_user_id=str(cookies.get("DedeUserID") or data.get("DedeUserID") or creds.dede_user_id).strip(),
+                refresh_token=str(data.get("refresh_token") or creds.refresh_token).strip(),
+                buvid3=str(cookies.get("buvid3") or data.get("buvid3") or creds.buvid3).strip(),
+                updated_at=int(time.time()),
+                expires_at=int(data.get("expires_at") or 0),
+            )
+            if not new_creds.is_valid():
+                return CredentialRefreshResult(False, "invalid_credentials")
+            self.save_credentials(new_creds)
+            return CredentialRefreshResult(True, "refreshed", int(time.time()))
+        except httpx.HTTPStatusError as exc:
+            return CredentialRefreshResult(False, f"api_rejected:http_status:{exc.response.status_code}")
+        except (httpx.HTTPError, TimeoutError):
+            return CredentialRefreshResult(False, "network_error")
+        except (ValueError, TypeError, KeyError):
+            return CredentialRefreshResult(False, "invalid_response")
+        except OSError:
+            return CredentialRefreshResult(False, "network_error")
 
     async def get_wbi_keys(
         self,
@@ -268,3 +377,34 @@ class BiliAuthManager:
         self._wbi_sub_key = sub_key
         self._wbi_fetched_at = now
         return img_key, sub_key
+
+
+def set_safe_mode(config: Any) -> None:
+    """将 B 站公开互动降级为只读运行态。"""
+    for name, value in (
+        ("bili_dry_run", True),
+        ("bili_comment_mode", "at_only"),
+        ("enable_bilibili_adapter", False),
+    ):
+        if hasattr(config, name):
+            setattr(config, name, value)
+
+
+def restore_credentials(snapshot_path: Path | str, target_path: Path | str | None = None) -> None:
+    """在维护窗口内从备份原子恢复凭证，不记录凭证内容。"""
+    source = Path(snapshot_path)
+    target = Path(target_path) if target_path is not None else source.with_suffix("")
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    payload = source.read_bytes()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".restore", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

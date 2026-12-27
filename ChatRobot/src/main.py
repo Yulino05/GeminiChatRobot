@@ -19,6 +19,8 @@ from adapters import NapCatAdapter, PlatformAdapter
 from adapters.bilibili import BilibiliAdapter
 from core.brain import BotBrain
 from core.config import settings
+from integrations.bilibili.auth import BiliAuthManager
+from integrations.bilibili.client import BilibiliClient
 
 # 按天轮转日志保留的历史文件天数（主业务 / 告警异常 / 底层 HTTP）
 _LOG_BACKUP_DAYS: int = 7
@@ -99,6 +101,10 @@ class _CompactConsoleFormatter(logging.Formatter):
             return name[len("jiqimao.adapter.") :]
         if name.startswith("jiqimao."):
             return name[len("jiqimao.") :]
+        if name.startswith("muai.bili."):
+            return f"bili.{name[len('muai.bili.') :]}"
+        if name.startswith("muai."):
+            return name[len("muai.") :]
         return name
 
     def format(self, record: logging.LogRecord) -> str:
@@ -304,18 +310,23 @@ async def main() -> None:
         )
         sys.exit(1)
 
-    brain = BotBrain(settings)
+    bili_auth = BiliAuthManager(settings.bili_credentials_path) if settings.enable_bilibili_adapter else None
+    bili_client = BilibiliClient(auth=bili_auth) if bili_auth is not None else None
+    brain = BotBrain(settings, video_source_client=bili_client)
     adapters: list[PlatformAdapter] = [
         NapCatAdapter(settings, brain),
     ]
     if settings.enable_bilibili_adapter:
-        adapters.append(
-            BilibiliAdapter(
-                settings,
-                brain,
-                on_risk_alert=brain.notify_owners_text,
-            )
+        bili_adapter = BilibiliAdapter(
+            settings,
+            brain,
+            auth=bili_auth,
+            client=bili_client,
+            video_reader=brain.video_watcher.reader,
+            on_risk_alert=brain.notify_owners_text,
         )
+        adapters.append(bili_adapter)
+        await bili_adapter.refresh_credentials_if_needed()
         logger.info(
             "已按配置挂载 B 站评论区外设（mode=%s, dry_run=%s）",
             settings.bili_comment_mode,
@@ -326,10 +337,11 @@ async def main() -> None:
         await asyncio.gather(*(ad.run_forever() for ad in adapters))
     finally:
         try:
-            await brain.shutdown()
+            # 先停止适配器事件接收与轮询，再关闭核心后台任务。
+            await asyncio.gather(*(ad.close() for ad in adapters), return_exceptions=True)
         finally:
             try:
-                await asyncio.gather(*(ad.close() for ad in adapters), return_exceptions=True)
+                await brain.shutdown()
             finally:
                 lock.release()
 

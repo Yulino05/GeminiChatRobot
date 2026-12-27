@@ -7,7 +7,7 @@ import re
 
 import httpx
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("muai.bili.url_parser")
 
 # 标准 12 位 BV 号（BV + 10 位 Base58/字母数字）
 _BVID_RE = re.compile(r"(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])")

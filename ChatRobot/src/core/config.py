@@ -247,6 +247,8 @@ class Settings:
     enable_bilibili_adapter: bool = False
     bili_comment_mode: str = "at_only"
     bili_dry_run: bool = True
+    bili_owner_uid: str = ""
+    bili_credential_notify_owner: bool = True
     bili_allowed_video_oids: set[str] = field(default_factory=set)
     bili_allowed_user_mids: set[str] = field(default_factory=set)
     bili_credentials_path: Path = field(default_factory=lambda: RUNTIME_DIR / "bili_credentials.json")
@@ -320,6 +322,8 @@ class Settings:
             enable_bilibili_adapter=self.enable_bilibili_adapter,
             bili_comment_mode=self.bili_comment_mode,
             bili_dry_run=self.bili_dry_run,
+            bili_owner_uid=self.bili_owner_uid,
+            bili_credential_notify_owner=self.bili_credential_notify_owner,
             bili_allowed_video_oids=frozenset(self.bili_allowed_video_oids),
             bili_allowed_user_mids=frozenset(self.bili_allowed_user_mids),
             enable_bili_auto_browse=self.enable_bili_auto_browse,
@@ -711,6 +715,11 @@ class Settings:
         raw_bili_mode = env.get("BILI_COMMENT_MODE", "at_only").strip().lower()
         self.bili_comment_mode = raw_bili_mode if raw_bili_mode in {"at_only", "reply_and_at"} else "at_only"
         self.bili_dry_run = _parse_bool(env.get("BILI_DRY_RUN", ""), default=True)
+        self.bili_owner_uid = env.get("BILI_OWNER_UID", "").strip()
+        self.bili_credential_notify_owner = _parse_bool(
+            env.get("BILI_CREDENTIAL_NOTIFY_OWNER", ""),
+            default=True,
+        )
         self.bili_allowed_video_oids = set(_split_list(env.get("BILI_ALLOWED_VIDEO_OIDS", "")))
         self.bili_allowed_user_mids = set(_split_list(env.get("BILI_ALLOWED_USER_MIDS", "")))
         raw_cred_path = env.get("BILI_CREDENTIALS_PATH", "").strip()

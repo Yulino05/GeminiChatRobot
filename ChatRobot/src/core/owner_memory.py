@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
 import logging
 import re
 import time
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
+from typing import Any
 
 from core.config import Settings
 from core.identifiers import (
@@ -223,6 +224,9 @@ class OwnerMemoryService:
                 current_time_str=format_current_time(),
                 session_id=sid,
             )
+            if extracted is None:
+                logger.warning("主人深层记忆提炼失败，保留待处理消息水位线 (session=%s)", sid)
+                return (0, 0)
 
             # 若本批私聊中主人出现任何保密/私密提示词，整批提取结果一律强制标记为仅限私聊（fail-closed）
             batch_has_secret_cue = any(

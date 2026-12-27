@@ -152,6 +152,45 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_phase0a_drift_missing_fields_do_not_advance_waterline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mgr = InstanceManager(PERSONAS_DIR, root / "instances")
+            sealed = mgr.seal("jiqimao", "jiqimao_p0a")
+            store = MemoryStore(sealed.instance_dir / "memory.db")
+            try:
+                engine = StateEngine(
+                    store.db,
+                    knobs=sealed.preset.knobs,
+                    cue_overrides=sealed.preset.cue_overrides,
+                    rng=random.Random(7),
+                )
+
+                async def _missing_fields(_prompt: str, _schema: dict) -> dict:
+                    return {"has_drift": True}
+
+                svc = ReflectionService(
+                    state_engine=engine,
+                    timeline=store.timeline,
+                    interests=store.interests,
+                    preset=sealed.preset,
+                    reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                    drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                    llm_caller=_missing_fields,
+                )
+                ts = int(datetime(2026, 12, 27, 12, 0).timestamp())
+                store.timeline.add_event(
+                    event_type="daily_diary",
+                    first_person_summary="今天完成了一个小目标",
+                    sanitized_source_platform="internal",
+                    timestamp=ts - 3600,
+                )
+                before = engine.get_state().last_drift_check_ts
+                self.assertIsNone(asyncio.run(svc.run_weekly_drift_check(now_ts=ts, force=True)))
+                self.assertEqual(engine.get_state().last_drift_check_ts, before)
+            finally:
+                store.close()
+
     def test_phase4_proactive_hard_gates_double_check_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store = MemoryStore(Path(td) / "memory.db")

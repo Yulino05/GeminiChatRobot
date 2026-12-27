@@ -15,7 +15,8 @@ import logging
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Awaitable, Callable, Sequence
+import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +26,17 @@ from core.config import VIDEO_WATCHER_PROMPT_PATH
 from core.media import PreparedImage, _to_rgb_white_bg
 from core.memory.asset_store import AssetRepository
 from core.memory.timeline_store import TimelineRepository
-from integrations.bilibili.client import BilibiliClient, BiliCommentItem, BiliVideoInfo
-from integrations.bilibili.url_parser import normalize_bili_video_url
+from platform_constants import BILI_SOURCE_PLATFORM
 from skills.video_watcher.models import VideoReport
+from skills.video_watcher.protocols import (
+    SourceComment,
+    SourceVideo,
+    SourceVideoRef,
+    SummaryCaller,
+    VideoSourceClient,
+)
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("muai.bili.reader")
 
 # 原生 Structured Outputs Schema（阶段一客观事实汇总，严格去人设）
 VIDEO_REPORT_SUMMARY_SCHEMA: dict[str, Any] = {
@@ -65,10 +72,11 @@ _OBJECTIVE_SUMMARY_PROMPT = """你是一个中立、客观的视频事实整理�
 {comments_block}
 """
 
-ObjectiveSummaryCaller = Callable[[str, dict[str, Any], Sequence[PreparedImage]], Awaitable[Any]]
-
 _KEYFRAME_MAX_EDGE: int = 512
 _KEYFRAME_JPEG_QUALITY: int = 82
+_KEYFRAME_MAX_BYTES: int = 100 * 1024 * 1024
+_KEYFRAME_MAX_DURATION_SEC: int = 30 * 60
+_KEYFRAME_MAX_TOTAL_SECONDS: float = 30.0
 
 
 def build_keyframe_collage(frame_bytes_list: Sequence[bytes], *, max_frames: int = 4) -> PreparedImage | None:
@@ -122,13 +130,21 @@ def extract_keyframes_with_ffmpeg(
     duration_sec: int = 0,
     max_frames: int = 4,
     timeout_seconds: float = 15.0,
+    max_bytes: int = _KEYFRAME_MAX_BYTES,
+    max_duration_sec: int = _KEYFRAME_MAX_DURATION_SEC,
 ) -> PreparedImage | None:
     """Tier 2 可选关键帧抽取：未安装 ffmpeg 或抽取失败时静默返回 None 自动降级。"""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin or not media_source:
         return None
+    media_path = Path(media_source)
+    if not media_path.is_file() or media_path.stat().st_size > max(1, int(max_bytes)):
+        return None
+    if duration_sec > max(1, int(max_duration_sec)):
+        return None
 
     count = max(1, min(4, int(max_frames)))
+    started = time.monotonic()
     if duration_sec > 8:
         step = duration_sec / (count + 1)
         timestamps = [max(1, int(step * (i + 1))) for i in range(count)]
@@ -156,11 +172,12 @@ def extract_keyframes_with_ffmpeg(
                     "-y",
                     str(out_path),
                 ]
+                remaining = max(0.1, float(timeout_seconds) - (time.monotonic() - started))
                 proc = subprocess.run(
                     cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=timeout_seconds,
+                    timeout=min(remaining, _KEYFRAME_MAX_TOTAL_SECONDS),
                     check=False,
                 )
                 if proc.returncode == 0 and out_path.is_file():
@@ -169,7 +186,10 @@ def extract_keyframes_with_ffmpeg(
         logger.debug("Tier 2 ffmpeg 关键帧抽取失败，已自动降级: %s", exc)
         return None
 
-    return build_keyframe_collage(frame_bytes, max_frames=count)
+    collage = build_keyframe_collage(frame_bytes, max_frames=count)
+    if collage is not None and len(collage.data) > 8 * 1024 * 1024:
+        return None
+    return collage
 
 
 _SUBTITLE_MAX_CHARS: int = 3500
@@ -217,9 +237,9 @@ def _load_objective_prompt_template(prompt_path: Path | str | None = None) -> st
 
 
 def _format_objective_prompt(
-    info: BiliVideoInfo,
+    info: SourceVideo,
     subtitles: Sequence[str],
-    comments: Sequence[BiliCommentItem],
+    comments: Sequence[SourceComment],
     *,
     prompt_path: Path | str | None = None,
 ) -> str:
@@ -232,9 +252,9 @@ def _format_objective_prompt(
     )
     tpl = _load_objective_prompt_template(prompt_path)
     return tpl.format(
-        title=info.title or info.bvid,
+        title=info.title or info.ref.source_id,
         author=info.author or "未知UP主",
-        tname=info.tname or "未分区",
+        tname="未分区",
         duration_sec=info.duration_sec,
         description=(info.description or "无")[:_DESCRIPTION_MAX_CHARS],
         subtitles_block=sub_block,
@@ -243,8 +263,8 @@ def _format_objective_prompt(
 
 
 def _fallback_metadata_summary(
-    info: BiliVideoInfo,
-    comments: Sequence[BiliCommentItem],
+    info: SourceVideo,
+    comments: Sequence[SourceComment],
 ) -> tuple[str, tuple[str, ...]]:
     desc = (info.description or "").strip()[:140]
     base = f"视频《{info.title}》（UP主：{info.author or '未知'}，时长 {info.duration_sec} 秒）"
@@ -259,10 +279,10 @@ class VideoWatcherReader:
     def __init__(
         self,
         *,
-        client: BilibiliClient,
+        client: VideoSourceClient,
         assets: AssetRepository | None = None,
         timeline: TimelineRepository | None = None,
-        summary_caller: ObjectiveSummaryCaller | None = None,
+        summary_caller: SummaryCaller | None = None,
         llm_timeout_seconds: float = 20.0,
         prompt_path: Path | str | None = None,
     ) -> None:
@@ -275,7 +295,7 @@ class VideoWatcherReader:
 
     async def read_video(
         self,
-        bvid: str,
+        ref: SourceVideoRef | str,
         *,
         source_url: str = "",
         video_focus: str = "details_and_mood",
@@ -283,23 +303,37 @@ class VideoWatcherReader:
         allow_tier2_keyframes: bool = False,
         tier2_media_source: str = "",
     ) -> VideoReport:
-        clean_bvid = (bvid or "").strip()
-        if not clean_bvid:
-            raise ValueError("bvid 不能为空")
+        if isinstance(ref, str):
+            clean_id = ref.strip()
+            if not clean_id:
+                raise ValueError("source_id 不能为空")
+            source_ref = SourceVideoRef(BILI_SOURCE_PLATFORM, clean_id)
+        else:
+            source_ref = ref
+        if not source_ref.source_id.strip():
+            raise ValueError("source_id 不能为空")
 
-        cache_key = f"video:bili:{clean_bvid}"
+        cache_key = f"video:{source_ref.source_platform}:{source_ref.source_id}"
         if self.assets is not None:
             cached = self.assets.get_media_cache(cache_key)
             if cached is not None:
                 return VideoReport.from_cache_payload(cached)
 
-        info = await self.client.get_video_info(clean_bvid)
-        subtitles = await self.client.get_video_subtitles(
-            info.bvid,
-            info.cid,
-            aid=info.aid,
-        )
-        comments = await self.client.get_hot_comments(info.aid, limit=8)
+        info = await self.client.get_video(source_ref)
+        try:
+            subtitles = await self.client.get_subtitles(source_ref)
+        except Exception as exc:
+            logger.warning("视频字幕读取失败 (%s): %s", source_ref.source_id, type(exc).__name__)
+            if self._summary_caller is not None:
+                raise
+            subtitles = []
+        try:
+            comments = await self.client.get_comments(source_ref, limit=8)
+        except Exception as exc:
+            logger.warning("视频热评读取失败 (%s): %s", source_ref.source_id, type(exc).__name__)
+            if self._summary_caller is not None:
+                raise
+            comments = []
 
         # Tier 2 可选 ffmpeg 关键帧（仅在无字幕且显式允许时尝试，未装 ffmpeg 自动降级）
         keyframe_images: list[PreparedImage] = []
@@ -348,7 +382,7 @@ class VideoWatcherReader:
                     summary_text = raw.strip()[:260]
                 analysis_succeeded = bool(summary_text)
             except Exception as exc:
-                logger.warning("视频客观汇总 LLM 调用失败，降级为标题+简介 (%s): %s", clean_bvid, exc)
+                logger.warning("视频客观汇总 LLM 调用失败，降级为标题+简介 (%s): %s", source_ref.source_id, exc)
                 analysis_succeeded = False
 
         if not summary_text:
@@ -356,16 +390,16 @@ class VideoWatcherReader:
             tier_used = "tier0_metadata"
 
         report = VideoReport(
-            bvid=info.bvid,
-            title=info.title or info.bvid,
+            source_id=info.ref.source_id,
+            title=info.title or info.ref.source_id,
             author=info.author or "未知UP主",
             duration_sec=info.duration_sec,
             tier_used=tier_used,
-            source_url=(source_url or info.source_url or normalize_bili_video_url(info.bvid)),
+            source_url=(source_url or info.source_url or info.ref.source_url),
             summary=summary_text,
             hooks=hooks,
             video_focus=video_focus,
-            source_platform="bili",
+            source_platform=info.ref.source_platform,
             analysis_succeeded=analysis_succeeded,
         )
 
@@ -385,3 +419,19 @@ class VideoWatcherReader:
                 logger.debug("写入 watched_video 时间线失败（已忽略）: %s", exc)
 
         return report
+
+    async def read_bili_video(
+        self,
+        bvid: str,
+        *,
+        source_url: str = "",
+        video_focus: str = "details_and_mood",
+        record_timeline: bool = True,
+    ) -> VideoReport:
+        """迁移期间保留的 B 站兼容入口。"""
+        return await self.read_video(
+            SourceVideoRef(BILI_SOURCE_PLATFORM, bvid, source_url),
+            source_url=source_url,
+            video_focus=video_focus,
+            record_timeline=record_timeline,
+        )

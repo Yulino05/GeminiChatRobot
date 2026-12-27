@@ -9,6 +9,14 @@ from adapters.common.rate_limiter import (
     RateLimitDecision,
     SlidingWindowRateLimiter,
 )
+from adapters.common.readonly import (
+    ReadOnlyAccessError,
+    ReadOnlyCircuitBreaker,
+    ReadOnlyRateLimitConfig,
+    ReadOnlyRateLimitDecision,
+    ReadOnlyRateLimiter,
+    ReadOnlyRequestExecutor,
+)
 from adapters.common.text_sanitize import sanitize_reply_text
 
 __all__ = [
@@ -19,5 +27,11 @@ __all__ = [
     "RateLimitConfig",
     "RateLimitDecision",
     "SlidingWindowRateLimiter",
+    "ReadOnlyAccessError",
+    "ReadOnlyCircuitBreaker",
+    "ReadOnlyRateLimitConfig",
+    "ReadOnlyRateLimitDecision",
+    "ReadOnlyRateLimiter",
+    "ReadOnlyRequestExecutor",
     "sanitize_reply_text",
 ]

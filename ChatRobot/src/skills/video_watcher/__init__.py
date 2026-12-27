@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
-import httpx
-
-from actions.bili_search import BiliSearchAction, BiliSearchResult
 from core.media import PreparedImage
 from core.memory import MemoryStore
-from integrations.bilibili.auth import BiliAuthManager
-from integrations.bilibili.client import BilibiliClient
-from integrations.bilibili.url_parser import normalize_bili_video_url, resolve_bvids_in_text
+from platform_constants import BILI_SOURCE_PLATFORM
 from skills.base import BaseSkill, SkillPromptInjection
 from skills.video_watcher.models import VideoReport
+from skills.video_watcher.protocols import (
+    BrowseOutcome,
+    BrowseStatus,
+    SourceSearchItem,
+    SourceVideoRef,
+    VideoSourceClient,
+)
 from skills.video_watcher.reader import (
     VIDEO_REPORT_SUMMARY_SCHEMA,
     VideoWatcherReader,
@@ -23,7 +25,10 @@ from skills.video_watcher.reader import (
     extract_keyframes_with_ffmpeg,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("muai.bili.skill")
+
+_MAX_CANDIDATE_FAILURES = 3
+
 
 
 class VideoWatcherSkill(BaseSkill):
@@ -38,35 +43,32 @@ class VideoWatcherSkill(BaseSkill):
         cfg: Any = None,
         llm: Any = None,
         memory: MemoryStore | None = None,
-        http_client: httpx.AsyncClient | None = None,
+        client: VideoSourceClient | None = None,
+        http_client: Any | None = None,
         reader: VideoWatcherReader | None = None,
-        credentials_path: Path | str | None = None,
+        source_platform: str = BILI_SOURCE_PLATFORM,
     ) -> None:
         self.cfg = cfg
         self.llm = llm
         self.memory = memory
-        self._http_client = http_client
+        self.source_platform = str(source_platform or BILI_SOURCE_PLATFORM)
 
         if reader is not None:
             self.reader: VideoWatcherReader | None = reader
-        else:
-            cred_path = credentials_path or (
-                getattr(cfg, "bili_credentials_path", None) if cfg is not None else None
-            )
-            auth = BiliAuthManager(cred_path) if cred_path is not None else None
-            client = BilibiliClient(auth=auth, http_client=http_client)
-            assets = memory.assets if memory is not None else None
-            timeline = memory.timeline if memory is not None else None
-            summary_caller = self._make_objective_llm_caller() if llm is not None else None
-            prompt_path = getattr(cfg, "video_watcher_prompt_path", None) if cfg is not None else None
+            client = reader.client
+        elif client is not None:
             self.reader = VideoWatcherReader(
                 client=client,
-                assets=assets,
-                timeline=timeline,
-                summary_caller=summary_caller,
-                prompt_path=prompt_path,
+                assets=memory.assets if memory is not None else None,
+                timeline=memory.timeline if memory is not None else None,
+                summary_caller=self._make_objective_llm_caller() if llm is not None else None,
+                prompt_path=getattr(cfg, "video_watcher_prompt_path", None) if cfg is not None else None,
             )
-        self._search_action = BiliSearchAction(client=self.reader.client)
+        else:
+            self.reader = None
+        # 仅保留可注入的搜索端口，避免技能直接依赖平台动作实现。
+        self._search_action: Any | None = None
+        self._candidate_failures: dict[str, int] = {}
 
     def _make_objective_llm_caller(self):
         async def _call(
@@ -78,7 +80,7 @@ class VideoWatcherSkill(BaseSkill):
                 prompt=prompt,
                 response_schema=schema,
                 operation="视频客观内容汇总",
-                thinking_level="low",
+                thinking_level="minimal" if images else "medium",
                 images=images,
             )
 
@@ -88,6 +90,16 @@ class VideoWatcherSkill(BaseSkill):
         if self.cfg is None:
             return True
         return bool(getattr(self.cfg, "enable_video_watcher", True))
+
+    @staticmethod
+    def _browse_failure(exc: Exception) -> BrowseOutcome:
+        category = str(getattr(exc, "category", "") or type(exc).__name__)
+        retry_after = max(900, int(float(getattr(exc, "retry_after_seconds", 0) or 0)))
+        return BrowseOutcome(
+            BrowseStatus.FAILED,
+            error_category=category,
+            retry_after_seconds=min(900, retry_after),
+        )
 
     async def analyze_video(
         self,
@@ -100,45 +112,111 @@ class VideoWatcherSkill(BaseSkill):
         if self.reader is None:
             raise RuntimeError("VideoWatcherReader 未初始化")
         return await self.reader.read_video(
-            bvid=bvid,
-            source_url=source_url or normalize_bili_video_url(bvid),
+            SourceVideoRef(
+                source_platform=self.source_platform,
+                source_id=bvid,
+                source_url=source_url or f"https://www.bilibili.com/video/{bvid}",
+            ),
+            source_url=source_url or f"https://www.bilibili.com/video/{bvid}",
             video_focus=video_focus,
             record_timeline=record_timeline,
         )
 
     async def resolve_bvids(self, text: str) -> list[str]:
-        """解析文本中的 BV 号或 b23.tv 短链（供命令层解耦调用，避免 core 直接 import integrations）。"""
-        return await resolve_bvids_in_text(text, http_client=self._http_client)
+        """通过注入来源客户端解析平台引用，保留 B 站字符串兼容返回。"""
+        if self.reader is None:
+            return []
+        refs = await self.reader.client.resolve(text)
+        return [ref.source_id for ref in refs if ref.source_platform == self.source_platform]
 
-    async def search_videos(self, query: str, *, limit: int = 5) -> list[BiliSearchResult]:
-        """只读搜索 B 站视频（供 /搜B站 与 Phase 4 自主探索复用）。"""
-        return await self._search_action.search_readonly(query, limit=limit)
+    async def search_videos(self, query: str, *, limit: int = 5) -> list[SourceSearchItem]:
+        """通过注入的中立来源客户端执行只读搜索。"""
+        if self.reader is None:
+            return []
+        if self._search_action is not None:
+            search_readonly = getattr(self._search_action, "search_readonly", None)
+            if search_readonly is not None:
+                return await search_readonly(query, limit=limit)
+        return await self.reader.client.search(query, limit=limit)
 
-    async def browse_by_topic(self, topic: str, *, limit: int = 5) -> VideoReport | None:
-        """Phase 4 兴趣探索：只读搜索候选 → 过滤 media_cache 已看 → 选 1 条做客观汇总并写入 watched_video。"""
+    async def browse_by_topic(self, topic: str, *, limit: int = 5) -> BrowseOutcome:
+        """只读搜索候选并返回明确的成功、空结果或失败状态。"""
         clean_topic = (topic or "").strip()
         if not clean_topic or self.reader is None:
-            return None
-        candidates = await self.search_videos(clean_topic, limit=limit)
+            return BrowseOutcome(BrowseStatus.EMPTY)
+        try:
+            candidates = await self.search_videos(clean_topic, limit=limit)
+        except Exception as exc:
+            logger.warning("B 站只读搜索失败: %s", exc)
+            return self._browse_failure(exc)
         if not candidates:
-            return None
+            return BrowseOutcome(BrowseStatus.EMPTY)
 
         assets = self.reader.assets
-        chosen: BiliSearchResult | None = None
+        chosen: Any | None = None
+        topic_text = clean_topic.casefold()
         for item in candidates:
-            cache_key = f"video:bili:{item.bvid}"
+            ref = getattr(item, "ref", None)
+            source_id = str(getattr(ref, "source_id", "") or getattr(item, "source_id", "") or getattr(item, "bvid", "") or "").strip()
+            if not source_id or len(source_id) < 4:
+                continue
+            failure_count = self._candidate_failures.get(source_id, 0)
+            if failure_count >= _MAX_CANDIDATE_FAILURES:
+                continue
+            searchable = " ".join(
+                str(getattr(item, field, "") or "")
+                for field in ("title", "description", "author")
+            ).casefold()
+            # 标题相关性优先，短主题词采用子串匹配，避免无关候选消耗阅读配额。
+            if topic_text and topic_text not in searchable:
+                words = [word for word in topic_text.split() if len(word) >= 2]
+                if words and not any(word in searchable for word in words):
+                    continue
+            cache_key = f"video:{self.source_platform}:{source_id}"
             if assets is not None and assets.get_media_cache(cache_key) is not None:
                 continue
             chosen = item
             break
         if chosen is None:
-            return None
+            return BrowseOutcome(BrowseStatus.EMPTY)
 
-        return await self.reader.read_video(
-            bvid=chosen.bvid,
-            source_url=chosen.source_url,
-            record_timeline=True,
-        )
+        try:
+            source_ref = getattr(chosen, "ref", None)
+            chosen_ref = SourceVideoRef(
+                source_platform=self.source_platform,
+                source_id=str(
+                    getattr(source_ref, "source_id", "")
+                    or getattr(chosen, "source_id", "")
+                    or getattr(chosen, "bvid", "")
+                ),
+                source_url=str(
+                    getattr(chosen, "source_url", "")
+                    or getattr(source_ref, "source_url", "")
+                    or ""
+                ),
+            )
+            report = await self.reader.read_video(
+                chosen_ref,
+                source_url=str(getattr(chosen, "source_url", "") or getattr(chosen_ref, "source_url", "") or ""),
+                record_timeline=True,
+            )
+        except Exception as exc:
+            self._candidate_failures[chosen_ref.source_id] = (
+                self._candidate_failures.get(chosen_ref.source_id, 0) + 1
+            )
+            logger.warning("视频读取失败 (%s): %s", chosen_ref.source_id, exc)
+            return self._browse_failure(exc)
+        if not report.analysis_succeeded:
+            self._candidate_failures[chosen_ref.source_id] = (
+                self._candidate_failures.get(chosen_ref.source_id, 0) + 1
+            )
+            return BrowseOutcome(BrowseStatus.FAILED, report=report, error_category="analysis_failed", retry_after_seconds=900)
+        self._candidate_failures.pop(chosen_ref.source_id, None)
+        return BrowseOutcome(BrowseStatus.SUCCESS, report=report)
+
+    async def browse_once(self, topic: str, *, limit: int = 5) -> BrowseOutcome:
+        """公开自主浏览端口，调度器只依赖此端口。"""
+        return await self.browse_by_topic(topic, limit=limit)
 
     async def enrich_chat(
         self,
@@ -149,7 +227,7 @@ class VideoWatcherSkill(BaseSkill):
     ) -> SkillPromptInjection | None:
         if not self._is_enabled() or self.reader is None:
             return None
-        bvids = await resolve_bvids_in_text(query_text, http_client=self._http_client)
+        bvids = await self.resolve_bvids(query_text)
         if not bvids:
             return None
 
@@ -157,7 +235,7 @@ class VideoWatcherSkill(BaseSkill):
         try:
             report = await self.analyze_video(
                 bvid=bvid,
-                source_url=normalize_bili_video_url(bvid),
+                source_url=f"https://www.bilibili.com/video/{bvid}",
                 record_timeline=True,
             )
         except Exception as exc:
@@ -192,6 +270,8 @@ __all__ = [
     "VideoReport",
     "VideoWatcherReader",
     "VideoWatcherSkill",
+    "BrowseOutcome",
+    "BrowseStatus",
     "build_keyframe_collage",
     "extract_keyframes_with_ffmpeg",
 ]

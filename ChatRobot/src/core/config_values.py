@@ -257,6 +257,8 @@ class PlatformConfig:
     enable_bilibili_adapter: bool
     bili_comment_mode: str
     bili_dry_run: bool
+    bili_owner_uid: str
+    bili_credential_notify_owner: bool
     bili_allowed_video_oids: frozenset[str]
     bili_allowed_user_mids: frozenset[str]
     enable_bili_auto_browse: bool

@@ -46,6 +46,64 @@ from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
 
 logger = logging.getLogger(__name__)
 
+
+PROFILE_RELATIONS_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "profiles": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "user_id": {"type": "STRING"},
+                    "traits": {"type": "STRING"},
+                },
+                "required": ["user_id", "traits"],
+            },
+        },
+        "relations": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "user_a": {"type": "STRING"},
+                    "user_b": {"type": "STRING"},
+                    "relation": {"type": "STRING"},
+                },
+                "required": ["user_a", "user_b", "relation"],
+            },
+        },
+    },
+    "required": ["profiles", "relations"],
+}
+
+OWNER_MEMORIES_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "memories": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "category": {"type": "STRING"},
+                    "content": {"type": "STRING"},
+                    "share_in_group": {"type": "BOOLEAN"},
+                    "event_mmdd": {"type": "STRING", "nullable": True},
+                    "ttl_days": {"type": "INTEGER", "nullable": True},
+                },
+                "required": [
+                    "category",
+                    "content",
+                    "share_in_group",
+                    "event_mmdd",
+                    "ttl_days",
+                ],
+            },
+        },
+    },
+    "required": ["memories"],
+}
+
 @dataclass
 class ToolCallRequest:
     name: str
@@ -129,6 +187,17 @@ class GeminiLLM:
         return extract_text(response)
 
     @staticmethod
+    def _ensure_structured_response_completed(response: types.GenerateContentResponse) -> None:
+        """Reject truncated structured output before attempting local JSON parsing."""
+        for candidate in getattr(response, "candidates", None) or []:
+            reason = getattr(candidate, "finish_reason", None)
+            if reason is None:
+                reason = getattr(candidate, "finishReason", None)
+            reason_name = str(getattr(reason, "name", reason) or "").upper()
+            if reason_name.endswith("MAX_TOKENS"):
+                raise ValueError("结构化输出因 MAX_TOKENS 截断")
+
+    @staticmethod
     def _extract_function_calls(response: types.GenerateContentResponse) -> list[ToolCallRequest]:
         return [ToolCallRequest(name=name, args=args) for name, args in _extract_function_call_data(response)]
 
@@ -143,6 +212,49 @@ class GeminiLLM:
     @staticmethod
     def _format_relations(relations: Sequence[UserRelation]) -> str:
         return format_relations(relations)
+
+    @staticmethod
+    def _validate_profile_items(raw_items: list[Any]) -> list[dict[str, Any]]:
+        validated: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict) or "user_id" not in item or "traits" not in item:
+                raise ValueError("profiles 项缺少 user_id 或 traits")
+            if not isinstance(item["user_id"], str) or not isinstance(item["traits"], str):
+                raise ValueError("profiles 项字段类型错误")
+            validated.append(dict(item))
+        return validated
+
+    @staticmethod
+    def _validate_relation_items(raw_items: list[Any]) -> list[dict[str, Any]]:
+        validated: list[dict[str, Any]] = []
+        for item in raw_items:
+            required = ("user_a", "user_b", "relation")
+            if not isinstance(item, dict) or any(key not in item for key in required):
+                raise ValueError("relations 项缺少 user_a、user_b 或 relation")
+            if any(not isinstance(item[key], str) for key in required):
+                raise ValueError("relations 项字段类型错误")
+            validated.append(dict(item))
+        return validated
+
+    @staticmethod
+    def _validate_memory_items(raw_items: list[Any]) -> list[dict[str, Any]]:
+        validated: list[dict[str, Any]] = []
+        required = ("category", "content", "share_in_group", "event_mmdd", "ttl_days")
+        for item in raw_items:
+            if not isinstance(item, dict) or any(key not in item for key in required):
+                raise ValueError("memories 项缺少必填字段")
+            if not isinstance(item["category"], str) or not isinstance(item["content"], str):
+                raise ValueError("memories 项 category 或 content 类型错误")
+            if not isinstance(item["share_in_group"], bool):
+                raise ValueError("memories 项 share_in_group 类型错误")
+            if item["event_mmdd"] is not None and not isinstance(item["event_mmdd"], str):
+                raise ValueError("memories 项 event_mmdd 类型错误")
+            if item["ttl_days"] is not None and (
+                isinstance(item["ttl_days"], bool) or not isinstance(item["ttl_days"], int)
+            ):
+                raise ValueError("memories 项 ttl_days 类型错误")
+            validated.append(dict(item))
+        return validated
 
     async def chat_reply(
         self,
@@ -538,7 +650,7 @@ class GeminiLLM:
         existing_profiles: Sequence[UserProfile],
         existing_relations: Sequence[UserRelation],
         session_id: str = "",
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> dict[str, list[dict[str, Any]]] | None:
         """从近期群聊中低频提炼确定性高的成员性格/喜好与成员间关系（返回严格 JSON）。"""
         if not messages:
             return {"profiles": [], "relations": []}
@@ -554,55 +666,37 @@ class GeminiLLM:
             transcript=transcript,
         )
 
+        data = await self.generate_structured_json(
+            prompt=prompt,
+            response_schema=PROFILE_RELATIONS_SCHEMA,
+            operation="群友性格与关系提炼",
+            temperature=_TEMP_STRUCTURED,
+            max_output_tokens=_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS,
+            thinking_level=getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium",
+            model_override=self.settings.bg_model,
+            session_id=session_id,
+        )
+        if data is None:
+            return None
         try:
-            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
-            cfg_kwargs: dict[str, Any] = {
-                "temperature": _TEMP_STRUCTURED,
-                "max_output_tokens": self._apply_thinking_token_floor(
-                    _PROFILE_EXTRACT_MAX_OUTPUT_TOKENS,
-                    bg_thinking_level,
-                ),
-                "response_mime_type": "application/json",
-            }
-            thinking_cfg = self._build_thinking_config(bg_thinking_level)
-            if thinking_cfg is not None:
-                cfg_kwargs["thinking_config"] = thinking_cfg
-            response = await self._get_client().aio.models.generate_content(
-                model=self.settings.bg_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(**cfg_kwargs),
-            )
-            raw_text = self._extract_text(response)
-            if not raw_text:
-                return {"profiles": [], "relations": []}
-            cleaned = raw_text.strip()
-            if cleaned.startswith("```"):
-                cleaned = cleaned.strip("`").lstrip("json").strip()
-            data = json.loads(cleaned)
             if not isinstance(data, dict):
-                return {"profiles": [], "relations": []}
-            raw_profiles = data.get("profiles")
-            raw_relations = data.get("relations")
-            profiles: list[dict[str, Any]] = (
-                [item for item in raw_profiles if isinstance(item, dict)]
-                if isinstance(raw_profiles, list)
-                else []
-            )
-            relations: list[dict[str, Any]] = (
-                [item for item in raw_relations if isinstance(item, dict)]
-                if isinstance(raw_relations, list)
-                else []
-            )
+                raise ValueError("群友提炼结果根对象不是 object")
+            raw_profiles = data["profiles"]
+            raw_relations = data["relations"]
+            if not isinstance(raw_profiles, list) or not isinstance(raw_relations, list):
+                raise ValueError("群友提炼结果缺少 profiles 或 relations 数组")
+            profiles = self._validate_profile_items(raw_profiles)
+            relations = self._validate_relation_items(raw_relations)
             return {"profiles": profiles, "relations": relations}
-        except Exception as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             ev = self._report_error(
-                operation="群友性格与关系提炼",
+                operation="群友性格与关系提炼本地校验",
                 model=self.settings.bg_model,
                 exc=exc,
                 session_id=session_id,
             )
-            logger.warning("后台提炼群友性格与关系失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
-            return {"profiles": [], "relations": []}
+            logger.warning("群友提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            return None
 
     async def extract_owner_memories(
         self,
@@ -611,7 +705,7 @@ class GeminiLLM:
         existing_memories: Sequence[OwnerMemory],
         current_time_str: str,
         session_id: str = "",
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
         """从主人私聊中提炼高价值深层记忆胶囊，自动分级私密性。"""
         if not messages:
             return []
@@ -634,45 +728,31 @@ class GeminiLLM:
             transcript=transcript,
         )
 
+        data = await self.generate_structured_json(
+            prompt=prompt,
+            response_schema=OWNER_MEMORIES_SCHEMA,
+            operation="主人深层记忆提炼",
+            temperature=_TEMP_STRUCTURED,
+            max_output_tokens=_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
+            thinking_level=getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium",
+            model_override=self.settings.bg_model,
+            session_id=session_id,
+        )
+        if data is None:
+            return None
         try:
-            bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
-            cfg_kwargs: dict[str, Any] = {
-                "temperature": _TEMP_STRUCTURED,
-                "max_output_tokens": self._apply_thinking_token_floor(
-                    _OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
-                    bg_thinking_level,
-                ),
-                "response_mime_type": "application/json",
-            }
-            thinking_cfg = self._build_thinking_config(bg_thinking_level)
-            if thinking_cfg is not None:
-                cfg_kwargs["thinking_config"] = thinking_cfg
-            response = await self._get_client().aio.models.generate_content(
-                model=self.settings.bg_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(**cfg_kwargs),
-            )
-            raw_text = self._extract_text(response)
-            if not raw_text:
-                return []
-            cleaned = raw_text.strip()
-            if cleaned.startswith("```"):
-                cleaned = cleaned.strip("`").lstrip("json").strip()
-            data = json.loads(cleaned)
-            if isinstance(data, dict) and isinstance(data.get("memories"), list):
-                return [item for item in data["memories"] if isinstance(item, dict)]
-            if isinstance(data, list):
-                return [item for item in data if isinstance(item, dict)]
-            return []
-        except Exception as exc:
+            if not isinstance(data, dict) or not isinstance(data["memories"], list):
+                raise ValueError("主人记忆提炼结果缺少 memories 数组")
+            return self._validate_memory_items(data["memories"])
+        except (KeyError, TypeError, ValueError) as exc:
             ev = self._report_error(
-                operation="主人深层记忆提炼",
-                model=self.settings.gemini_model,
+                operation="主人深层记忆提炼本地校验",
+                model=self.settings.bg_model,
                 exc=exc,
                 session_id=session_id,
             )
-            logger.warning("后台提炼主人深层记忆失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
-            return []
+            logger.warning("主人记忆提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            return None
 
     async def search_online(
         self,
@@ -790,9 +870,10 @@ class GeminiLLM:
                 contents=contents,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
+            self._ensure_structured_response_completed(response)
             raw = self._extract_text(response)
             if not raw:
-                return None
+                raise ValueError("结构化输出为空")
             return json.loads(raw)
         except Exception as exc:
             ev = self._report_error(

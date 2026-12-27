@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from core.config import Settings
 from core.identifiers import (
@@ -115,6 +116,9 @@ class ProfileGrowthService:
                 existing_relations=existing_relations,
                 session_id=sid,
             )
+            if extracted is None:
+                logger.warning("群友性格与关系提炼失败，保留待处理消息水位线 (session=%s)", sid)
+                return 0, 0, 0
 
             updated_profiles = 0
             for item in extracted.get("profiles", []):

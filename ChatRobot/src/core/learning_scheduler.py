@@ -6,7 +6,7 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from core.identifiers import (
@@ -16,11 +16,13 @@ from core.identifiers import (
 )
 from core.memory import StoredMessage
 from core.persona import ProactiveDecision, is_in_sleep_hours
+from platform_constants import BILI_PLATFORM_NAME
+from skills.video_watcher.protocols import BrowseOutcome, BrowseStatus
 
 if TYPE_CHECKING:
     from core.brain import BotBrain
 
-logger = logging.getLogger("jiqimao.brain")
+logger = logging.getLogger("muai.bili.scheduler")
 
 _LEARNING_INITIAL_DELAY_SECONDS: float = 60.0
 _LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
@@ -34,8 +36,19 @@ _LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
 class LearningScheduler:
     """负责 MUAI 四大长期学习模块、watched_video 学习闭环、自主只读刷 B 站与主动分享调度。"""
 
-    def __init__(self, brain: BotBrain) -> None:
+    def __init__(
+        self,
+        brain: BotBrain,
+        *,
+        video_watcher_getter: Callable[[], Any] | None = None,
+        sleep_hours_getter: Callable[[], Sequence[int]] | None = None,
+        bili_comment_callback: Callable[[Any], Any] | None = None,
+    ) -> None:
         self._brain = brain
+        self._video_watcher_getter = video_watcher_getter
+        self._sleep_hours_getter = sleep_hours_getter
+        self._bili_comment_callback = bili_comment_callback
+        self._bili_empty_backoff_until_ts = 0
 
     @staticmethod
     def format_desensitized_group_snippet(
@@ -386,10 +399,12 @@ class LearningScheduler:
         local_hour: int | None = None,
         force: bool = False,
     ) -> Any:
-        """Phase 4 低频自主只读刷 B 站：按高分兴趣搜索 → 去重已看 → 客观汇总入库（绝不主动发评）。"""
+        """低频自主刷 B 站并汇总报告，成功后仅通知专用评论回调。"""
         b = self._brain
         ts = int(now_ts if now_ts is not None else time.time())
         if b._bili_browse_failure_until_ts > ts:
+            return None
+        if self._bili_empty_backoff_until_ts > ts:
             return None
         if not force:
             if not b.cfg.enable_bili_auto_browse:
@@ -399,7 +414,8 @@ class LearningScheduler:
                 if local_hour is not None
                 else time.localtime(ts).tm_hour
             )
-            if is_in_sleep_hours(hour, b.state_engine.knobs.sleep_hours):
+            sleep_hours = self._sleep_hours_getter() if self._sleep_hours_getter is not None else ()
+            if is_in_sleep_hours(hour, sleep_hours):
                 return None
             # 先按当前时间结算自然精力恢复与模式切换，避免清晨刚出休眠时段被昨夜快照误判跳过
             st = b.state_engine.advance_time(
@@ -409,7 +425,7 @@ class LearningScheduler:
             )
             if st.energy <= 35.0 or st.activity_mode == "休眠":
                 return None
-            bili_adapter = b._adapters.get("bilibili")
+            bili_adapter = b._adapters.get(BILI_PLATFORM_NAME)
             cb = getattr(bili_adapter, "circuit_breaker", None)
             if cb is not None and cb.is_open():
                 return None
@@ -423,24 +439,53 @@ class LearningScheduler:
             return None
 
         chosen_interest = random.choice(interests[:3])
-        report = await b._video_watcher_skill.browse_by_topic(chosen_interest.topic, limit=5)
-        if report is None or not getattr(report, "analysis_succeeded", True):
+        video_watcher = self._video_watcher_getter() if self._video_watcher_getter is not None else None
+        if video_watcher is None:
+            return None
+        outcome = await video_watcher.browse_once(chosen_interest.topic, limit=5)
+        if not isinstance(outcome, BrowseOutcome):
             b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
             logger.warning(
                 "自主探索[B站只读] 本轮失败，进入 %d 秒独立退避",
                 _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
             )
+            return None
+        if outcome.status == BrowseStatus.EMPTY:
+            self._bili_empty_backoff_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            logger.info(
+                "自主探索[B站只读] 本轮无可用候选，进入 %d 秒空结果退避",
+                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
+            )
+            return None
+        if outcome.status != BrowseStatus.SUCCESS:
+            b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            logger.warning(
+                "自主探索[B站只读] 本轮失败，进入 %d 秒独立退避",
+                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
+            )
+            return outcome.report
+        report = outcome.report
+        if report is None or not getattr(report, "analysis_succeeded", True):
+            b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
             return report
         b._bili_browse_failure_until_ts = 0
+        self._bili_empty_backoff_until_ts = 0
         b._last_bili_browse_ts = ts
         base_sec = max(1800.0, float(b.cfg.bili_auto_browse_interval_hours) * 3600.0)
         b._next_bili_browse_interval_sec = base_sec * random.uniform(0.85, 1.15)
         if report is not None:
+            if not force and self._bili_comment_callback is not None:
+                try:
+                    callback_result = self._bili_comment_callback(report)
+                    if asyncio.iscoroutine(callback_result):
+                        await callback_result
+                except Exception as exc:
+                    logger.warning("自主评论回调失败，已静默降级: %s", type(exc).__name__)
             logger.info(
                 "自主探索[B站只读] 按兴趣「%s」浏览了《%s》(%s)，已入库待择机分享给主公",
                 chosen_interest.topic,
                 report.title,
-                report.bvid,
+                report.source_id,
             )
         return report
 
