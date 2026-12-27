@@ -27,11 +27,6 @@ class VideoReport:
     schema_version: int = 2
 
     @property
-    def bvid(self) -> str:
-        """B 站兼容读取器，新的通用序列化不再写入 `bvid` 字段。"""
-        return self.source_id
-
-    @property
     def cache_key(self) -> str:
         return f"video:{self.source_platform}:{self.source_id}"
 

@@ -19,7 +19,7 @@ from core.learning_scheduler import LearningScheduler
 from core.media import PreparedImage
 from integrations.bilibili.client import BilibiliClient
 from skills.video_watcher import VideoWatcherReader
-from video_protocols import (
+from skills.video_watcher.protocols import (
     BrowseOutcome,
     BrowseStatus,
     SourceComment,

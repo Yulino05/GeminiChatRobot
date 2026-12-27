@@ -5,6 +5,9 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from platform_constants import BILI_SOURCE_PLATFORM
+from skills.video_watcher.protocols import SourceVideoRef
+
 if TYPE_CHECKING:
     from core.commands.handler import CommandContext
 
@@ -45,7 +48,16 @@ class BilibiliCommandsMixin:
                 if not bvids:
                     await self._reply(ctx, "没从消息里识别到有效的 B 站 BV 号或短链呢~")
                     return True
-                report = await skill.analyze_video(bvid=bvids[0], record_timeline=True)
+                reader = getattr(skill, "reader", None)
+                if reader is None:
+                    raise RuntimeError("VideoWatcherReader 未初始化")
+                bvid = bvids[0]
+                source_url = f"https://www.bilibili.com/video/{bvid}"
+                report = await reader.read_video(
+                    SourceVideoRef(BILI_SOURCE_PLATFORM, bvid, source_url),
+                    source_url=source_url,
+                    record_timeline=True,
+                )
                 hooks_part = f"\n看点：{'；'.join(report.hooks)}" if report.hooks else ""
                 await self._reply(
                     ctx,

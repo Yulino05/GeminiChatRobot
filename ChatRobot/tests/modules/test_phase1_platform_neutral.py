@@ -13,7 +13,7 @@ from core.media import PreparedImage
 from core.memory import MemoryStore
 from skills.video_watcher import VideoWatcherReader, VideoWatcherSkill
 from skills.video_watcher.models import VideoReport
-from video_protocols import (
+from skills.video_watcher.protocols import (
     BrowseStatus,
     SourceComment,
     SourceSearchItem,

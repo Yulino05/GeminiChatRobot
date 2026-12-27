@@ -14,7 +14,6 @@ from google.genai import types
 from PIL import Image
 
 import tests  # noqa: F401
-from actions.bili_search import BiliSearchAction
 from core.memory import MemoryStore
 from integrations.bilibili import (
     BiliAuthManager,
@@ -32,6 +31,7 @@ from skills.video_watcher import (
     build_keyframe_collage,
     extract_keyframes_with_ffmpeg,
 )
+from skills.video_watcher.protocols import SourceSearchItem
 
 
 class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
@@ -370,14 +370,14 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(fallback_timeline.writes, 0)
                     self.assertIn("星际公民 4.0 Pyro", fb_report.summary)
 
-                    # 5. BiliSearchAction 只读搜索（剥离 <em> 高亮标签并解析时长）
-                    search_action = BiliSearchAction(client=bili_client)
-                    search_results = await search_action.search_readonly("星际公民", limit=5)
+                    # 5. 通过平台无关搜索协议读取标准化结果
+                    search_results = await bili_client.search("星际公民", limit=5)
                     self.assertEqual(len(search_results), 1)
-                    self.assertEqual(search_results[0].bvid, "BV1xx411c7mD")
+                    self.assertIsInstance(search_results[0], SourceSearchItem)
+                    self.assertEqual(search_results[0].ref.source_id, "BV1xx411c7mD")
                     self.assertEqual(search_results[0].title, "星际公民 4.0 Pyro 攻略")
                     self.assertEqual(search_results[0].duration_sec, 420)
-                    self.assertEqual(search_results[0].media_id, "bili:video:BV1xx411c7mD")
+                    self.assertEqual(search_results[0].ref.source_platform, "bili")
             finally:
                 store.close()
 

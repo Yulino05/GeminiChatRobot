@@ -8,11 +8,10 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
-from actions.bili_search import BiliSearchResult
 from skills.video_watcher import VideoWatcherSkill
 from skills.video_watcher.models import VideoReport
+from skills.video_watcher.protocols import SourceSearchItem, SourceVideoRef
 from skills.video_watcher.reader import extract_keyframes_with_ffmpeg
-from video_protocols import SourceVideoRef
 
 
 class TestPhase5ControlledFallback(unittest.IsolatedAsyncioTestCase):
@@ -39,23 +38,26 @@ class TestPhase5ControlledFallback(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_candidate_filter_skips_irrelevant_and_repeated_failures(self) -> None:
+        class _Client:
+            async def search(self, query: str, *, limit: int = 5, page: int = 1) -> list[SourceSearchItem]:
+                return [
+                    SourceSearchItem(SourceVideoRef("bili", "bad", "https://b/1"), "无关内容", "u", duration_sec=10),
+                    SourceSearchItem(
+                        SourceVideoRef("bili", "BVgood001", "https://b/2"),
+                        "星际战斗实测",
+                        "u",
+                        duration_sec=10,
+                    ),
+                ]
+
         class _Reader:
             assets = None
-            client = object()
+            client = _Client()
 
             async def read_video(self, ref: SourceVideoRef, **kwargs: object) -> VideoReport:
                 raise RuntimeError("candidate failed")
 
         skill = VideoWatcherSkill(reader=cast(Any, _Reader()))
-
-        class _Search:
-            async def search_readonly(self, query: str, *, limit: int = 5) -> list[BiliSearchResult]:
-                return [
-                    BiliSearchResult("bad", "无关内容", "u", 10, "https://b/1"),
-                    BiliSearchResult("BVgood001", "星际战斗实测", "u", 10, "https://b/2"),
-                ]
-
-        skill._search_action = cast(Any, _Search())
         for _ in range(3):
             outcome = await skill.browse_by_topic("星际", limit=5)
             self.assertEqual(outcome.status.value, "failed")
@@ -64,9 +66,26 @@ class TestPhase5ControlledFallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.status.value, "empty")
 
     async def test_candidate_filter_matches_unspaced_mixed_cjk_topic_terms(self) -> None:
+        class _Client:
+            async def search(self, query: str, *, limit: int = 5, page: int = 1) -> list[SourceSearchItem]:
+                return [
+                    SourceSearchItem(
+                        SourceVideoRef("bili", "BVnoise01", "https://b/1"),
+                        "今日美食做饭日常",
+                        "厨师",
+                        duration_sec=120,
+                    ),
+                    SourceSearchItem(
+                        SourceVideoRef("bili", "BVai202601", "https://b/2"),
+                        "2026 AI 大模型趋势实测",
+                        "科技UP",
+                        duration_sec=180,
+                    ),
+                ]
+
         class _Reader:
             assets = None
-            client = object()
+            client = _Client()
 
             async def read_video(self, ref: SourceVideoRef, **kwargs: object) -> VideoReport:
                 return VideoReport(
@@ -80,15 +99,6 @@ class TestPhase5ControlledFallback(unittest.IsolatedAsyncioTestCase):
                 )
 
         skill = VideoWatcherSkill(reader=cast(Any, _Reader()))
-
-        class _Search:
-            async def search_readonly(self, query: str, *, limit: int = 5) -> list[BiliSearchResult]:
-                return [
-                    BiliSearchResult("BVnoise01", "今日美食做饭日常", "厨师", 120, "https://b/1"),
-                    BiliSearchResult("BVai202601", "2026 AI 大模型趋势实测", "科技UP", 180, "https://b/2"),
-                ]
-
-        skill._search_action = cast(Any, _Search())
         outcome = await skill.browse_by_topic("AI发展", limit=5)
         self.assertEqual(outcome.status.value, "success")
         assert outcome.report is not None

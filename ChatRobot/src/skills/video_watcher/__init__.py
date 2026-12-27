@@ -93,8 +93,6 @@ class VideoWatcherSkill(BaseSkill):
             )
         else:
             self.reader = None
-        # 仅保留可注入的搜索端口，避免技能直接依赖平台动作实现。
-        self._search_action: Any | None = None
         self._candidate_failures: dict[str, int] = {}
 
     def _make_objective_llm_caller(self):
@@ -128,27 +126,6 @@ class VideoWatcherSkill(BaseSkill):
             retry_after_seconds=min(900, retry_after),
         )
 
-    async def analyze_video(
-        self,
-        *,
-        bvid: str,
-        source_url: str = "",
-        video_focus: str = "details_and_mood",
-        record_timeline: bool = True,
-    ) -> VideoReport:
-        if self.reader is None:
-            raise RuntimeError("VideoWatcherReader 未初始化")
-        return await self.reader.read_video(
-            SourceVideoRef(
-                source_platform=self.source_platform,
-                source_id=bvid,
-                source_url=source_url or f"https://www.bilibili.com/video/{bvid}",
-            ),
-            source_url=source_url or f"https://www.bilibili.com/video/{bvid}",
-            video_focus=video_focus,
-            record_timeline=record_timeline,
-        )
-
     async def resolve_bvids(self, text: str) -> list[str]:
         """通过注入来源客户端解析平台引用，保留 B 站字符串兼容返回。"""
         if self.reader is None:
@@ -164,10 +141,6 @@ class VideoWatcherSkill(BaseSkill):
         """通过注入的中立来源客户端执行只读搜索。"""
         if self.reader is None or self.client is None:
             return []
-        if self._search_action is not None and page == 1:
-            search_readonly = getattr(self._search_action, "search_readonly", None)
-            if search_readonly is not None:
-                return await search_readonly(query, limit=limit)
         try:
             return await self.client.search(query, limit=limit, page=page)
         except TypeError as exc:
@@ -191,7 +164,6 @@ class VideoWatcherSkill(BaseSkill):
                     source_id = str(
                         getattr(ref, "source_id", "")
                         or getattr(item, "source_id", "")
-                        or getattr(item, "bvid", "")
                         or ""
                     ).strip()
                     if source_id and source_id not in seen_ids:
@@ -222,7 +194,7 @@ class VideoWatcherSkill(BaseSkill):
         )
         for item in candidates:
             ref = getattr(item, "ref", None)
-            source_id = str(getattr(ref, "source_id", "") or getattr(item, "source_id", "") or getattr(item, "bvid", "") or "").strip()
+            source_id = str(getattr(ref, "source_id", "") or getattr(item, "source_id", "") or "").strip()
             if not source_id or len(source_id) < 4:
                 continue
             failure_count = self._candidate_failures.get(source_id, 0)
@@ -261,7 +233,7 @@ class VideoWatcherSkill(BaseSkill):
                 source_id=str(
                     getattr(source_ref, "source_id", "")
                     or getattr(chosen, "source_id", "")
-                    or getattr(chosen, "bvid", "")
+                    or ""
                 ),
                 source_url=str(
                     getattr(chosen, "source_url", "")
@@ -307,9 +279,10 @@ class VideoWatcherSkill(BaseSkill):
 
         bvid = bvids[0]
         try:
-            report = await self.analyze_video(
-                bvid=bvid,
-                source_url=f"https://www.bilibili.com/video/{bvid}",
+            source_url = f"https://www.bilibili.com/video/{bvid}"
+            report = await self.reader.read_video(
+                SourceVideoRef(self.source_platform, bvid, source_url),
+                source_url=source_url,
                 record_timeline=True,
             )
         except Exception as exc:

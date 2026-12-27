@@ -191,7 +191,7 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     report = await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=10)
                     self.assertIsNotNone(report)
                     assert report is not None
-                    self.assertEqual(report.bvid, "BV1NEW000002")
+                    self.assertEqual(report.source_id, "BV1NEW000002")
                     self.assertEqual(search_calls, 1)
                     self.assertEqual(post_calls, 0)
                     self.assertIsNotNone(brain.memory.assets.get_media_cache("video:bili:BV1NEW000002"))
