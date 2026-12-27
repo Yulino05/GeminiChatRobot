@@ -19,6 +19,7 @@ from core.config_values import (
     _parse_float_range,
     _parse_group_float_map,
     _parse_group_session_set,
+    _parse_llm_provider,
     _parse_qq_adapter_impl,
     _parse_reply_verbosity,
     _parse_str_list,
@@ -179,6 +180,13 @@ class Settings:
     gemini_bg_temperature: float = 0.3
     gemini_thinking_level: str = "low"
     gemini_bg_thinking_level: str = "medium"
+    llm_provider: str = "gemini"
+    openai_compat_base_url: str = ""
+    openai_compat_api_key: str = ""
+    openai_compat_model: str = ""
+    openai_compat_bg_model: str = ""
+    openai_compat_embedding_model: str = ""
+    openai_compat_timeout_seconds: float = 30.0
 
     # 机器人身份与权限
     bot_name: str = "暮暮"
@@ -321,6 +329,11 @@ class Settings:
             thinking_level=self.gemini_thinking_level,
             bg_thinking_level=self.gemini_bg_thinking_level,
             enable_token_ledger=self.enable_token_ledger,
+            provider=self.llm_provider,
+            openai_compat_base_url=self.openai_compat_base_url,
+            openai_compat_model=self.openai_compat_model,
+            openai_compat_bg_model=self.openai_compat_bg_model,
+            openai_compat_embedding_model=self.openai_compat_embedding_model,
         )
 
     @property
@@ -429,6 +442,15 @@ class Settings:
                 env.get("QQ_ADAPTER_IMPL", ""),
                 fallback="legacy",
             )
+            self.llm_provider = _parse_llm_provider(
+                env.get("LLM_PROVIDER", ""),
+                fallback="gemini",
+            )
+            self.openai_compat_base_url = env.get("OPENAI_COMPAT_BASE_URL", "").strip()
+            self.openai_compat_api_key = env.get("OPENAI_COMPAT_API_KEY", "").strip()
+            self.openai_compat_embedding_model = env.get(
+                "OPENAI_COMPAT_EMBEDDING_MODEL", ""
+            ).strip()
 
         # 以下为可安全热重载的运行时参数
         self.active_instance_id = env.get(
@@ -467,6 +489,10 @@ class Settings:
             fallback=self.gemini_bg_thinking_level,
             field_name="GEMINI_BG_THINKING_LEVEL",
         )
+        self.openai_compat_model = env.get("OPENAI_COMPAT_MODEL", self.openai_compat_model).strip()
+        self.openai_compat_bg_model = env.get(
+            "OPENAI_COMPAT_BG_MODEL", self.openai_compat_bg_model
+        ).strip()
 
         self.bot_name = env.get("BOT_NAME", "暮暮").strip() or "暮暮"
         self.bot_aliases = _parse_str_list(

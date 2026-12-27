@@ -182,6 +182,25 @@ def _parse_qq_adapter_impl(raw: str, fallback: str = "legacy") -> str:
     return fallback
 
 
+_VALID_LLM_PROVIDERS: frozenset[str] = frozenset({"gemini", "openai_compat"})
+
+
+def _parse_llm_provider(raw: str, fallback: str) -> str:
+    """解析启动时选择的模型网关。"""
+
+    value = (raw or "").strip().lower()
+    if not value:
+        return fallback
+    if value in _VALID_LLM_PROVIDERS:
+        return value
+    logger.warning(
+        ".env 中 LLM_PROVIDER=%r 无效（可选 gemini/openai_compat），回退 %s",
+        raw,
+        fallback,
+    )
+    return fallback
+
+
 def _parse_group_float_map(
     raw: str,
     field_name: str,
@@ -267,6 +286,11 @@ class LLMConfig:
     thinking_level: str
     bg_thinking_level: str
     enable_token_ledger: bool
+    provider: str
+    openai_compat_base_url: str
+    openai_compat_model: str
+    openai_compat_bg_model: str
+    openai_compat_embedding_model: str
 
 
 @dataclass(frozen=True)

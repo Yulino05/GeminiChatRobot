@@ -95,7 +95,9 @@ class InstanceNotReadyError(RuntimeError):
 class BotBrain:
     """跨平台共用大脑（MUAI v2 唯一主路径），统一管理实例状态、记忆、技能、注意力与互动工具。"""
 
-    def __init__(self, cfg: Settings, *, video_source_client: VideoSourceClient | None = None) -> None:
+    def __init__(
+        self, cfg: Settings, *, video_source_client: VideoSourceClient | None = None
+    ) -> None:
         self.cfg = cfg
         self.active_instance_id: str = cfg.resolve_active_instance_id()
         self.instance_manager = InstanceManager(cfg.personas_dir, cfg.instances_dir)
@@ -687,10 +689,16 @@ class BotBrain:
                     timeout=8.0,
                 )
             except TimeoutError:
-                logger.warning("[%s] Function Calling 工具 %s 超时，静默降级", last_item.session_id, call.name)
+                logger.warning(
+                    "[%s] Function Calling 工具 %s 超时，静默降级", last_item.session_id, call.name
+                )
                 continue
             if not isinstance(res, dict) or not res:
-                logger.warning("[%s] Function Calling 工具 %s 返回空结果，静默降级", last_item.session_id, call.name)
+                logger.warning(
+                    "[%s] Function Calling 工具 %s 返回空结果，静默降级",
+                    last_item.session_id,
+                    call.name,
+                )
                 continue
             if res.get("ok"):
                 handled = True
@@ -783,7 +791,9 @@ class BotBrain:
     async def _handle_group_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
         await self._trigger_policy.handle_group_incoming(msg, adapter)
 
-    async def _handle_private_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
+    async def _handle_private_incoming(
+        self, msg: IncomingMessage, adapter: PlatformAdapter
+    ) -> None:
         await dispatch_private_message(self, msg, adapter)
 
     async def shutdown(self) -> None:
@@ -791,6 +801,7 @@ class BotBrain:
         await self.debouncer.cancel_all()
         await self.llm.error_reporter.flush_pending_notifications()
         await self._runtime.cancel_background_tasks()
+        await self.llm.aclose()
         await self.http_client.aclose()
         await self.skills.shutdown_all()
         self.memory.close()

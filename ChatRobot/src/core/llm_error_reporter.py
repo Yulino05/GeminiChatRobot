@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 # 匹配 Google AI Studio 风格 API Key (`AIza...`) 及 URL 查询串 `key=...` 以执行脱敏
 _GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
 _QUERY_KEY_RE = re.compile(r"([?&](?:api_)?key=)([^&\s\"']+)", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(r"(authorization\s*:\s*bearer\s+)[^\s,;]+", re.IGNORECASE)
 # 私聊推送给主人的错误摘要最大截断字符数，保持手机端阅读清爽
 _MAX_DM_SUMMARY_CHARS: int = 220
 # 结构化 JSONL 中单条错误摘要的最大保存字符数
@@ -62,6 +63,7 @@ def sanitize_error_text(text: str, api_key: str = "") -> str:
         cleaned = cleaned.replace(secret, "***REDACTED_KEY***")
     cleaned = _GOOGLE_KEY_RE.sub("AIza***REDACTED***", cleaned)
     cleaned = _QUERY_KEY_RE.sub(r"\1***REDACTED***", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1***REDACTED***", cleaned)
     return cleaned
 
 
@@ -73,39 +75,86 @@ def classify_llm_error(exc: BaseException) -> tuple[str, str]:
     """
     raw_msg = f"{type(exc).__name__}: {exc}"
     lower = raw_msg.lower()
+    provider_category = str(getattr(exc, "category", "") or "").lower()
+
+    if provider_category == "rate_limit":
+        return ("兼容模型通道触发限流 (HTTP 429)", "检查兼容服务配额或适当调大调用冷却时间")
+    if provider_category == "server_error":
+        return ("兼容模型服务端临时故障 (HTTP 5xx)", "稍后重试或检查兼容服务状态")
+    if provider_category in {"unsupported_capability", "embedding_dimension", "schema_validation"}:
+        return ("模型通道能力或输出校验失败", "检查兼容服务能力声明、输出 Schema 和向量维度配置")
 
     if "未配置 gemini_api_key" in lower:
         return ("未配置 GEMINI_API_KEY", "请在 ChatRobot/.env 中填写有效的 GEMINI_API_KEY")
 
-    if any(tok in lower for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
-        return ("配额耗尽或请求触发限流 (HTTP 429)", "检查 Google AI Studio 免费/付费额度，或适当调大群冷却时间")
+    if any(
+        tok in lower
+        for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")
+    ):
+        return (
+            "配额耗尽或请求触发限流 (HTTP 429)",
+            "检查 Google AI Studio 免费/付费额度，或适当调大群冷却时间",
+        )
 
     if any(
         tok in lower
-        for tok in ("api_key_invalid", "api key not valid", "401", "403", "permission_denied", "unauthenticated")
+        for tok in (
+            "api_key_invalid",
+            "api key not valid",
+            "401",
+            "403",
+            "permission_denied",
+            "unauthenticated",
+        )
     ):
-        return ("API Key 无效、过期或无权限 (HTTP 401/403)", "检查 .env 中的 GEMINI_API_KEY 是否正确或被禁用")
+        return (
+            "API Key 无效、过期或无权限 (HTTP 401/403)",
+            "检查 .env 中的 GEMINI_API_KEY 是否正确或被禁用",
+        )
 
     if any(tok in lower for tok in ("404", "not_found")) and "model" in lower:
-        return ("请求的模型名称不存在或已下线 (HTTP 404)", "检查 .env 中 GEMINI_MODEL / GEMINI_SUMMARY_MODEL 拼写")
+        return (
+            "请求的模型名称不存在或已下线 (HTTP 404)",
+            "检查 .env 中 GEMINI_MODEL / GEMINI_SUMMARY_MODEL 拼写",
+        )
 
     if any(tok in lower for tok in ("400", "invalid_argument")):
         return ("请求参数或多媒体输入无效 (HTTP 400)", "检查模型参数、图片格式或单次输入长度")
 
     if any(
         tok in lower
-        for tok in ("500", "502", "503", "504", "unavailable", "internal error", "overloaded", "bad gateway")
+        for tok in (
+            "500",
+            "502",
+            "503",
+            "504",
+            "unavailable",
+            "internal error",
+            "overloaded",
+            "bad gateway",
+        )
     ):
         return ("Gemini 服务端临时过载或故障 (HTTP 5xx)", "通常为上游波动，稍后会自动恢复")
 
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or any(
         tok in lower for tok in ("timeout", "timed out", "readtimeout", "connecttimeout")
     ):
-        return ("网络请求或代理连接超时", "检查本机网络与 .env 中的 HTTP_PROXY / HTTPS_PROXY 是否畅通")
+        return (
+            "网络请求或代理连接超时",
+            "检查本机网络与 .env 中的 HTTP_PROXY / HTTPS_PROXY 是否畅通",
+        )
 
     if any(
         tok in lower
-        for tok in ("connecterror", "connectionerror", "proxyerror", "ssl", "eof occurred", "network", "dns")
+        for tok in (
+            "connecterror",
+            "connectionerror",
+            "proxyerror",
+            "ssl",
+            "eof occurred",
+            "network",
+            "dns",
+        )
     ):
         return ("网络或代理连接失败", "检查代理软件是否开启、端口是否与 .env 一致")
 
@@ -115,7 +164,10 @@ def classify_llm_error(exc: BaseException) -> tuple[str, str]:
     if any(tok in lower for tok in ("safety", "blocked", "prohibited", "recitation")):
         return ("内容触发上游安全策略拦截", "触发消息或图片可能包含敏感内容被接口拒答")
 
-    return (f"未分类模型调用异常 ({type(exc).__name__})", "请查看 logs/llm_errors.log 中的完整堆栈定位")
+    return (
+        f"未分类模型调用异常 ({type(exc).__name__})",
+        "请查看 logs/llm_errors.log 中的完整堆栈定位",
+    )
 
 
 class LLMErrorReporter:
@@ -161,7 +213,9 @@ class LLMErrorReporter:
     def last_event(self) -> LLMErrorEvent | None:
         return self._last_event
 
-    def set_notify_callback(self, callback: Callable[[LLMErrorEvent], Awaitable[bool]] | None) -> None:
+    def set_notify_callback(
+        self, callback: Callable[[LLMErrorEvent], Awaitable[bool]] | None
+    ) -> None:
         self._notify_callback = callback
 
     def format_owner_dm(self, event: LLMErrorEvent, bot_name: str = "暮暮") -> str:
@@ -171,9 +225,7 @@ class LLMErrorReporter:
             short_summary = short_summary[: _MAX_DM_SUMMARY_CHARS - 3] + "..."
 
         scene_line = (
-            f"{event.operation}（会话 {event.session_id}）"
-            if event.session_id
-            else event.operation
+            f"{event.operation}（会话 {event.session_id}）" if event.session_id else event.operation
         )
         lines = [
             f"⚠️【{bot_name} LLM 报错告警】",
@@ -186,7 +238,9 @@ class LLMErrorReporter:
             f"• 编号：{event.error_id}（已归档至 logs/llm_errors.log）",
         ]
         if event.suppressed_since_last > 0:
-            lines.append(f"（注：冷却期内另有 {event.suppressed_since_last} 次同类报错已合并记入日志）")
+            lines.append(
+                f"（注：冷却期内另有 {event.suppressed_since_last} 次同类报错已合并记入日志）"
+            )
         return "\n".join(lines)
 
     def _write_log_files(self, event: LLMErrorEvent) -> None:

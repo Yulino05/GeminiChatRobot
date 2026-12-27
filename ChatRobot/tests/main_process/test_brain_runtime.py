@@ -1,8 +1,12 @@
 """MUAI 唯一路径运行态与防篡改综合测试（全程 Mock LLM，零外部 API 调用）。"""
 
+# 测试中的运行时替身需要给实例方法注入异步 stub。
+# mypy: disable-error-code=method-assign
+
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import stat
@@ -12,11 +16,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from core.brain import BotBrain, InstanceNotReadyError
 from core.config import PERSONAS_DIR, Settings
 from core.context_attention import AttentionKeywordRule
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.llm import ChatReplyResult
+from core.llm_providers.openai_compat import OpenAICompatProvider
 from core.persona import (
     PROACTIVE_SCHEMA,
     InstanceManager,
@@ -61,6 +68,161 @@ class _CaptureAdapter(PlatformAdapter):
 
 
 class TestBrainRuntime(unittest.TestCase):
+    def test_openai_compat_brain_private_public_lifecycle(self) -> None:
+        """用真实 BotBrain 串联兼容网关，保持公域隔离并验证优雅关闭。"""
+
+        td = tempfile.mkdtemp(prefix="muai_openai_compat_")
+        try:
+            root = Path(td)
+            env_file = root / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "BOT_NAME=极其猫",
+                        "ALLOWED_GROUPS=bilibili:group:998877",
+                        "ALLOWED_PRIVATE_USERS=qq:user:10001",
+                        "OWNER_QQ=10001",
+                        "LLM_PROVIDER=openai_compat",
+                        "OPENAI_COMPAT_BASE_URL=http://compat.test",
+                        "OPENAI_COMPAT_MODEL=compat-chat",
+                        "ENABLE_TOKEN_LEDGER=true",
+                        "REPLY_DELAY_SECONDS=0-0",
+                        "FOLLOWUP_DELAY_SECONDS=0-0",
+                        "MESSAGE_DEBOUNCE_SECONDS=0.01",
+                        "FOLLOWUP_DEBOUNCE_SECONDS=0.01",
+                        "GROUP_COOLDOWN_SECONDS=0",
+                        "DIRECT_COOLDOWN_SECONDS=0",
+                        "LLM_ERROR_NOTIFY_OWNER=false",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            instances_dir = root / "instances"
+            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+            cfg = Settings(
+                env_path=env_file,
+                instances_dir=instances_dir,
+                active_instance_id="jiqimao_main",
+                knowledge_db_path=root / "knowledge.db",
+                logs_dir=root / "logs",
+            )
+            captured: list[dict[str, Any]] = []
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                captured.append(json.loads(request.content))
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {"content": "兼容通道回复"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+                    },
+                )
+
+            client = httpx.AsyncClient(
+                base_url="http://compat.test",
+                transport=httpx.MockTransport(handler),
+            )
+            brain = BotBrain(cfg)
+            brain.llm.provider = OpenAICompatProvider(
+                base_url="http://compat.test",
+                model="compat-chat",
+                client=client,
+            )
+            private_adapter = _CaptureAdapter()
+            public_adapter = _CaptureAdapter(
+                AdapterCapabilities(
+                    supports_proactive=False,
+                    supports_markdown=False,
+                    is_public_channel=True,
+                )
+            )
+            public_adapter.platform_name = "bilibili"
+            brain.register_adapter(private_adapter)
+            brain.register_adapter(public_adapter)
+
+            async def _run() -> None:
+                try:
+                    await brain.handle_incoming(
+                        IncomingMessage(
+                            platform="qq",
+                            session_id="qq:dm:10001",
+                            target_id="10001",
+                            user_id="qq:user:10001",
+                            self_id="qq:user:999999",
+                            message_id="private-1",
+                            nickname="主人",
+                            text="你好",
+                            display_content="你好",
+                            is_private=True,
+                        ),
+                        private_adapter,
+                    )
+                    await asyncio.sleep(0.08)
+                    self.assertEqual(len(private_adapter.sent_texts), 1)
+
+                    brain.memory.save_message(
+                        session_id="qq:dm:10001",
+                        user_id="qq:user:10001",
+                        nickname="主人",
+                        role="user",
+                        content="私密银行卡密码不应进入公域",
+                    )
+                    original_owner_context = brain._build_owner_memory_context
+
+                    def _public_owner_context_forbidden(**kwargs: Any) -> str:
+                        del kwargs
+                        raise AssertionError("public channel must skip owner memory context")
+
+                    brain._build_owner_memory_context = _public_owner_context_forbidden
+                    await brain.handle_incoming(
+                        IncomingMessage(
+                            platform="bilibili",
+                            session_id="bilibili:group:998877",
+                            target_id="998877",
+                            user_id="bilibili:user:555001",
+                            self_id="bilibili:user:999999",
+                            message_id="public-1",
+                            nickname="路人",
+                            text="/状态 公开问题",
+                            display_content="/状态 公开问题",
+                            is_private=False,
+                            is_at_bot=True,
+                        ),
+                        public_adapter,
+                    )
+                    await asyncio.sleep(0.08)
+                    self.assertEqual(len(public_adapter.sent_texts), 1)
+                    public_request = captured[-1]
+                    self.assertNotIn("tools", public_request)
+                    self.assertNotIn("银行卡密码", json.dumps(public_request, ensure_ascii=False))
+                    self.assertTrue(public_adapter.sent_texts[0][2] is False)
+                    ledger_files = list((root / "logs").glob("token_usage_*.jsonl"))
+                    self.assertTrue(ledger_files)
+                    ledger_rows = [
+                        json.loads(line)
+                        for line in ledger_files[0].read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertTrue(
+                        any(row.get("provider") == "openai_compat" for row in ledger_rows)
+                    )
+                finally:
+                    brain._build_owner_memory_context = original_owner_context
+                    await brain.llm.aclose()
+                    await brain.llm.aclose()
+                    self.assertTrue(client.is_closed)
+                    await brain.shutdown()
+
+            asyncio.run(_run())
+        finally:
+            _clear_readonly(Path(td))
+            shutil.rmtree(td, ignore_errors=True)
+
     def test_brain_fail_fast_missing_or_tampered_instance(self) -> None:
         td = tempfile.mkdtemp(prefix="muai_failfast_")
         try:
@@ -224,7 +386,9 @@ class TestBrainRuntime(unittest.TestCase):
                     self.assertNotIn(secret_note, tail)
 
                     # 3) 兴趣词打上 source="interest"，衰减移除时不删手动固定唤醒词
-                    manual_rules = [AttentionKeywordRule(keywords=["星际公民"], weight=0.4, source="manual")]
+                    manual_rules = [
+                        AttentionKeywordRule(keywords=["星际公民"], weight=0.4, source="manual")
+                    ]
                     brain.memory.interests.upsert_interest(
                         topic="手冲咖啡",
                         score=63.0,
@@ -233,11 +397,18 @@ class TestBrainRuntime(unittest.TestCase):
                         updated_at=now_ts - 10 * 86400,
                     )
                     merged_before = brain.interest_service.merge_with_attention_rules(manual_rules)
-                    self.assertEqual([r.keywords for r in merged_before if r.source == "interest"], [["手冲咖啡"]])
+                    self.assertEqual(
+                        [r.keywords for r in merged_before if r.source == "interest"],
+                        [["手冲咖啡"]],
+                    )
 
-                    brain.interest_service.decay_stale_interests(now_ts, inactive_days=7, decay_points=5.0)
+                    brain.interest_service.decay_stale_interests(
+                        now_ts, inactive_days=7, decay_points=5.0
+                    )
                     merged_after = brain.interest_service.merge_with_attention_rules(manual_rules)
-                    self.assertEqual([r.keywords for r in merged_after if r.source == "manual"], [["星际公民"]])
+                    self.assertEqual(
+                        [r.keywords for r in merged_after if r.source == "manual"], [["星际公民"]]
+                    )
                     self.assertEqual([r for r in merged_after if r.source == "interest"], [])
 
                     # 4) 后台 LLM 异常触发 LLMErrorReporter 且绝不脏写业务状态
@@ -259,7 +430,7 @@ class TestBrainRuntime(unittest.TestCase):
                     def _boom_client():
                         raise RuntimeError("503 UNAVAILABLE mock backend error")
 
-                    brain.llm._get_client = _boom_client 
+                    brain.llm._get_client = _boom_client
                     err_before = brain.llm.error_reporter.total_errors
 
                     proactive_res = await brain.run_proactive_tick(now_ts=now_ts, local_hour=15)
@@ -267,7 +438,14 @@ class TestBrainRuntime(unittest.TestCase):
                     self.assertFalse(proactive_res[0].sent)
                     self.assertGreater(brain.llm.error_reporter.total_errors, err_before)
                     self.assertEqual(brain.state_engine.get_state().consecutive_ignored, 0)
-                    self.assertEqual(len(brain.memory.timeline.get_unshared_events(event_types=("watched_video",))), 1)
+                    self.assertEqual(
+                        len(
+                            brain.memory.timeline.get_unshared_events(
+                                event_types=("watched_video",)
+                            )
+                        ),
+                        1,
+                    )
 
                     refl_res = await brain.reflection_service.run_daily_reflection(
                         now_ts=int(datetime(2026, 12, 25, 3, 30).timestamp()),
@@ -280,10 +458,12 @@ class TestBrainRuntime(unittest.TestCase):
                     captured_prefixes: list[bytes] = []
 
                     async def _capture_chat(**kwargs: Any) -> ChatReplyResult:
-                        captured_prefixes.append(kwargs["system_instruction_override"].encode("utf-8"))
+                        captured_prefixes.append(
+                            kwargs["system_instruction_override"].encode("utf-8")
+                        )
                         return ChatReplyResult(text="测试回复喵")
 
-                    brain.llm.chat_reply_with_tools = _capture_chat 
+                    brain.llm.chat_reply_with_tools = _capture_chat
                     for idx in range(2):
                         await brain.handle_incoming(
                             IncomingMessage(
@@ -332,7 +512,9 @@ class TestBrainRuntime(unittest.TestCase):
                     self.assertEqual(len(tick_ok), 1)
                     self.assertTrue(tick_ok[0].sent)
                     self.assertEqual(len(adapter.sent_texts), sent_before + 1)
-                    self.assertEqual(adapter.sent_texts[-1][1], "刚刷到个复古主机修复视频，太解压啦！")
+                    self.assertEqual(
+                        adapter.sent_texts[-1][1], "刚刷到个复古主机修复视频，太解压啦！"
+                    )
                 finally:
                     await brain.shutdown()
 
@@ -461,7 +643,7 @@ class TestBrainRuntime(unittest.TestCase):
                             }
                         return None
 
-                    brain.llm.generate_structured_json = _stub_structured 
+                    brain.llm.generate_structured_json = _stub_structured
 
                     res = await brain.run_learning_tick(now_ts=run_ts)
                     self.assertGreaterEqual(res["interests_decayed"], 1)
@@ -488,7 +670,7 @@ class TestBrainRuntime(unittest.TestCase):
                     async def _fail_structured(**kwargs: Any) -> Any:
                         raise RuntimeError("503 mock failure")
 
-                    brain.llm.generate_structured_json = _fail_structured 
+                    brain.llm.generate_structured_json = _fail_structured
                     await brain.run_learning_tick(now_ts=run_ts + 600)
                     self.assertEqual(brain._interest_pending_msgs["qq:group:100001"], 5)
                     self.assertEqual(brain._knowledge_pending_msgs["qq:group:100001"], 5)
@@ -547,7 +729,9 @@ class TestBrainRuntime(unittest.TestCase):
                     self.assertIn("猫薄荷", adapter.sent_texts[-1][1])
                 finally:
                     await brain.shutdown()
-                    self.assertTrue(brain._learning_loop_task is None or brain._learning_loop_task.done())
+                    self.assertTrue(
+                        brain._learning_loop_task is None or brain._learning_loop_task.done()
+                    )
 
             asyncio.run(_run())
         finally:
@@ -603,7 +787,7 @@ class TestBrainRuntime(unittest.TestCase):
                     captured.append(kwargs)
                     return ChatReplyResult(text="我最近记了机械键盘的笔记~")
 
-                brain.llm.chat_reply_with_tools = _capture_chat 
+                brain.llm.chat_reply_with_tools = _capture_chat
                 try:
                     # 写入真实日记与兴趣
                     brain.memory.timeline.add_event(
@@ -684,7 +868,9 @@ class TestBrainRuntime(unittest.TestCase):
                     self.assertEqual(len(captured), 3)
                     self.assertTrue(captured[2]["is_question_mode"])
                     self.assertIn("机械键盘", captured[2]["self_knowledge_context"])
-                    self.assertNotIn("今天听群友聊了机械键盘", captured[2]["self_knowledge_context"])
+                    self.assertNotIn(
+                        "今天听群友聊了机械键盘", captured[2]["self_knowledge_context"]
+                    )
                 finally:
                     await brain.shutdown()
 
@@ -741,7 +927,7 @@ class TestBrainRuntime(unittest.TestCase):
             class _FakeClient:
                 aio = _FakeAio()
 
-            llm._get_client = lambda: _FakeClient() 
+            llm._get_client = lambda: _FakeClient()
 
             async def _run() -> None:
                 await llm.chat_reply_with_tools(
@@ -764,9 +950,18 @@ class TestBrainRuntime(unittest.TestCase):
             asyncio.run(_run())
             self.assertEqual(len(recorded_configs), 3)
             self.assertEqual(recorded_configs[0][0], "gemini-helium")
-            self.assertEqual(str(recorded_configs[0][1].thinking_config.thinking_level).lower().split(".")[-1], "low")
-            self.assertEqual(str(recorded_configs[1][1].thinking_config.thinking_level).lower().split(".")[-1], "medium")
-            self.assertEqual(str(recorded_configs[2][1].thinking_config.thinking_level).lower().split(".")[-1], "low")
+            self.assertEqual(
+                str(recorded_configs[0][1].thinking_config.thinking_level).lower().split(".")[-1],
+                "low",
+            )
+            self.assertEqual(
+                str(recorded_configs[1][1].thinking_config.thinking_level).lower().split(".")[-1],
+                "medium",
+            )
+            self.assertEqual(
+                str(recorded_configs[2][1].thinking_config.thinking_level).lower().split(".")[-1],
+                "low",
+            )
             self.assertGreaterEqual(recorded_configs[0][1].max_output_tokens, 1024)
             self.assertGreaterEqual(recorded_configs[1][1].max_output_tokens, 2048)
 
@@ -783,7 +978,9 @@ class TestBrainRuntime(unittest.TestCase):
         self.assertEqual(reason1, "peer_allowed")
         self.assertGreaterEqual(delay1, 8.0)
         self.assertLessEqual(delay1, 15.0)
-        r1, tripped1 = breaker.record_peer_reply(sid, max_rounds=2, cooldown_seconds=240.0, now=110.0)
+        r1, tripped1 = breaker.record_peer_reply(
+            sid, max_rounds=2, cooldown_seconds=240.0, now=110.0
+        )
         self.assertEqual(r1, 1)
         self.assertFalse(tripped1)
 
@@ -792,7 +989,9 @@ class TestBrainRuntime(unittest.TestCase):
         )
         self.assertTrue(ok2)
         self.assertGreaterEqual(delay2, 6.0)
-        r2, tripped2 = breaker.record_peer_reply(sid, max_rounds=2, cooldown_seconds=240.0, now=122.0)
+        r2, tripped2 = breaker.record_peer_reply(
+            sid, max_rounds=2, cooldown_seconds=240.0, now=122.0
+        )
         self.assertEqual(r2, 2)
         self.assertTrue(tripped2)
 
@@ -842,7 +1041,7 @@ class TestBrainRuntime(unittest.TestCase):
                     llm_calls += 1
                     return ChatReplyResult(text=f"斗嘴第{llm_calls}回合喵")
 
-                brain.llm.chat_reply_with_tools = _stub_chat 
+                brain.llm.chat_reply_with_tools = _stub_chat
                 try:
                     for i in range(3):
                         await brain.handle_incoming(
@@ -879,4 +1078,3 @@ class TestBrainRuntime(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

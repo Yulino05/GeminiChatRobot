@@ -40,6 +40,13 @@ from core.llm_context import TEMP_STRUCTURED as _TEMP_STRUCTURED
 from core.llm_context import TEMP_SUMMARY as _TEMP_SUMMARY
 from core.llm_context import extract_function_calls as _extract_function_call_data
 from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
+from core.llm_providers import (
+    EmbeddingResponse,
+    GeminiProvider,
+    LLMResponse,
+    OpenAICompatProvider,
+    create_llm_provider,
+)
 from core.memory import OwnerMemory, StoredMessage, UserProfile, UserRelation
 from core.pacing import PreparedImage, format_current_time
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
@@ -147,6 +154,8 @@ class GeminiLLM:
             logs_dir=settings.logs_dir,
             enabled=bool(getattr(settings, "enable_token_ledger", False)),
         )
+        self.provider = create_llm_provider(settings, client_getter=lambda: self._get_client())
+        self._closed = False
         self._client: genai.Client | None = None
         self._client_api_key: str = ""
 
@@ -209,10 +218,20 @@ class GeminiLLM:
         if self._token_ledger_managed:
             self.token_ledger.enabled = bool(getattr(self.settings, "enable_token_ledger", False))
         usage = getattr(response, "usage_metadata", None) if response is not None else None
+        if usage is None and response is not None:
+            usage = getattr(response, "usage", None)
+        provider_name = str(
+            getattr(
+                response,
+                "provider",
+                "openai_compat" if isinstance(self.provider, OpenAICompatProvider) else "gemini",
+            )
+            or ("openai_compat" if isinstance(self.provider, OpenAICompatProvider) else "gemini")
+        )
         self.token_ledger.record(
             TokenUsageRecord(
                 ts=int(time.time()),
-                provider="gemini",
+                provider=provider_name,
                 task_type=task_type,
                 model=model,
                 input_tokens=self._usage_value(usage, "prompt_token_count", "input_token_count"),
@@ -241,24 +260,39 @@ class GeminiLLM:
         task_type: str,
     ) -> Any:
         started = time.monotonic()
+        effective_model = model
+        if isinstance(self.provider, OpenAICompatProvider):
+            if task_type == "chat":
+                effective_model = self.settings.openai_compat_model
+            else:
+                effective_model = (
+                    self.settings.openai_compat_bg_model or self.settings.openai_compat_model
+                )
         try:
-            response = await self._get_client().aio.models.generate_content(
-                model=model,
-                contents=cast(Any, contents),
-                config=config,
-            )
+            if isinstance(self.provider, OpenAICompatProvider):
+                response = await self.provider.generate_legacy(
+                    model=effective_model,
+                    contents=contents,
+                    config=config,
+                )
+            else:
+                response = await cast(GeminiProvider, self.provider).generate_native(
+                    model=effective_model,
+                    contents=cast(Any, contents),
+                    config=config,
+                )
         except Exception as exc:
             self._record_usage(
                 task_type=task_type,
-                model=model,
+                model=effective_model,
                 latency_sec=max(0.0, time.monotonic() - started),
                 ok=False,
-                error_category=type(exc).__name__,
+                error_category=str(getattr(exc, "category", "") or type(exc).__name__),
             )
             raise
         self._record_usage(
             task_type=task_type,
-            model=model,
+            model=effective_model,
             latency_sec=max(0.0, time.monotonic() - started),
             response=response,
             ok=True,
@@ -273,24 +307,36 @@ class GeminiLLM:
         config: Any,
     ) -> Any:
         started = time.monotonic()
-        try:
-            response = await self._get_client().aio.models.embed_content(
-                model=model,
-                contents=cast(Any, contents),
-                config=config,
+        effective_model = model
+        if isinstance(self.provider, OpenAICompatProvider):
+            effective_model = (
+                self.settings.openai_compat_embedding_model or self.settings.openai_compat_model
             )
+        try:
+            if isinstance(self.provider, OpenAICompatProvider):
+                response = await self.provider.embed_legacy(
+                    model=effective_model,
+                    contents=contents,
+                    config=config,
+                )
+            else:
+                response = await cast(GeminiProvider, self.provider).embed_native(
+                    model=effective_model,
+                    contents=cast(Any, contents),
+                    config=config,
+                )
         except Exception as exc:
             self._record_usage(
                 task_type="interest",
-                model=model,
+                model=effective_model,
                 latency_sec=max(0.0, time.monotonic() - started),
                 ok=False,
-                error_category=type(exc).__name__,
+                error_category=str(getattr(exc, "category", "") or type(exc).__name__),
             )
             raise
         self._record_usage(
             task_type="interest",
-            model=model,
+            model=effective_model,
             latency_sec=max(0.0, time.monotonic() - started),
             response=response,
             ok=True,
@@ -314,6 +360,14 @@ class GeminiLLM:
             self._client_api_key = key
         return self._client
 
+    async def aclose(self) -> None:
+        """幂等释放当前 Provider 的 HTTP 或 SDK 资源。"""
+
+        if self._closed:
+            return
+        self._closed = True
+        await self.provider.aclose()
+
     @staticmethod
     def _build_thinking_config(thinking_level: str) -> types.ThinkingConfig | None:
         return build_thinking_config(thinking_level)
@@ -324,11 +378,18 @@ class GeminiLLM:
 
     @staticmethod
     def _extract_text(response: types.GenerateContentResponse) -> str:
+        if isinstance(response, LLMResponse):
+            return response.text
         return extract_text(response)
 
     @staticmethod
     def _ensure_structured_response_completed(response: types.GenerateContentResponse) -> None:
         """Reject truncated structured output before attempting local JSON parsing."""
+        if isinstance(response, LLMResponse):
+            reason_name = response.finish_reason.upper()
+            if reason_name in {"LENGTH", "MAX_TOKENS"}:
+                raise ValueError("结构化输出因 MAX_TOKENS 截断")
+            return
         for candidate in getattr(response, "candidates", None) or []:
             reason = getattr(candidate, "finish_reason", None)
             if reason is None:
@@ -339,6 +400,11 @@ class GeminiLLM:
 
     @staticmethod
     def _extract_function_calls(response: types.GenerateContentResponse) -> list[ToolCallRequest]:
+        if isinstance(response, LLMResponse):
+            return [
+                ToolCallRequest(name=call.name, args=dict(call.arguments))
+                for call in response.tool_calls
+            ]
         return [
             ToolCallRequest(name=name, args=args)
             for name, args in _extract_function_call_data(response)
@@ -726,8 +792,11 @@ class GeminiLLM:
                     output_dimensionality=output_dim,
                 ),
             )
-            embeddings = getattr(resp, "embeddings", None) or []
-            vectors = [list(emb.values) for emb in embeddings if getattr(emb, "values", None)]
+            if isinstance(resp, EmbeddingResponse):
+                vectors = [list(vector) for vector in resp.vectors]
+            else:
+                embeddings = getattr(resp, "embeddings", None) or []
+                vectors = [list(emb.values) for emb in embeddings if getattr(emb, "values", None)]
             return vectors if len(vectors) == len(texts) else None
         except Exception as exc:
             ev = self._report_error(
