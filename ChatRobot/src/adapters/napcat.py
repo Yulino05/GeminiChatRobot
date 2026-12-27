@@ -66,7 +66,33 @@ class NapCatAdapter(PlatformAdapter):
         self._pending_echoes: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._stop_event = asyncio.Event()
+        self._connected_event = asyncio.Event()
         self.brain.register_adapter(self)
+
+    async def wait_until_connected(self, timeout: float = 15.0) -> bool:
+        """等待 NapCat WebSocket 建立连接；超时或收到停止信号时返回 False。"""
+        if self._connected_event.is_set():
+            return True
+        if self._stop_event.is_set():
+            return False
+        connected_task = asyncio.create_task(self._connected_event.wait())
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {connected_task, stop_task},
+                timeout=max(0.0, float(timeout)),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            return connected_task in done and self._connected_event.is_set()
+        except asyncio.CancelledError:
+            connected_task.cancel()
+            stop_task.cancel()
+            await asyncio.gather(connected_task, stop_task, return_exceptions=True)
+            raise
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -266,6 +292,7 @@ class NapCatAdapter(PlatformAdapter):
                 logger.info("正在连接 NapCat WebSocket: %s", self.cfg.napcat_ws_url)
                 async with websockets.connect(self.cfg.napcat_ws_url, **connect_kwargs) as ws:
                     self._ws = ws
+                    self._connected_event.set()
                     backoff = _RECONNECT_INITIAL_BACKOFF_SECONDS
                     logger.info("已连接到 NapCat")
                     async for raw in ws:
@@ -273,6 +300,7 @@ class NapCatAdapter(PlatformAdapter):
                             raw = raw.decode("utf-8", errors="ignore")
                         await self._handle_ws_payload(raw)
             except asyncio.CancelledError:
+                self._connected_event.clear()
                 self._ws = None
                 for fut in list(self._pending_echoes.values()):
                     if not fut.done():
@@ -281,6 +309,7 @@ class NapCatAdapter(PlatformAdapter):
                 break
             except Exception as exc:
                 logger.warning("与 NapCat 的连接断开 (%s)，%.0f 秒后重连...", exc, backoff)
+                self._connected_event.clear()
                 self._ws = None
                 for fut in list(self._pending_echoes.values()):
                     if not fut.done():
@@ -291,6 +320,7 @@ class NapCatAdapter(PlatformAdapter):
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, _RECONNECT_MAX_BACKOFF_SECONDS)
             else:
+                self._connected_event.clear()
                 self._ws = None
                 for fut in list(self._pending_echoes.values()):
                     if not fut.done():
@@ -304,6 +334,7 @@ class NapCatAdapter(PlatformAdapter):
 
     async def close(self) -> None:
         self._stop_event.set()
+        self._connected_event.clear()
         ws = self._ws
         if ws is not None:
             try:

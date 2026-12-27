@@ -294,6 +294,19 @@ class SingleInstanceLock:
             pass
 
 
+async def _run_bili_startup_credential_check(
+    napcat_adapter: NapCatAdapter,
+    bili_adapter: BilibiliAdapter,
+    *,
+    timeout: float = 15.0,
+) -> None:
+    """等 NapCat 建立 WebSocket 连接后再执行开机 B 站凭证检查，避免主人私聊通知丢失。"""
+    await napcat_adapter.wait_until_connected(timeout=timeout)
+    if getattr(napcat_adapter, "_stop_event", None) is not None and napcat_adapter._stop_event.is_set():
+        return
+    await bili_adapter.refresh_credentials_if_needed()
+
+
 async def main() -> None:
     lock = SingleInstanceLock(
         lock_path=settings.runtime_dir / "bot.lock",
@@ -313,9 +326,11 @@ async def main() -> None:
     bili_auth = BiliAuthManager(settings.bili_credentials_path) if settings.enable_bilibili_adapter else None
     bili_client = BilibiliClient(auth=bili_auth) if bili_auth is not None else None
     brain = BotBrain(settings, video_source_client=bili_client)
+    napcat_adapter = NapCatAdapter(settings, brain)
     adapters: list[PlatformAdapter] = [
-        NapCatAdapter(settings, brain),
+        napcat_adapter,
     ]
+    bili_adapter: BilibiliAdapter | None = None
     if settings.enable_bilibili_adapter:
         bili_adapter = BilibiliAdapter(
             settings,
@@ -326,7 +341,6 @@ async def main() -> None:
             on_risk_alert=brain.notify_owners_text,
         )
         adapters.append(bili_adapter)
-        await bili_adapter.refresh_credentials_if_needed()
         logger.info(
             "已按配置挂载 B 站评论区外设（mode=%s, dry_run=%s）",
             settings.bili_comment_mode,
@@ -334,7 +348,10 @@ async def main() -> None:
         )
     try:
         await brain.start_background_services()
-        await asyncio.gather(*(ad.run_forever() for ad in adapters))
+        run_tasks = [ad.run_forever() for ad in adapters]
+        if bili_adapter is not None:
+            run_tasks.append(_run_bili_startup_credential_check(napcat_adapter, bili_adapter))
+        await asyncio.gather(*run_tasks)
     finally:
         try:
             # 先停止适配器事件接收与轮询，再关闭核心后台任务。

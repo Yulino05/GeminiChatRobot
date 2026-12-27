@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ import tests  # noqa: F401
 from adapters.napcat import NapCatAdapter
 from core.brain import BotBrain
 from core.config import Settings
+from main import _run_bili_startup_credential_check
 
 
 class _Brain(BotBrain):
@@ -77,6 +79,52 @@ class TestRuntimeHardening(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(adapter._stop_event.is_set())
             self.assertTrue(ws.closed)
             self.assertIsNone(adapter._ws)
+
+    async def test_bili_startup_credential_check_waits_for_napcat_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("NAPCAT_WS_URL=ws://127.0.0.1:1\n", encoding="utf-8")
+            adapter = NapCatAdapter(Settings(env_path=env_path), _Brain())
+            events: list[str] = []
+
+            class _FakeBiliAdapter:
+                async def refresh_credentials_if_needed(self) -> None:
+                    events.append("bili_refresh")
+
+            async def _connect_soon() -> None:
+                await asyncio.sleep(0.01)
+                events.append("napcat_connected")
+                adapter._connected_event.set()
+
+            await asyncio.gather(
+                _connect_soon(),
+                _run_bili_startup_credential_check(
+                    adapter,
+                    _FakeBiliAdapter(),
+                    timeout=1.0,
+                ),
+            )
+            self.assertEqual(events, ["napcat_connected", "bili_refresh"])
+
+    async def test_bili_startup_credential_check_skips_when_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("NAPCAT_WS_URL=ws://127.0.0.1:1\n", encoding="utf-8")
+            adapter = NapCatAdapter(Settings(env_path=env_path), _Brain())
+            called = False
+
+            class _FakeBiliAdapter:
+                async def refresh_credentials_if_needed(self) -> None:
+                    nonlocal called
+                    called = True
+
+            adapter._stop_event.set()
+            await _run_bili_startup_credential_check(
+                adapter,
+                _FakeBiliAdapter(),
+                timeout=0.5,
+            )
+            self.assertFalse(called)
 
 
 if __name__ == "__main__":
