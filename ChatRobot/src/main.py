@@ -341,11 +341,8 @@ async def main() -> None:
         )
         sys.exit(1)
 
-    bili_auth = (
-        BiliAuthManager(settings.bili_credentials_path)
-        if settings.enable_bilibili_adapter
-        else None
-    )
+    needs_bili_client = bool(settings.enable_bilibili_adapter or settings.enable_video_watcher)
+    bili_auth = BiliAuthManager(settings.bili_credentials_path) if needs_bili_client else None
     bili_client = BilibiliClient(auth=bili_auth) if bili_auth is not None else None
     brain = BotBrain(settings, video_source_client=bili_client)
     qq_adapter = build_qq_adapter(settings, brain)
