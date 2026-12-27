@@ -426,19 +426,3 @@ class VideoWatcherReader:
                 logger.debug("写入 watched_video 时间线失败（已忽略）: %s", exc)
 
         return report
-
-    async def read_bili_video(
-        self,
-        bvid: str,
-        *,
-        source_url: str = "",
-        video_focus: str = "details_and_mood",
-        record_timeline: bool = True,
-    ) -> VideoReport:
-        """迁移期间保留的 B 站兼容入口。"""
-        return await self.read_video(
-            SourceVideoRef(BILI_SOURCE_PLATFORM, bvid, source_url),
-            source_url=source_url,
-            video_focus=video_focus,
-            record_timeline=record_timeline,
-        )

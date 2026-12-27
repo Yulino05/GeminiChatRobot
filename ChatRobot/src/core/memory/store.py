@@ -127,14 +127,6 @@ class MemoryStore:
     ) -> StoredMessage | None:
         return self.messages.get_message_by_platform_id(session_id, message_id)
 
-    def get_message_by_onebot_id(
-        self,
-        session_id: SessionId | int,
-        message_id: ExternalMessageIdInput,
-    ) -> StoredMessage | None:
-        """向下兼容方法别名。"""
-        return self.messages.get_message_by_platform_id(session_id, message_id)
-
     def save_summary(
         self,
         session_id: SessionId | int | None = None,
@@ -212,9 +204,6 @@ class MemoryStore:
     def get_session_profiles(self, session_id: SessionId | int, limit: int = 20) -> list[UserProfile]:
         return self.profiles.get_session_profiles(session_id, limit=limit)
 
-    def get_group_profiles(self, session_id: SessionId | int, limit: int = 20) -> list[UserProfile]:
-        return self.profiles.get_session_profiles(session_id, limit=limit)
-
     def get_profiles_for_users(
         self,
         session_id: SessionId | int,
@@ -254,9 +243,6 @@ class MemoryStore:
         return self.profiles.delete_relation(session_id, user_1, user_2)
 
     def get_session_relations(self, session_id: SessionId | int, limit: int = 20) -> list[UserRelation]:
-        return self.profiles.get_session_relations(session_id, limit=limit)
-
-    def get_group_relations(self, session_id: SessionId | int, limit: int = 20) -> list[UserRelation]:
         return self.profiles.get_session_relations(session_id, limit=limit)
 
     def get_relations_for_users(

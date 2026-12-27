@@ -105,16 +105,6 @@ class LifecycleScheduler:
         self._last_error_ts: int = 0
         self.enable_satiety: bool = bool(enable_satiety)
 
-    def compute_next_interval_seconds(self) -> int:
-        """计算下一次主动评估间隔：白天 1–2 小时 + 随机抖动；连续被忽略达阈值显著退避。"""
-        st = self.state_engine.get_state()
-        base = self._rng.randint(3600, 7200)
-        threshold = max(1, int(self.preset.knobs.ignored_backoff_threshold))
-        if st.consecutive_ignored >= threshold:
-            exponent = min(4, st.consecutive_ignored - threshold + 1)
-            base *= 2 ** exponent
-        return base
-
     def on_user_reply(self, now_ts: int | None = None) -> None:
         """收到用户回复时清零连续被忽略计数。"""
         ts = int(now_ts if now_ts is not None else time.time())

@@ -807,22 +807,6 @@ class GeminiLLM:
             logger.error("联网搜索失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return tpl.render("online_lookup_error", query=query, bot_name=self.settings.bot_name)
 
-    async def lookup_meme_online(
-        self,
-        *,
-        query: str,
-        speaker_card: str = "",
-        is_private: bool = False,
-        session_id: str = "",
-    ) -> str:
-        """向下兼容别名：委托 `search_online()` 执行通用联网搜索。"""
-        return await self.search_online(
-            query=query,
-            speaker_card=speaker_card,
-            is_private=is_private,
-            session_id=session_id,
-        )
-
     async def generate_structured_json(
         self,
         *,

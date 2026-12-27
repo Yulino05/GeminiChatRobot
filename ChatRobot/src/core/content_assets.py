@@ -244,10 +244,6 @@ class StickerManager:
         categories, alias_to_label, _ = self._scan_all()
         return categories, alias_to_label
 
-    def scan_categories(self) -> dict[str, list[Path]]:
-        categories, _ = self.scan_catalog()
-        return categories
-
     def list_available_categories(self, *, include_rule_buckets: bool = False) -> list[str]:
         """返回可用表情包标签列表；默认排除 `_` 前缀的规则触发桶以精简日常 Prompt。"""
         categories, _ = self.scan_catalog()

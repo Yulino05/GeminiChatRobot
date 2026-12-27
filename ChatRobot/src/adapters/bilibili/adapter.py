@@ -187,10 +187,6 @@ class BilibiliAdapter(PlatformAdapter):
     def comment_mode(self) -> str:
         return str(getattr(self.cfg, "bili_comment_mode", "at_only") or "at_only").strip().lower()
 
-    def _get_self_mid(self) -> str:
-        creds = self.auth.load_credentials()
-        return creds.dede_user_id if creds is not None else "0"
-
     async def refresh_credentials_if_needed(self, *, force: bool = False) -> CredentialRefreshResult:
         """续期 B 站凭证并通过注入回调发送脱敏结果。"""
 

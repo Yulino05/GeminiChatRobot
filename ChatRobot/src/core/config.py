@@ -146,7 +146,6 @@ class Settings:
     proactive_prompt_path: Path = PROACTIVE_PROMPT_PATH
     knowledge_prompt_path: Path = KNOWLEDGE_PROMPT_PATH
     video_watcher_prompt_path: Path = VIDEO_WATCHER_PROMPT_PATH
-    skill_prompts_dir: Path = SKILL_PROMPTS_DIR
     star_citizen_skill_path: Path = STAR_CITIZEN_SKILL_PATH
     catchphrases_path: Path = CATCHPHRASES_PATH
     memes_path: Path = MEMES_PATH
@@ -992,11 +991,6 @@ class Settings:
         except OSError:
             pass
         return fallback
-
-    @property
-    def active_memory_db_path(self) -> Path:
-        """当前激活实例的主记忆库路径（`instances/<active_id>/memory.db`）。"""
-        return self.active_instance_dir / "memory.db"
 
     @property
     def system_prompt(self) -> str:

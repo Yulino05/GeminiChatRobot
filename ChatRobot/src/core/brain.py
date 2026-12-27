@@ -53,8 +53,8 @@ from core.learning_scheduler import LearningScheduler
 from core.listening_window import GroupListeningWindowManager
 from core.llm import MAX_TOOL_ROUNDS, ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
-from core.media import PreparedImage, download_and_prepare_images
-from core.memory import MemoryStore, StoredMessage
+from core.media import download_and_prepare_images
+from core.memory import MemoryStore
 from core.owner_memory import OwnerMemoryService
 from core.pacing import (
     BotPeerBreaker,
@@ -75,7 +75,7 @@ from core.persona import (
 )
 from core.profile_growth import ProfileGrowthService
 from core.protocol import IncomingMessage, PlatformAdapter
-from core.reply_pipeline import ReplyPipeline, _BurstSummary, _PendingMessageItem
+from core.reply_pipeline import ReplyPipeline, _BurstSummary, _PendingMessageItem  # noqa: F401
 from core.trigger_policy import TriggerPolicy, _TriggerDecision
 from platform_constants import BILI_PLATFORM_NAME
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
@@ -716,15 +716,7 @@ class BotBrain:
                 self.cfg.enable_self_knowledge_maintenance,
             )
 
-    # === 协作器薄转发入口（保持 100% 既有方法名与外部/单测兼容） ===
-    @staticmethod
-    def _format_desensitized_group_snippet(
-        messages: Sequence[StoredMessage],
-        *,
-        max_lines: int = 25,
-    ) -> str:
-        return LearningScheduler.format_desensitized_group_snippet(messages, max_lines=max_lines)
-
+    # === 协作器薄转发入口 ===
     def _record_group_learning_activity(self, session_id: SessionId, display_content: str) -> None:
         self._learning_scheduler.record_group_learning_activity(session_id, display_content)
 
@@ -763,9 +755,6 @@ class BotBrain:
             bvid_ref, fallback_summary
         )
 
-    async def _learn_from_watched_videos(self, ts: int, summary: dict[str, Any]) -> None:
-        await self._learning_scheduler.learn_from_watched_videos(ts, summary)
-
     async def run_bili_auto_browse_tick(
         self,
         *,
@@ -781,9 +770,6 @@ class BotBrain:
 
     async def _learning_loop(self) -> None:
         await self._learning_scheduler.learning_loop()
-
-    def _compute_interest_hit_score(self, text: str) -> float:
-        return self._trigger_policy.compute_interest_hit_score(text)
 
     def _build_physical_signal(self, **kwargs: Any) -> PhysicalSignal:
         return self._trigger_policy.build_physical_signal(**kwargs)
@@ -813,9 +799,6 @@ class BotBrain:
     def _decide_group_trigger(self, **kwargs: Any) -> _TriggerDecision:
         return self._trigger_policy.decide_group_trigger(**kwargs)
 
-    def _build_speaker_cards(self, session_id: SessionId, items: list[_PendingMessageItem]) -> str:
-        return self._reply_pipeline.build_speaker_cards(session_id, items)
-
     @staticmethod
     def _make_pending_item(
         adapter: PlatformAdapter,
@@ -828,24 +811,6 @@ class BotBrain:
         return ReplyPipeline.make_pending_item(
             adapter, msg, display_content, row_id, is_direct, is_followup=is_followup
         )
-
-    @staticmethod
-    def _summarize_burst_senders(items: list[_PendingMessageItem]) -> _BurstSummary:
-        return ReplyPipeline.summarize_burst_senders(items)
-
-    async def _collect_quoted_and_images(
-        self,
-        adapter: PlatformAdapter,
-        session_id: SessionId,
-        items: list[_PendingMessageItem],
-    ) -> tuple[str, list[PreparedImage], set[ExternalMessageId]]:
-        return await self._reply_pipeline.collect_quoted_and_images(adapter, session_id, items)
-
-    def _select_context_history(self, **kwargs: Any) -> tuple[list[StoredMessage], str]:
-        return self._reply_pipeline.select_context_history(**kwargs)
-
-    async def _deliver_reply_and_record(self, **kwargs: Any) -> None:
-        await self._reply_pipeline.deliver_reply_and_record(**kwargs)
 
     async def _flush_burst(
         self,
@@ -872,14 +837,6 @@ class BotBrain:
             await self._handle_private_incoming(msg, adapter)
         else:
             await self._handle_group_incoming(msg, adapter)
-
-    def _activate_direct_window_and_backfill(
-        self,
-        session_id: SessionId,
-        *,
-        now_ts: float,
-    ) -> int:
-        return self._trigger_policy.activate_direct_window_and_backfill(session_id, now_ts=now_ts)
 
     async def _handle_group_incoming(self, msg: IncomingMessage, adapter: PlatformAdapter) -> None:
         await self._trigger_policy.handle_group_incoming(msg, adapter)

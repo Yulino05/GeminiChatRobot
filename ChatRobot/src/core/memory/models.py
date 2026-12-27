@@ -70,12 +70,6 @@ class StoredMessage:
     image_caption: str
     created_at: int
 
-    @property
-    def group_id(self) -> SessionId:
-        """向下兼容旧字段别名。"""
-        return self.session_id
-
-
 @dataclass
 class UserProfile:
     session_id: SessionId
@@ -84,11 +78,6 @@ class UserProfile:
     memo: str
     updated_at: int
     traits: str = ""
-
-    @property
-    def group_id(self) -> SessionId:
-        return self.session_id
-
 
 @dataclass
 class UserRelation:
@@ -100,11 +89,6 @@ class UserRelation:
     relation: str
     updated_at: int
 
-    @property
-    def group_id(self) -> SessionId:
-        return self.session_id
-
-
 @dataclass
 class StoredMeme:
     session_id: SessionId
@@ -112,11 +96,6 @@ class StoredMeme:
     meaning: str
     auto_trigger: bool
     updated_at: int
-
-    @property
-    def group_id(self) -> SessionId:
-        return self.session_id
-
 
 @dataclass
 class OwnerMemory:
