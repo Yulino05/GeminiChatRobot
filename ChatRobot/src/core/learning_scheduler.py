@@ -49,6 +49,8 @@ class LearningScheduler:
         self._sleep_hours_getter = sleep_hours_getter
         self._bili_comment_callback = bili_comment_callback
         self._bili_empty_backoff_until_ts = 0
+        self._bili_interest_cursor = 0
+        self._bili_interest_cooldowns: dict[str, int] = {}
 
     @staticmethod
     def format_desensitized_group_snippet(
@@ -438,7 +440,26 @@ class LearningScheduler:
         if not interests:
             return None
 
-        chosen_interest = random.choice(interests[:3])
+        eligible = (
+            list(interests)
+            if force
+            else [
+                interest
+                for interest in interests
+                if self._bili_interest_cooldowns.get(interest.topic, 0) <= ts
+            ]
+        )
+        if not eligible:
+            return None
+        index = self._bili_interest_cursor % len(eligible)
+        chosen_interest = eligible[index]
+        self._bili_interest_cursor = (index + 1) % len(eligible)
+        cooldown = max(
+            60,
+            int(getattr(b.cfg, "bili_auto_browse_interest_cooldown_seconds", 21600)),
+        )
+        if not force:
+            self._bili_interest_cooldowns[chosen_interest.topic] = ts + cooldown
         video_watcher = self._video_watcher_getter() if self._video_watcher_getter is not None else None
         if video_watcher is None:
             return None

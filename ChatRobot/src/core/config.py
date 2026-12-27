@@ -252,6 +252,11 @@ class Settings:
     bili_allowed_video_oids: set[str] = field(default_factory=set)
     bili_allowed_user_mids: set[str] = field(default_factory=set)
     bili_thread_max_replies: int = 2
+    bili_auto_browse_min_duration_seconds: int = 30
+    bili_auto_browse_max_duration_seconds: int = 1800
+    bili_auto_browse_pages: int = 1
+    bili_auto_browse_page_size: int = 20
+    bili_auto_browse_interest_cooldown_seconds: int = 21600
     bili_credentials_path: Path = field(default_factory=lambda: RUNTIME_DIR / "bili_credentials.json")
     enable_bili_auto_browse: bool = False
     bili_auto_browse_interval_hours: float = 3.0
@@ -328,6 +333,11 @@ class Settings:
             bili_allowed_video_oids=frozenset(self.bili_allowed_video_oids),
             bili_allowed_user_mids=frozenset(self.bili_allowed_user_mids),
             bili_thread_max_replies=self.bili_thread_max_replies,
+            bili_auto_browse_min_duration_seconds=self.bili_auto_browse_min_duration_seconds,
+            bili_auto_browse_max_duration_seconds=self.bili_auto_browse_max_duration_seconds,
+            bili_auto_browse_pages=self.bili_auto_browse_pages,
+            bili_auto_browse_page_size=self.bili_auto_browse_page_size,
+            bili_auto_browse_interest_cooldown_seconds=self.bili_auto_browse_interest_cooldown_seconds,
             enable_bili_auto_browse=self.enable_bili_auto_browse,
             bili_auto_browse_interval_hours=self.bili_auto_browse_interval_hours,
         )
@@ -730,6 +740,39 @@ class Settings:
             field_name="BILI_THREAD_MAX_REPLIES",
             min_val=1,
         ))
+        self.bili_auto_browse_min_duration_seconds = _safe_int(
+            env.get("BILI_AUTO_BROWSE_MIN_DURATION_SECONDS", ""),
+            fallback=self.bili_auto_browse_min_duration_seconds,
+            field_name="BILI_AUTO_BROWSE_MIN_DURATION_SECONDS",
+            min_val=0,
+        )
+        self.bili_auto_browse_max_duration_seconds = max(
+            self.bili_auto_browse_min_duration_seconds,
+            _safe_int(
+                env.get("BILI_AUTO_BROWSE_MAX_DURATION_SECONDS", ""),
+                fallback=self.bili_auto_browse_max_duration_seconds,
+                field_name="BILI_AUTO_BROWSE_MAX_DURATION_SECONDS",
+                min_val=1,
+            ),
+        )
+        self.bili_auto_browse_pages = min(10, _safe_int(
+            env.get("BILI_AUTO_BROWSE_PAGES", ""),
+            fallback=self.bili_auto_browse_pages,
+            field_name="BILI_AUTO_BROWSE_PAGES",
+            min_val=1,
+        ))
+        self.bili_auto_browse_page_size = min(20, _safe_int(
+            env.get("BILI_AUTO_BROWSE_PAGE_SIZE", ""),
+            fallback=self.bili_auto_browse_page_size,
+            field_name="BILI_AUTO_BROWSE_PAGE_SIZE",
+            min_val=1,
+        ))
+        self.bili_auto_browse_interest_cooldown_seconds = _safe_int(
+            env.get("BILI_AUTO_BROWSE_INTEREST_COOLDOWN_SECONDS", ""),
+            fallback=self.bili_auto_browse_interest_cooldown_seconds,
+            field_name="BILI_AUTO_BROWSE_INTEREST_COOLDOWN_SECONDS",
+            min_val=60,
+        )
         raw_cred_path = env.get("BILI_CREDENTIALS_PATH", "").strip()
         if raw_cred_path:
             p = Path(raw_cred_path)

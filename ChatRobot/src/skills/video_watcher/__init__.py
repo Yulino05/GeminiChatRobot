@@ -52,10 +52,12 @@ class VideoWatcherSkill(BaseSkill):
         self.llm = llm
         self.memory = memory
         self.source_platform = str(source_platform or BILI_SOURCE_PLATFORM)
+        self.client: VideoSourceClient | None = client
 
         if reader is not None:
             self.reader: VideoWatcherReader | None = reader
-            client = reader.client
+            if self.client is None:
+                self.client = getattr(reader, "client", None)
         elif client is not None:
             self.reader = VideoWatcherReader(
                 client=client,
@@ -126,18 +128,27 @@ class VideoWatcherSkill(BaseSkill):
         """通过注入来源客户端解析平台引用，保留 B 站字符串兼容返回。"""
         if self.reader is None:
             return []
-        refs = await self.reader.client.resolve(text)
+        if self.client is None:
+            return []
+        refs = await self.client.resolve(text)
         return [ref.source_id for ref in refs if ref.source_platform == self.source_platform]
 
-    async def search_videos(self, query: str, *, limit: int = 5) -> list[SourceSearchItem]:
+    async def search_videos(
+        self, query: str, *, limit: int = 5, page: int = 1
+    ) -> list[SourceSearchItem]:
         """通过注入的中立来源客户端执行只读搜索。"""
-        if self.reader is None:
+        if self.reader is None or self.client is None:
             return []
-        if self._search_action is not None:
+        if self._search_action is not None and page == 1:
             search_readonly = getattr(self._search_action, "search_readonly", None)
             if search_readonly is not None:
                 return await search_readonly(query, limit=limit)
-        return await self.reader.client.search(query, limit=limit)
+        try:
+            return await self.client.search(query, limit=limit, page=page)
+        except TypeError as exc:
+            if page != 1 or "page" not in str(exc):
+                raise
+            return await self.client.search(query, limit=limit)
 
     async def browse_by_topic(self, topic: str, *, limit: int = 5) -> BrowseOutcome:
         """只读搜索候选并返回明确的成功、空结果或失败状态。"""
@@ -145,7 +156,22 @@ class VideoWatcherSkill(BaseSkill):
         if not clean_topic or self.reader is None:
             return BrowseOutcome(BrowseStatus.EMPTY)
         try:
-            candidates = await self.search_videos(clean_topic, limit=limit)
+            pages = max(1, int(getattr(self.cfg, "bili_auto_browse_pages", 1) or 1))
+            page_size = max(1, int(getattr(self.cfg, "bili_auto_browse_page_size", limit) or limit))
+            candidates: list[SourceSearchItem] = []
+            seen_ids: set[str] = set()
+            for page in range(1, pages + 1):
+                for item in await self.search_videos(clean_topic, limit=page_size, page=page):
+                    ref = getattr(item, "ref", None)
+                    source_id = str(
+                        getattr(ref, "source_id", "")
+                        or getattr(item, "source_id", "")
+                        or getattr(item, "bvid", "")
+                        or ""
+                    ).strip()
+                    if source_id and source_id not in seen_ids:
+                        seen_ids.add(source_id)
+                        candidates.append(item)
         except Exception as exc:
             logger.warning("B 站只读搜索失败: %s", exc)
             return self._browse_failure(exc)
@@ -155,6 +181,20 @@ class VideoWatcherSkill(BaseSkill):
         assets = self.reader.assets
         chosen: Any | None = None
         topic_text = clean_topic.casefold()
+        # 生产装配会注入 Settings。缺少配置对象时保持协议注入测试的旧兼容行为。
+        min_duration = (
+            max(0, int(getattr(self.cfg, "bili_auto_browse_min_duration_seconds", 30)))
+            if self.cfg is not None
+            else 0
+        )
+        max_duration = (
+            max(
+                min_duration,
+                int(getattr(self.cfg, "bili_auto_browse_max_duration_seconds", 1800)),
+            )
+            if self.cfg is not None
+            else 2**31 - 1
+        )
         for item in candidates:
             ref = getattr(item, "ref", None)
             source_id = str(getattr(ref, "source_id", "") or getattr(item, "source_id", "") or getattr(item, "bvid", "") or "").strip()
@@ -162,6 +202,16 @@ class VideoWatcherSkill(BaseSkill):
                 continue
             failure_count = self._candidate_failures.get(source_id, 0)
             if failure_count >= _MAX_CANDIDATE_FAILURES:
+                continue
+            duration_sec = int(getattr(item, "duration_sec", 0) or 0)
+            if duration_sec < min_duration or duration_sec > max_duration:
+                logger.debug(
+                    "跳过时长不合适的视频 %s（%ds，不在 %d-%ds）",
+                    source_id,
+                    duration_sec,
+                    min_duration,
+                    max_duration,
+                )
                 continue
             searchable = " ".join(
                 str(getattr(item, field, "") or "")

@@ -262,6 +262,11 @@ class PlatformConfig:
     bili_allowed_video_oids: frozenset[str]
     bili_allowed_user_mids: frozenset[str]
     bili_thread_max_replies: int
+    bili_auto_browse_min_duration_seconds: int
+    bili_auto_browse_max_duration_seconds: int
+    bili_auto_browse_pages: int
+    bili_auto_browse_page_size: int
+    bili_auto_browse_interest_cooldown_seconds: int
     enable_bili_auto_browse: bool
     bili_auto_browse_interval_hours: float
 

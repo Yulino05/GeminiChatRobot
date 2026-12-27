@@ -420,6 +420,7 @@ class BilibiliClient:
         keyword: str,
         *,
         limit: int = 5,
+        page: int = 1,
     ) -> list[BiliSearchItem]:
         """按关键词只读搜索 B 站视频（WBI 签名）。"""
         kw = (keyword or "").strip()
@@ -429,7 +430,7 @@ class BilibiliClient:
         params = {
             "search_type": "video",
             "keyword": kw,
-            "page": 1,
+            "page": max(1, int(page)),
             "page_size": min(20, int(limit)),
         }
         signed = await self._sign_params(params)
@@ -465,8 +466,10 @@ class BilibiliClient:
             )
         return results
 
-    async def search(self, query: str, *, limit: int = 5) -> list[SourceSearchItem]:
-        items = await self.search_videos(query, limit=limit)
+    async def search(
+        self, query: str, *, limit: int = 5, page: int = 1
+    ) -> list[SourceSearchItem]:
+        items = await self.search_videos(query, limit=limit, page=page)
         return [
             SourceSearchItem(
                 ref=SourceVideoRef(BILI_SOURCE_PLATFORM, item.bvid, item.source_url),
