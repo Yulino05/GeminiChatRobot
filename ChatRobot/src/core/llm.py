@@ -11,7 +11,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from google import genai
 from google.genai import types
@@ -405,7 +405,7 @@ class GeminiLLM:
         try:
             response = await self._get_client().aio.models.generate_content(
                 model=self.settings.gemini_model,
-                contents=contents,
+                contents=cast(Any, contents),
                 config=types.GenerateContentConfig(**config_kwargs),
             )
             latency_sec = max(0.0, time.monotonic() - t0)
@@ -537,7 +537,7 @@ class GeminiLLM:
                 cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._get_client().aio.models.generate_content(
                 model=bg_model,
-                contents=contents,
+                contents=cast(Any, contents),
                 config=types.GenerateContentConfig(**cfg_kwargs),
             )
             return self._extract_text(response)
@@ -620,7 +620,7 @@ class GeminiLLM:
         try:
             resp = await self._get_client().aio.models.embed_content(
                 model=self.settings.gemini_embedding_model,
-                contents=list(texts),
+                contents=cast(Any, list(texts)),
                 config=types.EmbedContentConfig(
                     task_type=task_type,
                     output_dimensionality=output_dim,

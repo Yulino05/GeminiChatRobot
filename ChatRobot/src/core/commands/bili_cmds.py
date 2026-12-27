@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from core.commands.handler import CommandContext
@@ -13,6 +13,9 @@ logger = logging.getLogger("core.commands")
 
 class BilibiliCommandsMixin:
     """封装 QQ 侧 B 站普通指令（/看视频、/搜B站）与管理员运维指令。"""
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
 
     async def _handle_bili_user_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
         """QQ 侧普通用户 B 站指令（/看视频、/搜B站），绝不在 B 站公开评论区暴露。"""

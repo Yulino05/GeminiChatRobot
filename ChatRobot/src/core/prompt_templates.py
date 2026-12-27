@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any
 
 _SECTION_HEADING_RE = re.compile(r"^##\s*\[([a-zA-Z0-9_.-]+)\]\s*$")

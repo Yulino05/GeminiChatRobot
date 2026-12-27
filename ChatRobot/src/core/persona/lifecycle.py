@@ -10,14 +10,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
 import logging
-from pathlib import Path
 import random
 import re
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from core.identifiers import SessionId, extract_raw_id
 from core.memory.models import TimelineEvent

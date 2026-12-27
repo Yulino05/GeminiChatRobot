@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from typing import Sequence
+from collections.abc import Sequence
 
 from core.memory.database import BaseRepository
 from core.memory.models import (
@@ -64,6 +64,8 @@ class TimelineRepository(BaseRepository):
                 """,
                 (ts, platform, etype, summary, ref_id, mtag, now),
             )
+            if cur.lastrowid is None:
+                raise RuntimeError("写入时间线事件后未返回 rowid")
             return int(cur.lastrowid)
 
     def get_recent_events(

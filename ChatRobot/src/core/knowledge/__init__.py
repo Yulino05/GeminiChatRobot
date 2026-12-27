@@ -7,7 +7,13 @@ from core.knowledge.maintainer import (
     KnowledgeNote,
     SnapshotInfo,
 )
-from core.knowledge.store import KnowledgeBase, KnowledgeChunk, SyncStats, _extract_pdf_text, chunk_document
+from core.knowledge.store import (
+    KnowledgeBase,
+    KnowledgeChunk,
+    SyncStats,
+    _extract_pdf_text,
+    chunk_document,
+)
 
 __all__ = [
     "KNOWLEDGE_SCHEMA",

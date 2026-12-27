@@ -14,13 +14,12 @@
 from __future__ import annotations
 
 import argparse
+import re
+import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-import re
-import subprocess
-import sys
-from typing import Sequence
 
 # === 更新日志模板、意图识别与 Git 同步常数 ===
 # 新建 UPDATELOG.md 时写入的文件头注释说明
@@ -471,16 +470,19 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "from-git":
-        entry = mgr.sync_from_git(
+        git_entry = mgr.sync_from_git(
             title=args.title,
             version=args.version,
             max_commits=args.commits,
             include_working_tree=not args.no_working_tree,
         )
-        if entry is None:
+        if git_entry is None:
             print("没有发现新的 Git 提交或工作区改动，未写入重复记录。")
             return 0
-        print(f"已从 Git 同步版本：{entry.version} | {entry.date} | {entry.title}（共 {len(entry.items)} 条要点）")
+        print(
+            f"已从 Git 同步版本：{git_entry.version} | {git_entry.date} | "
+            f"{git_entry.title}（共 {len(git_entry.items)} 条要点）"
+        )
         return 0
 
     return 1

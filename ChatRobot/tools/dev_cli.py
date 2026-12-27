@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 import sys
 import time
-from typing import Any
 import unittest
+from pathlib import Path
+from typing import Any
 
 _TOOLS_DIR = Path(__file__).resolve().parent
 _CHATROBOT_ROOT = _TOOLS_DIR.parent
@@ -30,9 +30,9 @@ _SRC_DIR = _CHATROBOT_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from core.config import BASE_DIR, settings
-from core.memory import MemoryStore
-from core.pacing import PreparedImage, _process_image_sync
+from core.config import BASE_DIR, settings  # noqa: E402
+from core.memory import MemoryStore  # noqa: E402
+from core.pacing import PreparedImage, _process_image_sync  # noqa: E402
 
 
 # === 1. 模块化离线单元与端到端测试套件执行入口 ===

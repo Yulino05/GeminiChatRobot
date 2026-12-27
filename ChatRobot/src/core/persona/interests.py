@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 import time
-from typing import Any, Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
+from typing import Any
 
 from core.context_attention import AttentionKeywordRule
 from core.memory.interest_store import VALID_ORIGIN_TYPES, InterestRepository

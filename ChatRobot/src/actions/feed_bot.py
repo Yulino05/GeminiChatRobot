@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 import random
-from typing import Any, Callable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from google.genai import types
 
 from actions.base import ActionContext, ActionTool
 from core.content_assets import FoodLexiconManager, StickerManager
+from core.identifiers import ExternalMessageId
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +152,7 @@ class FeedBotAction(ActionTool):
             satiety_label=satiety_label,
         )
 
-        sent_msg_id: int | None = None
+        sent_msg_id: ExternalMessageId | None = None
         if reply_text and ctx.send_text is not None:
             sent_msg_id = await ctx.send_text(
                 target_id=ctx.target_id,

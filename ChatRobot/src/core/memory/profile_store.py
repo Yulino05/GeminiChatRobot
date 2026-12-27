@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from typing import Sequence
+from collections.abc import Sequence
 
 from core.identifiers import SessionId, UserId
 from core.memory.database import BaseRepository

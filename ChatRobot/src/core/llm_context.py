@@ -58,8 +58,12 @@ def build_thinking_config(thinking_level: str) -> types.ThinkingConfig | None:
     level = (thinking_level or "").strip().lower()
     if not level or not hasattr(types, "ThinkingConfig"):
         return None
+    thinking_levels = getattr(types, "ThinkingLevel", None)
+    thinking_enum = getattr(thinking_levels, level.upper(), None)
+    if thinking_enum is None:
+        return None
     try:
-        return types.ThinkingConfig(thinking_level=level)
+        return types.ThinkingConfig(thinking_level=thinking_enum)
     except Exception:
         return None
 

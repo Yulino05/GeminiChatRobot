@@ -8,7 +8,6 @@ from actions.keyword_sticker import (
     ActionStickerRuleManager,
     KeywordStickerAction,
 )
-from actions.repeat_plus_one import RepeatDetector, RepeatPlusOneAction
 from actions.memory_recall import (
     MEMORY_RECALL_TOOL_NAMES,
     RECALL_MEMBER_TOOL_NAME,
@@ -16,6 +15,7 @@ from actions.memory_recall import (
     SEARCH_MEMORY_TOOL_NAME,
     MemoryRecallAction,
 )
+from actions.repeat_plus_one import RepeatDetector, RepeatPlusOneAction
 
 __all__ = [
     "AI_ACTION_TOOL_NAME",

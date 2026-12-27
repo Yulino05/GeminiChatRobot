@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
-from datetime import datetime
 import hashlib
 import io
 import logging
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -93,10 +93,10 @@ def _process_image_sync(raw_bytes: bytes) -> bytes:
     - 动态 GIF/WebP 最多抽取 3 帧（首/中/尾）横向拼接，保留动图梗的语义。
     """
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        is_animated = getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
+        total_frames = int(getattr(img, "n_frames", 1))
+        is_animated = bool(getattr(img, "is_animated", False)) and total_frames > 1
 
         if is_animated:
-            total_frames = img.n_frames
             indices = sorted({0, total_frames // 2, total_frames - 1})
             frames: list[Image.Image] = []
             for idx, frame in enumerate(ImageSequence.Iterator(img)):

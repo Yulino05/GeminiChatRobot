@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
 import time
-from typing import Any, Iterable
+from collections import deque
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
 
 _HOUR_SECONDS: float = 3600.0
 _DAY_SECONDS: float = 86400.0

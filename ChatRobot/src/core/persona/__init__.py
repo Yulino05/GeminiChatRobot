@@ -1,5 +1,15 @@
 """人格与生命实例核心子包：预设/快照封存、全局状态机、兴趣演化、夜间反思与主动调度。"""
 
+from core.persona.cue_renderer import (
+    DEFAULT_CUE_POOL,
+    MAX_TONE_CUE_CHARS,
+    PUBLIC_ALLOWED_CUE_LEVELS,
+    SATIETY_HUNGRY_CUES,
+    SATIETY_STUFFED_CUES,
+    DialogueCueRenderer,
+    StateSlots,
+    ToneCueResult,
+)
 from core.persona.instance_manager import (
     InstanceManager,
     InstanceManagerError,
@@ -11,7 +21,12 @@ from core.persona.instance_manager import (
     parse_preset_text,
 )
 from core.persona.interests import INTEREST_RESPONSE_SCHEMA, InterestService
-from core.persona.lifecycle import PROACTIVE_SCHEMA, LifecycleScheduler, ProactiveDecision, strip_markdown
+from core.persona.lifecycle import (
+    PROACTIVE_SCHEMA,
+    LifecycleScheduler,
+    ProactiveDecision,
+    strip_markdown,
+)
 from core.persona.reflection import (
     DRIFT_CHECK_SCHEMA,
     REFLECTION_SCHEMA,
@@ -20,16 +35,6 @@ from core.persona.reflection import (
     ReflectionService,
     should_run_drift_check,
     should_run_reflection,
-)
-from core.persona.cue_renderer import (
-    DEFAULT_CUE_POOL,
-    MAX_TONE_CUE_CHARS,
-    PUBLIC_ALLOWED_CUE_LEVELS,
-    SATIETY_HUNGRY_CUES,
-    SATIETY_STUFFED_CUES,
-    DialogueCueRenderer,
-    StateSlots,
-    ToneCueResult,
 )
 from core.persona.state import (
     DEFAULT_SATIETY,

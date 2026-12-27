@@ -9,15 +9,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import logging
 import os
-from pathlib import Path
 import re
 import sqlite3
 import stat
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -180,7 +180,7 @@ def parse_preset_text(
         if source_path is None or source_path.name not in {"persona.md", "id_snapshot.md"}:
             raise InstanceManagerError("预设文件缺少合法的 YAML frontmatter（需由 --- 包裹）")
         inferred_id = (fallback_preset_id or source_path.parent.name).strip()
-        meta = {
+        meta: dict[str, Any] = {
             "persona_id": inferred_id,
             "display_name": "暮暮" if inferred_id == "mumu" else inferred_id,
             "version": "v0.4.0",
@@ -204,7 +204,7 @@ def parse_preset_text(
         raise InstanceManagerError("人设 frontmatter 缺少必填字段 display_name")
 
     version = str(meta.get("version", "v0.4.0")).strip() or "v0.4.0"
-    raw_aliases = meta.get("aliases") or []
+    raw_aliases: object = meta.get("aliases") or []
     if isinstance(raw_aliases, str):
         aliases = tuple(a.strip() for a in raw_aliases.split(",") if a.strip())
     elif isinstance(raw_aliases, list):
@@ -212,7 +212,7 @@ def parse_preset_text(
     else:
         aliases = ()
 
-    raw_cues = meta.get("cue_overrides") or {}
+    raw_cues: object = meta.get("cue_overrides") or {}
     cue_overrides: dict[str, tuple[str, ...]] = {}
     if isinstance(raw_cues, dict):
         for level, entries in raw_cues.items():
@@ -322,7 +322,7 @@ class InstanceManager:
         (instance_dir / "knowledge" / "auto_learned").mkdir(parents=True, exist_ok=True)
         (instance_dir / "snapshots").mkdir(parents=True, exist_ok=True)
 
-        sealed_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        sealed_at = datetime.now(UTC).replace(microsecond=0).isoformat()
         digest = _compute_sha256(raw_payload)
         sealed_content = (
             "<!-- MUAI_SEALED_SNAPSHOT\n"

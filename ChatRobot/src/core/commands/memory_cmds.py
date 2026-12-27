@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import re
 import time
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from core.content_assets import extract_sticker_tag
 from core.identifiers import make_dm_session_id_for_user
@@ -29,6 +29,9 @@ _OWNER_MEMORY_CMDS: tuple[str, ...] = (
 
 class MemoryCommandsMixin:
     """封装群友档案、成员关系、热梗/联网搜索与主人深层记忆相关指令。"""
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
 
     async def _handle_profile_commands(self, ctx: CommandContext, cmd: str, is_admin: bool) -> bool:
         if cmd.startswith("/记住") or cmd.startswith("/印象"):

@@ -96,6 +96,7 @@ def build_keyframe_collage(frame_bytes_list: Sequence[bytes], *, max_frames: int
     if not images:
         return None
 
+    canvas: Any
     if len(images) == 1:
         canvas = images[0]
     elif len(images) == 2:
@@ -110,8 +111,14 @@ def build_keyframe_collage(frame_bytes_list: Sequence[bytes], *, max_frames: int
         cell_h = max(im.height for im in images)
         canvas = Image.new("RGB", (cell_w * 2, cell_h * 2), (255, 255, 255))
         positions = [(0, 0), (cell_w, 0), (0, cell_h), (cell_w, cell_h)]
-        for im, (px, py) in zip(images[:4], positions, strict=False):
-            canvas.paste(im, (px + (cell_w - im.width) // 2, py + (cell_h - im.height) // 2))
+        for frame_image, (px, py) in zip(images[:4], positions, strict=False):
+            canvas.paste(
+                frame_image,
+                (
+                    px + (cell_w - frame_image.width) // 2,
+                    py + (cell_h - frame_image.height) // 2,
+                ),
+            )
 
     out = io.BytesIO()
     canvas.save(out, format="JPEG", quality=_KEYFRAME_JPEG_QUALITY, optimize=True)

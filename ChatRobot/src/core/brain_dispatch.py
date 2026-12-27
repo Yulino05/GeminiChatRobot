@@ -11,7 +11,12 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from core.commands import CommandContext
-from core.identifiers import ExternalMessageIdInput, is_owner_dm
+from core.identifiers import (
+    ExternalMessageId,
+    ExternalMessageIdInput,
+    is_owner_dm,
+    normalize_external_message_id,
+)
 from core.protocol import IncomingMessage, PlatformAdapter
 
 if TYPE_CHECKING:
@@ -46,8 +51,8 @@ async def dispatch_private_message(
         memo=None,
     )
 
-    async def _cmd_send_text(**kwargs: Any) -> ExternalMessageIdInput | None:
-        return await brain._send_via_adapter_text(adapter, **kwargs)
+    async def _cmd_send_text(**kwargs: Any) -> ExternalMessageId | None:
+        return normalize_external_message_id(await brain._send_via_adapter_text(adapter, **kwargs))
 
     async def _cmd_resolve_quoted(rid: ExternalMessageIdInput) -> str:
         text, _ = await brain._resolve_quoted_message(adapter, session_id, rid, msg.self_id)

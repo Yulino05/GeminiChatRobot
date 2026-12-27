@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Sequence
+from collections.abc import Sequence
 
 from core.identifiers import SessionId, UserId
 from core.memory.database import BaseRepository
@@ -119,6 +119,8 @@ class OwnerMemoryRepository(BaseRepository):
                     ts,
                 ),
             )
+            if cursor.lastrowid is None:
+                raise RuntimeError("写入主人记忆后未返回 rowid")
             return int(cursor.lastrowid)
 
     def get_owner_memories(

@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import logging
 import random
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from google.genai import types
 
 from actions.base import ActionContext, ActionTool
 from core.content_assets import StickerManager
-from core.identifiers import UserId, normalize_user_id
+from core.identifiers import ExternalMessageId, UserId, normalize_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -228,7 +229,7 @@ class KeywordStickerAction(ActionTool):
         if ctx.is_muted is not None and ctx.is_muted(ctx.session_id):
             return False
 
-        sent_msg_id: int | None = None
+        sent_msg_id: ExternalMessageId | None = None
         if comment and ctx.send_text is not None:
             sent_msg_id = await ctx.send_text(
                 target_id=ctx.target_id,

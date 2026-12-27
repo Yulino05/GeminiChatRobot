@@ -300,7 +300,9 @@ class KnowledgeBase:
             ts = int(time.time())
             with self._lock, self._conn:
                 self._conn.execute("DELETE FROM kb_chunks WHERE rel_path = ?", (rel,))
-                for idx, ((heading, body), vec_blob) in enumerate(zip(raw_chunks, vectors)):
+                for idx, ((heading, body), vec_blob) in enumerate(
+                    zip(raw_chunks, vectors, strict=False)
+                ):
                     self._conn.execute(
                         """
                         INSERT INTO kb_chunks (rel_path, chunk_index, heading, content, embedding)

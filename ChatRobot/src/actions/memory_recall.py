@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import logging
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
 
 from google.genai import types
 
@@ -323,7 +324,7 @@ class MemoryRecallAction(ActionTool):
         if func_name == SEARCH_KNOWLEDGE_TOOL_NAME:
             try:
                 return (await asyncio.wait_for(self._search_knowledge(args), timeout=8.0)).as_dict()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return _RecallResult(False, error="知识库检索超时").as_dict()
             except Exception as exc:
                 logger.warning("按需知识检索工具异常，静默降级: %s", exc)

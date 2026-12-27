@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
-from pathlib import Path
 import random
 import re
-from typing import Any, Sequence
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from core.identifiers import SessionId, normalize_session_id
 
@@ -316,7 +317,7 @@ class StickerManager:
         key = raw_label.strip()
         if key in alias_to_label:
             return alias_to_label[key]
-        for alias, label in alias_to_label.items():
+        for _alias, label in alias_to_label.items():
             if label and label in key:
                 return label
         return None
@@ -355,14 +356,14 @@ class StickerManager:
         resolved = self.resolve_label(key)
         if not resolved:
             return None
-        files = categories.get(resolved)
-        if not files:
+        resolved_files = categories.get(resolved)
+        if not resolved_files:
             return None
-        if len(files) == 1:
-            choice = files[0]
+        if len(resolved_files) == 1:
+            choice = resolved_files[0]
         else:
             last = self._last_picked.get(resolved)
-            candidates = [f for f in files if f != last] or files
+            candidates = [f for f in resolved_files if f != last] or resolved_files
             choice = self._weighted_pick(candidates)
         self._last_picked[resolved] = choice
         return choice

@@ -41,7 +41,7 @@ class LearningScheduler:
         brain: BotBrain,
         *,
         video_watcher_getter: Callable[[], Any] | None = None,
-        sleep_hours_getter: Callable[[], Sequence[int]] | None = None,
+        sleep_hours_getter: Callable[[], tuple[int, int]] | None = None,
         bili_comment_callback: Callable[[Any], Any] | None = None,
     ) -> None:
         self._brain = brain
@@ -416,7 +416,11 @@ class LearningScheduler:
                 if local_hour is not None
                 else time.localtime(ts).tm_hour
             )
-            sleep_hours = self._sleep_hours_getter() if self._sleep_hours_getter is not None else ()
+            sleep_hours = (
+                self._sleep_hours_getter()
+                if self._sleep_hours_getter is not None
+                else (0, 0)
+            )
             if is_in_sleep_hours(hour, sleep_hours):
                 return None
             # 先按当前时间结算自然精力恢复与模式切换，避免清晨刚出休眠时段被昨夜快照误判跳过

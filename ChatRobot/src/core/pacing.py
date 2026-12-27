@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import logging
 import random
 import re
 import time
-from typing import Any, Awaitable, Callable, Generic, Sequence, TypeVar
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 from core.content_assets import (
     CatchphraseEntry,
     CatchphraseManager,
-    MemeMatch,
     MemeManager,
+    MemeMatch,
     MemeRule,
     StickerManager,
     extract_sticker_tag,
@@ -57,7 +58,7 @@ class GroupCooldown:
         self,
         normal_seconds: float = 5.0,
         at_seconds: float = 1.5,
-        per_group_seconds: dict[SessionId | int, float] | None = None,
+        per_group_seconds: Mapping[str, float] | Mapping[int, float] | None = None,
     ) -> None:
         self.normal_seconds = normal_seconds
         self.at_seconds = at_seconds
@@ -315,7 +316,7 @@ def extract_command_text(
     return None
 
 
-class MessageDebouncer(Generic[T]):
+class MessageDebouncer[T]:
     """按会话合并短时间内连发的多条消息，防打断并节省 API 调用。"""
 
     def __init__(

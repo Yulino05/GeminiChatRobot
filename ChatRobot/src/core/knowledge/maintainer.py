@@ -8,19 +8,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import tempfile
 import time
-from typing import Any, Awaitable, Callable
 import zipfile
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -441,10 +442,10 @@ class KnowledgeMaintainer:
             return None
 
         ts = int(now_ts if now_ts is not None else time.time())
-        iso_now = datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat()
+        iso_now = datetime.fromtimestamp(ts, tz=UTC).replace(microsecond=0).isoformat()
 
         if decision.action == "create":
-            digest = hashlib.sha256(f"{decision.category}:{decision.title}:{ts}".encode("utf-8")).hexdigest()[:10]
+            digest = hashlib.sha256(f"{decision.category}:{decision.title}:{ts}".encode()).hexdigest()[:10]
             note_id = f"{decision.category}_{digest}"
             target_path = self.notes_dir / decision.category / f"{note_id}.md"
             md = _format_note_markdown(

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 import inspect
 import logging
 import random
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Any
 
 from core.persona.state import is_in_sleep_hours
 
@@ -93,5 +94,5 @@ class PollingRunner:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=delay)
                     return
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue

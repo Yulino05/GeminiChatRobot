@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from core.identifiers import (
     extract_platform,
@@ -41,6 +41,9 @@ _ADMIN_CMDS: tuple[str, ...] = (
 
 class AdminCommandsMixin:
     """封装 /状态、/详细状态、/猫薄荷、/静音、/恢复、/清空上下文、QQ 白名单与友军管理指令。"""
+
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
 
     async def _handle_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
         if not any(cmd == c or cmd.startswith(c + " ") for c in _ADMIN_CMDS):
