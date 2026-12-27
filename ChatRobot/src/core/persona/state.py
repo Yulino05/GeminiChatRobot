@@ -12,6 +12,7 @@ import math
 import random
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
@@ -82,6 +83,7 @@ class StateEngine:
         knobs: PresetKnobs | None = None,
         cue_overrides: dict[str, tuple[str, ...]] | None = None,
         rng: random.Random | None = None,
+        clock: Callable[[], float] | None = None,
         enable_satiety: bool = True,
         satiety_decay_per_hour: float = _state_math.DEFAULT_SATIETY_DECAY_PER_HOUR,
     ) -> None:
@@ -89,6 +91,7 @@ class StateEngine:
         self.knobs = knobs or PresetKnobs()
         self.cue_overrides = dict(cue_overrides or {})
         self._rng = rng or random.Random()
+        self._clock = clock or time.time
         self.enable_satiety: bool = bool(enable_satiety)
         self.satiety_decay_per_hour: float = max(0.0, float(satiety_decay_per_hour))
         # 单群时间窗累计器：session_id -> deque[(ts, mood_delta, social_delta, energy_delta)]
@@ -99,8 +102,13 @@ class StateEngine:
         self._low_battery_rest_until_ts: int = 0
         self._ensure_row()
 
+    def _now(self) -> float:
+        """返回生产实时时钟，仿真器可通过构造参数注入虚拟时钟。"""
+
+        return float(self._clock())
+
     def _ensure_row(self) -> None:
-        now = int(time.time())
+        now = int(self._now())
         with self._db.lock, self._db.conn:
             row = self._db.conn.execute("SELECT id FROM global_state WHERE id = 1").fetchone()
             if row is None:
@@ -153,7 +161,7 @@ class StateEngine:
 
     def is_in_rest_period(self, now_ts: int | None = None) -> bool:
         """判断当前是否处于低电量概率静默休整期内。"""
-        ts = int(now_ts if now_ts is not None else time.time())
+        ts = int(now_ts if now_ts is not None else self._now())
         return self._low_battery_rest_until_ts > ts
 
     def _satiety_decay_multiplier(
@@ -235,7 +243,7 @@ class StateEngine:
         local_minute: int | None = None,
     ) -> FeedResult:
         """执行一次本地 0 Token 投喂结算：先衰减、吃撑(>=95)拒绝、情绪增量复用单群时间窗限幅。"""
-        ts = int(now_ts if now_ts is not None else time.time())
+        ts = int(now_ts if now_ts is not None else self._now())
         clean_food = (food_name or "").strip()[:_state_math.MAX_LAST_FOOD_CHARS] or "神秘小零食"
         hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(ts).hour
         state = self.advance_time(
@@ -308,7 +316,7 @@ class StateEngine:
 
     def boost_with_catnip(self, now_ts: int | None = None) -> GlobalStateSnapshot:
         """管理员投喂猫薄荷：瞬间回满精力与社交电量、微幅提振心情并解除低电量休整期。"""
-        ts = int(now_ts if now_ts is not None else time.time())
+        ts = int(now_ts if now_ts is not None else self._now())
         hour = datetime.fromtimestamp(ts).hour
         state = self.advance_time(ts, local_hour=hour, persist=False, update_last_active=False)
         state.energy = 100.0
@@ -359,7 +367,7 @@ class StateEngine:
                     int(state.last_proactive_ts),
                     int(state.last_reflection_ts),
                     int(state.last_drift_check_ts),
-                    int(state.updated_at or time.time()),
+                    int(state.updated_at or self._now()),
                     _state_math._clamp(state.satiety, 0.0, 100.0),
                     max(0, int(state.last_fed_at)),
                     (state.last_food or "").strip()[:_state_math.MAX_LAST_FOOD_CHARS],
@@ -815,7 +823,7 @@ class StateEngine:
         signal_ttl_hours: int = 30,
     ) -> GlobalStateSnapshot:
         """供 Phase 3 夜间反思调用的慢语义校准接口（离散偏移限幅至 -10..+10）。"""
-        ts = int(now_ts if now_ts is not None else time.time())
+        ts = int(now_ts if now_ts is not None else self._now())
         state = self.get_state()
         shift_clamped = max(-2, min(2, int(tomorrow_mood_shift)))
         state.tomorrow_mood_bias = _state_math._clamp(shift_clamped * 5.0, -10.0, 10.0)

@@ -1,0 +1,478 @@
+"""离线仿真 MUAI 状态机在多日剧本中的水位与 P1–P7 分布。
+
+仿真器只调用生产 `StateEngine`、`state_math` 和人设旋钮，不复制状态公式。
+所有 SQLite 数据写入临时目录，默认不会访问网络、LLM、生产实例或生产数据库。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from core.memory.database import SQLiteDatabase  # noqa: E402
+from core.persona.instance_manager import InstanceManager, PresetKnobs  # noqa: E402
+from core.persona.state import GlobalStateSnapshot, StateEngine  # noqa: E402
+from core.persona.state_math import PhysicalSignal  # noqa: E402
+
+
+@dataclass(frozen=True)
+class ScenarioEvent:
+    """相对本地日历的一个物理信号事件。"""
+
+    minute_of_day: int
+    session_id: str
+    user_id: str
+    text: str
+    burst_count: int = 1
+    engaged: bool = True
+    is_owner_dm: bool = False
+    is_public_channel: bool = False
+    is_direct_call: bool = False
+    interest_hit_score: float = 0.0
+    image_or_sticker_ratio: float = 0.0
+
+
+@dataclass(frozen=True)
+class Scenario:
+    """一个可重复到每天的离线剧本。"""
+
+    name: str
+    description: str
+    events: tuple[ScenarioEvent, ...]
+    sample_session_id: str
+    sample_user_id: str
+    sample_is_owner_dm: bool = False
+    sample_is_public_channel: bool = False
+
+
+CANONICAL_SCENARIOS = (
+    "balanced_chat",
+    "group_spam",
+    "owner_dm_burst",
+    "night_recovery",
+)
+
+SCENARIO_ALIASES = {
+    "balanced": "balanced_chat",
+    "group_burst": "group_spam",
+    "high_load_group": "group_spam",
+    "owner_dm": "owner_dm_burst",
+    "recovery": "night_recovery",
+}
+
+
+def _build_scenarios() -> dict[str, Scenario]:
+    balanced_events = (
+        ScenarioEvent(9 * 60, "qq:group:sim", "qq:user:group", "早上随口聊两句", burst_count=1),
+        ScenarioEvent(
+            13 * 60, "qq:group:sim", "qq:user:group", "午间分享一个有趣话题", burst_count=2
+        ),
+        ScenarioEvent(
+            18 * 60,
+            "qq:dm:owner",
+            "qq:user:owner",
+            "主公分享了今天的见闻",
+            burst_count=2,
+            is_owner_dm=True,
+            interest_hit_score=62.0,
+        ),
+        ScenarioEvent(21 * 60, "qq:group:sim", "qq:user:group", "晚上轻松收尾", burst_count=1),
+    )
+    group_spam_events = tuple(
+        ScenarioEvent(
+            minute,
+            "qq:group:sim",
+            "qq:user:group",
+            "群里连续刷屏，消息一条接一条！！！",
+            burst_count=5,
+            image_or_sticker_ratio=0.5,
+        )
+        for minute in range(8 * 60, 23 * 60, 5)
+    )
+    owner_events = tuple(
+        ScenarioEvent(
+            minute,
+            "qq:dm:owner",
+            "qq:user:owner",
+            "主公连续聊了几个感兴趣的话题，好耶！",
+            burst_count=3,
+            is_owner_dm=True,
+            is_direct_call=True,
+            interest_hit_score=72.0,
+        )
+        for minute in (8 * 60, 12 * 60, 16 * 60, 20 * 60, 23 * 60)
+    )
+    recovery_events = tuple(
+        ScenarioEvent(
+            minute,
+            "qq:group:sim",
+            "qq:user:group",
+            "白天高负载讨论，大家消息很多！！！",
+            burst_count=4,
+            engaged=True,
+        )
+        for minute in range(17 * 60, 20 * 60, 15)
+    )
+    return {
+        "balanced_chat": Scenario(
+            "balanced_chat",
+            "日常群聊与少量主人私聊，观察常态回弹",
+            balanced_events,
+            "qq:group:sim",
+            "qq:user:group",
+        ),
+        "group_spam": Scenario(
+            "group_spam",
+            "白天高频群聊刷屏，观察精力与社交电量下探",
+            group_spam_events,
+            "qq:group:sim",
+            "qq:user:group",
+        ),
+        "owner_dm_burst": Scenario(
+            "owner_dm_burst",
+            "主人私聊多轮高兴趣对话，观察主人私聊边界",
+            owner_events,
+            "qq:dm:owner",
+            "qq:user:owner",
+            sample_is_owner_dm=True,
+        ),
+        "night_recovery": Scenario(
+            "night_recovery",
+            "傍晚短时高负载后进入长夜静默，观察休眠恢复",
+            recovery_events,
+            "qq:group:sim",
+            "qq:user:group",
+        ),
+    }
+
+
+SCENARIOS = _build_scenarios()
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return value
+
+
+def _resolve_timezone(name: str) -> tzinfo:
+    cleaned = (name or "UTC").strip()
+    if cleaned.upper() == "UTC":
+        return UTC
+    try:
+        return ZoneInfo(cleaned)
+    except ZoneInfoNotFoundError as exc:
+        fixed_offsets = {"Asia/Shanghai": 8, "Asia/Tokyo": 9, "Asia/Singapore": 8}
+        if cleaned in fixed_offsets:
+            return timezone(timedelta(hours=fixed_offsets[cleaned]), name=cleaned)
+        raise ValueError(f"无法加载时区: {cleaned}") from exc
+
+
+def _parse_start_ts(raw: str | None, timezone: tzinfo) -> int:
+    if not raw:
+        return int(time.time())
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"无法解析 --start-ts: {raw}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone)
+    return int(parsed.timestamp())
+
+
+def _event_timestamp(start_ts: int, minute_of_day: int, day: int, timezone: tzinfo) -> int:
+    local_start = datetime.fromtimestamp(start_ts, timezone)
+    day_start = local_start.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=day)
+    event_dt = day_start + timedelta(minutes=minute_of_day)
+    return int(event_dt.timestamp())
+
+
+def _local_parts(ts: int, timezone: tzinfo) -> tuple[int, int]:
+    local_dt = datetime.fromtimestamp(ts, timezone)
+    return local_dt.hour, local_dt.minute
+
+
+def _signal_from_event(event: ScenarioEvent, ts: int, timezone: tzinfo) -> PhysicalSignal:
+    hour, _ = _local_parts(ts, timezone)
+    return PhysicalSignal(
+        session_id=event.session_id,
+        user_id=event.user_id,
+        text=event.text,
+        now_ts=ts,
+        local_hour=hour,
+        burst_count=event.burst_count,
+        interest_hit_score=event.interest_hit_score,
+        image_or_sticker_ratio=event.image_or_sticker_ratio,
+        is_owner_dm=event.is_owner_dm,
+        is_public_channel=event.is_public_channel,
+        is_direct_call=event.is_direct_call,
+    )
+
+
+def _sample_signal(scenario: Scenario, ts: int, timezone: tzinfo) -> PhysicalSignal:
+    hour, _ = _local_parts(ts, timezone)
+    return PhysicalSignal(
+        session_id=scenario.sample_session_id,
+        user_id=scenario.sample_user_id,
+        text="状态采样",
+        now_ts=ts,
+        local_hour=hour,
+        is_owner_dm=scenario.sample_is_owner_dm,
+        is_public_channel=scenario.sample_is_public_channel,
+    )
+
+
+def _initial_state(engine: StateEngine, start_ts: int) -> None:
+    state = engine.get_state()
+    state.last_active_ts = start_ts
+    state.updated_at = start_ts
+    state.satiety_updated_at = start_ts
+    engine.save_state(state)
+
+
+def _bucket(value: float) -> str:
+    bounded = max(0.0, min(100.0, float(value)))
+    if bounded >= 100.0:
+        return "80-100"
+    lower = int(bounded // 20) * 20
+    return f"{lower}-{lower + 20}"
+
+
+def _summarize_values(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"min": 0.0, "max": 0.0, "mean": 0.0, "distribution": {}}
+    distribution = Counter(_bucket(value) for value in values)
+    return {
+        "min": round(min(values), 3),
+        "max": round(max(values), 3),
+        "mean": round(sum(values) / len(values), 3),
+        "distribution": {
+            label: distribution.get(label, 0)
+            for label in ("0-20", "20-40", "40-60", "60-80", "80-100")
+        },
+    }
+
+
+def _diagnose(states: list[GlobalStateSnapshot], levels: list[str]) -> list[str]:
+    diagnostics: list[str] = []
+    for name in ("mood", "energy", "social_battery", "satiety"):
+        values = [float(getattr(state, name)) for state in states]
+        if not values:
+            continue
+        value_range = max(values) - min(values)
+        low_ratio = sum(value <= 5.0 for value in values) / len(values)
+        high_ratio = sum(value >= 95.0 for value in values) / len(values)
+        if value_range < 2.0:
+            diagnostics.append(f"{name}_range_too_narrow")
+        if low_ratio >= 0.8:
+            diagnostics.append(f"{name}_near_zero_clamp")
+        if high_ratio >= 0.8:
+            diagnostics.append(f"{name}_near_full_clamp")
+    unique_levels = sorted(set(levels))
+    if len(unique_levels) <= 1 and unique_levels:
+        diagnostics.append(f"p_level_dead_zone:{unique_levels[0]}")
+    return diagnostics or ["none"]
+
+
+def run_scenario(
+    scenario: Scenario,
+    *,
+    persona: str,
+    knobs: PresetKnobs,
+    cue_overrides: dict[str, tuple[str, ...]],
+    start_ts: int,
+    days: int,
+    step_minutes: int,
+    seed: int,
+    timezone: tzinfo,
+) -> dict[str, Any]:
+    end_ts = int((datetime.fromtimestamp(start_ts, timezone) + timedelta(days=days)).timestamp())
+    step_seconds = step_minutes * 60
+    event_by_ts: dict[int, list[ScenarioEvent]] = defaultdict(list)
+    for day in range(days + 1):
+        for event in scenario.events:
+            event_ts = _event_timestamp(start_ts, event.minute_of_day, day, timezone)
+            if start_ts <= event_ts < end_ts:
+                event_by_ts[event_ts].append(event)
+
+    sample_times: list[int] = []
+    cursor = start_ts
+    while cursor < end_ts:
+        sample_times.append(cursor)
+        cursor += step_seconds
+    sample_set = set(sample_times)
+    timeline = sorted(sample_set | set(event_by_ts))
+
+    with TemporaryDirectory(prefix="muai_state_sim_") as temp_dir:
+        db = SQLiteDatabase(Path(temp_dir) / "memory.db")
+        try:
+            engine = StateEngine(
+                db,
+                knobs=knobs,
+                cue_overrides=cue_overrides,
+                rng=random.Random(seed),
+                clock=lambda: float(start_ts),
+            )
+            _initial_state(engine, start_ts)
+            states: list[GlobalStateSnapshot] = []
+            levels: list[str] = []
+            event_count = 0
+            for ts in timeline:
+                hour, minute = _local_parts(ts, timezone)
+                if ts != start_ts:
+                    engine.advance_time(
+                        ts,
+                        local_hour=hour,
+                        local_minute=minute,
+                        update_last_active=False,
+                    )
+                for event in event_by_ts.get(ts, []):
+                    engine.observe_signal(
+                        _signal_from_event(event, ts, timezone),
+                        engaged=event.engaged,
+                    )
+                    event_count += 1
+                if ts in sample_set:
+                    state = engine.get_state()
+                    states.append(state)
+                    levels.append(
+                        engine.synthesize_tone_cue(
+                            _sample_signal(scenario, ts, timezone),
+                            commit_last_cue=False,
+                        ).level
+                    )
+        finally:
+            db.close()
+
+    state_names = ("mood", "energy", "social_battery", "satiety")
+    state_summary = {
+        name: _summarize_values([float(getattr(state, name)) for state in states])
+        for name in state_names
+    }
+    level_counts = Counter(levels)
+    denominator = max(1, len(levels))
+    level_ratio = {
+        f"P{index}": round(level_counts.get(f"P{index}", 0) / denominator, 4)
+        for index in range(1, 8)
+    }
+    return {
+        "scenario": scenario.name,
+        "description": scenario.description,
+        "persona": persona,
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "days": days,
+        "step_minutes": step_minutes,
+        "sample_count": len(states),
+        "event_count": event_count,
+        "state_distribution": state_summary,
+        "p_level_counts": {f"P{index}": level_counts.get(f"P{index}", 0) for index in range(1, 8)},
+        "p_level_ratio": level_ratio,
+        "diagnostics": _diagnose(states, levels),
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenario_positional", nargs="?", help="剧本名称，省略时运行全部标准剧本")
+    parser.add_argument("--persona", default="jiqimao", help="人设目录名或 persona.md 路径")
+    parser.add_argument("--scenario", "--script", dest="scenario", help="剧本名称或 all")
+    parser.add_argument("--days", type=_positive_int, default=7, help="仿真天数")
+    parser.add_argument("--step-minutes", type=_positive_int, default=30, help="采样步长，单位分钟")
+    parser.add_argument("--start-ts", help="起始 Unix 时间戳或 ISO-8601 时间")
+    parser.add_argument("--seed", type=int, default=42, help="随机种子")
+    parser.add_argument("--timezone", default="UTC", help="IANA 时区名，例如 UTC 或 Asia/Shanghai")
+    parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+    parser.add_argument("--list-scenarios", action="store_true", help="列出标准剧本后退出")
+    return parser
+
+
+def _resolve_scenario_names(raw: str | None) -> list[str]:
+    name = (raw or "all").strip().lower()
+    name = SCENARIO_ALIASES.get(name, name)
+    if name == "all":
+        return list(CANONICAL_SCENARIOS)
+    if name not in SCENARIOS:
+        available = ", ".join(("all", *CANONICAL_SCENARIOS, *sorted(SCENARIO_ALIASES)))
+        raise ValueError(f"未知剧本 {raw!r}，可选: {available}")
+    return [name]
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.list_scenarios:
+        for name in CANONICAL_SCENARIOS:
+            print(f"{name}\t{SCENARIOS[name].description}")
+        return 0
+    try:
+        timezone = _resolve_timezone(args.timezone)
+        start_ts = _parse_start_ts(args.start_ts, timezone)
+        scenario_names = _resolve_scenario_names(args.scenario or args.scenario_positional)
+        manager = InstanceManager(ROOT / "personas", ROOT / "runtime" / "state_simulator_instances")
+        preset = manager.preview(args.persona)
+        results = [
+            run_scenario(
+                SCENARIOS[name],
+                persona=preset.preset_id,
+                knobs=preset.knobs,
+                cue_overrides=preset.cue_overrides,
+                start_ts=start_ts,
+                days=args.days,
+                step_minutes=args.step_minutes,
+                seed=args.seed + index,
+                timezone=timezone,
+            )
+            for index, name in enumerate(scenario_names)
+        ]
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"simulate_state: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "schema_version": 1,
+        "persona": preset.preset_id,
+        "timezone": args.timezone,
+        "seed": args.seed,
+        "results": results,
+    }
+    if args.json:
+        json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
+        sys.stdout.write("\n")
+        return 0
+    print(f"persona={preset.preset_id} timezone={args.timezone} seed={args.seed}")
+    for result in results:
+        print(
+            f"[{result['scenario']}] samples={result['sample_count']} events={result['event_count']} "
+            f"diagnostics={','.join(result['diagnostics'])}"
+        )
+        for name, summary in result["state_distribution"].items():
+            print(
+                f"  {name}: min={summary['min']} max={summary['max']} mean={summary['mean']} "
+                f"distribution={summary['distribution']}"
+            )
+        print(f"  p_level_ratio={result['p_level_ratio']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
