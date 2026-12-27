@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 
 import tests  # noqa: F401
@@ -20,6 +21,43 @@ from core.config_values import (
 
 
 class TestConfigHotReload(unittest.TestCase):
+    def test_explicit_legacy_config_emits_one_migration_warning_each(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = Path(tmpdir) / ".env"
+            env.write_text(
+                "USE_NATIVE_MULTITURN=false\nOWNER_IDS=12345\nCONTEXT_MODE=legacy_split\n",
+                encoding="utf-8",
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                cfg = Settings(env_path=env)
+                cfg.reload_if_changed(force=True, quiet=True)
+            deprecated = [item for item in caught if item.category is DeprecationWarning]
+            self.assertEqual(len(deprecated), 3)
+            messages = "\n".join(str(item.message) for item in deprecated)
+            self.assertIn("ENABLE_NATIVE_MULTITURN", messages)
+            self.assertIn("OWNER_QQ", messages)
+            self.assertIn("CONTEXT_MODE=chronological", messages)
+            self.assertIn("v0.7.0", messages)
+            self.assertTrue(all(Path(item.filename).name != "config.py" for item in deprecated))
+
+    def test_current_config_keys_and_values_emit_no_deprecation_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = Path(tmpdir) / ".env"
+            env.write_text(
+                "ENABLE_NATIVE_MULTITURN=true\nOWNER_QQ=12345\nCONTEXT_MODE=chronological\n",
+                encoding="utf-8",
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                cfg = Settings(env_path=env)
+            self.assertFalse(
+                [item for item in caught if item.category is DeprecationWarning],
+                msg="current configuration should not emit legacy warnings",
+            )
+            self.assertTrue(cfg.enable_native_multiturn)
+            self.assertEqual(cfg.context_mode, "chronological")
+
     def test_config_values_read_env_file_and_settings_snapshots(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_env = Path(tmpdir) / ".env"

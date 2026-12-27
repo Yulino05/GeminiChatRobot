@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -160,6 +161,7 @@ class Settings:
     logs_dir: Path = LOGS_DIR
     personas_dir: Path = PERSONAS_DIR
     instances_dir: Path = INSTANCES_DIR
+    _deprecated_warnings_emitted: set[str] = field(default_factory=set, init=False, repr=False)
 
     # MUAI 实例配置（默认 "mumu_main"；若为空且 instances/ 下仅有 1 个已封存实例则自动选用）
     active_instance_id: str = "mumu_main"
@@ -432,6 +434,17 @@ class Settings:
 
         env = {**_INITIAL_OS_ENV, **file_values}
 
+        if "USE_NATIVE_MULTITURN" in env:
+            self._warn_deprecated(
+                "USE_NATIVE_MULTITURN",
+                "USE_NATIVE_MULTITURN 已弃用，请迁移到 ENABLE_NATIVE_MULTITURN。该兼容键将在 v0.7.0 移除。",
+            )
+        if "OWNER_IDS" in env:
+            self._warn_deprecated(
+                "OWNER_IDS",
+                "OWNER_IDS 已弃用，请迁移到 OWNER_QQ。该兼容键将在 v0.7.0 移除。",
+            )
+
         # 启动首次加载时也读取连接参数
         if force:
             self.napcat_ws_url = (
@@ -532,6 +545,11 @@ class Settings:
             min_val=1,
         )
         raw_context_mode = env.get("CONTEXT_MODE", self.context_mode).strip().lower()
+        if raw_context_mode == "legacy_split":
+            self._warn_deprecated(
+                "CONTEXT_MODE=legacy_split",
+                "CONTEXT_MODE=legacy_split 已弃用，请迁移到 CONTEXT_MODE=chronological。该兼容值将在 v0.7.0 移除。",
+            )
         self.context_mode = (
             raw_context_mode
             if raw_context_mode in {"chronological", "legacy_split"}
@@ -738,6 +756,7 @@ class Settings:
             min_val=0.0,
             max_val=0.95,
         )
+
         self.dormant_ring_buffer_size = _safe_int(
             env.get("DORMANT_RING_BUFFER_SIZE", ""),
             fallback=self.dormant_ring_buffer_size,
@@ -996,6 +1015,12 @@ class Settings:
                 self.auto_caption_images,
             )
         return True
+
+    def _warn_deprecated(self, key: str, message: str) -> None:
+        if key in self._deprecated_warnings_emitted:
+            return
+        warnings.warn(message, DeprecationWarning, stacklevel=4)
+        self._deprecated_warnings_emitted.add(key)
 
     def update_env_key(self, key: str, value: str) -> bool:
         """原子更新 .env 中指定键的值（保留原有注释与其余配置），并立即热重载生效。"""
