@@ -99,6 +99,12 @@ class NapCatAdapter(PlatformAdapter):
             await asyncio.gather(connected_task, stop_task, return_exceptions=True)
             raise
 
+    @property
+    def is_stopped(self) -> bool:
+        """Return whether the legacy adapter has stopped accepting events."""
+
+        return self._stop_event.is_set()
+
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
         self._dispatch_tasks.add(task)

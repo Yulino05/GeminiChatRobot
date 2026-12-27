@@ -4,6 +4,12 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.5.8 | 2026-12-27 | QQ / NapCat 模块化与旧接口清理收尾
+- **QQ / NapCat 分层落地**：新增 OneBot v11 协议层、NapCat transport/gateway 与 `QQAdapter`，通过唯一工厂装配，默认保留 `QQ_ADAPTER_IMPL=legacy` 并提供 `rollback_qq_adapter()` 回滚入口；适配器生命周期、断线收敛和幂等关闭均由离线测试覆盖
+- **旧接口与重复实现收口**：按五阶段完成已确认死代码、视频链路兼容入口、测试续命接口、重复包装层和 `BotBrain` 残余转发的迁移与清理，统一视频协议、`session_id` 冷却键和公共协作者入口；A-11、D-01～D-13 等仍需迁移或观察周期的兼容边界继续保留
+- **审查台账并入计划**：将旧函数审查范围、全文搜索证据、暂缓项目、阶段测试与回滚记录并入 `docs/v0.5.8_qq_napcat_modularization_plan.md` 末尾附录，删除独立的旧函数报告与清理指南文件，保留计划内的 legacy 回滚说明
+- **离线验收**：`python -m unittest discover -s tests -v` 共 233 项通过，Ruff 全仓检查通过，Mypy 全仓检查通过，未使用真实 QQ WebSocket、外网或生产凭证
+
 ## v0.5.7 | 2026-12-27 | B 站独立性与可靠性收尾
 - **公开互动与发评风控收口**：接通自主浏览成功后的 B 站专用评论回调，强制跳过手动触发路径，并保持公开渠道门禁、白名单、演练模式与 412 熔断约束；新增 `BiliSendResult` 结构化发评结果，补齐凭证安全模式、凭证续期通知与线程映射快照回滚接口
 - **平台无关视频协议与解耦**：将视频技能协议定义收口到 `src/skills/video_watcher/protocols.py`，技能通过注入的中立来源客户端工作，不再直接导入或实例化 B 站实现；统一日志命名空间至 `muai.bili.*` 并接入既有三分流

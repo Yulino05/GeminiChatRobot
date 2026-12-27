@@ -17,22 +17,6 @@ logger = logging.getLogger("jiqimao.adapter.qq.factory")
 QQAdapterImpl = Literal["legacy", "modular"]
 
 
-def _ensure_legacy_lifecycle_property() -> None:
-    """Expose the public stop state required by the Phase 3 main-process path."""
-
-    if hasattr(NapCatAdapter, "is_stopped"):
-        return
-
-    def _is_stopped(adapter: NapCatAdapter) -> bool:
-        stop_event = getattr(adapter, "_stop_event", None)
-        return bool(stop_event is not None and stop_event.is_set())
-
-    NapCatAdapter.is_stopped = property(_is_stopped)
-
-
-_ensure_legacy_lifecycle_property()
-
-
 class QQAdapterFactory(Protocol):
     """Factory protocol used by runtime switching and rollback tests."""
 
@@ -54,7 +38,6 @@ class _DefaultQQAdapterFactory:
         impl: QQAdapterImpl,
     ) -> PlatformAdapter:
         if impl == "legacy":
-            _ensure_legacy_lifecycle_property()
             return NapCatAdapter(cfg, brain)
         gateway = NapCatQQGateway(NapCatTransport(cfg.napcat_ws_url, cfg.napcat_access_token))
         return QQAdapter(cfg, brain, gateway)
