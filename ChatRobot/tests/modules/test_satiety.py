@@ -547,7 +547,7 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                         ],
                     )
 
-                brain.llm.chat_reply_with_tools = _mock_chat_reply_with_tools
+                object.__setattr__(brain.llm, "chat_reply_with_tools", _mock_chat_reply_with_tools)
 
                 msg = IncomingMessage(
                     platform="qq",

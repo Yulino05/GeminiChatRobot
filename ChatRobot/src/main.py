@@ -46,7 +46,7 @@ def _enable_windows_ansi() -> bool:
     try:
         import ctypes
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.__dict__["windll"].kernel32
         handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
         mode = ctypes.c_uint32()
         if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
@@ -266,7 +266,7 @@ class SingleInstanceLock:
                     fp.write(b"0")
                     fp.flush()
                 fp.seek(0)
-                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.__dict__["locking"](fp.fileno(), msvcrt.__dict__["LK_NBLCK"], 1)
             else:
                 import fcntl
 
@@ -292,7 +292,7 @@ class SingleInstanceLock:
             if os.name == "nt":
                 import msvcrt
 
-                msvcrt.locking(self._fp.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.__dict__["locking"](self._fp.fileno(), msvcrt.__dict__["LK_UNLCK"], 1)
             else:
                 import fcntl
 

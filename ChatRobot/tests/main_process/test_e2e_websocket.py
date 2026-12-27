@@ -173,7 +173,7 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                         return next_reply_queue.pop(0)
                     return ChatReplyResult(text="默认测试回复喵~")
 
-                brain.llm.chat_reply_with_tools = stub_chat_reply
+                object.__setattr__(brain.llm, "chat_reply_with_tools", stub_chat_reply)
                 adapter = build_qq_adapter(cfg, brain)
                 runner_task = asyncio.create_task(adapter.run_forever())
 

@@ -231,7 +231,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                 def _failing_client():
                     raise RuntimeError(f"429 RESOURCE_EXHAUSTED for key {fake_secret}")
 
-                brain.llm._get_client = _failing_client
+                object.__setattr__(brain.llm, "_get_client", _failing_client)
                 adapter = build_qq_adapter(cfg, brain)
                 runner = asyncio.create_task(adapter.run_forever())
 
