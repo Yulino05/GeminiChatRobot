@@ -173,6 +173,12 @@ class VideoWatcherSkill(BaseSkill):
             logger.warning("B 站只读搜索失败: %s", exc)
             return self._browse_failure(exc)
         if not candidates:
+            logger.info(
+                "B 站只读搜索无候选 (topic=%s, pages=%d, page_size=%d)",
+                clean_topic,
+                pages,
+                page_size,
+            )
             return BrowseOutcome(BrowseStatus.EMPTY)
 
         assets = self.reader.assets
@@ -192,16 +198,25 @@ class VideoWatcherSkill(BaseSkill):
             if self.cfg is not None
             else 2**31 - 1
         )
+        skipped_invalid = 0
+        skipped_failed = 0
+        skipped_duration = 0
+        skipped_relevance = 0
+        skipped_cached = 0
+        topic_terms = _extract_topic_terms(topic_text)
         for item in candidates:
             ref = getattr(item, "ref", None)
             source_id = str(getattr(ref, "source_id", "") or getattr(item, "source_id", "") or "").strip()
             if not source_id or len(source_id) < 4:
+                skipped_invalid += 1
                 continue
             failure_count = self._candidate_failures.get(source_id, 0)
             if failure_count >= _MAX_CANDIDATE_FAILURES:
+                skipped_failed += 1
                 continue
             duration_sec = int(getattr(item, "duration_sec", 0) or 0)
             if duration_sec < min_duration or duration_sec > max_duration:
+                skipped_duration += 1
                 logger.debug(
                     "跳过时长不合适的视频 %s（%ds，不在 %d-%ds）",
                     source_id,
@@ -215,15 +230,26 @@ class VideoWatcherSkill(BaseSkill):
                 for field in ("title", "description", "author")
             ).casefold()
             # 标题相关性优先，按中英边界与中文二字词片匹配，避免无空格短语误杀有效候选。
-            topic_terms = _extract_topic_terms(topic_text)
             if topic_terms and not any(term in searchable for term in topic_terms):
+                skipped_relevance += 1
                 continue
             cache_key = f"video:{self.source_platform}:{source_id}"
             if assets is not None and assets.get_media_cache(cache_key) is not None:
+                skipped_cached += 1
                 continue
             chosen = item
             break
         if chosen is None:
+            logger.info(
+                "B 站只读候选全部被过滤 (topic=%s, total=%d, duration=%d, relevance=%d, cached=%d, failed=%d, invalid=%d)",
+                clean_topic,
+                len(candidates),
+                skipped_duration,
+                skipped_relevance,
+                skipped_cached,
+                skipped_failed,
+                skipped_invalid,
+            )
             return BrowseOutcome(BrowseStatus.EMPTY)
 
         try:
