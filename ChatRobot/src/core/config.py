@@ -81,6 +81,7 @@ FOODS_PATH: Path = LEXICON_DIR / "foods.txt"
 KEYWORD_STICKERS_PATH: Path = LEXICON_DIR / "keyword_stickers.txt"
 ATTENTION_KEYWORDS_PATH: Path = LEXICON_DIR / "attention_keywords.txt"
 PERSONA_LORE_PATH: Path = LEXICON_DIR / "persona_lore.txt"
+PROVOCATION_RULES_PATH: Path = LEXICON_DIR / "provocation_rules.txt"
 # 可插拔技能提示词与配置目录
 SKILL_PROMPTS_DIR: Path = PROMPTS_DIR / "skills"
 STAR_CITIZEN_SKILL_PATH: Path = SKILL_PROMPTS_DIR / "star_citizen_guide.md"
@@ -154,6 +155,7 @@ class Settings:
     keyword_stickers_path: Path = KEYWORD_STICKERS_PATH
     attention_keywords_path: Path = ATTENTION_KEYWORDS_PATH
     persona_lore_path: Path = PERSONA_LORE_PATH
+    provocation_rules_path: Path = PROVOCATION_RULES_PATH
     changelog_path: Path = CHANGELOG_PATH
     stickers_dir: Path = STICKERS_DIR
     knowledge_dir: Path = KNOWLEDGE_DIR
@@ -273,6 +275,7 @@ class Settings:
     bili_auto_browse_interval_hours: float = 3.0
     bili_auto_browse_startup_grace_seconds: int = 1800
     bili_approval_ttl_seconds: int = 21600
+    bili_provocation_threshold: float = 0.6
     sticker_reply_probability: float = 0.35
     catchphrase_probability: float = 0.06
     kb_auto_search: bool = True
@@ -363,6 +366,7 @@ class Settings:
             bili_auto_browse_interval_hours=self.bili_auto_browse_interval_hours,
             bili_auto_browse_startup_grace_seconds=self.bili_auto_browse_startup_grace_seconds,
             bili_approval_ttl_seconds=self.bili_approval_ttl_seconds,
+            bili_provocation_threshold=self.bili_provocation_threshold,
         )
 
     @property
@@ -885,6 +889,13 @@ class Settings:
                 field_name="BILI_APPROVAL_TTL_SECONDS",
                 min_val=600,
             ),
+        )
+        self.bili_provocation_threshold = _safe_float(
+            env.get("BILI_PROVOCATION_THRESHOLD", ""),
+            fallback=self.bili_provocation_threshold,
+            field_name="BILI_PROVOCATION_THRESHOLD",
+            min_val=0.1,
+            max_val=1.0,
         )
         self.sticker_reply_probability = _safe_float(
             env.get("STICKER_REPLY_PROBABILITY", ""),

@@ -318,6 +318,7 @@ class PlatformConfig:
     bili_auto_browse_interval_hours: float
     bili_auto_browse_startup_grace_seconds: int = 1800
     bili_approval_ttl_seconds: int = 21600
+    bili_provocation_threshold: float = 0.6
 
 
 @dataclass(frozen=True)
