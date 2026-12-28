@@ -72,7 +72,7 @@
 [离线循环：P1 休眠海马体巩固事务 (单事务批处理，零在线延迟影响)]
   脱敏埋点与分渠道隐式反馈 -> 候选记忆规则门控晋升 (memory_candidates -> deep_memories)
                           -> 记忆遗忘强化结算 + 过期前瞻小纸条归档
-                          -> [可选 Phase 6] 仅允许渠道的有界分群残差微调
+                          -> [可选 Phase 8] 仅允许渠道的有界分群残差微调
 ```
 
 ---
@@ -106,7 +106,7 @@ class ChannelProfile:
 
 Adapter 只负责平台协议、签名、限速、风险事实检测和执行结果上报。核心 Reducer 与 `PublishGate` 统一负责冷却、平台日配额、`MAX_THREAD_TURNS` 单楼止损、风险状态和最终发布决策。
 
-### 3.2 四类典型场景的能力映射矩阵
+### 3.2 当前三类典型场景的能力映射矩阵
 
 | 平台场景 | `interaction_mode` | MLP-A 职责与情绪限幅 | 节律策略与延迟 | 状态机与风控约束 | 记忆读写权限 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -313,7 +313,7 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 
 1. **候选结算**：扫描 `memory_candidates`，对通过规则门控的条目提交人工审批或受控晋升至 `deep_memories`。
 2. **记忆代谢**：更新记忆保持权重、归档过期 `prospective_notes`、联级失效依赖已撤回正式记忆的深层记忆。
-3. **可选有界残差微调（Phase 6，默认关闭）**：仅对 `profile.allow_online_residual=True` 且当日有效样本 $N \ge 5$ 的渠道，按隐式反馈均值 $\bar{y}_g \in [-1, 1]$ 极慢速更新专属残差：
+3. **可选有界残差微调（Phase 8，默认关闭）**：仅对 `profile.allow_online_residual=True` 且当日有效样本 $N \ge 5$ 的渠道，按隐式反馈均值 $\bar{y}_g \in [-1, 1]$ 极慢速更新专属残差：
 
    $$
    r_g \leftarrow \text{clip}\!\left((1 - \lambda)\,r_g + \eta\,\bar{y}_g,\ -0.15,\ +0.15\right) \quad (\lambda=0.05,\ \eta=0.02)

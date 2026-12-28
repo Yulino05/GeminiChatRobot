@@ -400,6 +400,7 @@ MLP 超时 / 异常 / NaN / 错配  → 对应 Legacy 规则评分器（打印�
 
 ```bash
 python -m unittest discover -s tests -v
+python tools/verify_offline.py
 python -m ruff check <本轮修改的 Python 文件>
 python -m mypy --explicit-package-bases --follow-imports=skip <本轮修改的 Python 文件>
 ```
