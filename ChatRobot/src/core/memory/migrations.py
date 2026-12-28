@@ -237,6 +237,44 @@ _V5_BASELINE_DDL_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+# v6 公域风控内核增量 DDL（跨重启运行态槽位与实弹出站幂等日志；
+# 逐条 execute 执行，严禁使用 executescript）。
+_V6_PUBLIC_RISK_KERNEL_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS scope_runtime_state (
+        session_id TEXT PRIMARY KEY,
+        cooldown_until_ts INTEGER NOT NULL DEFAULT 0,
+        breaker_open_until_ts INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_trip_reason TEXT NOT NULL DEFAULT '',
+        daily_quota_date TEXT NOT NULL DEFAULT '',
+        daily_quota_used INTEGER NOT NULL DEFAULT 0,
+        thread_turns_used INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS outbound_intents (
+        intent_key TEXT PRIMARY KEY,
+        platform TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'failed', 'aborted')),
+        external_ref TEXT NOT NULL DEFAULT '',
+        error_category TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_outbound_intents_status_time
+        ON outbound_intents (platform, status, created_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_outbound_intents_session
+        ON outbound_intents (session_id, created_at DESC)
+    """,
+)
+
 
 @dataclass(frozen=True)
 class MigrationStep:
@@ -250,6 +288,12 @@ class MigrationStep:
 def _apply_v5_baseline(conn: sqlite3.Connection) -> None:
     """执行 v5 基线全部核心表与索引建表语句。"""
     for statement in _V5_BASELINE_DDL_STATEMENTS:
+        conn.execute(statement)
+
+
+def _apply_v6_public_risk_kernel(conn: sqlite3.Connection) -> None:
+    """执行 v6 公域风控运行态与出站幂等意图日志增量建表语句。"""
+    for statement in _V6_PUBLIC_RISK_KERNEL_DDL_STATEMENTS:
         conn.execute(statement)
 
 
@@ -280,6 +324,11 @@ _PRODUCTION_MIGRATION_STEPS: tuple[MigrationStep, ...] = (
         version=5,
         name="v5_identity_links_external_message_id",
         apply=_apply_v5_baseline,
+    ),
+    MigrationStep(
+        version=6,
+        name="v6_public_risk_kernel_runtime_state",
+        apply=_apply_v6_public_risk_kernel,
     ),
 )
 

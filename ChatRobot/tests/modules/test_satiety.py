@@ -131,11 +131,11 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
             db_path = Path(td) / "satiety_v5.db"
             store = MemoryStore(db_path)
             try:
-                self.assertEqual(LATEST_SCHEMA_VERSION, 5)
-                self.assertEqual(get_schema_version(store.db.conn), 5)
+                self.assertEqual(LATEST_SCHEMA_VERSION, 6)
+                self.assertEqual(get_schema_version(store.db.conn), 6)
                 # 重复执行迁移必须幂等无异常
-                self.assertEqual(apply_migrations(store.db.conn), 5)
-                self.assertEqual(apply_migrations(store.db.conn), 5)
+                self.assertEqual(apply_migrations(store.db.conn), 6)
+                self.assertEqual(apply_migrations(store.db.conn), 6)
 
                 cols = {
                     str(r[1])

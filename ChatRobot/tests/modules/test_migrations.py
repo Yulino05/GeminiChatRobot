@@ -205,8 +205,12 @@ def _create_v060_sample_db(db_path: Path) -> None:
 
 def _schema_catalog(
     conn: sqlite3.Connection,
-) -> tuple[set[tuple[str, str]], dict[str, list[tuple[object, ...]]]]:
-    """提取用户表与索引集合（排除 sqlite_ 内部表与自动主键索引）及每张表的列结构。"""
+) -> tuple[
+    set[tuple[str, str]],
+    dict[str, list[tuple[object, ...]]],
+    dict[str, list[tuple[object, ...]]],
+]:
+    """提取用户表与索引集合（排除 sqlite_ 内部表与自动主键索引）、每张表的列结构及索引列定义。"""
     rows = conn.execute(
         """
         SELECT type, name
@@ -217,26 +221,38 @@ def _schema_catalog(
     ).fetchall()
     objects = {(str(r[0]), str(r[1])) for r in rows}
     columns: dict[str, list[tuple[object, ...]]] = {}
+    indexes: dict[str, list[tuple[object, ...]]] = {}
     for obj_type, name in sorted(objects):
         if obj_type == "table":
             col_rows = conn.execute(f"PRAGMA table_info({name})").fetchall()
             columns[name] = [tuple(r[1:6]) for r in col_rows]
-    return objects, columns
+        elif obj_type == "index":
+            idx_rows = conn.execute(f"PRAGMA index_info({name})").fetchall()
+            indexes[name] = [tuple(r[0:3]) for r in idx_rows]
+    return objects, columns, indexes
 
 
 class TestIncrementalMigrations(unittest.TestCase):
-    def test_fresh_db_reaches_v5_without_creating_backups_and_preserves_summaries_rw(self) -> None:
-        self.assertEqual(LATEST_SCHEMA_VERSION, 5)
-        self.assertEqual(MIGRATION_STEPS[-1].version, 5)
+    def test_fresh_db_reaches_v6_without_creating_backups_and_preserves_summaries_rw(self) -> None:
+        self.assertEqual(LATEST_SCHEMA_VERSION, 6)
+        self.assertEqual(MIGRATION_STEPS[-1].version, 6)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             db_path = root / "fresh_memory.db"
             store = MemoryStore(db_path)
             try:
-                self.assertEqual(store.db.schema_version, 5)
-                self.assertEqual(get_schema_version(store.db.conn), 5)
+                self.assertEqual(store.db.schema_version, 6)
+                self.assertEqual(get_schema_version(store.db.conn), 6)
                 self.assertFalse((root / "backups").exists())
+
+                objs, cols, idxs = _schema_catalog(store.db.conn)
+                self.assertIn(("table", "scope_runtime_state"), objs)
+                self.assertIn(("table", "outbound_intents"), objs)
+                self.assertIn("idx_outbound_intents_status_time", idxs)
+                self.assertIn("idx_outbound_intents_session", idxs)
+                self.assertIn("session_id", {str(c[0]) for c in cols["scope_runtime_state"]})
+                self.assertIn("session_id", {str(c[0]) for c in cols["outbound_intents"]})
 
                 # summaries 表纳入迁移链后读写行为保持无损
                 store.save_summary("qq:group:100001", 1_700_000_000, 1_700_000_600, "今日群聊纪要")
@@ -248,26 +264,49 @@ class TestIncrementalMigrations(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_v060_v5_sample_db_is_idempotent_produces_no_backup_and_matches_fresh_schema(
+    def test_v060_v5_sample_db_upgrades_to_v6_with_backup_matches_fresh_v6_and_restores_to_v5(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            sample_path = root / "v060_sample.db"
-            fresh_path = root / "fresh_v5.db"
+            sample_dir = root / "sample"
+            fresh_dir = root / "fresh"
+            sample_dir.mkdir()
+            fresh_dir.mkdir()
+            sample_path = sample_dir / "v060_sample.db"
+            fresh_path = fresh_dir / "fresh_v6.db"
             _create_v060_sample_db(sample_path)
+
+            pre_conn = sqlite3.connect(str(sample_path))
+            try:
+                self.assertEqual(get_schema_version(pre_conn), 5)
+                v5_objs_before, v5_cols_before, v5_idxs_before = _schema_catalog(pre_conn)
+            finally:
+                pre_conn.close()
 
             store_sample = MemoryStore(sample_path)
             store_fresh = MemoryStore(fresh_path)
             try:
-                # 幂等重跑迁移，无待执行步骤时不得产生备份目录或备份文件
-                self.assertEqual(apply_migrations(store_sample.db.conn), 5)
-                self.assertFalse((root / "backups").exists())
+                self.assertEqual(store_sample.db.schema_version, 6)
+                self.assertEqual(store_fresh.db.schema_version, 6)
 
-                sample_objs, sample_cols = _schema_catalog(store_sample.db.conn)
-                fresh_objs, fresh_cols = _schema_catalog(store_fresh.db.conn)
+                # v5 真实样本库升级前自动在 backups/ 生成 1 份备份，全新库不生成备份
+                backups_dir = sample_dir / "backups"
+                backup_files = sorted(backups_dir.glob("*.db"))
+                self.assertEqual(len(backup_files), 1)
+                self.assertIn("_from_v5_to_v6.db", backup_files[0].name)
+                self.assertFalse((fresh_dir / "backups").exists())
+
+                # 升级后再次幂等重跑迁移，不再新增重复备份
+                self.assertEqual(apply_migrations(store_sample.db.conn), 6)
+                self.assertEqual(len(list(backups_dir.glob("*.db"))), 1)
+
+                # 升级后的 v6 与全新创建的 v6 在 sqlite_master 表/索引/列定义上完全一致
+                sample_objs, sample_cols, sample_idxs = _schema_catalog(store_sample.db.conn)
+                fresh_objs, fresh_cols, fresh_idxs = _schema_catalog(store_fresh.db.conn)
                 self.assertEqual(sample_objs, fresh_objs)
                 self.assertEqual(sample_cols, fresh_cols)
+                self.assertEqual(sample_idxs, fresh_idxs)
 
                 # 历史 summaries 与 messages 数据完整保留
                 msgs = store_sample.get_recent_messages("qq:group:100001", limit=5)
@@ -275,6 +314,16 @@ class TestIncrementalMigrations(unittest.TestCase):
                 self.assertEqual(msgs[0].content, "v5 样本消息")
                 sums = store_sample.get_recent_group_summaries_since(since_ts=1_700_000_000)
                 self.assertTrue(any("历史群聊总结摘要" in s for s in sums))
+
+                # 从自动备份恢复后无损回到 v5 结构与历史数据
+                restore_database_backup(store_sample.db.conn, backup_files[0])
+                self.assertEqual(get_schema_version(store_sample.db.conn), 5)
+                restored_objs, restored_cols, restored_idxs = _schema_catalog(store_sample.db.conn)
+                self.assertEqual(restored_objs, v5_objs_before)
+                self.assertEqual(restored_cols, v5_cols_before)
+                self.assertEqual(restored_idxs, v5_idxs_before)
+                self.assertNotIn(("table", "scope_runtime_state"), restored_objs)
+                self.assertNotIn(("table", "outbound_intents"), restored_objs)
             finally:
                 store_sample.close()
                 store_fresh.close()
@@ -312,34 +361,34 @@ class TestIncrementalMigrations(unittest.TestCase):
     def test_partial_upgrade_failure_rolls_back_only_failing_step_and_restores_from_backup(
         self,
     ) -> None:
-        def _step_v6(conn: sqlite3.Connection) -> None:
+        def _step_v7(conn: sqlite3.Connection) -> None:
             conn.execute(
                 """
-                CREATE TABLE test_v6_audit (
+                CREATE TABLE test_v7_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     note TEXT NOT NULL
                 )
                 """
             )
-            conn.execute("CREATE INDEX idx_test_v6_note ON test_v6_audit (note)")
-            conn.execute("INSERT INTO test_v6_audit (note) VALUES ('committed_in_v6')")
+            conn.execute("CREATE INDEX idx_test_v7_note ON test_v7_audit (note)")
+            conn.execute("INSERT INTO test_v7_audit (note) VALUES ('committed_in_v7')")
 
-        def _step_v7_fail(conn: sqlite3.Connection) -> None:
+        def _step_v8_fail(conn: sqlite3.Connection) -> None:
             conn.execute(
                 """
-                CREATE TABLE test_v7_partial (
+                CREATE TABLE test_v8_partial (
                     id INTEGER PRIMARY KEY,
                     payload TEXT NOT NULL
                 )
                 """
             )
-            conn.execute("INSERT INTO test_v7_partial (id, payload) VALUES (1, 'must_rollback')")
-            raise RuntimeError("synthetic v7 migration failure")
+            conn.execute("INSERT INTO test_v8_partial (id, payload) VALUES (1, 'must_rollback')")
+            raise RuntimeError("synthetic v8 migration failure")
 
         steps_fail = (
             *MIGRATION_STEPS,
-            MigrationStep(6, "v6_audit", _step_v6),
-            MigrationStep(7, "v7_broken", _step_v7_fail),
+            MigrationStep(7, "v7_audit", _step_v7),
+            MigrationStep(8, "v8_broken", _step_v8_fail),
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -350,37 +399,40 @@ class TestIncrementalMigrations(unittest.TestCase):
 
             conn = sqlite3.connect(str(db_path))
             try:
-                v5_objs_before, v5_cols_before = _schema_catalog(conn)
+                v5_objs_before, v5_cols_before, v5_idxs_before = _schema_catalog(conn)
 
-                with self.assertRaisesRegex(RuntimeError, "synthetic v7 migration failure"):
+                with self.assertRaisesRegex(RuntimeError, "synthetic v8 migration failure"):
                     apply_migrations(conn, steps=steps_fail, backup_dir=backups_dir)
 
-                # 1) 升级前恰好生成 1 份备份，文件名含目标版本 v7 与时间戳
+                # 1) 升级前恰好生成 1 份备份，文件名含目标版本 v8 与时间戳
                 backup_files = sorted(backups_dir.glob("*.db"))
                 self.assertEqual(len(backup_files), 1)
-                self.assertIn("_to_v7.db", backup_files[0].name)
+                self.assertIn("_to_v8.db", backup_files[0].name)
 
-                # 2) 数据库停留在已提交的 v6，v7 的表已完整回滚不存在
-                self.assertEqual(get_schema_version(conn), 6)
-                tables_at_v6 = {
+                # 2) 数据库停留在已提交的 v7（含真实 v6 表与测试 v7 表），v8 的表已完整回滚不存在
+                self.assertEqual(get_schema_version(conn), 7)
+                tables_at_v7 = {
                     str(r[0])
                     for r in conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     ).fetchall()
                 }
-                self.assertIn("test_v6_audit", tables_at_v6)
-                self.assertNotIn("test_v7_partial", tables_at_v6)
-                v6_row = conn.execute("SELECT note FROM test_v6_audit").fetchone()
-                self.assertIsNotNone(v6_row)
-                assert v6_row is not None
-                self.assertEqual(v6_row[0], "committed_in_v6")
+                self.assertIn("scope_runtime_state", tables_at_v7)
+                self.assertIn("outbound_intents", tables_at_v7)
+                self.assertIn("test_v7_audit", tables_at_v7)
+                self.assertNotIn("test_v8_partial", tables_at_v7)
+                v7_row = conn.execute("SELECT note FROM test_v7_audit").fetchone()
+                self.assertIsNotNone(v7_row)
+                assert v7_row is not None
+                self.assertEqual(v7_row[0], "committed_in_v7")
 
                 # 3) 从自动备份恢复后无损回到 v5 结构与原数据
                 restore_database_backup(conn, backup_files[0])
                 self.assertEqual(get_schema_version(conn), 5)
-                v5_objs_restored, v5_cols_restored = _schema_catalog(conn)
+                v5_objs_restored, v5_cols_restored, v5_idxs_restored = _schema_catalog(conn)
                 self.assertEqual(v5_objs_restored, v5_objs_before)
                 self.assertEqual(v5_cols_restored, v5_cols_before)
+                self.assertEqual(v5_idxs_restored, v5_idxs_before)
                 summary_row = conn.execute("SELECT summary_text FROM summaries").fetchone()
                 self.assertIsNotNone(summary_row)
                 assert summary_row is not None
@@ -391,12 +443,6 @@ class TestIncrementalMigrations(unittest.TestCase):
     def test_fresh_v7_and_upgraded_v7_have_identical_sqlite_master_and_backup_caps_at_three(
         self,
     ) -> None:
-        def _step_v6(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                "CREATE TABLE test_v6_items (item_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)"
-            )
-            conn.execute("CREATE INDEX idx_test_v6_created ON test_v6_items (created_at DESC)")
-
         def _step_v7(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE summaries ADD COLUMN start_msg_id INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE TABLE test_v7_tags (tag TEXT PRIMARY KEY)")
@@ -412,7 +458,6 @@ class TestIncrementalMigrations(unittest.TestCase):
 
         steps_v7 = (
             *MIGRATION_STEPS,
-            MigrationStep(6, "v6_items", _step_v6),
             MigrationStep(7, "v7_summary_col", _step_v7),
         )
 
@@ -437,12 +482,13 @@ class TestIncrementalMigrations(unittest.TestCase):
                 self.assertEqual(len(list(default_backups_dir.glob("*.db"))), 1)
 
                 # 比对全新库与升级库的表、索引及列结构完全一致
-                fresh_objs, fresh_cols = _schema_catalog(conn_fresh)
-                upg_objs, upg_cols = _schema_catalog(conn_upg)
+                fresh_objs, fresh_cols, fresh_idxs = _schema_catalog(conn_fresh)
+                upg_objs, upg_cols, upg_idxs = _schema_catalog(conn_upg)
                 self.assertEqual(fresh_objs, upg_objs)
                 self.assertEqual(fresh_cols, upg_cols)
+                self.assertEqual(fresh_idxs, upg_idxs)
 
-                # 连续再执行 3 次升级（v7->v8, v8->v9, 以及手动再升 v10），验证备份最多保留最近 3 份
+                # 连续再执行 3 次升级（v7->v8, v8->v9, v9->v10），验证备份最多保留最近 3 份
                 steps_v8 = (*steps_v7, MigrationStep(8, "v8_extra", _step_v8))
                 steps_v9 = (*steps_v8, MigrationStep(9, "v9_extra", _step_v9))
                 steps_v10 = (*steps_v9, MigrationStep(10, "v10_extra", _step_v10))
@@ -462,12 +508,12 @@ class TestIncrementalMigrations(unittest.TestCase):
     def test_higher_schema_version_than_code_is_rejected_on_startup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            future_db = root / "future_v6.db"
+            future_db = root / "future_v7.db"
             _create_v060_sample_db(future_db)
             conn = sqlite3.connect(str(future_db))
             try:
                 conn.execute(
-                    "INSERT INTO schema_version (version, name, applied_at) VALUES (6, 'v6_future', 1750000000)"
+                    "INSERT INTO schema_version (version, name, applied_at) VALUES (7, 'v7_future', 1750000000)"
                 )
                 conn.commit()
             finally:
@@ -483,7 +529,7 @@ class TestIncrementalMigrations(unittest.TestCase):
             self.assertFalse((root / "backups").exists())
             check_conn = sqlite3.connect(str(future_db))
             try:
-                self.assertEqual(get_schema_version(check_conn), 6)
+                self.assertEqual(get_schema_version(check_conn), 7)
                 backup_copy = root / "manual_check.bak"
                 backup_database(check_conn, backup_copy)
                 self.assertTrue(backup_copy.is_file())
@@ -496,16 +542,17 @@ class TestIncrementalMigrations(unittest.TestCase):
 
         bad_steps = (
             *MIGRATION_STEPS,
-            MigrationStep(6, "v6_bad_executescript", _bad_executescript_step),
+            MigrationStep(7, "v7_bad_executescript", _bad_executescript_step),
         )
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "guard.db"
             _create_v060_sample_db(db_path)
             conn = sqlite3.connect(str(db_path))
             try:
+                self.assertEqual(apply_migrations(conn), 6)
                 with self.assertRaisesRegex(RuntimeError, "破坏了事务原子性"):
                     apply_migrations(conn, steps=bad_steps)
-                self.assertEqual(get_schema_version(conn), 5)
+                self.assertEqual(get_schema_version(conn), 6)
             finally:
                 conn.close()
 

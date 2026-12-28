@@ -1,4 +1,4 @@
-"""统一记忆层门面 MemoryStore：聚合消息、档案/关系、资产缓存与主人深层记忆 4 个子仓库。"""
+"""统一记忆层门面 MemoryStore：聚合消息、档案、资产、主人记忆、时间线、兴趣、身份映射与运行态子仓库。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from core.memory.models import (
 )
 from core.memory.owner_store import OwnerMemoryRepository
 from core.memory.profile_store import ProfileRepository
+from core.memory.runtime_state_store import RuntimeStateRepository
 from core.memory.timeline_store import TimelineRepository
 
 
@@ -40,6 +41,7 @@ class MemoryStore:
         self.timeline = TimelineRepository(self.db)
         self.interests = InterestRepository(self.db)
         self.identity_links = IdentityLinkRepository(self.db)
+        self.runtime_state = RuntimeStateRepository(self.db)
 
     def close(self) -> None:
         self.db.close()
@@ -201,7 +203,9 @@ class MemoryStore:
             nickname=nickname,
         )
 
-    def get_session_profiles(self, session_id: SessionId | int, limit: int = 20) -> list[UserProfile]:
+    def get_session_profiles(
+        self, session_id: SessionId | int, limit: int = 20
+    ) -> list[UserProfile]:
         return self.profiles.get_session_profiles(session_id, limit=limit)
 
     def get_profiles_for_users(
@@ -242,7 +246,9 @@ class MemoryStore:
     ) -> bool:
         return self.profiles.delete_relation(session_id, user_1, user_2)
 
-    def get_session_relations(self, session_id: SessionId | int, limit: int = 20) -> list[UserRelation]:
+    def get_session_relations(
+        self, session_id: SessionId | int, limit: int = 20
+    ) -> list[UserRelation]:
         return self.profiles.get_session_relations(session_id, limit=limit)
 
     def get_relations_for_users(
