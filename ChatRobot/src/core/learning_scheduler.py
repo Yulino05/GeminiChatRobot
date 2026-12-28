@@ -19,6 +19,7 @@ from core.identifiers import (
 )
 from core.memory import StoredMessage
 from core.persona import ProactiveDecision, is_in_sleep_hours
+from core.simulation import ConsolidationReport, run_sleep_consolidation_batch
 from platform_constants import BILI_PLATFORM_NAME
 from skills.video_watcher.protocols import BrowseOutcome, BrowseStatus
 
@@ -130,6 +131,58 @@ class LearningScheduler:
             results.append(decision)
         return results
 
+    def run_sleep_consolidation_if_sleeping(
+        self,
+        ts: int,
+        *,
+        batch_size: int = 20,
+    ) -> ConsolidationReport | None:
+        """在 P1 休眠期执行单批确定性记忆巩固（先结算自然恢复，异常静默降级）。"""
+        b = self._brain
+        memory = getattr(b, "memory", None)
+        living_repo = getattr(memory, "living", None)
+        state_engine = getattr(b, "state_engine", None)
+        if living_repo is None or state_engine is None:
+            return None
+        try:
+            hour = time.localtime(ts).tm_hour
+            st = state_engine.advance_time(
+                ts,
+                local_hour=hour,
+                update_last_active=False,
+            )
+            sleep_hours = (
+                self._sleep_hours_getter()
+                if self._sleep_hours_getter is not None
+                else getattr(getattr(state_engine, "knobs", None), "sleep_hours", (0, 0))
+            )
+            if st.activity_mode != "休眠" and not is_in_sleep_hours(hour, sleep_hours):
+                return None
+            report = run_sleep_consolidation_batch(
+                living_repo,
+                now_ts=ts,
+                batch_size=batch_size,
+            )
+            if (
+                report.promoted_ids
+                or report.approval_required_ids
+                or report.memories_expired
+                or report.memories_revoked_by_tombstone
+                or report.notes_expired
+            ):
+                logger.info(
+                    "长期学习[休眠巩固] 晋升=%d 待审批=%d 记忆过期=%d 墓碑撤销=%d 纸条过期=%d",
+                    len(report.promoted_ids),
+                    len(report.approval_required_ids),
+                    report.memories_expired,
+                    report.memories_revoked_by_tombstone,
+                    report.notes_expired,
+                )
+            return report
+        except Exception as exc:
+            logger.warning("长期学习[休眠巩固] 异常（已静默降级）: %s", exc)
+            return None
+
     async def run_learning_tick(self, now_ts: int | None = None) -> dict[str, Any]:
         """执行一轮 MUAI 四大长期学习模块调度（静默写库与日志，异常隔离不中断主循环）。"""
         b = self._brain
@@ -141,10 +194,13 @@ class LearningScheduler:
             "drift_checked": False,
             "knowledge_notes_written": 0,
             "snapshot_created": False,
+            "sleep_consolidation": None,
         }
         if b._learning_tick_lock is None:
             b._learning_tick_lock = asyncio.Lock()
         async with b._learning_tick_lock:
+            summary["sleep_consolidation"] = self.run_sleep_consolidation_if_sleeping(ts)
+
             # 1. 可培养兴趣演化 + 7 天静默遗忘衰减
             if b.cfg.enable_interest_evolution:
                 if (ts - b._last_interest_decay_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS:
@@ -554,6 +610,8 @@ class LearningScheduler:
                     b._sync_reloaded_config()
                 if b.cfg.enable_auto_learning_loop:
                     await b.run_learning_tick()
+                else:
+                    self.run_sleep_consolidation_if_sleeping(int(time.time()))
                 if b.cfg.enable_bili_auto_browse:
                     try:
                         await b.run_bili_auto_browse_tick()

@@ -4,6 +4,14 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.6.4 | 2026-12-29 | 隐私膜、活体记忆与被动数据采集（schema v8）
+- **schema v8 增量迁移与 `summaries` 覆盖区间（Phase 1）**：新增 `memory_candidates`、`deep_memories`（含 `subject_user_id`）、`prospective_notes`、`relation_state`、`memory_tombstones` 五张表（统一 `session_id` 列名，`LATEST_SCHEMA_VERSION = 8`），并幂等为 `summaries` 新增 `covered_start_id` / `covered_end_id` 两列（`/总结` 自动填写，历史行保持 `NULL` 不回填）
+- **活体记忆、确定性关系与墓碑防复活仓库（Phase 2）**：新增 `core/memory/living_memory_store.py`（`LivingMemoryRepository`，挂载于 `MemoryStore.living`），强制公域写隔离（`relation_state`/`prospective_notes`/`memory_candidates` 物理拒写公域会话）、小纸条单域 ≤ 5 条与 3–7 天 TTL 钳制、0 LLM 确定性关系更新与 3 天半衰期摩擦衰减、撤回与墓碑单事务原子落盘及查询/候选入队前置防复活过滤
+- **结构性单向隐私膜（Phase 3）**：新增 `core/memory/privacy_membrane.py`（`PrivacyMembrane`）并接入 `reply_pipeline.py`，统一按 `ChannelProfile.memory_read_scope` 裁剪上下文读取：`PUBLIC_READONLY` 对所有私域表零查询、零注入，仅保留 `sanitized_source_platform == "public"` 的 `self_timeline` 经历并允许其单向回流私域；新表均为空时提示词与现网字节级一致，绝不触碰固定前缀缓存
+- **P1 休眠期分批巩固（Phase 4）**：新增 `core/simulation/sleep_consolidation.py`（0 LLM、显式 `now_ts: int` 满足全部 AST/正则守卫），在 `learning_scheduler.py` 休眠期以每批 20 条的独立小事务执行多证据跨日晋升、`needs_approval` 事务外返回、动态遗忘强化衰减、小纸条过期清理与墓碑联级失效；非公域群聊/私聊有效人类消息接入确定性 `record_relation_interaction`
+- **默认关闭的脱敏遥测与数据轨 D2 B 站热评被动采集（Phase 5）**：新增 `core/telemetry.py` 与 4 项热重载开关（`ENABLE_INTERACTION_TELEMETRY=false`、`TELEMETRY_TTL_DAYS=14`、`ENABLE_BILI_HOT_COMMENT_COLLECTION=false`、`BILI_HOT_COMMENT_TTL_DAYS=30`）；遥测仅落盘 9 个脱敏标量字段与首次启用懒生成的本地随机盐 `.salt`；D2 经 `VideoWatcherSkill` → `VideoWatcherReader` 复用已拉取的最多 8 条热评做 0 额外请求脱敏采集，均支持 TTL 清理与写盘失败静默降级
+- **归档与离线验收**：`v0.6.4_privacy_memory_plan.md` 已归档至 `docs/archive/`；`python tools/verify_offline.py` 全部通过（全量离线单测 **366 项**通过，全推送区间 Ruff、Ruff Format、Mypy 全绿）
+
 ## v0.6.3 | 2026-12-29 | 双尺度状态内核、施密特迟滞与全局注意力（schema v7）
 - **schema v7 增量迁移与零跳变回填（Phase 1）**：`global_state` 幂等新增 `mood_fast`、`mood_slow` 与 `activity_mode_since` 三列（`LATEST_SCHEMA_VERSION = 7`），并在同事务对已有 v6 实例无损回填 `mood_slow = mood, mood_fast = 0.0`；既有无关单测同步解除硬编码 schema 版本断言
 - **纯计算双尺度情绪方程与施密特迟滞（Phase 2）**：`core/persona/state_math.py` 落地快情绪（$\tau_{\text{fast}}=25\text{ min}$、`[-20, 20]` 钳制）+ 慢心境（$\tau_{\text{slow}}=360\text{ min}$、$\alpha=0.20$、解析均值 $\bar{E}_{\text{fast}}$、回归基线 $M_0=\text{mood\_baseline}+\text{tomorrow\_mood\_bias}$）稳态方程，以及直接驱动中文四档 `activity_mode`（`活跃`/`摸鱼`/`犯困`/`休眠`）的施密特迟滞双阈值与最小休眠时长（30 分钟）

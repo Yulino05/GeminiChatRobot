@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 7`），无需手动导入 `.sql` 文件。  
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 8`），无需手动导入 `.sql` 文件。  
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
 ---
@@ -34,7 +34,7 @@ python tools/reseal_persona.py
 ## 三、主记忆库：`instances/<instance_id>/memory.db`
 
 建表与迁移源码位置：
-- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 7`，`database.py` 仅管理连接与锁，不再承载 DDL）。
+- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 8`，`database.py` 仅管理连接与锁，不再承载 DDL）。
 - **迁移与恢复机制（v0.6.1 起）**：按版本号严格递增逐步骤在独立 `BEGIN IMMEDIATE` 事务内执行，失败仅回滚当前步骤；已有库（`version >= 5`）存在待升级步骤时自动先通过 `sqlite3.Connection.backup()` 备份至同目录 `backups/`（最多保留最近 3 份）；数据库版本低于 v5 或高于当前代码版本时均拒绝启动，防止静默损坏。
 
 ### 1. 基础对话与记忆表（v2，v5 起 `messages.message_id` 为 `TEXT`）
@@ -45,16 +45,16 @@ python tools/reseal_persona.py
 | `session_meta` | 各会话成长提炼与主人记忆同步的水位线 | `session_id` |
 | `user_profiles` | 按会话隔离的成员昵称、手动备注与自动提炼性格 | `(session_id, user_id)` |
 | `user_relations` | 按会话隔离的群友两两关系网 | `(session_id, user_a, user_b)`；索引 `(session_id, updated_at DESC)` |
-| `summaries` | `/总结` 生成的历史聊天总结归档 | `id` 自增；索引 `(session_id, created_at DESC)` |
+| `summaries` | `/总结` 生成的历史聊天总结归档（**v8 新增** `covered_start_id` / `covered_end_id` 覆盖消息 ID 区间，历史行保持 `NULL` 不回填） | `id` 自增；索引 `(session_id, created_at DESC)` |
 | `image_cache` | 跨会话共享的图片/表情包 SHA-256 识图描述缓存 | `sha256` |
 | `session_memes` | 按会话隔离的 `/学梗` 专属热梗词典 | `(session_id, keyword)` |
 | `owner_memories` | 主人全局深层记忆胶囊（支持私密隔离与纪念日 `MM-DD`） | `id` 自增；索引 `(owner_id, share_in_group, updated_at DESC)` |
 
-### 2. MUAI 生命体与跨平台资产表（v3、v4、v5、v6 & v7）
+### 2. MUAI 生命体与跨平台资产表（v3、v4、v5、v6、v7 & v8）
 
 | 表名 | 用途 | 主键 / 索引 |
 | :--- | :--- | :--- |
-| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 7`） | `version` |
+| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 8`） | `version` |
 | `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** + **v7 双尺度情绪与迟滞 3 字段**（`mood_fast`、`mood_slow`、`activity_mode_since`；v6→v7 迁移无损回填 `mood_slow = mood, mood_fast = 0.0`） | `id CHECK (id = 1)` |
 | `self_timeline` | 脱敏后的第一人称近期经历（`daily_diary`、`watched_video`、`fed_snack`、`drift_note` 等） | `id` 自增；索引 `(timestamp DESC, id DESC)`、`(event_type, timestamp DESC)` |
 | `interests` | 可培养兴趣与反回音室来源记录（含 7 天衰减与唤醒词导出） | `topic`；索引 `(score DESC, updated_at DESC)` |
@@ -62,6 +62,11 @@ python tools/reseal_persona.py
 | `identity_links` | **v5 新增**：默认关闭的跨平台身份映射表（仅通过独立 `IdentityLinkRepository` 访问，支持显式验证与保留历史撤销） | `link_id` 自增；部分唯一索引 `(platform, user_id) WHERE revoked_at IS NULL`；索引 `(identity_id, updated_at DESC)`、`(platform, user_id, revoked_at)` |
 | `scope_runtime_state` | **v6 新增**：跨重启公域风控运行态（UTC 墙钟秒冷却/熔断截止、连续失败计数、本地日历日配额、单线程止损轮次，单事务双行原子写回） | `session_id`（`{platform}:feed:risk_global` / `{platform}:thread:{opaque_key}`） |
 | `outbound_intents` | **v6 新增**：实弹出站幂等预占与崩溃防重发日志（`pending`/`sent`/`failed`/`aborted`，重启遗留 `pending` 自动转 `aborted` 不可重发） | `intent_key`；索引 `(platform, status, created_at DESC)`、`(session_id, created_at DESC)` |
+| `memory_candidates` | **v8 新增**：候选深层记忆暂存队列（支持多证据合并、墓碑前置拦截与 P1 休眠期分批晋升/审批分流） | `id` 自增；索引 `(session_id, status, updated_at DESC)` |
+| `deep_memories` | **v8 新增**：可追溯、可撤回的深层记忆（含 `subject_user_id`、`recall_count`、`retention_weight` 动态衰减权重） | `id` 自增；索引 `(session_id, status, retention_weight DESC)`、`(subject_user_id, status)` |
+| `prospective_notes` | **v8 新增**：按 `session_id` 严格隔离的前瞻小纸条（单域活跃上限 5 条、TTL 3–7 天、单次提及归档 `done`） | `id` 自增；索引 `(session_id, status, expires_at ASC)` |
+| `relation_state` | **v8 新增**：机器人 ↔ 某用户的纯本地确定性数值关系（`familiarity` / `affinity` / `recent_friction`，0 LLM、公域物理禁写） | `(session_id, user_id)` |
+| `memory_tombstones` | **v8 新增**：撤回/删除防复活墓碑（含归一化 `content_hash`，查询/候选入队/休眠巩固均自动过滤） | `id` 自增；索引 `(target_table, target_id)`、`(content_hash)` |
 
 ### 3. 核心表完整 DDL 参考
 
@@ -182,3 +187,5 @@ CREATE INDEX IF NOT EXISTS idx_kb_chunks_path
 - `bot.lock`：OS 级单实例进程锁，防止误双开重复回复。
 - `bili_credentials.json`：B 站独立小号登录凭证（JSON，由 `tools/bili_login.py` 原子写入或手动配置）。
 - `bili_processed.json`：外设跨重启已处理事件防重表（JSON，由 `adapters/common/dedup.py` 维护，默认保留最近 10,000 条）。
+- `telemetry/`（默认关闭不创建）：启用 `ENABLE_INTERACTION_TELEMETRY=true` 后按 UTC 日期分片保存脱敏标量遥测 `telemetry_YYYY-MM-DD.jsonl` 与本地随机盐 `.salt`（按 `TELEMETRY_TTL_DAYS` 自动清理）。
+- `datasets/`（默认关闭不创建）：启用 `ENABLE_BILI_HOT_COMMENT_COLLECTION=true` 后按 UTC 日期分片保存数据轨 D2 脱敏 B 站热评 `bili_hot_comments_YYYY-MM-DD.jsonl`（按 `BILI_HOT_COMMENT_TTL_DAYS` 自动清理）。

@@ -601,6 +601,17 @@ class TriggerPolicy:
             ),
             engaged=is_direct_signal,
         )
+        if not is_public and not is_peer_bot:
+            living_repo = getattr(b.memory, "living", None)
+            if living_repo is not None:
+                try:
+                    living_repo.record_relation_interaction(
+                        msg.session_id,
+                        msg.user_id,
+                        now_ts=msg.created_at,
+                    )
+                except Exception as exc:
+                    logger.debug("更新群聊关系状态失败（已忽略）: %s", exc)
         is_followup = b.interjection.is_in_active_window(
             msg.session_id, b.cfg.active_chat_window_seconds
         )

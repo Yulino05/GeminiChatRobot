@@ -104,6 +104,17 @@ async def dispatch_private_message(
             is_direct_call=True,
         )
     )
+    if not adapter.capabilities.is_public_channel:
+        living_repo = getattr(brain.memory, "living", None)
+        if living_repo is not None:
+            try:
+                living_repo.record_relation_interaction(
+                    session_id,
+                    msg.user_id,
+                    now_ts=msg.created_at,
+                )
+            except Exception as exc:
+                logger.debug("更新私聊关系状态失败（已忽略）: %s", exc)
     if is_owner_dm(session_id, brain.cfg.owner_users):
         brain.lifecycle_scheduler.on_user_reply(msg.created_at)
     global_attention = getattr(brain, "global_attention", None)

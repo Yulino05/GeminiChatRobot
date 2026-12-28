@@ -15,6 +15,7 @@ from core.config_values import (
     PathConfig,
     PlatformConfig,
     SafetyConfig,
+    TelemetryConfig,
     read_env_file,
 )
 
@@ -213,6 +214,125 @@ class TestConfigHotReload(unittest.TestCase):
                 self.assertTrue(brain_cfg.reload_if_changed())
                 brain._sync_reloaded_config()
                 self.assertEqual(brain.state_engine.state_kernel_mode, "dual_scale")
+            finally:
+                if brain is not None:
+                    asyncio.run(brain.shutdown())
+                clear_readonly_tree(root)
+
+    def test_telemetry_and_d2_hot_comment_config_defaults_clamping_and_hot_reload(self) -> None:
+        import asyncio
+
+        from core.brain import BotBrain
+        from core.config import FOODS_PATH
+        from tests.support import (
+            FIXTURE_INSTANCE_ID,
+            FIXTURE_PERSONAS_DIR,
+            clear_readonly_tree,
+            seal_fixture_instance,
+        )
+
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("ENABLE_INTERACTION_TELEMETRY=false", example)
+        self.assertIn("TELEMETRY_TTL_DAYS=14", example)
+        self.assertIn("ENABLE_BILI_HOT_COMMENT_COLLECTION=false", example)
+        self.assertIn("BILI_HOT_COMMENT_TTL_DAYS=30", example)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = root / ".env"
+            env.write_text("", encoding="utf-8")
+            cfg = Settings(env_path=env, runtime_dir=root / "runtime")
+
+            # 1) 默认最保守关闭，TTL 默认 14 / 30
+            self.assertFalse(cfg.enable_interaction_telemetry)
+            self.assertEqual(cfg.telemetry_ttl_days, 14)
+            self.assertFalse(cfg.enable_bili_hot_comment_collection)
+            self.assertEqual(cfg.bili_hot_comment_ttl_days, 30)
+            self.assertIsInstance(cfg.telemetry_config, TelemetryConfig)
+            self.assertEqual(
+                cfg.telemetry_config,
+                TelemetryConfig(
+                    enable_interaction_telemetry=False,
+                    telemetry_ttl_days=14,
+                    enable_bili_hot_comment_collection=False,
+                    bili_hot_comment_ttl_days=30,
+                ),
+            )
+
+            # 2) 上下界越界钳制：TELEMETRY_TTL_DAYS in [1, 90]，BILI_HOT_COMMENT_TTL_DAYS in [1, 180]
+            time.sleep(0.05)
+            env.write_text(
+                "ENABLE_INTERACTION_TELEMETRY=true\n"
+                "TELEMETRY_TTL_DAYS=999\n"
+                "ENABLE_BILI_HOT_COMMENT_COLLECTION=true\n"
+                "BILI_HOT_COMMENT_TTL_DAYS=-5\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertTrue(cfg.enable_interaction_telemetry)
+            self.assertEqual(cfg.telemetry_ttl_days, 90)
+            self.assertTrue(cfg.enable_bili_hot_comment_collection)
+            self.assertEqual(cfg.bili_hot_comment_ttl_days, 1)
+
+            time.sleep(0.05)
+            env.write_text(
+                "TELEMETRY_TTL_DAYS=0\nBILI_HOT_COMMENT_TTL_DAYS=365\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.telemetry_ttl_days, 1)
+            self.assertEqual(cfg.bili_hot_comment_ttl_days, 180)
+
+            # 非法非数字值回退保留当前有效值
+            time.sleep(0.05)
+            env.write_text(
+                "TELEMETRY_TTL_DAYS=not_an_int\nBILI_HOT_COMMENT_TTL_DAYS=bad_val\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.telemetry_ttl_days, 1)
+            self.assertEqual(cfg.bili_hot_comment_ttl_days, 180)
+
+            # 3) BotBrain 挂载与 _sync_reloaded_config 热同步，且默认关闭零创建 runtime 子目录
+            env.write_text("", encoding="utf-8")
+            cl_path = root / "CHANGELOG.md"
+            cl_path.write_text("## v0.6.4 | 2026-12-29 | 测试\n- ok\n", encoding="utf-8")
+            inst_dir = root / "instances"
+            brain_runtime = root / "brain_runtime"
+            brain: BotBrain | None = None
+            try:
+                seal_fixture_instance(inst_dir)
+                brain_cfg = Settings(
+                    env_path=env,
+                    runtime_dir=brain_runtime,
+                    knowledge_db_path=root / "knowledge.db",
+                    changelog_path=cl_path,
+                    stickers_dir=root / "stickers",
+                    foods_path=FOODS_PATH,
+                    personas_dir=FIXTURE_PERSONAS_DIR,
+                    instances_dir=inst_dir,
+                    active_instance_id=FIXTURE_INSTANCE_ID,
+                )
+                brain = BotBrain(brain_cfg)
+                self.assertFalse(brain.telemetry_writer.enabled)
+                self.assertFalse(brain.bili_hot_comment_collector.enabled)
+                self.assertFalse((brain_runtime / "telemetry").exists())
+                self.assertFalse((brain_runtime / "datasets").exists())
+
+                time.sleep(0.05)
+                env.write_text(
+                    "ENABLE_INTERACTION_TELEMETRY=true\n"
+                    "TELEMETRY_TTL_DAYS=21\n"
+                    "ENABLE_BILI_HOT_COMMENT_COLLECTION=true\n"
+                    "BILI_HOT_COMMENT_TTL_DAYS=45\n",
+                    encoding="utf-8",
+                )
+                self.assertTrue(brain_cfg.reload_if_changed())
+                brain._sync_reloaded_config()
+                self.assertTrue(brain.telemetry_writer.enabled)
+                self.assertEqual(brain.telemetry_writer.ttl_days, 21)
+                self.assertTrue(brain.bili_hot_comment_collector.enabled)
+                self.assertEqual(brain.bili_hot_comment_collector.ttl_days, 45)
             finally:
                 if brain is not None:
                     asyncio.run(brain.shutdown())

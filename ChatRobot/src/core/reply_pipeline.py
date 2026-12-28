@@ -29,6 +29,7 @@ from core.pacing import (
 from core.persona.state_math import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
 from core.protocol import (
     ChannelAdapter,
+    ChannelProfile,
     IncomingMessage,
     MemoryReadScope,
     PublishGate,
@@ -42,6 +43,7 @@ from core.reply_context import (
 )
 from core.reply_context import memory_event_is_related as _memory_event_is_related
 from core.reply_context import strip_orphan_backticks as _strip_orphan_backticks
+from core.simulation import evaluate_provocation
 from skills import SkillPromptInjection
 
 if TYPE_CHECKING:
@@ -291,7 +293,7 @@ class ReplyPipeline:
         is_followup: bool,
         started_at: float,
         llm_tail: str = "",
-    ) -> None:
+    ) -> bool:
         b = self._brain
         last_item = items[-1]
         target_id = last_item.target_id
@@ -299,7 +301,7 @@ class ReplyPipeline:
         raw_reply = _strip_orphan_backticks(raw_reply)
         if allow_pass and is_pass_reply(raw_reply):
             logger.info("[%s] 随机插话命中但 AI 判断无需插嘴 ([PASS])，默默潜水", session_id)
-            return
+            return False
 
         reply_text, sticker_category = extract_sticker_tag(
             raw_reply, available_stickers, sticker_manager=b.stickers
@@ -309,7 +311,7 @@ class ReplyPipeline:
         if not reply_text and (sticker_path is None or not sticker_category):
             if not is_direct and not is_private:
                 logger.info("[%s] 随机插话解析结果为空，跳过本次回复", session_id)
-                return
+                return False
             reply_text = "呜喵？"
 
         scope = SessionScope(
@@ -428,6 +430,48 @@ class ReplyPipeline:
             preview,
             tail_suffix,
         )
+        return sent_msg_id is not None
+
+    def _record_flush_telemetry(
+        self,
+        *,
+        session_id: SessionId,
+        channel_profile: ChannelProfile,
+        state_snapshot: Any,
+        current_content: str,
+        replied: bool,
+    ) -> None:
+        b = self._brain
+        telemetry_writer = getattr(b, "telemetry_writer", None)
+        if telemetry_writer is None or not getattr(telemetry_writer, "enabled", False):
+            return
+        try:
+            global_attn = getattr(b, "global_attention", None)
+            attn_load = (
+                float(global_attn.get_snapshot().attention_load) if global_attn is not None else 0.0
+            )
+            prov_score = (
+                evaluate_provocation(
+                    current_content,
+                    profile=channel_profile,
+                    threshold=float(getattr(b.cfg, "bili_provocation_threshold", 0.6)),
+                    rules_path=getattr(b.cfg, "provocation_rules_path", None),
+                ).score
+                if channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+                else 0.0
+            )
+            telemetry_writer.record(
+                session_id=session_id,
+                interaction_mode=channel_profile.interaction_mode.value,
+                activity_mode=str(getattr(state_snapshot, "activity_mode", "unknown")),
+                mood_fast=float(getattr(state_snapshot, "mood_fast", 0.0)),
+                mood_slow=float(getattr(state_snapshot, "mood_slow", 60.0)),
+                attention_load=attn_load,
+                provocation_score=prov_score,
+                replied=replied,
+            )
+        except Exception as exc:
+            logger.debug("运行遥测打点忽略异常: %s", type(exc).__name__)
 
     async def flush_burst(
         self,
@@ -834,6 +878,13 @@ class ReplyPipeline:
                 has_images=bool(prepared_images),
                 started_at=started_at,
             ):
+                self._record_flush_telemetry(
+                    session_id=session_id,
+                    channel_profile=channel_profile,
+                    state_snapshot=state_snapshot,
+                    current_content=summary.current_content,
+                    replied=True,
+                )
                 return
 
             llm_tail = ""
@@ -843,7 +894,7 @@ class ReplyPipeline:
                 else:
                     llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s)"
 
-            await self.deliver_reply_and_record(
+            replied = await self.deliver_reply_and_record(
                 adapter=adapter,
                 session_id=session_id,
                 items=items,
@@ -857,4 +908,11 @@ class ReplyPipeline:
                 is_followup=is_followup,
                 started_at=started_at,
                 llm_tail=llm_tail,
+            )
+            self._record_flush_telemetry(
+                session_id=session_id,
+                channel_profile=channel_profile,
+                state_snapshot=state_snapshot,
+                current_content=summary.current_content,
+                replied=replied,
             )

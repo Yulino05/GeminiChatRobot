@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +79,9 @@ _KEYFRAME_MAX_DURATION_SEC: int = 30 * 60
 _KEYFRAME_MAX_TOTAL_SECONDS: float = 30.0
 
 
-def build_keyframe_collage(frame_bytes_list: Sequence[bytes], *, max_frames: int = 4) -> PreparedImage | None:
+def build_keyframe_collage(
+    frame_bytes_list: Sequence[bytes], *, max_frames: int = 4
+) -> PreparedImage | None:
     """将最多 4 张视频关键帧拼接为单张紧凑 JPEG（2x2 或横向拼图），复用 core/media.py 视觉规范。"""
     images: list[Image.Image] = []
     for raw in list(frame_bytes_list)[: max(1, int(max_frames))]:
@@ -292,13 +294,17 @@ class VideoWatcherReader:
         summary_caller: SummaryCaller | None = None,
         llm_timeout_seconds: float = 20.0,
         prompt_path: Path | str | None = None,
+        comment_collector: Callable[[str, Sequence[SourceComment]], Any] | None = None,
     ) -> None:
         self.client = client
         self.assets = assets
         self.timeline = timeline
         self._summary_caller = summary_caller
         self.llm_timeout_seconds = max(3.0, float(llm_timeout_seconds))
-        self.prompt_path: Path = Path(prompt_path) if prompt_path is not None else VIDEO_WATCHER_PROMPT_PATH
+        self.prompt_path: Path = (
+            Path(prompt_path) if prompt_path is not None else VIDEO_WATCHER_PROMPT_PATH
+        )
+        self._comment_collector = comment_collector
 
     async def read_video(
         self,
@@ -342,6 +348,12 @@ class VideoWatcherReader:
                 raise
             comments = []
 
+        if comments and self._comment_collector is not None:
+            try:
+                self._comment_collector(source_ref.source_id, comments[:8])
+            except Exception as exc:
+                logger.debug("视频热评被动采集回调异常（已忽略）: %s", type(exc).__name__)
+
         # Tier 2 可选 ffmpeg 关键帧（仅在无字幕且显式允许时尝试，未装 ffmpeg 自动降级）
         keyframe_images: list[PreparedImage] = []
         if allow_tier2_keyframes and not subtitles and tier2_media_source:
@@ -382,14 +394,14 @@ class VideoWatcherReader:
                     summary_text = str(raw.get("summary") or "").strip()
                     raw_hooks = raw.get("hooks") or []
                     if isinstance(raw_hooks, list):
-                        hooks = tuple(
-                            str(h).strip()[:40] for h in raw_hooks if str(h).strip()
-                        )[:3]
+                        hooks = tuple(str(h).strip()[:40] for h in raw_hooks if str(h).strip())[:3]
                 elif isinstance(raw, str) and raw.strip():
                     summary_text = raw.strip()[:260]
                 analysis_succeeded = bool(summary_text)
             except Exception as exc:
-                logger.warning("视频客观汇总 LLM 调用失败，降级为标题+简介 (%s): %s", source_ref.source_id, exc)
+                logger.warning(
+                    "视频客观汇总 LLM 调用失败，降级为标题+简介 (%s): %s", source_ref.source_id, exc
+                )
                 analysis_succeeded = False
 
         if not summary_text:

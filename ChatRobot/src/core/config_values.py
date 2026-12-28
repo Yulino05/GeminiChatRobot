@@ -263,11 +263,20 @@ def _parse_group_float_map(
     return result
 
 
-def _safe_int(raw: str, fallback: int, field_name: str, min_val: int = 1) -> int:
+def _safe_int(
+    raw: str,
+    fallback: int,
+    field_name: str,
+    min_val: int = 1,
+    max_val: int | None = None,
+) -> int:
     if not raw.strip():
         return fallback
     try:
-        return max(min_val, int(raw.strip()))
+        value = max(min_val, int(raw.strip()))
+        if max_val is not None:
+            value = min(max_val, value)
+        return value
     except ValueError:
         logger.warning(".env 中 %s=%r 不是有效整数，保留旧值 %d", field_name, raw, fallback)
         return fallback
@@ -354,6 +363,8 @@ class PlatformConfig:
     bili_approval_ttl_seconds: int = 21600
     bili_provocation_threshold: float = 0.6
     risk_kernel_mode: str = "shadow"
+    enable_bili_hot_comment_collection: bool = False
+    bili_hot_comment_ttl_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -405,3 +416,13 @@ class SafetyConfig:
     random_listen_roll_cooldown_seconds: float
     listen_max_duty_cycle: float
     dormant_ring_buffer_size: int
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    """脱敏运行遥测与数据轨 D2 被动采集配置快照。"""
+
+    enable_interaction_telemetry: bool = False
+    telemetry_ttl_days: int = 14
+    enable_bili_hot_comment_collection: bool = False
+    bili_hot_comment_ttl_days: int = 30

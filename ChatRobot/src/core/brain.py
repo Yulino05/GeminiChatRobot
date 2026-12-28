@@ -76,6 +76,7 @@ from core.profile_growth import ProfileGrowthService
 from core.protocol import ChannelAdapter, IncomingMessage
 from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
 from core.simulation import GlobalAttentionTracker
+from core.telemetry import BiliHotCommentCollector, TelemetryWriter
 from core.trigger_policy import TriggerPolicy
 from platform_constants import BILI_PLATFORM_NAME
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
@@ -229,12 +230,23 @@ class BotBrain:
             headers={"User-Agent": f"JiqimaoBot/{self.changelog.get_current_version()}"},
             timeout=_HTTP_TIMEOUT_SECONDS,
         )
+        self.telemetry_writer = TelemetryWriter(
+            cfg.runtime_dir / "telemetry",
+            enabled=cfg.enable_interaction_telemetry,
+            ttl_days=cfg.telemetry_ttl_days,
+        )
+        self.bili_hot_comment_collector = BiliHotCommentCollector(
+            cfg.runtime_dir / "datasets",
+            enabled=cfg.enable_bili_hot_comment_collection,
+            ttl_days=cfg.bili_hot_comment_ttl_days,
+        )
         # 注册跨平台视频阅读技能（仅通过 SkillRegistry 接入，不直接 import integrations/bilibili）
         self._video_watcher_skill = VideoWatcherSkill(
             cfg=cfg,
             llm=self.llm,
             memory=self.memory,
             client=video_source_client,
+            comment_collector=self.bili_hot_comment_collector.collect,
         )
         self.skills.register(self._video_watcher_skill)
 
@@ -509,6 +521,14 @@ class BotBrain:
             roll_cooldown_seconds=self.cfg.random_listen_roll_cooldown_seconds,
             max_duty_cycle=self.cfg.listen_max_duty_cycle,
             ring_buffer_size=self.cfg.dormant_ring_buffer_size,
+        )
+        self.telemetry_writer.update_config(
+            enabled=self.cfg.enable_interaction_telemetry,
+            ttl_days=self.cfg.telemetry_ttl_days,
+        )
+        self.bili_hot_comment_collector.update_config(
+            enabled=self.cfg.enable_bili_hot_comment_collection,
+            ttl_days=self.cfg.bili_hot_comment_ttl_days,
         )
         if self.cfg.enable_satiety and "feed_bot_ai" not in self.actions.list_tool_names():
             self.actions.register(

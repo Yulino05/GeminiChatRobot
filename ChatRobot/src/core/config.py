@@ -15,6 +15,7 @@ from core.config_values import (
     PathConfig,
     PlatformConfig,
     SafetyConfig,
+    TelemetryConfig,
     _parse_bool,
     _parse_float_range,
     _parse_group_float_map,
@@ -301,6 +302,10 @@ class Settings:
     max_images_per_request: int = 3
     auto_caption_images: bool = False
     enable_token_ledger: bool = False
+    enable_interaction_telemetry: bool = False
+    telemetry_ttl_days: int = 14
+    enable_bili_hot_comment_collection: bool = False
+    bili_hot_comment_ttl_days: int = 30
     llm_error_notify_owner: bool = True
     llm_error_notify_cooldown_seconds: float = 60.0
 
@@ -372,6 +377,8 @@ class Settings:
             bili_approval_ttl_seconds=self.bili_approval_ttl_seconds,
             bili_provocation_threshold=self.bili_provocation_threshold,
             risk_kernel_mode=self.risk_kernel_mode,
+            enable_bili_hot_comment_collection=self.enable_bili_hot_comment_collection,
+            bili_hot_comment_ttl_days=self.bili_hot_comment_ttl_days,
         )
 
     @property
@@ -423,6 +430,16 @@ class Settings:
             random_listen_roll_cooldown_seconds=self.random_listen_roll_cooldown_seconds,
             listen_max_duty_cycle=self.listen_max_duty_cycle,
             dormant_ring_buffer_size=self.dormant_ring_buffer_size,
+        )
+
+    @property
+    def telemetry_config(self) -> TelemetryConfig:
+        """返回脱敏运行遥测与数据轨 D2 采集域的只读配置快照。"""
+        return TelemetryConfig(
+            enable_interaction_telemetry=self.enable_interaction_telemetry,
+            telemetry_ttl_days=self.telemetry_ttl_days,
+            enable_bili_hot_comment_collection=self.enable_bili_hot_comment_collection,
+            bili_hot_comment_ttl_days=self.bili_hot_comment_ttl_days,
         )
 
     def _get_env_mtime_ns(self) -> int:
@@ -1005,6 +1022,28 @@ class Settings:
         self.enable_token_ledger = _parse_bool(
             env.get("ENABLE_TOKEN_LEDGER", ""),
             default=False,
+        )
+        self.enable_interaction_telemetry = _parse_bool(
+            env.get("ENABLE_INTERACTION_TELEMETRY", ""),
+            default=False,
+        )
+        self.telemetry_ttl_days = _safe_int(
+            env.get("TELEMETRY_TTL_DAYS", ""),
+            fallback=self.telemetry_ttl_days,
+            field_name="TELEMETRY_TTL_DAYS",
+            min_val=1,
+            max_val=90,
+        )
+        self.enable_bili_hot_comment_collection = _parse_bool(
+            env.get("ENABLE_BILI_HOT_COMMENT_COLLECTION", ""),
+            default=False,
+        )
+        self.bili_hot_comment_ttl_days = _safe_int(
+            env.get("BILI_HOT_COMMENT_TTL_DAYS", ""),
+            fallback=self.bili_hot_comment_ttl_days,
+            field_name="BILI_HOT_COMMENT_TTL_DAYS",
+            min_val=1,
+            max_val=180,
         )
         self.llm_error_notify_owner = _parse_bool(
             env.get("LLM_ERROR_NOTIFY_OWNER", ""),
