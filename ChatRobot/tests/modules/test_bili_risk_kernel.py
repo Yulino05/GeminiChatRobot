@@ -120,7 +120,7 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
             memory = MemoryStore(root / "memory.db")
             try:
                 self.assertEqual(memory.db.schema_version, LATEST_SCHEMA_VERSION)
-                self.assertEqual(LATEST_SCHEMA_VERSION, 6)
+                self.assertGreaterEqual(LATEST_SCHEMA_VERSION, 6)
                 brain = _AutoReplyPublicBrain(memory)
 
                 def _make_adapter(http_client: httpx.AsyncClient) -> BilibiliAdapter:

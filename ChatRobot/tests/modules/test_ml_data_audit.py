@@ -23,7 +23,7 @@ from tools.ml_data_audit import (
 )
 
 import tests  # noqa: F401
-from core.memory import MemoryStore, ScopeRuntimeState
+from core.memory import LATEST_SCHEMA_VERSION, MemoryStore, ScopeRuntimeState
 
 CHATROBOT_ROOT = Path(__file__).resolve().parents[2]
 AUDIT_SCRIPT_PATH = CHATROBOT_ROOT / "tools" / "ml_data_audit.py"
@@ -310,8 +310,8 @@ class TestMlDataAuditPhase6(unittest.TestCase):
                     "timeline_by_type",
                 }
                 self.assertEqual(set(payload.keys()), expected_top_keys)
-                self.assertEqual(payload["schema_version"], 6)
-                self.assertEqual(report.schema_version, 6)
+                self.assertEqual(payload["schema_version"], LATEST_SCHEMA_VERSION)
+                self.assertEqual(report.schema_version, LATEST_SCHEMA_VERSION)
 
                 buckets = {
                     (b["platform"], b["session_kind"], b["role"]): b

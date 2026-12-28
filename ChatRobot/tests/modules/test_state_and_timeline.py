@@ -476,12 +476,49 @@ class TestStateAndTimeline(unittest.TestCase):
             store, engine = self._make_engine(td)
             try:
                 self.assertEqual(store.db.schema_version, LATEST_SCHEMA_VERSION)
-                self.assertGreaterEqual(store.db.schema_version, 4)
+                self.assertGreaterEqual(store.db.schema_version, 7)
                 st = engine.get_state()
                 self.assertAlmostEqual(st.satiety, DEFAULT_SATIETY)
                 self.assertEqual(st.last_fed_at, 0)
                 self.assertEqual(st.last_food, "")
                 self.assertEqual(st.satiety_updated_at, 0)
+                self.assertAlmostEqual(st.mood_fast, 0.0)
+                self.assertAlmostEqual(st.mood_slow, engine.knobs.mood_baseline)
+                self.assertGreater(st.activity_mode_since, 0)
+            finally:
+                store.close()
+
+    def test_v7_dual_scale_state_columns_persistence_and_clamping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, engine = self._make_engine(td)
+            try:
+                st = engine.get_state()
+                st.mood_fast = -12.5
+                st.mood_slow = 68.5
+                st.activity_mode_since = 1_700_123_456
+                engine.save_state(st)
+
+                reloaded = StateEngine(store.db, knobs=engine.knobs).get_state()
+                self.assertAlmostEqual(reloaded.mood_fast, -12.5)
+                self.assertAlmostEqual(reloaded.mood_slow, 68.5)
+                self.assertEqual(reloaded.activity_mode_since, 1_700_123_456)
+
+                # 验证上下界钳制：mood_fast [-20, 20]、mood_slow [0, 100]、activity_mode_since >= 0
+                reloaded.mood_fast = 99.0
+                reloaded.mood_slow = 150.0
+                reloaded.activity_mode_since = -42
+                engine.save_state(reloaded)
+                clamped_high = engine.get_state()
+                self.assertAlmostEqual(clamped_high.mood_fast, 20.0)
+                self.assertAlmostEqual(clamped_high.mood_slow, 100.0)
+                self.assertEqual(clamped_high.activity_mode_since, 0)
+
+                clamped_high.mood_fast = -99.0
+                clamped_high.mood_slow = -15.0
+                engine.save_state(clamped_high)
+                clamped_low = engine.get_state()
+                self.assertAlmostEqual(clamped_low.mood_fast, -20.0)
+                self.assertAlmostEqual(clamped_low.mood_slow, 0.0)
             finally:
                 store.close()
 

@@ -297,6 +297,36 @@ def _apply_v6_public_risk_kernel(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_V7_GLOBAL_STATE_COLUMN_SPECS: tuple[tuple[str, str], ...] = (
+    ("mood_fast", "REAL NOT NULL DEFAULT 0.0"),
+    ("mood_slow", "REAL NOT NULL DEFAULT 60.0"),
+    ("activity_mode_since", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _apply_v7_dual_scale_state(conn: sqlite3.Connection) -> None:
+    """执行 v7 双尺度状态内核增量列扩展与 v6 -> v7 无损回填。"""
+    existing_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(global_state)").fetchall()
+    }
+    for col_name, col_ddl in _V7_GLOBAL_STATE_COLUMN_SPECS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE global_state ADD COLUMN {col_name} {col_ddl}")
+    conn.execute(
+        """
+        UPDATE global_state
+        SET mood_slow = mood,
+            mood_fast = 0.0,
+            activity_mode_since = CASE
+                WHEN activity_mode_since > 0 THEN activity_mode_since
+                WHEN updated_at > 0 THEN updated_at
+                ELSE 0
+            END
+        WHERE id = 1
+        """
+    )
+
+
 def validate_migration_steps(steps: Sequence[MigrationStep]) -> tuple[MigrationStep, ...]:
     """校验迁移步骤列表非空、名称有效且版本号严格单调递增（禁止重复或乱序）。"""
     normalized = tuple(steps)
@@ -329,6 +359,11 @@ _PRODUCTION_MIGRATION_STEPS: tuple[MigrationStep, ...] = (
         version=6,
         name="v6_public_risk_kernel_runtime_state",
         apply=_apply_v6_public_risk_kernel,
+    ),
+    MigrationStep(
+        version=7,
+        name="v7_dual_scale_state_kernel",
+        apply=_apply_v7_dual_scale_state,
     ),
 )
 

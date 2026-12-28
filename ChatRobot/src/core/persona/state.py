@@ -45,6 +45,9 @@ class GlobalStateSnapshot:
     last_fed_at: int = 0
     last_food: str = ""
     satiety_updated_at: int = 0
+    mood_fast: float = 0.0
+    mood_slow: float = 60.0
+    activity_mode_since: int = 0
 
 
 @dataclass(frozen=True)
@@ -120,10 +123,17 @@ class StateEngine:
                         owner_signal_note, owner_signal_expires_ts,
                         consecutive_ignored, last_proactive_ts,
                         last_reflection_ts, last_drift_check_ts, updated_at,
-                        satiety, last_fed_at, last_food, satiety_updated_at
-                    ) VALUES (1, ?, 80.0, 80.0, '活跃', 0, 0.0, '', NULL, 0, 0, 0, 0, 0, ?, ?, 0, '', 0)
+                        satiety, last_fed_at, last_food, satiety_updated_at,
+                        mood_fast, mood_slow, activity_mode_since
+                    ) VALUES (1, ?, 80.0, 80.0, '活跃', 0, 0.0, '', NULL, 0, 0, 0, 0, 0, ?, ?, 0, '', 0, 0.0, ?, ?)
                     """,
-                    (self.knobs.mood_baseline, now, _state_math.DEFAULT_SATIETY),
+                    (
+                        self.knobs.mood_baseline,
+                        now,
+                        _state_math.DEFAULT_SATIETY,
+                        self.knobs.mood_baseline,
+                        now,
+                    ),
                 )
 
     def get_state(self) -> GlobalStateSnapshot:
@@ -152,6 +162,9 @@ class StateEngine:
             last_fed_at=int(row["last_fed_at"] or 0) if "last_fed_at" in keys else 0,
             last_food=str(row["last_food"] or "") if "last_food" in keys else "",
             satiety_updated_at=int(row["satiety_updated_at"] or 0) if "satiety_updated_at" in keys else 0,
+            mood_fast=float(row["mood_fast"]) if "mood_fast" in keys and row["mood_fast"] is not None else 0.0,
+            mood_slow=float(row["mood_slow"]) if "mood_slow" in keys and row["mood_slow"] is not None else float(row["mood"]),
+            activity_mode_since=int(row["activity_mode_since"] or 0) if "activity_mode_since" in keys else 0,
         )
 
     @staticmethod
@@ -350,7 +363,10 @@ class StateEngine:
                     satiety = ?,
                     last_fed_at = ?,
                     last_food = ?,
-                    satiety_updated_at = ?
+                    satiety_updated_at = ?,
+                    mood_fast = ?,
+                    mood_slow = ?,
+                    activity_mode_since = ?
                 WHERE id = 1
                 """,
                 (
@@ -372,6 +388,9 @@ class StateEngine:
                     max(0, int(state.last_fed_at)),
                     (state.last_food or "").strip()[:_state_math.MAX_LAST_FOOD_CHARS],
                     max(0, int(state.satiety_updated_at)),
+                    _state_math._clamp(state.mood_fast, -20.0, 20.0),
+                    _state_math._clamp(state.mood_slow, 0.0, 100.0),
+                    max(0, int(state.activity_mode_since)),
                 ),
             )
 
