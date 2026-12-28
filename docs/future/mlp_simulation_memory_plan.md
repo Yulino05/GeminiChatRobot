@@ -2,6 +2,7 @@
 
 > **文档定位**：合并并取代原有 `legacy_mlp_plan.md`、`future_local_mlp_memory_plan.md` 与 `future_mlp_simulation_architecture_plan.md`，作为 MUAI 未来拟人化与准数字生命演进的唯一架构蓝图[cite: 1]。  
 > **状态**：未来版本候选，按本文替换迁移方案严格逐 Phase 推进，一次仅交付一个 Phase，完成验收前保留可回退入口[cite: 1]。  
+> **总纲优先级**：跨平台 `ChannelProfile`、单向隐私膜、平台 Adapter 与核心风控分工以《MUAI 跨平台单一生命体神经仿真与记忆架构设计书》为唯一事实来源。本计划保留状态、记忆和神经替换步骤，遇到跨平台细则冲突时按总纲执行。
 > **修订日期**：2026-12-28
 
 ---
@@ -23,7 +24,7 @@
 
 ### 不可逾越的红线（Non-Goals）
 
-* **不接管硬风控**：公域物理隔离（`is_public_channel=True`）、黑白名单、B 站 412 熔断、P1 低精力休眠拦截、显式斜杠指令路由与 `PublishGate` 100% 归确定性代码管辖；公域渠道进入 `neural/` 前直接短路跳过 MLP-B 插嘴与私密写入。
+* **不接管硬风控**：公域隐私隔离（`is_public_channel=True`）、黑白名单、平台风险事件、P1 低精力休眠拦截、显式斜杠指令路由与 `PublishGate` 100% 归确定性代码管辖。公域进入 `neural/` 前必须短路私域读取、私密写入和未授权发布，但允许按 `ChannelProfile` 运行受限的 `PerceptionFrame`、MLP-A 兴趣匹配和 `provocation` 风险筛查；`public_comment` 的 MLP-B 只能由专用平台适配器显式启用。
 * **不新增并行群聊触发链**：不另起与 `TriggerPolicy`、`ListeningWindowManager` 平行的状态或触发系统，仿真状态机只扩展既有链路的社交参与、注意力与动作预算能力。
 * **不做无约束自由自我改写**：严禁自动修改只读 `id_snapshot.md` 核心人设，不引入高耗 Token 的后台自由意识流或无监督日记自我重写。
 * **不污染运行时依赖与生产库**：`ChatRobot/` 线上推理仅允许依赖 `numpy`（必选）及 `onnxruntime` + `tokenizers`（可选扩展，缺失静默降级）；PyTorch 仅限 `tools/` 离线训练脚本；所有单测严禁触碰生产 `memory.db` 或发起真实外网/大模型请求[cite: 1]。
@@ -105,13 +106,23 @@
 
 ## 三、本地神经推理底座（`core/neural/`）与契约
 
+### 3.0 总纲优先与渠道策略分叉
+
+`ChannelProfile` 是跨平台神经层的路由输入。`PerceptionFrame` 必须携带当前 `scope_id` 和经核心校验的渠道画像，或者携带等价的不可变投影。Adapter 只提供平台事件、能力画像和平台事实，核心层负责隐私过滤、风控决策、配额和最终发布门禁。
+
+- MLP-A 跨平台复用，负责兴趣、语境和情绪信号。公域使用更强的情绪阻尼和 `affect_mood_cap`，高 `provocation` 只产生风险信号或确定性拦截，不能直接把公域情绪写入私域记忆。
+- MLP-B 按 `interaction_mode` 分叉。`realtime_group`、`semi_open_im`、`passive_consume` 和 `public_comment` 不能共用未经隔离的节奏模型、残差和埋点。不同模式可以复用纯计算组件，但特征、配额、延迟边界、模型产物和回退状态必须可区分。
+- `public_comment` 的节奏模型只能由对应平台 Adapter 在显式互动模式下调用。通用公开渠道不因拥有 `ChannelProfile` 就获得主动发评能力。
+- 显式指令、运维命令、记忆撤回、数据库操作和主人私聊的响应确定性永久绕过 PacingScorer 的概率采样。主人私聊可以使用 MLP-A 做理解和情绪辅助，但不能被模型随机判定为已读不回。
+- 公域的神经推理只允许处理公开输入和允许的公共状态。私域关系、主人记忆、前瞻记忆和未脱敏跨平台身份在进入神经层前都必须被物理阻断。
+
 ### 3.1 共享感知帧与三大 Scorer 规格
 
 | 组件 | 规模与运行时 | 核心输入 | 输出与硬限幅 |
 | :--- | :--- | :--- | :--- |
-| **`OnnxSentenceEncoder`** | 冻结 `bge-small-zh-v1.5` INT8（~25MB，CPU 5–15ms，经 `asyncio.to_thread` 设 200ms 超时） | 清洗后文本（截断 ≤128 token） | L2 归一化 512 维向量；缺失或超时降级为空向量触发 legacy |
+| **`OnnxSentenceEncoder`** | 使用配置指定并由产物元数据校验的冻结句向量模型（经 `asyncio.to_thread` 设 200ms 超时） | 清洗后文本（截断 ≤128 token） | 按模型元数据声明的维度输出 L2 归一化向量；缺失或超时降级为空向量触发 legacy |
 | **`PerceptionFrame`** | 纯内存不可变快照（每条消息构建一次） | 入站事件 + Encoder 向量 + K 维词面统计 + `(scope, user)` 关系快照 + 全局注意力负载 | 向 MLP-A、MLP-B、`MemoryScorer` 广播统一特征视图 |
-| **MLP-A (`AffectScorer`)** | 纯 NumPy `Linear(512+K+R, 64) → ReLU → 多任务头` | 512 维句向量 + 词面统计（长度、标点、是否 `@`、互动词）+ 关系亲近/摩擦分 | `Δfast_mood ∈ [-6, 6]`、`Δenergy ∈ [-3, 3]`、`Δsocial_battery ∈ [-4, 4]`；3 维语境分 `[0, 1]`；14 个日常表情包桶 Softmax（遵循 `low_` 0.25x 降权，不干涉 `_` 规则桶） |
+| **MLP-A (`AffectScorer`)** | 纯 NumPy `Linear(D+K+R, 64) → ReLU → 多任务头`，其中 `D` 由句向量模型元数据声明 | `D` 维句向量 + 词面统计（长度、标点、是否 `@`、互动词）+ 关系亲近/摩擦分 | `Δfast_mood ∈ [-6, 6]`、`Δenergy ∈ [-3, 3]`、`Δsocial_battery ∈ [-4, 4]`；3 维语境分 `[0, 1]`；14 个日常表情包桶 Softmax（遵循 `low_` 0.25x 降权，不干涉 `_` 规则桶） |
 | **MLP-B (`PacingScorer`)** | 纯 NumPy `Linear(D, 32) → ReLU → 3头` + 可选有界群残差 | 18–24 维纯数值（小时 $\sin/\cos$、距上次发言秒数、近 5 分钟消息密度、兴趣命中分、双尺度情绪与四维状态、是否主人、关系熟悉度、全局注意力占用度、MLP-A 3 维语境分） | `reply_probability ∈ [0, 1]`、`delay_seconds ∈ [0.8, 12.0]`（叠加对数正态抖动）、`pure_sticker_probability ∈ [0, 1]` |
 | **`MemoryScorer`** | 纯 NumPy 轻量打分网络（可选启用） | 时间距离、跨日跨度、出现次数、`recall_count`、`affect_intensity`、查询词法/语义相关度、引用与同话题信号、冲突数、范围权限 | `relevance_score`、`stability_score`、`promotion_score`、`conflict_score`、`budget_hint`（全为软建议值）[cite: 1] |
 
@@ -133,10 +144,12 @@ class RelationSnapshot:
 
 @dataclass(frozen=True)
 class PerceptionFrame:
+    scope_id: str
+    profile: ChannelProfile
     cleaned_text: str
-    embedding: tuple[float, ...] | None   # 512d 或 None（降级态）
+    embedding: tuple[float, ...] | None   # 模型元数据声明的维度，或 None（降级态）
     lexical_features: tuple[float, ...]
-    relation: RelationSnapshot
+    relation: RelationSnapshot | None      # 公域强制为 None
     attention_load: float                 # [0.0, 1.0] 全局注意力占用率
     encoder_version: str
 
@@ -198,6 +211,7 @@ class MemoryScorer(Protocol):
   * `MLP_PACING_ENABLED=false`
   * `MLP_AFFECT_ENABLED=false`
   * `MLP_MEMORY_ENABLED=false`
+  * `MLP_PUBLIC_COMMENT_SCORER_ENABLED=false`（仅专用平台 Adapter 的 `public_comment` 模式可读取）
   * `MLP_RESIDUAL_ENABLED=false`（Phase 6 分群有界残差独立开关）
   * `MLP_TELEMETRY_ENABLED=false`
   * `MLP_MODEL_DIR=runtime/models`
@@ -362,7 +376,7 @@ ChatRobot/
 └── tests/modules/
     ├── test_numpy_mlp.py                # 内存微型权重、限幅、NaN/schema 损坏回退
     ├── test_neural_features.py          # 特征维度、归一化与训练/线上一致性
-    ├── test_affect_pacing_scorers.py    # 影子模式、公域短路、ONNX 缺失静默降级、残差限幅
+    ├── test_affect_pacing_scorers.py    # 影子模式、公域隐私隔离与模式分叉、ONNX 缺失静默降级、残差限幅
     ├── test_dual_timescale_state.py     # 快慢情绪稳态收敛、防刷屏窗口、施密特迟滞防抖动
     ├── test_simulation_reducer.py       # 纯 Reducer 状态转移、全局注意力、INTERNAL_TICK、重放幂等
     ├── test_memory_scorer_sleep.py      # 固定保留项、前瞻小纸条门控、P1 睡眠巩固原子事务
@@ -389,7 +403,7 @@ MLP 超时 / 异常 / NaN / 错配  → 对应 Legacy 规则评分器（打印�
 数据库事务写入失败            → 保留原始消息，回滚事务，不推进摘要与记忆水位[cite: 1]
 ```
 
-* **隐私铁律**：群聊深层记忆、关系标量与前瞻小纸条严格按 `scope_id` 隔离；owner 记忆遵循既有 owner/public 隔离；MLP 不得创建跨平台身份映射；Cookie、API Key 与未脱敏私密文本禁止进入特征埋点与审计表；删除/撤回正式记忆时同步使依赖它的深层记忆失效[cite: 1]。
+* **隐私铁律**：群聊深层记忆、关系标量与前瞻小纸条严格按规范化 `scope_id` 隔离（如 `qq:group:`、`qq:dm:`、`wx:group:`、`wx:dm:`）；owner 记忆遵循既有 owner/public 隔离；MLP 不得创建或推断跨平台身份映射；公域经历只能经脱敏后单向回流私域；核心人设 `id_snapshot.md` 永远只读；Cookie、API Key 与未脱敏私密文本禁止进入特征埋点与审计表；删除或撤回正式记忆时同步使依赖它的深层记忆失效[cite: 1]。
 
 ### 7.3 风险与应对矩阵
 
@@ -400,7 +414,7 @@ MLP 超时 / 异常 / NaN / 错配  → 对应 Legacy 规则评分器（打印�
 | **ONNX 编码阻塞主循环** | 并发消息拖慢心跳与收发 | 统一经 `asyncio.to_thread()` 卸载，设 200ms 超时即回退 legacy |
 | **长期在线适应跑偏** | 机器人变得过吵、高冷或话风失真 | 主干权重冻结 + 分群残差硬限幅 `[-0.15, 0.15]` + L2 回归衰减 + 一键清零 |
 | **前瞻小纸条过度打扰** | 像机器人闹钟一样反复念叨 | 每群上限 ≤5 条、强制 TTL、单次触发即归档、仅在相关对象/语境出现时唤起 |
-| **公域误触发或隐私串台** | B 站评论区出现异常私密回复 | `is_public_channel=True` 在进入 `neural/` 前物理短路，公域不读私密与前瞻表 |
+| **公域误触发或隐私串台** | B 站或抖音评论区出现异常私密回复 | `is_public_channel=True` 物理阻断私域读取和写入，允许的 MLP-A / `public_comment` 路径只消费公开输入并经过核心门禁 |
 
 ---
 
