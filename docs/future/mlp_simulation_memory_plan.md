@@ -1,7 +1,7 @@
 # MUAI 本地 MLP、拟人仿真状态机与活体记忆架构计划
 
-> **文档定位**：合并并取代原有 `legacy_mlp_plan.md`、`future_local_mlp_memory_plan.md` 与 `future_mlp_simulation_architecture_plan.md`，作为 MUAI 顶层总纲下的 MLP、仿真状态和活体记忆施工子计划[cite: 1]。
-> **状态**：未来版本候选，按本文替换迁移方案严格逐 Phase 推进，一次仅交付一个 Phase，完成验收前保留可回退入口[cite: 1]。  
+> **文档定位**：合并并取代原有 `legacy_mlp_plan.md`、`future_local_mlp_memory_plan.md` 与 `future_mlp_simulation_architecture_plan.md`，作为 MUAI 顶层总纲下的 MLP、仿真状态和活体记忆施工子计划。
+> **状态**：未来版本候选，按本文替换迁移方案严格逐 Phase 推进，一次仅交付一个 Phase，完成验收前保留可回退入口。  
 > **总纲优先级**：跨平台 `ChannelProfile`、单向隐私膜、平台 Adapter 与核心风控分工以《MUAI 跨平台单一生命体神经仿真与记忆架构设计书》为唯一事实来源。本计划保留状态、记忆和神经替换步骤，遇到跨平台细则冲突时按总纲执行。
 > **修订日期**：2026-12-28
 
@@ -27,7 +27,7 @@
 * **不接管硬风控**：公域隐私隔离（`is_public_channel=True`）、黑白名单、平台风险事件、P1 低精力休眠拦截、显式斜杠指令路由与 `PublishGate` 100% 归确定性代码管辖。公域进入 `neural/` 前必须短路私域读取、私密写入和未授权发布，但允许按 `ChannelProfile` 运行受限的 `PerceptionFrame`、MLP-A 兴趣匹配和 `provocation` 风险筛查；`public_comment` 的 MLP-B 只能由专用平台适配器显式启用。
 * **不新增并行群聊触发链**：不另起与 `TriggerPolicy`、`ListeningWindowManager` 平行的状态或触发系统，仿真状态机只扩展既有链路的社交参与、注意力与动作预算能力。
 * **不做无约束自由自我改写**：严禁自动修改只读 `id_snapshot.md` 核心人设，不引入高耗 Token 的后台自由意识流或无监督日记自我重写。
-* **不污染运行时依赖与生产库**：`ChatRobot/` 线上推理仅允许依赖 `numpy`（必选）及 `onnxruntime` + `tokenizers`（可选扩展，缺失静默降级）；PyTorch 仅限 `tools/` 离线训练脚本；所有单测严禁触碰生产 `memory.db` 或发起真实外网/大模型请求[cite: 1]。
+* **不污染运行时依赖与生产库**：`ChatRobot/` 线上推理仅允许依赖 `numpy`（必选）及 `onnxruntime` + `tokenizers`（可选扩展，缺失静默降级）；PyTorch 仅限 `tools/` 离线训练脚本；所有单测严禁触碰生产 `memory.db` 或发起真实外网/大模型请求。
 
 ---
 
@@ -53,7 +53,7 @@
 | 上下文与出站配图 | `core/reply_pipeline.py`、`reply_context.py` | 先规则初筛，再可选 `MemoryScorer` 重排；出站复用 `AffectScorer` 配图 |
 | 持久化与睡眠巩固 | `core/memory/` | 扩展摘要、记忆、关系与前瞻表，不破坏现有 `memory.db` 契约 |
 | 最终发布 | `core/protocol.py` (`PublishGate`) | 任何模型建议与动作意图均须通过发布门禁 |
-| 神经推理底座 | 新增 `core/neural/` | 统一 `PerceptionFrame`、纯 NumPy 推理、版本校验、影子模式与 legacy 回退[cite: 1] |
+| 神经推理底座 | 新增 `core/neural/` | 统一 `PerceptionFrame`、纯 NumPy 推理、版本校验、影子模式与 legacy 回退 |
 
 ---
 
@@ -77,11 +77,11 @@
 | **`PerceptionFrame`** | 纯内存不可变快照（每条消息构建一次） | 入站事件 + Encoder 向量 + K 维词面统计 + `(scope, user)` 关系快照 + 全局注意力负载 | 向 MLP-A、MLP-B、`MemoryScorer` 广播统一特征视图 |
 | **MLP-A (`AffectScorer`)** | 纯 NumPy `Linear(D+K+R, 64) → ReLU → 多任务头`，其中 `D` 由句向量模型元数据声明 | `D` 维句向量 + 词面统计（长度、标点、是否 `@`、互动词）+ 关系亲近/摩擦分 | `Δfast_mood ∈ [-6, 6]`、`Δenergy ∈ [-3, 3]`、`Δsocial_battery ∈ [-4, 4]`；3 维语境分 `[0, 1]`；14 个日常表情包桶 Softmax（遵循 `low_` 0.25x 降权，不干涉 `_` 规则桶） |
 | **MLP-B (`PacingScorer`)** | 纯 NumPy `Linear(D, 32) → ReLU → 3头` + 可选有界群残差 | 18–24 维纯数值（小时 $\sin/\cos$、距上次发言秒数、近 5 分钟消息密度、兴趣命中分、双尺度情绪与四维状态、是否主人、关系熟悉度、全局注意力占用度、MLP-A 3 维语境分） | `action_probability ∈ [0, 1]`、`delay_seconds` 按 `profile.delay_bounds` 裁剪（叠加对数正态抖动）、`pure_sticker_probability ∈ [0, 1]` |
-| **`MemoryScorer`** | 纯 NumPy 轻量打分网络（可选启用） | 时间距离、跨日跨度、出现次数、`recall_count`、`affect_intensity`、查询词法/语义相关度、引用与同话题信号、冲突数、范围权限 | `relevance_score`、`stability_score`、`promotion_score`、`conflict_score`、`budget_hint`（全为软建议值）[cite: 1] |
+| **`MemoryScorer`** | 纯 NumPy 轻量打分网络（可选启用） | 时间距离、跨日跨度、出现次数、`recall_count`、`affect_intensity`、查询词法/语义相关度、引用与同话题信号、冲突数、范围权限 | `relevance_score`、`stability_score`、`promotion_score`、`conflict_score`、`budget_hint`（全为软建议值） |
 
 ### 3.2 跨模块协议（`src/core/neural/contracts.py`）
 
-跨模块严格使用不可变 `dataclass` 与 `Protocol`，禁止裸 `dict` 穿透核心链路[cite: 1]：
+跨模块严格使用不可变 `dataclass` 与 `Protocol`，禁止裸 `dict` 穿透核心链路：
 
 ```python
 from dataclasses import dataclass
@@ -158,7 +158,7 @@ class MemoryScorer(Protocol):
 
 ### 3.3 产物契约与环境变量（`ChatRobot/.env.example` / `src/core/config.py`）
 
-* **权重产物规范**：存放于不入 Git 的 `runtime/models/`；每个模型成对导出 `<name>.npz`（`W1, b1, W2, b2, feat_mean, feat_std`）与 `<name>.meta.json`（含 `schema_version`、`feature_version`、`feature_names` 严格顺序、`label_names`、`clip_bounds`、训练时间戳与验证指标）。启动加载时强制校验维度、顺序、版本与 `isfinite`，失败仅打单条 `WARNING` 并回退对应 `Legacy*Scorer`[cite: 1]。
+* **权重产物规范**：存放于不入 Git 的 `runtime/models/`；每个模型成对导出 `<name>.npz`（`W1, b1, W2, b2, feat_mean, feat_std`）与 `<name>.meta.json`（含 `schema_version`、`feature_version`、`feature_names` 严格顺序、`label_names`、`clip_bounds`、训练时间戳与验证指标）。启动加载时强制校验维度、顺序、版本与 `isfinite`，失败仅打单条 `WARNING` 并回退对应 `Legacy*Scorer`。
 * **独立灰度开关**：
   * `MLP_MODE=off|shadow|active`（默认 `off`）
   * `MLP_PACING_ENABLED=false`
@@ -169,7 +169,7 @@ class MemoryScorer(Protocol):
   * `MLP_TELEMETRY_ENABLED=false`
   * `MLP_MODEL_DIR=runtime/models`
   * `MLP_ENCODER_MODEL_PATH=runtime/models/bge_small_zh_int8/model.onnx`
-  * `MLP_ENCODER_TOKENIZER_PATH=runtime/models/bge_small_zh_int8/tokenizer.json`[cite: 1]
+  * `MLP_ENCODER_TOKENIZER_PATH=runtime/models/bge_small_zh_int8/tokenizer.json`
 
 ---
 
@@ -188,7 +188,7 @@ class MemoryScorer(Protocol):
 
 ### 4.2 正交状态区域与施密特迟滞边界
 
-单群仿真状态机保持四个正交区域，避免状态组合爆炸[cite: 1]：
+单群仿真状态机保持四个正交区域，避免状态组合爆炸：
 
 ```text
 监听区域 (Listening)   : DORMANT / RANDOM_WINDOW / ACTIVE_DIRECT
@@ -216,7 +216,7 @@ class MemoryScorer(Protocol):
 
 ### 4.4 纯 Reducer 与统一事件集
 
-状态演化严格收口为无副作用纯函数[cite: 1]：
+状态演化严格收口为无副作用纯函数：
 
 ```python
 new_scope_state, new_attention, decision = reduce_simulation_state(
@@ -241,7 +241,7 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 * `ENGAGE`：允许进入回复管线。
 * `WAIT_FOLLOWUP`：回复后保留短暂连续对话窗口，降低接续门槛。
 * `COOLDOWN`：受额度、风控、发送失败或过度活跃触发，暂缓主动行为。
-* `MUTED`：静音期间仅保留确定性管理路径[cite: 1]。
+* `MUTED`：静音期间仅保留确定性管理路径。
 
 ---
 
@@ -249,7 +249,7 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 
 ### 5.1 上下文换新流水线
 
-维持 Token 上限、连续轮数上限与冷场缓存时限三道定量门槛，候选构造顺序固定为[cite: 1]：
+维持 Token 上限、连续轮数上限与冷场缓存时限三道定量门槛，候选构造顺序固定为：
 
 ```text
 [固定保留项，严禁 MLP 删除]
@@ -263,7 +263,7 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 
 ### 5.2 四层活体记忆体系
 
-1. **滚动摘要（`summaries`）**：记录覆盖消息 ID 区间、Token 估算、来源哈希与模型版本；摘要写入失败时保留原始消息且不推进水位[cite: 1]。
+1. **滚动摘要（`summaries`）**：记录覆盖消息 ID 区间、Token 估算、来源哈希与模型版本；摘要写入失败时保留原始消息且不推进水位。
 2. **正式记忆 + 关系滤镜（`user_profiles` / `user_relations`）**：保存可追溯事实（成员资料、群规、黑话、偏好），并维护按 `(scope_id, user_id)` 隔离的轻量关系标量（`familiarity`、`affinity`、`recent_friction`）。关系标量通过确定性滑动统计更新，为 `MLP-A` 和 `MLP-B` 提供“熟人调侃 vs 陌生人冒犯”的上下文区分。
 3. **前瞻小纸条（`prospective_notes`）**：极简、高杠杆的跨日呼应机制——仅记录具体可验证的轻量待提事项（如“某群友周三答辩，下次见他顺口问一句”），受以下确定性规则硬约束：
    * 仅在明确语境满足规则或人工审核/高置信抽取时写入，严禁自由发散臆造；
@@ -271,7 +271,7 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
    * 严禁跨群、跨 owner/public 边界召回。
 4. **深层记忆（`deep_memories`）与情绪/提取加权衰减**：保存跨时间稳定的群体模式或成员沟通习惯；引入 `affect_intensity`（写入时情绪强度）与 `recall_count`（有效召回次数），计算动态记忆保持权重：
    $$w_{\text{mem}} = \exp\!\left(-\frac{\Delta t_{\text{days}}}{H_0 \cdot \left(1 + \beta\ln(1 + c_{\text{recall}})\right)\cdot\left(1 + \gamma\,a_{\text{affect}}\right)}\right)$$
-   被反复印证或情绪显著的经历自然延长半衰期，无人在意的琐事平滑淡化。晋升仍严格满足多来源、跨日跨度、重复确认、冲突检查与隐私门控——**单次玩笑、单次争论或模型推测绝不直接升级**[cite: 1]。
+   被反复印证或情绪显著的经历自然延长半衰期，无人在意的琐事平滑淡化。晋升仍严格满足多来源、跨日跨度、重复确认、冲突检查与隐私门控——**单次玩笑、单次争论或模型推测绝不直接升级**。
 
 ### 5.3 P1 休眠期 = 海马体批量巩固事务
 
@@ -300,11 +300,11 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 | `prospective_notes` | 新增 | `id`, `scope_id`, `target_user_id`, `topic_hint`, `content`, `source_message_id`, `status` (`pending`/`done`/`expired`/`retracted`), `expires_at`, `created_at`, `updated_at` | 受控前瞻小纸条（按群隔离、自动过期） |
 | `relation_state` | 新增/扩展 | `scope_id`, `user_id`, `familiarity`, `affinity`, `recent_friction`, `interaction_count`, `last_interacted_at`, `updated_at` | 分人关系标量（供 MLP-A/B 感知亲疏） |
 | `public_experience_log` | 新增 | `id`, `platform`, `target_id`, `summary`, `affect_tag`, `thread_turns`, `risk_status`, `expires_at`, `created_at` | Phase 4 建立评论去重与止损审计，Phase 8 迁移为正式脱敏经历回流表 |
-| `scope_simulation_state` | 新增 | `scope_id`, `listening_mode`, `social_mode`, `safety_mode`, `resource_mode`, `action_budget`, `cooldown_until`, `residual_reply`, `residual_sticker`, `state_version`, `updated_at` | 分域状态快照与有界残差持久化（静默环形缓存仍仅驻内存）[cite: 1] |
+| `scope_simulation_state` | 新增 | `scope_id`, `listening_mode`, `social_mode`, `safety_mode`, `resource_mode`, `action_budget`, `cooldown_until`, `residual_reply`, `residual_sticker`, `state_version`, `updated_at` | 分域状态快照与有界残差持久化（静默环形缓存仍仅驻内存） |
 
 ### 6.2 拟定目录与文件清单
 
-严格遵循单文件 ~500 行上限与「纯计算 / I/O 分离」规范[cite: 1]：
+严格遵循单文件 ~500 行上限与「纯计算 / I/O 分离」规范：
 
 ```text
 ChatRobot/
@@ -350,7 +350,7 @@ ChatRobot/
 * **只读冷启动抽取**：`tools/ml_export_samples.py` 强制通过 `sqlite3.Connection.backup()` 拷贝临时只读副本提取历史样本，绝不锁写生产 `memory.db`。
 * **MLP-B 样本（500–1500 条隐式反馈 + 50 条边界精标）**：以“机器人发言后 120 秒内是否产生群友自然接话或互动”为正负隐式标签；严禁直接拿旧规则 `if/else` 的输出当标签拟合，避免复制僵硬规则。
 * **MLP-A 样本（250–400 条精标多任务样本）**：覆盖夸奖哄人、玩梗互动、求助分享、吐槽抱怨、轻度调侃、踩雷冒犯与 14 个日常表情包桶，依托配置和模型元数据声明维度 `D` 的中文句向量先验，每类 20–30 条高质量样本即可稳健泛化。
-* **过拟合与特征漂移约束**：隐藏层锁定宽度（32 / 64），启用 `Dropout(0.2–0.3)` + `Weight Decay(1e-2)` + 5 折交叉验证早停；所有 `tools/ml_train_*.py` 必须直接导入 `src/core/neural/features.py`，确保训练与线上特征 100% 一致[cite: 1]。
+* **过拟合与特征漂移约束**：隐藏层锁定宽度（32 / 64），启用 `Dropout(0.2–0.3)` + `Weight Decay(1e-2)` + 5 折交叉验证早停；所有 `tools/ml_train_*.py` 必须直接导入 `src/core/neural/features.py`，确保训练与线上特征 100% 一致。
 
 ### 7.2 降级链与隐私边界
 
@@ -358,10 +358,10 @@ ChatRobot/
 MLP 可用且版本/维度匹配       → 规则初筛 + MLP 软建议 (+ 可选有界残差)
 MLP 超时 / 异常 / NaN / 错配  → 对应 Legacy 规则评分器（打印脱敏降级原因）
 模型文件缺失或 ONNX 未安装    → 既有规则与确定性状态机（进程正常启动）
-数据库事务写入失败            → 保留原始消息，回滚事务，不推进摘要与记忆水位[cite: 1]
+数据库事务写入失败            → 保留原始消息，回滚事务，不推进摘要与记忆水位
 ```
 
-* **隐私铁律**：群聊深层记忆、关系标量与前瞻小纸条严格按规范化 `scope_id` 隔离（如 `qq:group:`、`qq:dm:`、`wx:group:`、`wx:dm:`）；owner 记忆遵循既有 owner/public 隔离；MLP 不得创建或推断跨平台身份映射；公域经历只能经脱敏后单向回流私域；核心人设 `id_snapshot.md` 永远只读；Cookie、API Key 与未脱敏私密文本禁止进入特征埋点与审计表；删除或撤回正式记忆时同步使依赖它的深层记忆失效[cite: 1]。
+* **隐私铁律**：群聊深层记忆、关系标量与前瞻小纸条严格按规范化 `scope_id` 隔离（如 `qq:group:`、`qq:dm:`、`wx:group:`、`wx:dm:`）；owner 记忆遵循既有 owner/public 隔离；MLP 不得创建或推断跨平台身份映射；公域经历只能经脱敏后单向回流私域；核心人设 `id_snapshot.md` 永远只读；Cookie、API Key 与未脱敏私密文本禁止进入特征埋点与审计表；删除或撤回正式记忆时同步使依赖它的深层记忆失效。
 
 ### 7.3 风险与应对矩阵
 
@@ -392,13 +392,13 @@ MLP 超时 / 异常 / NaN / 错配  → 对应 Legacy 规则评分器（打印�
 
 ### 8.2 离线验收清单与标准命令
 
-所有测试必须使用固定输入、内存假模型与临时 SQLite 数据库，严禁访问真实外网、LLM、WebSocket 或生产实例库[cite: 1]。
+所有测试必须使用固定输入、内存假模型与临时 SQLite 数据库，严禁访问真实外网、LLM、WebSocket 或生产实例库。
 
 * **神经推理验收**：模型缺失、损坏、超时、版本/特征不匹配、NaN 输出 100% 回退 legacy；输出与残差严格在硬边界内；训练与线上特征维度、顺序、归一化一致；影子模式零行为副作用；`PerceptionFrame` 单条消息仅编码一次。
 * **情绪与状态机验收**：快情绪指数衰减、慢心境稳态收敛且 5 分钟刷屏无法打穿边界；施密特迟滞双阈值在临界震荡输入下零抖动；重复事件幂等不重发；发送失败不推进“已回复”状态；多群并发正确反映 `AttentionState` 负载且重启不跨群串状态；公域、低精力、休眠、静音、额度耗尽均保持硬门禁。
 * **上下文与活体记忆验收**：固定保留项绝不被重排删除；摘要失败时原始消息保留且水位不推进；单次玩笑不得进入 `deep_memories`；前瞻小纸条遵守数量上限、TTL、单次触发归档与群间隔离；撤回正式记忆联级失效关联深层记忆；owner/public 隔离在规则与 MLP 两条路径下均成立；P1 睡眠巩固事务中断后无半条脏数据。
 
-标准门禁命令（工具未安装时须明确记录为未执行，不得标为通过）[cite: 1]：
+标准门禁命令（工具未安装时须明确记录为未执行，不得标为通过）：
 
 ```bash
 python -m unittest discover -s tests -v
