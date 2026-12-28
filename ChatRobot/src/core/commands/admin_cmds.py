@@ -21,21 +21,66 @@ logger = logging.getLogger("core.commands")
 
 # 仅限管理员（ADMIN_USERS 与 OWNER_QQ）使用的会话与运维指令集合
 _ADMIN_CMDS: tuple[str, ...] = (
-    "/静音", "/闭嘴", "/恢复", "/说话",
-    "/清空上下文", "/清空记忆",
-    "/忘记", "/忘关系", "/忘梗",
-    "/学梗", "/记住", "/印象", "/关系", "/看档案", "/档案", "/看关系",
-    "/提炼档案", "/成长",
-    "/记更新", "/写更新", "/记录更新",
-    "/状态", "/status", "/详细状态", "/status_detail", "/fullstatus",
-    "/猫薄荷", "/恢复精力", "/回血",
-    "/加友军", "/删友军", "/加群", "/删群", "/加私聊", "/删私聊", "/看白名单",
-    "/B站状态", "/b站状态", "/B站演练模式", "/b站演练模式",
-    "/B站只读", "/b站只读", "/B站恢复", "/b站恢复",
-    "/B站刷一下", "/b站刷一下",
-    "/加演练模式B站视频", "/加演练模式b站视频",
-    "/删演练模式B站视频", "/删演练模式b站视频",
-    "/加B站用户", "/加b站用户", "/删B站用户", "/删b站用户",
+    "/静音",
+    "/闭嘴",
+    "/恢复",
+    "/说话",
+    "/清空上下文",
+    "/清空记忆",
+    "/忘记",
+    "/忘关系",
+    "/忘梗",
+    "/学梗",
+    "/记住",
+    "/印象",
+    "/关系",
+    "/看档案",
+    "/档案",
+    "/看关系",
+    "/提炼档案",
+    "/成长",
+    "/记更新",
+    "/写更新",
+    "/记录更新",
+    "/状态",
+    "/status",
+    "/详细状态",
+    "/status_detail",
+    "/fullstatus",
+    "/猫薄荷",
+    "/恢复精力",
+    "/回血",
+    "/加友军",
+    "/删友军",
+    "/加群",
+    "/删群",
+    "/加私聊",
+    "/删私聊",
+    "/看白名单",
+    "/B站状态",
+    "/b站状态",
+    "/B站演练模式",
+    "/b站演练模式",
+    "/B站只读",
+    "/b站只读",
+    "/B站恢复",
+    "/b站恢复",
+    "/B站刷一下",
+    "/b站刷一下",
+    "/B站待审",
+    "/b站待审",
+    "/B站通过",
+    "/b站通过",
+    "/B站拒绝",
+    "/b站拒绝",
+    "/加演练模式B站视频",
+    "/加演练模式b站视频",
+    "/删演练模式B站视频",
+    "/删演练模式b站视频",
+    "/加B站用户",
+    "/加b站用户",
+    "/删B站用户",
+    "/删b站用户",
 )
 
 
@@ -43,9 +88,12 @@ class AdminCommandsMixin:
     """封装 /状态、/详细状态、/猫薄荷、/静音、/恢复、/清空上下文、QQ 白名单与友军管理指令。"""
 
     if TYPE_CHECKING:
+
         def __getattr__(self, name: str) -> Any: ...
 
-    async def _handle_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
+    async def _handle_admin_commands(
+        self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool
+    ) -> bool:
         if not any(cmd == c or cmd.startswith(c + " ") for c in _ADMIN_CMDS):
             return False
         if not is_admin:
@@ -82,7 +130,9 @@ class AdminCommandsMixin:
             return True
 
         if cmd.startswith("/忘记"):
-            target_uid = ctx.at_user_ids[0] if (not ctx.is_private and ctx.at_user_ids) else ctx.user_id
+            target_uid = (
+                ctx.at_user_ids[0] if (not ctx.is_private and ctx.at_user_ids) else ctx.user_id
+            )
             removed = self.memory.delete_user_profile_memo(ctx.session_id, target_uid)
             msg = (
                 f"已忘记 ({target_uid}) 的性格与备注档案啦~"
@@ -102,7 +152,9 @@ class AdminCommandsMixin:
                 await self._reply(ctx, "用法：/忘关系 @A @B")
                 return True
             removed = self.memory.delete_relation(ctx.session_id, ua, ub)
-            await self._reply(ctx, "已清除这两位成员的关系记录啦~" if removed else "本来就没有记过这两位的关系呢~")
+            await self._reply(
+                ctx, "已清除这两位成员的关系记录啦~" if removed else "本来就没有记过这两位的关系呢~"
+            )
             return True
 
         if cmd == "/忘梗" or cmd.startswith("/忘梗 "):
@@ -151,9 +203,7 @@ class AdminCommandsMixin:
                     title_part, items_part = normalized.split("|", 1)
                     title = title_part.strip()
                     items = [
-                        seg.strip()
-                        for seg in re.split(r"[;；\n]+", items_part)
-                        if seg.strip()
+                        seg.strip() for seg in re.split(r"[;；\n]+", items_part) if seg.strip()
                     ]
                 else:
                     title = normalized.strip()
@@ -218,7 +268,9 @@ class AdminCommandsMixin:
         if self._on_config_reloaded is not None:
             self._on_config_reloaded()
 
-    async def _handle_whitelist_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+    async def _handle_whitelist_admin_commands(
+        self, ctx: CommandContext, cmd: str, pfx: str
+    ) -> bool:
         if cmd == "/看白名单":
             groups = sorted(self._format_id_for_env(g) for g in self.cfg.allowed_groups)
             privs = sorted(self._format_id_for_env(u) for u in self.cfg.allowed_private_users)
@@ -265,13 +317,17 @@ class AdminCommandsMixin:
 
                 if is_add:
                     if norm_target in current:
-                        await self._reply(ctx, f"「{self._format_id_for_env(norm_target)}」已经在{label}里啦~")
+                        await self._reply(
+                            ctx, f"「{self._format_id_for_env(norm_target)}」已经在{label}里啦~"
+                        )
                         return True
                     current.add(norm_target)
                     verb = "已加入"
                 else:
                     if norm_target not in current:
-                        await self._reply(ctx, f"{label}里本来就没有「{self._format_id_for_env(norm_target)}」呢~")
+                        await self._reply(
+                            ctx, f"{label}里本来就没有「{self._format_id_for_env(norm_target)}」呢~"
+                        )
                         return True
                     current.discard(norm_target)
                     verb = "已移出"
@@ -344,7 +400,9 @@ class AdminCommandsMixin:
             else f"{daily_buckets} 桶"
         )
         catchphrase_count = len(self.catchphrases.load_entries())
-        meme_count = len(self.memes.load_global_rules()) + len(self.memory.get_session_memes(ctx.session_id))
+        meme_count = len(self.memes.load_global_rules()) + len(
+            self.memory.get_session_memes(ctx.session_id)
+        )
         owner_mem_count = self.memory.count_owner_memories(list(self.cfg.owner_users))
         muted_text = "已静音" if ctx.session_id in self._muted_sessions else "正常对话中"
         err_reporter = self.llm.error_reporter

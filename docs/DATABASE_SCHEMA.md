@@ -23,8 +23,10 @@ python tools/reseal_persona.py
 ## 二、统一命名空间 ID 契约
 
 主库中所有会话与用户主键均采用跨平台命名空间字符串（由 `core/identifiers.py` 规范化）：
-- **群聊 / 频道**：`{platform}:group:{raw_id}`（例如 `qq:group:100001`、`bilibili:group:90001`）
+- **群聊 / 频道**：`{platform}:group:{raw_id}`（例如 `qq:group:100001`）
 - **私聊**：`{platform}:dm:{raw_id}`（例如 `qq:dm:10001`）
+- **内容消费**：`{platform}:feed:{name}`（`name` 限 `[A-Za-z0-9_-]{1,64}`，例如 `bilibili:feed:auto_browse`）
+- **公域线程**：`{platform}:thread:{opaque_key}`（`opaque_key` 限 `[A-Za-z0-9_-]{1,64}`，由适配器分配，不得为平台原生 ID 且不含冒号；`bilibili:group:<oid>` 为待迁移的历史格式，v0.6.2 起不再写入）
 - **用户**：`{platform}:user:{raw_id}`（例如 `qq:user:10001`、`bilibili:user:100000001`）
 
 ---
@@ -32,8 +34,8 @@ python tools/reseal_persona.py
 ## 三、主记忆库：`instances/<instance_id>/memory.db`
 
 建表与迁移源码位置：
-- 基础表（v2）：`ChatRobot/src/core/memory/database.py`
-- 增量迁移（v3 MUAI + v4 饱食度 + v5 身份映射与文本消息 ID）：`ChatRobot/src/core/memory/migrations.py`
+- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 5`，`database.py` 仅管理连接与锁，不再承载 DDL）。
+- **迁移与恢复机制（v0.6.1 起）**：按版本号严格递增逐步骤在独立 `BEGIN IMMEDIATE` 事务内执行，失败仅回滚当前步骤；已有库（`version >= 5`）存在待升级步骤时自动先通过 `sqlite3.Connection.backup()` 备份至同目录 `backups/`（最多保留最近 3 份）；数据库版本低于 v5 或高于当前代码版本时均拒绝启动，防止静默损坏。
 
 ### 1. 基础对话与记忆表（v2，v5 起 `messages.message_id` 为 `TEXT`）
 

@@ -4,6 +4,14 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.6.1 | 2026-12-28 | 地基加固：测试夹具解耦、增量迁移框架、新命名空间与 B 站人工审批
+- **测试基线解耦（Phase 0）**：新增中性合成人设测试夹具（`tests/fixtures/personas/synthetic_companion/`）与 `tests/support/` 清理辅助，16 个测试文件彻底脱离生产人设目录；`tools/simulate_state.py` 改按 `ACTIVE_INSTANCE_ID` 或测试夹具解析人设并支持 `--dry-run`
+- **v0.6.0 遗留项收口（Phase 1）**：为 B 站非强制自主浏览新增启动宽限期（`BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS`，默认 1800s，`/b站刷一下` 不受限）；主动求投喂（`hunger_nudge`）取消饭点前置条件、改为仅按饱食度触发并在当日未分享时单独优先送审，保留全部 7 项硬门禁与失败零脏写
+- **有序增量迁移框架（Phase 2）**：全量表结构与索引 DDL 收口至 `core/memory/migrations.py`（`LATEST_SCHEMA_VERSION` 保持 5，`database.py` 不再持有 DDL）；支持步骤严格递增校验、独立 `BEGIN IMMEDIATE` 事务提交、已有库升级前自动 `backup()` 至 `backups/`（最多保留 3 份）及高版本库拒绝启动保护
+- **命名空间扩展与渠道画像协议（Phase 3–4）**：`core/identifiers.py` 新增 `feed` / `thread` 会话类型与 `SessionKind` 查询，修复三段式拼接幂等问题并同步修订 `AGENTS.md` 契约 3、12；`core/protocol.py` 定义 `InteractionMode`、`MemoryReadScope`、`MemoryWriteScope`、`ChannelProfile` 与纯推导函数 `derive_channel_profile`
+- **B 站实弹人工审批（Phase 5）**：新增 `adapters/bilibili/approval_store.py`（原子 JSON 队列，待审上限 20 条，惰性过期 `BILI_APPROVAL_TTL_SECONDS`）；`BILI_DRY_RUN=false` 时线程回复与自主主评论强制入队等待主人审批（`/b站待审`、`/b站通过 <ID>`、`/b站拒绝 <ID>`），审批后在锁内复核熔断与限流且同一 ID 最多发送一次；同步补齐 `PlatformConfig` 快照字段
+- **归档与离线验收**：`v0.6.1_foundation_plan.md` 已归档至 `docs/archive/`；`python tools/verify_offline.py` 全部通过（全量离线单测 **289 项**通过，增量 Ruff、Ruff Format 与 Mypy 全绿）
+
 ## v0.6.0 | 2026-12-28 | 开源工程护栏、可观测性工具链与双轨模型网关
 - **工程护栏与离线 CI**：新增架构依赖、命名、提示词与模型配置守卫，统一 `ruff`、`mypy`、`unittest` 的离线验收口径，并通过 `tools/verify_offline.py` 与 GitHub Actions 工作流执行；补齐 `.editorconfig`、`.gitattributes` 和缓存忽略规则
 - **可观测性与自助排错**：新增按 UTC 日期写入的脱敏 `TokenLedger`、`dev_cli.py inspect-prompt` Prompt 透视和 `simulate_state.py` 七日状态机仿真器，复用生产上下文与状态机逻辑

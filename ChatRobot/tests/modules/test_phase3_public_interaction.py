@@ -73,7 +73,7 @@ class _WriteFreeClient:
         return None
 
 
-def _make_cfg(root: Path, *, mode: str = "reply_and_at") -> SimpleNamespace:
+def _make_cfg(root: Path, *, mode: str = "reply_and_at") -> Any:
     return SimpleNamespace(
         runtime_dir=root / "runtime",
         bili_credentials_path=root / "runtime" / "bili_credentials.json",
@@ -83,6 +83,7 @@ def _make_cfg(root: Path, *, mode: str = "reply_and_at") -> SimpleNamespace:
         bili_owner_uid="424242",
         bili_allowed_video_oids={"BV1xx411c7mD"},
         bili_allowed_user_mids=set(),
+        bili_approval_ttl_seconds=21600,
     )
 
 
@@ -165,7 +166,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             cfg = _make_cfg(root)
             auth = BiliAuthManager(cfg.bili_credentials_path)
             auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="99"))
-            client = _WriteFreeClient()
+            client: Any = _WriteFreeClient()
             client.reply_notifications = [
                 BiliReplyNotification(
                     notify_id=1,
@@ -173,7 +174,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
                     root_rpid=700,
                     parent_rpid=700,
                     oid=123456,
-                bvid="BV1xx411c7mD",
+                    bvid="BV1xx411c7mD",
                     sender_mid="77",
                     sender_name="路人",
                     content="不用@机器人也可以回复",
@@ -220,7 +221,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             cfg = _make_cfg(root)
             auth = BiliAuthManager(cfg.bili_credentials_path)
             auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="99"))
-            client = _WriteFreeClient()
+            client: Any = _WriteFreeClient()
             adapter = BilibiliAdapter(
                 cfg,
                 _Brain(),
@@ -260,7 +261,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             cfg.bili_dry_run = False
             auth = BiliAuthManager(cfg.bili_credentials_path)
             auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="99"))
-            client = _WriteFreeClient()
+            client: Any = _WriteFreeClient()
             posted: list[dict[str, Any]] = []
 
             async def post_comment(**kwargs: Any) -> BiliPostCommentResult:
@@ -272,7 +273,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
                     rpid=700 + len(posted),
                 )
 
-            client.post_comment = post_comment  # type: ignore[method-assign]
+            object.__setattr__(client, "post_comment", post_comment)
             adapter = BilibiliAdapter(
                 cfg,
                 _Brain(),
@@ -297,17 +298,33 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
                 title="测试视频",
                 summary="这是客观摘要",
             )
-            main_id = await adapter.maybe_comment_on_browsed_video(report)
-            self.assertEqual(main_id, "701")
+            main_enqueued = await adapter.maybe_comment_on_browsed_video(report)
+            self.assertEqual(getattr(main_enqueued, "status", None), "pending_approval")
+            self.assertEqual(len(posted), 0)
+            pending_main = adapter.list_pending_approvals()
+            self.assertEqual(len(pending_main), 1)
+
+            main_approved = await adapter.approve_pending_comment(pending_main[0].approval_id)
+            self.assertTrue(main_approved.ok)
+            self.assertEqual(main_approved.external_id, "701")
             refs = adapter.thread_store.snapshot()["threads"]
             self.assertEqual(len(refs), 1)
             self.assertEqual(refs[0]["bot_rpid"], 701)
             self.assertNotIn("701", refs[0]["public_token"])
-            reply_id = await adapter.send_thread_reply(
+
+            reply_enqueued = await adapter.send_thread_reply(
                 public_token=refs[0]["public_token"],
                 text="线程内回复",
             )
-            self.assertEqual(reply_id, "702")
+            self.assertFalse(reply_enqueued.ok)
+            self.assertEqual(reply_enqueued.status, "pending_approval")
+            self.assertEqual(len(posted), 1)
+            pending_reply = adapter.list_pending_approvals()
+            self.assertEqual(len(pending_reply), 1)
+
+            reply_approved = await adapter.approve_pending_comment(pending_reply[0].approval_id)
+            self.assertTrue(reply_approved.ok)
+            self.assertEqual(reply_approved.external_id, "702")
             self.assertEqual(posted[1]["oid"], 123456)
             self.assertEqual(posted[1]["root"], 701)
             self.assertEqual(posted[1]["parent"], 701)
@@ -315,4 +332,3 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

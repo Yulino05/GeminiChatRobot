@@ -53,6 +53,7 @@ ChatRobot/
 2. **适配器必须立即注册**：任何新 `PlatformAdapter` 必须在 `__init__` 末尾调用 `brain.register_adapter(self)`，不得等到收到第一条消息才注册。
 3. **统一命名空间 ID**（见 `core/identifiers.py`）：
    - 群聊/频道：`{platform}:group:{raw_id}`；私聊：`{platform}:dm:{raw_id}`；用户：`{platform}:user:{raw_id}`。
+   - 内容消费：`{platform}:feed:{name}`；公域线程：`{platform}:thread:{opaque_key}`，`name` 与 `opaque_key` 限 `[A-Za-z0-9_-]{1,64}`，`opaque_key` 不得为平台原生 ID 且不含冒号。
 4. **预设快照与提示词规范**：
    - 封存后的 `instances/<id>/id_snapshot.md` 为只读 SHA-256 校验快照，任何后台任务（含反思/漂移检查）严禁改写；修订 `personas/<name>/persona.md` 后统一使用 `python tools/reseal_persona.py` 无损重封存；YAML 解析仅允许 `yaml.safe_load()`。
    - 主对话严格执行**动静分离**：固定前缀（`system_instruction`）严禁混入当前时间、实时水位、时间线或反重复提示，以维持前缀缓存命中；动态态势短句（≤45 字，无数字分值与硬禁令）与 0 Token 起手词/句尾避重仅放于尾部。
@@ -77,7 +78,7 @@ ChatRobot/
    - 后台 LLM 调用统一接入 `LLMErrorReporter` 静默降级；调用失败严禁脏写业务状态（不推进退避计数、不标记素材已分享、不标记当日反思已完成）。
 10. **外部消息 ID边界**：入站、引用、去重和发送接口接受 `str | int | None`，进入存储前统一规范化为字符串；本地 `messages.id` 仍是整数自增主键，不把平台消息 ID当作本地主键。
 11. **身份映射默认关闭**：`identity_links` 只能通过独立 repository 访问，默认不参与跨平台记忆合并；不得按相同昵称、裸 ID 或模型推断自动创建或验证映射。SQLite 迁移和备份必须使用 `sqlite3.Connection.backup()`，测试不得写入生产实例数据库。
-12. **平台字段隔离**：B 站 `aid`、`cid`、`oid`、`rpid`、`root_rpid`、`parent_rpid` 只能存在于 B 站 integration DTO 或线程存储中；通用视频模型、时间线、消息协议和持久化只使用 `source_platform`、`source_id`、`source_ref_id` 等平台无关字段。
+12. **平台字段隔离**：B 站 `aid`、`cid`、`oid`、`rpid`、`root_rpid`、`parent_rpid` 只能存在于 B 站 integration DTO 或线程存储中；通用视频模型、时间线、消息协议和持久化只使用 `source_platform`、`source_id`、`source_ref_id` 等平台无关字段。公域线程会话只能使用适配器分配的不透明 key（`{platform}:thread:{opaque_key}`）；`bilibili:group:<oid>` 为待迁移的历史格式，v0.6.2 起不再写入。
 13. **QQ / OneBot 分层与生命周期**：`integrations/onebot_v11` 和 NapCat transport 不得依赖 `core`；`QQAdapter` 只能通过 `QQGateway` 工作并经由 `adapters/qq/factory.py` 唯一工厂装配。停止接收事件后才能取消 dispatch，API client 与 transport 的关闭收口在 `QQGateway.close()` 内部顺序执行，且所有关闭步骤必须幂等。
 14. **核心公共协议收口**。`core/protocol.py` 是 `SessionScope`、`ExecutionResult`、`PublishGate`、`TaskSchedule` 和 `ChannelAdapter` 的唯一公共定义位置。`SessionScope` 提供不可变会话边界快照，`ExecutionResult` 区分完成值与失败信息，`PublishGate` 负责发布与拆泡门禁，`TaskSchedule` 使用单调时钟管理任务间隔，`ChannelAdapter` 作为结构化频道适配器协议。`PlatformAdapter` 继续保留为兼容基类。
 15. **双轨模型网关与可观测性边界**：`core/llm_providers/` 只传递供应商无关的 DTO。Gemini、OpenAI-compatible 及第三方 SDK 对象只能留在各自 Provider 实现内，`GeminiLLM` 作为兼容门面统一接入 `LLMProvider`、`LLMErrorReporter` 和 `TokenLedger`。Provider 失败必须返回可判定的失败信息并静默降级，不得脏写业务状态。

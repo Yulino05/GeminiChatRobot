@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 from platform_constants import BILI_SOURCE_PLATFORM
@@ -105,7 +106,117 @@ class BilibiliCommandsMixin:
         return False
 
     async def _handle_bili_admin_commands(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
+        if ctx.is_public_channel:
+            return False
+        if not self._is_admin(ctx.user_id):
+            await self._reply(ctx, "呜喵，这个管理指令只有管理员才能用哦~")
+            return True
+
         low_cmd = cmd.lower()
+
+        if low_cmd == "/b站待审":
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            if bili_adapter is None or not hasattr(bili_adapter, "list_pending_approvals"):
+                await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
+                return True
+            now_ts = int(time.time())
+            pending = bili_adapter.list_pending_approvals(now_ts=now_ts)
+            if not pending:
+                await self._reply(ctx, "当前没有待审批的 B 站评论草稿喵~")
+                return True
+            out_lines = [f"【B 站待审评论队列（共 {len(pending)} 条）】"]
+            for idx, item in enumerate(pending, start=1):
+                kind_label = "自主主评论" if item.kind == "main_comment" else "评论回复"
+                rem_min = max(1, (int(item.expires_at) - now_ts + 59) // 60)
+                target_desc = item.target_hint or "B 站视频评论区"
+                preview = item.text[:60] + ("…" if len(item.text) > 60 else "")
+                out_lines.append(
+                    f"{idx}. [{item.approval_id}] {kind_label} | {target_desc}（剩余约 {rem_min} 分钟）\n"
+                    f"   内容：{preview}"
+                )
+            out_lines.append(f"审批指令：{pfx}/b站通过 <ID> 或 {pfx}/b站拒绝 <ID>")
+            await self._reply(ctx, "\n".join(out_lines))
+            return True
+
+        if low_cmd == "/b站通过" or low_cmd.startswith("/b站通过 "):
+            arg = cmd[len("/b站通过") :].strip()
+            if not arg:
+                await self._reply(
+                    ctx,
+                    f"用法：{pfx}/b站通过 <审批ID>（发 {pfx}/b站待审 查看待审队列）",
+                )
+                return True
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            if bili_adapter is None or not hasattr(bili_adapter, "approve_pending_comment"):
+                await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
+                return True
+            res = await bili_adapter.approve_pending_comment(arg)
+            if res.ok and res.status == "sent":
+                await self._reply(
+                    ctx,
+                    f"已审批通过并成功发布 B 站评论（ID={res.approval_id}，rpid={res.external_id}）喵~",
+                )
+                return True
+            if res.status == "not_found":
+                await self._reply(ctx, f"未找到待审评论 ID「{arg}」，请发 {pfx}/b站待审 核对~")
+                return True
+            if res.status == "expired":
+                await self._reply(
+                    ctx,
+                    f"待审评论「{res.approval_id}」已超过有效期自动过期，不能再发送啦~",
+                )
+                return True
+            if res.status == "already_processed":
+                await self._reply(
+                    ctx,
+                    f"待审评论「{res.approval_id}」已处理过（状态：{res.item_status}），不能重复发送~",
+                )
+                return True
+            if res.status == "breaker_open":
+                await self._reply(
+                    ctx,
+                    f"当前 B 站写通道处于风控熔断只读期，未执行发送，条目「{res.approval_id}」仍保留为待审~",
+                )
+                return True
+            if res.status == "rate_limited":
+                await self._reply(
+                    ctx,
+                    f"当前触发 B 站发评限流保护，未执行发送，条目「{res.approval_id}」仍保留为待审，稍后可重试~",
+                )
+                return True
+            await self._reply(
+                ctx,
+                f"审批通过但发评接口返回失败（{res.status}），条目「{res.approval_id}」已标记为 failed~",
+            )
+            return True
+
+        if low_cmd == "/b站拒绝" or low_cmd.startswith("/b站拒绝 "):
+            arg = cmd[len("/b站拒绝") :].strip()
+            if not arg:
+                await self._reply(
+                    ctx,
+                    f"用法：{pfx}/b站拒绝 <审批ID>（发 {pfx}/b站待审 查看待审队列）",
+                )
+                return True
+            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            if bili_adapter is None or not hasattr(bili_adapter, "reject_pending_comment"):
+                await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
+                return True
+            res = bili_adapter.reject_pending_comment(arg)
+            if res.ok and res.status == "rejected":
+                await self._reply(ctx, f"已拒绝并丢弃 B 站待审评论（ID={res.approval_id}）~")
+                return True
+            if res.status == "not_found":
+                await self._reply(ctx, f"未找到待审评论 ID「{arg}」，请发 {pfx}/b站待审 核对~")
+                return True
+            if res.status == "expired":
+                await self._reply(ctx, f"待审评论「{res.approval_id}」已过期失效~")
+                return True
+            await self._reply(
+                ctx,
+                f"待审评论「{res.approval_id}」已处理过（状态：{res.item_status}），无需重复拒绝~",
+            )
+            return True
 
         if low_cmd == "/b站状态":
             bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None

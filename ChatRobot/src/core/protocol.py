@@ -1,10 +1,18 @@
-"""核心大脑与外设适配器的抽象契约（依赖倒置：core 只依赖此契约，不依赖具体平台）。"""
+"""核心大脑与外设适配器的抽象契约（依赖倒置：core 只依赖此契约，不依赖具体平台）。
+
+职责与边界：
+- 定义 `SessionScope`、`ExecutionResult`、`PublishDecision`、`PublishGate`、`TaskSchedule`、
+  `ChannelAdapter`、`IncomingMessage`、`AdapterCapabilities`、`PlatformAdapter` 以及
+  `ChannelProfile`（含 `InteractionMode`、`MemoryReadScope`、`MemoryWriteScope` 与纯推导函数）；
+- 不依赖 `adapters/*` 或 `integrations/*`，也不读取全局可变配置。
+"""
 
 from __future__ import annotations
 
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -12,8 +20,10 @@ from core.identifiers import (
     ExternalMessageId,
     ExternalMessageIdInput,
     SessionId,
+    SessionKind,
     UserId,
     extract_raw_id,
+    get_session_kind,
     make_session_id,
     make_user_id,
     normalize_external_message_id,
@@ -106,9 +116,7 @@ class PublishGate:
         split_bubbles = bool(
             split_enabled and not scope.is_public_channel and not skill_disables_split
         )
-        return ExecutionResult.completed(
-            PublishDecision(allowed=True, split_bubbles=split_bubbles)
-        )
+        return ExecutionResult.completed(PublishDecision(allowed=True, split_bubbles=split_bubbles))
 
 
 @dataclass
@@ -147,8 +155,7 @@ class ChannelAdapter(Protocol):
         text: str,
         is_private: bool,
         reply_message_id: ExternalMessageIdInput = None,
-    ) -> ExternalMessageId | None:
-        ...
+    ) -> ExternalMessageId | None: ...
 
     async def send_image(
         self,
@@ -157,8 +164,7 @@ class ChannelAdapter(Protocol):
         image_path: Path,
         is_private: bool,
         at_user_ids: Sequence[UserId] = (),
-    ) -> ExternalMessageId | None:
-        ...
+    ) -> ExternalMessageId | None: ...
 
     async def fetch_quoted_message(
         self,
@@ -166,14 +172,11 @@ class ChannelAdapter(Protocol):
         session_id: SessionId,
         reply_message_id: ExternalMessageIdInput,
         self_id: UserId,
-    ) -> tuple[str, list[str]]:
-        ...
+    ) -> tuple[str, list[str]]: ...
 
-    async def run_forever(self) -> None:
-        ...
+    async def run_forever(self) -> None: ...
 
-    async def close(self) -> None:
-        ...
+    async def close(self) -> None: ...
 
 
 @dataclass
@@ -200,7 +203,11 @@ class IncomingMessage:
         plat = (self.platform or "qq").strip().lower() or "qq"
         self.platform = plat
         self.session_id = make_session_id(plat, self.session_id, is_private=self.is_private)
-        self.target_id = extract_raw_id(self.target_id) if self.target_id != "" else extract_raw_id(self.session_id)
+        self.target_id = (
+            extract_raw_id(self.target_id)
+            if self.target_id != ""
+            else extract_raw_id(self.session_id)
+        )
         self.user_id = make_user_id(plat, self.user_id)
         self.self_id = make_user_id(plat, self.self_id)
         self.at_user_ids = [make_user_id(plat, uid) for uid in self.at_user_ids]
@@ -222,6 +229,107 @@ class AdapterCapabilities:
     proactive_window_hours: int | None = None
     supports_markdown: bool = False
     is_public_channel: bool = False
+
+
+class InteractionMode(StrEnum):
+    """跨平台交互模式枚举（仅覆盖当前落地场景）。"""
+
+    REALTIME_GROUP = "realtime_group"
+    PRIVATE_IM = "private_im"
+    PASSIVE_CONSUME = "passive_consume"
+    PUBLIC_COMMENT = "public_comment"
+
+
+class MemoryReadScope(StrEnum):
+    """渠道记忆读取权限边界。"""
+
+    FULL_PRIVATE = "full_private"
+    SCOPE_ONLY = "scope_only"
+    PUBLIC_READONLY = "public_readonly"
+
+
+class MemoryWriteScope(StrEnum):
+    """渠道记忆写入权限边界。"""
+
+    FULL_PRIVATE = "full_private"
+    SCOPE_ONLY = "scope_only"
+    EXPERIENCE_ONLY = "experience_only"
+
+
+@dataclass(frozen=True)
+class ChannelProfile:
+    """不可变渠道能力与记忆隔离画像（供后续 Reducer 与 PublishGate 统一消费）。"""
+
+    interaction_mode: InteractionMode
+    supports_stickers: bool
+    allow_proactive: bool
+    memory_read_scope: MemoryReadScope
+    memory_write_scope: MemoryWriteScope
+    max_thread_turns: int | None = None
+
+
+def derive_channel_profile(
+    capabilities: AdapterCapabilities,
+    scope: SessionScope,
+    *,
+    is_passive_consume: bool = False,
+    max_thread_turns: int | None = None,
+) -> ChannelProfile:
+    """由外设能力声明、会话边界及外部配置值纯函数推导 `ChannelProfile`（内部不写死轮次数值）。"""
+    if isinstance(max_thread_turns, bool):
+        raise TypeError("boolean values are not valid max_thread_turns")
+    resolved_max_turns: int | None = None
+    if max_thread_turns is not None:
+        turns_int = int(max_thread_turns)
+        if turns_int < 0:
+            raise ValueError("max_thread_turns 不能为负数")
+        resolved_max_turns = turns_int
+
+    session_kind: SessionKind | None = None
+    if str(scope.session_id).strip():
+        session_kind = get_session_kind(scope.session_id)
+
+    is_consume_path = bool(is_passive_consume or session_kind is SessionKind.FEED)
+    is_public = bool(
+        capabilities.is_public_channel
+        or scope.is_public_channel
+        or is_consume_path
+        or session_kind is SessionKind.THREAD
+    )
+
+    if is_public:
+        mode = (
+            InteractionMode.PASSIVE_CONSUME if is_consume_path else InteractionMode.PUBLIC_COMMENT
+        )
+        return ChannelProfile(
+            interaction_mode=mode,
+            supports_stickers=False,
+            allow_proactive=False,
+            memory_read_scope=MemoryReadScope.PUBLIC_READONLY,
+            memory_write_scope=MemoryWriteScope.EXPERIENCE_ONLY,
+            max_thread_turns=(
+                None if mode is InteractionMode.PASSIVE_CONSUME else resolved_max_turns
+            ),
+        )
+
+    if scope.is_private or session_kind is SessionKind.DM:
+        return ChannelProfile(
+            interaction_mode=InteractionMode.PRIVATE_IM,
+            supports_stickers=True,
+            allow_proactive=bool(capabilities.supports_proactive),
+            memory_read_scope=MemoryReadScope.FULL_PRIVATE,
+            memory_write_scope=MemoryWriteScope.FULL_PRIVATE,
+            max_thread_turns=None,
+        )
+
+    return ChannelProfile(
+        interaction_mode=InteractionMode.REALTIME_GROUP,
+        supports_stickers=True,
+        allow_proactive=bool(capabilities.supports_proactive),
+        memory_read_scope=MemoryReadScope.SCOPE_ONLY,
+        memory_write_scope=MemoryWriteScope.SCOPE_ONLY,
+        max_thread_turns=None,
+    )
 
 
 class PlatformAdapter(ChannelAdapter):

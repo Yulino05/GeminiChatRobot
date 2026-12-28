@@ -272,6 +272,7 @@ class Settings:
     enable_bili_auto_browse: bool = False
     bili_auto_browse_interval_hours: float = 3.0
     bili_auto_browse_startup_grace_seconds: int = 1800
+    bili_approval_ttl_seconds: int = 21600
     sticker_reply_probability: float = 0.35
     catchphrase_probability: float = 0.06
     kb_auto_search: bool = True
@@ -360,6 +361,8 @@ class Settings:
             bili_auto_browse_interest_cooldown_seconds=self.bili_auto_browse_interest_cooldown_seconds,
             enable_bili_auto_browse=self.enable_bili_auto_browse,
             bili_auto_browse_interval_hours=self.bili_auto_browse_interval_hours,
+            bili_auto_browse_startup_grace_seconds=self.bili_auto_browse_startup_grace_seconds,
+            bili_approval_ttl_seconds=self.bili_approval_ttl_seconds,
         )
 
     @property
@@ -872,6 +875,15 @@ class Settings:
                 fallback=self.bili_auto_browse_startup_grace_seconds,
                 field_name="BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS",
                 min_val=0,
+            ),
+        )
+        self.bili_approval_ttl_seconds = min(
+            172800,
+            _safe_int(
+                env.get("BILI_APPROVAL_TTL_SECONDS", ""),
+                fallback=self.bili_approval_ttl_seconds,
+                field_name="BILI_APPROVAL_TTL_SECONDS",
+                min_val=600,
             ),
         )
         self.sticker_reply_probability = _safe_float(

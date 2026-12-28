@@ -316,6 +316,8 @@ class PlatformConfig:
     bili_auto_browse_interest_cooldown_seconds: int
     enable_bili_auto_browse: bool
     bili_auto_browse_interval_hours: float
+    bili_auto_browse_startup_grace_seconds: int = 1800
+    bili_approval_ttl_seconds: int = 21600
 
 
 @dataclass(frozen=True)

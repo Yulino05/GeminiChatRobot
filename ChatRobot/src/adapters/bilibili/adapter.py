@@ -22,6 +22,11 @@ from typing import Any, Literal
 
 import httpx
 
+from adapters.bilibili.approval_store import (
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    BiliApprovalItem,
+    BiliApprovalStore,
+)
 from adapters.bilibili.thread_store import BiliThreadRef, BiliThreadStore
 from adapters.common import (
     CircuitBreaker,
@@ -77,8 +82,14 @@ class BiliSendResult:
 
     ok: bool
     status: Literal[
-        "dry_run", "sent", "rate_limited", "breaker_open",
-        "http_412", "network_error", "rejected",
+        "dry_run",
+        "sent",
+        "pending_approval",
+        "rate_limited",
+        "breaker_open",
+        "http_412",
+        "network_error",
+        "rejected",
     ]
     external_id: str | None = None
 
@@ -92,6 +103,28 @@ class BiliSendResult:
             and self.status == other.status
             and self.external_id == other.external_id
         )
+
+
+@dataclass(frozen=True)
+class BiliApprovalActionResult:
+    """B 站人工审批操作结果快照。"""
+
+    ok: bool
+    status: Literal[
+        "sent",
+        "rejected",
+        "not_found",
+        "expired",
+        "already_processed",
+        "breaker_open",
+        "rate_limited",
+        "http_412",
+        "network_error",
+        "failed",
+    ]
+    approval_id: str = ""
+    item_status: str = ""
+    external_id: str | None = None
 
 
 class BilibiliAdapter(PlatformAdapter):
@@ -121,6 +154,7 @@ class BilibiliAdapter(PlatformAdapter):
         send_delay_range: tuple[float, float] = _DEFAULT_SEND_DELAY_RANGE,
         max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
         thread_store: BiliThreadStore | None = None,
+        approval_store: BiliApprovalStore | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.cfg = cfg
@@ -130,6 +164,9 @@ class BilibiliAdapter(PlatformAdapter):
         self._video_reader = video_reader
         self.thread_store = thread_store or BiliThreadStore(
             cfg.runtime_dir / "bili_thread_store.json"
+        )
+        self.approval_store = approval_store or BiliApprovalStore(
+            cfg.runtime_dir / "bili_approval_queue.json"
         )
         self.dedup_store = dedup_store or ProcessedEventStore(
             cfg.runtime_dir / "bili_processed_events.json"
@@ -142,9 +179,7 @@ class BilibiliAdapter(PlatformAdapter):
                 per_user_cooldown_seconds=600.0,
                 per_user_max_per_day=3,
                 per_target_max_per_day=3,
-                per_thread_max_total=max(
-                    1, int(getattr(cfg, "bili_thread_max_replies", 2) or 2)
-                ),
+                per_thread_max_total=max(1, int(getattr(cfg, "bili_thread_max_replies", 2) or 2)),
             )
         )
         self.circuit_breaker = circuit_breaker or CircuitBreaker(
@@ -164,6 +199,7 @@ class BilibiliAdapter(PlatformAdapter):
         self._send_lock = asyncio.Lock()
         self._closed = False
         self._risk_alert_message: str | None = None
+        self._approval_notify_message: str | None = None
 
         sleep_hours = getattr(
             getattr(getattr(brain, "state_engine", None), "knobs", None),
@@ -187,7 +223,40 @@ class BilibiliAdapter(PlatformAdapter):
     def comment_mode(self) -> str:
         return str(getattr(self.cfg, "bili_comment_mode", "at_only") or "at_only").strip().lower()
 
-    async def refresh_credentials_if_needed(self, *, force: bool = False) -> CredentialRefreshResult:
+    @property
+    def _approval_ttl_seconds(self) -> int:
+        raw = getattr(self.cfg, "bili_approval_ttl_seconds", DEFAULT_APPROVAL_TTL_SECONDS)
+        try:
+            value = int(raw or DEFAULT_APPROVAL_TTL_SECONDS)
+        except (TypeError, ValueError):
+            value = DEFAULT_APPROVAL_TTL_SECONDS
+        return max(600, min(172800, value))
+
+    @staticmethod
+    def _build_reply_target_hint(cache_key: str) -> str:
+        cleaned = (cache_key or "").strip()
+        if cleaned.startswith("video:bili:"):
+            bvid = cleaned.split(":", 2)[2].strip()
+            if bvid:
+                return f"视频 {bvid} 评论区"
+        return "B 站视频评论区"
+
+    @staticmethod
+    def _format_approval_notification(item: BiliApprovalItem) -> str:
+        kind_label = "自主主评论" if item.kind == "main_comment" else "评论回复"
+        target_desc = item.target_hint or "B 站视频评论区"
+        preview = item.text[:80] + ("…" if len(item.text) > 80 else "")
+        return (
+            f"【B 站评论待审批】ID: {item.approval_id}\n"
+            f"- 类型：{kind_label}\n"
+            f"- 目标：{target_desc}\n"
+            f"- 内容预览：{preview}\n"
+            f"请发送 /b站通过 {item.approval_id} 或 /b站拒绝 {item.approval_id}（发 /b站待审 查看队列）"
+        )
+
+    async def refresh_credentials_if_needed(
+        self, *, force: bool = False
+    ) -> CredentialRefreshResult:
         """续期 B 站凭证并通过注入回调发送脱敏结果。"""
 
         client_getter = getattr(self.client, "_get_client", None)
@@ -229,9 +298,7 @@ class BilibiliAdapter(PlatformAdapter):
         if not is_passerby_reply and allowed_users and notif.sender_mid not in allowed_users:
             return False, "user_not_in_whitelist"
 
-        allowed_videos: set[str] = set(
-            getattr(self.cfg, "bili_allowed_video_oids", set()) or set()
-        )
+        allowed_videos: set[str] = set(getattr(self.cfg, "bili_allowed_video_oids", set()) or set())
         if is_passerby_reply and not allowed_videos:
             return False, "video_whitelist_empty"
         if allowed_videos:
@@ -249,9 +316,7 @@ class BilibiliAdapter(PlatformAdapter):
         source_id = str(getattr(report, "source_id", "") or "").strip()
         cache_key = str(getattr(report, "cache_key", "") or "").strip()
         return bool(
-            str(oid) in allowed_videos
-            or source_id in allowed_videos
-            or cache_key in allowed_videos
+            str(oid) in allowed_videos or source_id in allowed_videos or cache_key in allowed_videos
         )
 
     def _new_public_token(self) -> ExternalMessageId:
@@ -277,6 +342,7 @@ class BilibiliAdapter(PlatformAdapter):
         *,
         owned_ref: BiliThreadRef | None,
     ) -> ExternalMessageId:
+        notif_cache_key = f"video:{BILI_SOURCE_PLATFORM}:{notif.bvid}" if notif.bvid else ""
         if owned_ref is not None:
             token = owned_ref.public_token
             self._pending_public_tokens[token] = {
@@ -284,6 +350,7 @@ class BilibiliAdapter(PlatformAdapter):
                 "root": notif.root_rpid,
                 "parent": notif.rpid,
                 "sender_mid": notif.sender_mid,
+                "cache_key": notif_cache_key or owned_ref.cache_key,
             }
             return token
         token = self._new_public_token()
@@ -292,9 +359,12 @@ class BilibiliAdapter(PlatformAdapter):
             "root": notif.root_rpid,
             "parent": notif.parent_rpid or notif.rpid,
             "sender_mid": notif.sender_mid,
+            "cache_key": notif_cache_key,
         }
         if len(self._pending_public_tokens) > _MAX_PENDING_REPLY_META:
-            for old_key in list(self._pending_public_tokens)[: len(self._pending_public_tokens) // 2]:
+            for old_key in list(self._pending_public_tokens)[
+                : len(self._pending_public_tokens) // 2
+            ]:
                 self._pending_public_tokens.pop(old_key, None)
         return token
 
@@ -345,7 +415,9 @@ class BilibiliAdapter(PlatformAdapter):
 
         creds = self.auth.load_credentials()
         if creds is None:
-            logger.warning("未找到有效的 B 站小号凭证（%s），跳过本次轮询。", self.cfg.bili_credentials_path)
+            logger.warning(
+                "未找到有效的 B 站小号凭证（%s），跳过本次轮询。", self.cfg.bili_credentials_path
+            )
             return 0
 
         self_mid = creds.dede_user_id
@@ -503,10 +575,12 @@ class BilibiliAdapter(PlatformAdapter):
         reply_message_id: ExternalMessageIdInput = None,
         is_private: bool = False,
     ) -> BiliSendResult:
-        """通过不透明 token 恢复线程并发送评论回复。"""
+        """通过不透明 token 恢复线程并发送评论回复（实弹模式下入队等待人工审批）。"""
         alert_message: str | None = None
+        notify_message: str | None = None
         async with self._send_lock:
             self._risk_alert_message = None
+            self._approval_notify_message = None
             result = await self._send_text_unlocked(
                 target_id=public_token,
                 text=text,
@@ -514,19 +588,28 @@ class BilibiliAdapter(PlatformAdapter):
                 reply_message_id=reply_message_id,
             )
             alert_message = self._risk_alert_message
+            notify_message = self._approval_notify_message
+        if notify_message:
+            await self._emit_risk_alert(notify_message)
         if alert_message:
             await self._emit_risk_alert(alert_message)
         return result
 
-    async def maybe_comment_on_browsed_video(self, report: Any) -> ExternalMessageId | None:
-        """仅由 B 站专用自主浏览回调调用，发布一条主评论并登记线程。"""
+    async def maybe_comment_on_browsed_video(
+        self,
+        report: Any,
+    ) -> BiliSendResult | ExternalMessageId | None:
+        """仅由 B 站专用自主浏览回调调用：演练模式记录日志，实弹模式强制入队等待人工审批。"""
 
         if not bool(getattr(self.cfg, "enable_bilibili_adapter", False)):
             return None
         if self.comment_mode != "reply_and_at":
             logger.debug("B 站公开互动模式未开启，跳过自主评论。")
             return None
-        if str(getattr(report, "source_platform", BILI_SOURCE_PLATFORM) or "") != BILI_SOURCE_PLATFORM:
+        if (
+            str(getattr(report, "source_platform", BILI_SOURCE_PLATFORM) or "")
+            != BILI_SOURCE_PLATFORM
+        ):
             return None
         source_id = str(getattr(report, "source_id", "") or "").strip()
         if not source_id:
@@ -570,6 +653,7 @@ class BilibiliAdapter(PlatformAdapter):
         if not clean_text or self.circuit_breaker.is_open():
             return None
 
+        notify_message: str | None = None
         async with self._send_lock:
             decision = self.rate_limiter.check(
                 user_id=owner_uid,
@@ -593,35 +677,30 @@ class BilibiliAdapter(PlatformAdapter):
                 logger.info("[BILI_DRY_RUN] 拟发布自主主评论 oid=%d: %s", oid, clean_text)
                 return normalize_external_message_id(900_000_000 + len(self.dry_run_records))
 
-            low, high = self._send_delay_range
-            if high > 0:
-                await asyncio.sleep(random.uniform(low, high) if high > low else low)
-            result = await self.client.post_comment(oid=oid, message=clean_text, root=0, parent=0)
-            if not result.ok or not result.rpid:
-                err_code = result.http_status if result.http_status == 412 else result.code
-                tripped = self.circuit_breaker.record_failure(
-                    error_code=err_code,
-                    reason=f"http={result.http_status} code={result.code} msg={result.message}",
-                )
-                if tripped:
-                    self._risk_alert_message = (
-                        f"【B 站外设风控熔断告警】自主发评接口返回异常（HTTP {result.http_status} / code={result.code} / {result.message}），"
-                        "已自动将 B 站写通道切换为 6 小时只读模式。"
-                    )
-                    await self._emit_risk_alert(self._risk_alert_message)
-                return None
-            self.circuit_breaker.record_success()
-            self.rate_limiter.record(user_id=owner_uid, target_id=str(oid), thread_id="")
-            ref = self.thread_store.register(
-                oid=oid,
-                bot_rpid=int(result.rpid),
-                root_rpid=int(result.rpid),
-                parent_rpid=int(result.rpid),
-                cache_key=str(getattr(report, "cache_key", "") or ""),
+            cache_key = (
+                str(getattr(report, "cache_key", "") or "").strip()
+                or f"video:{BILI_SOURCE_PLATFORM}:{source_id}"
             )
-            if ref is None:
-                logger.warning("B 站主评论成功但线程归属无法落盘 oid=%d rpid=%s", oid, result.rpid)
-            return normalize_external_message_id(result.rpid)
+            title_str = str(getattr(report, "title", "") or "").strip()[:40]
+            target_hint = f"《{title_str}》({source_id})" if title_str else f"视频 {source_id}"
+            item = self.approval_store.enqueue(
+                kind="main_comment",
+                oid=oid,
+                root=0,
+                parent=0,
+                sender_mid=owner_uid,
+                text=clean_text,
+                cache_key=cache_key,
+                target_hint=target_hint,
+                ttl_seconds=self._approval_ttl_seconds,
+            )
+            if item is None:
+                return BiliSendResult(False, "rejected")
+            notify_message = self._format_approval_notification(item)
+
+        if notify_message:
+            await self._emit_risk_alert(notify_message)
+        return BiliSendResult(False, "pending_approval")
 
     async def _send_text_unlocked(
         self,
@@ -731,72 +810,252 @@ class BilibiliAdapter(PlatformAdapter):
                 normalize_external_message_id(900_000_000 + len(self.dry_run_records)),
             )
 
-        low, high = self._send_delay_range
-        if high > 0:
-            await asyncio.sleep(random.uniform(low, high) if high > low else low)
+        # BILI_DRY_RUN=false 时强制经过人工审批队列（只 check 限流，不 record、不直接调用 post_comment）
+        cache_key = str(meta.get("cache_key") or "").strip()
+        if not cache_key and meta.get("bvid"):
+            cache_key = f"video:{BILI_SOURCE_PLATFORM}:{meta.get('bvid', '')}"
+        if not cache_key and ref is not None:
+            cache_key = ref.cache_key
+        if not cache_key:
+            cache_key = f"bili:oid:{oid}"
 
-        try:
-            res = await self.client.post_comment(
-                oid=oid,
-                message=clean_text,
-                root=root,
-                parent=parent,
-            )
-        except Exception as exc:
-            logger.warning("B 站发评网络异常 (oid=%d, error=%s)", oid, type(exc).__name__)
-            return BiliSendResult(False, "network_error")
-        if res.ok:
-            self.circuit_breaker.record_success()
-            self.rate_limiter.record(
-                user_id=sender_mid,
-                target_id=str(oid),
-                thread_id=str(root) if root > 0 else "",
-            )
-            if reply_message_id is not None:
-                self._pending_reply_meta.pop(normalized_reply_id or "", None)
-                self._pending_public_tokens.pop(normalized_reply_id or "", None)
-            self._pending_public_tokens.pop(token, None)
-            self._register_reply_thread(
-                meta=meta,
-                oid=oid,
-                root_rpid=root,
-                bot_rpid=int(res.rpid or 0),
-            )
-            toast_hint = f" toast={res.success_toast!r}" if res.success_toast else ""
-            action_hint = f" action={res.success_action}" if res.success_action else ""
-            logger.debug(
-                "已发送 B 站评论回复 oid=%d rpid=%s%s%s: %s",
-                oid,
-                res.rpid,
-                toast_hint,
-                action_hint,
-                clean_text,
-            )
-            return BiliSendResult(True, "sent", normalize_external_message_id(res.rpid or 1))
+        item = self.approval_store.enqueue(
+            kind="reply",
+            oid=oid,
+            root=root,
+            parent=parent,
+            sender_mid=sender_mid,
+            text=clean_text,
+            cache_key=cache_key,
+            target_hint=self._build_reply_target_hint(cache_key),
+            ttl_seconds=self._approval_ttl_seconds,
+        )
+        if item is None:
+            return BiliSendResult(False, "rejected")
 
-        err_code = res.http_status if res.http_status == 412 else res.code
-        tripped = self.circuit_breaker.record_failure(
-            error_code=err_code,
-            reason=f"http={res.http_status} code={res.code} msg={res.message}",
-        )
-        logger.warning(
-            "B 站发评失败 (oid=%d, http=%d, code=%d, msg=%s, tripped=%s)",
-            oid,
-            res.http_status,
-            res.code,
-            res.message,
-            tripped,
-        )
-        if tripped:
-            self._risk_alert_message = (
-                f"【B 站外设风控熔断告警】发评接口返回异常（HTTP {res.http_status} / code={res.code} / {res.message}），"
-                "已自动将 B 站写通道切换为 6 小时只读模式，QQ 主通道不受影响。"
+        if reply_message_id is not None:
+            self._pending_reply_meta.pop(normalized_reply_id or "", None)
+            self._pending_public_tokens.pop(normalized_reply_id or "", None)
+        self._pending_public_tokens.pop(token, None)
+        self._approval_notify_message = self._format_approval_notification(item)
+        return BiliSendResult(False, "pending_approval")
+
+    def list_pending_approvals(self, *, now_ts: int | None = None) -> list[BiliApprovalItem]:
+        """列出当前未过期的全部待审评论草稿（读取时惰性更新过期项）。"""
+        return self.approval_store.list_pending(now_ts=now_ts)
+
+    def reject_pending_comment(
+        self,
+        approval_id: str,
+        *,
+        now_ts: int | None = None,
+    ) -> BiliApprovalActionResult:
+        """拒绝并丢弃一条待审评论草稿。"""
+        existing = self.approval_store.get(approval_id, now_ts=now_ts)
+        if existing is None:
+            return BiliApprovalActionResult(
+                ok=False,
+                status="not_found",
+                approval_id=str(approval_id or "").strip().upper(),
             )
-        if res.http_status == 412:
-            return BiliSendResult(False, "http_412")
-        if res.http_status >= 500 or res.code == 599:
-            return BiliSendResult(False, "network_error")
-        return BiliSendResult(False, "rejected")
+        if existing.status == "expired":
+            return BiliApprovalActionResult(
+                ok=False,
+                status="expired",
+                approval_id=existing.approval_id,
+                item_status="expired",
+            )
+        if existing.status != "pending":
+            return BiliApprovalActionResult(
+                ok=False,
+                status="already_processed",
+                approval_id=existing.approval_id,
+                item_status=existing.status,
+            )
+        rejected = self.approval_store.reject(existing.approval_id, now_ts=now_ts)
+        if rejected is None:
+            return BiliApprovalActionResult(
+                ok=False,
+                status="failed",
+                approval_id=existing.approval_id,
+                item_status="pending",
+            )
+        return BiliApprovalActionResult(
+            ok=True,
+            status="rejected",
+            approval_id=rejected.approval_id,
+            item_status="rejected",
+        )
+
+    async def approve_pending_comment(
+        self,
+        approval_id: str,
+        *,
+        now_ts: int | None = None,
+    ) -> BiliApprovalActionResult:
+        """在 `_send_lock` 内复核熔断与限流后真实发布一条待审评论（同一 ID 最多成功发送一次）。"""
+        alert_message: str | None = None
+        fail_status: Literal["http_412", "network_error", "failed"] = "failed"
+        async with self._send_lock:
+            self._risk_alert_message = None
+            ts = int(now_ts if now_ts is not None else time.time())
+            item = self.approval_store.get(approval_id, now_ts=ts)
+            if item is None:
+                return BiliApprovalActionResult(
+                    ok=False,
+                    status="not_found",
+                    approval_id=str(approval_id or "").strip().upper(),
+                )
+            if item.status == "expired":
+                return BiliApprovalActionResult(
+                    ok=False,
+                    status="expired",
+                    approval_id=item.approval_id,
+                    item_status="expired",
+                )
+            if item.status != "pending":
+                return BiliApprovalActionResult(
+                    ok=False,
+                    status="already_processed",
+                    approval_id=item.approval_id,
+                    item_status=item.status,
+                )
+
+            # 审批时熔断已打开或限流未通过：不调用 post_comment，条目保留 pending 以便解除后重试或手动拒绝
+            if self.circuit_breaker.is_open():
+                return BiliApprovalActionResult(
+                    ok=False,
+                    status="breaker_open",
+                    approval_id=item.approval_id,
+                    item_status="pending",
+                )
+
+            thread_id = str(item.root) if (item.kind == "reply" and item.root > 0) else ""
+            decision = self.rate_limiter.check(
+                user_id=item.sender_mid,
+                target_id=str(item.oid),
+                thread_id=thread_id,
+            )
+            if not decision.allowed:
+                return BiliApprovalActionResult(
+                    ok=False,
+                    status="rate_limited",
+                    approval_id=item.approval_id,
+                    item_status="pending",
+                )
+
+            low, high = self._send_delay_range
+            if high > 0:
+                await asyncio.sleep(random.uniform(low, high) if high > low else low)
+
+            try:
+                res = await self.client.post_comment(
+                    oid=item.oid,
+                    message=item.text,
+                    root=item.root,
+                    parent=item.parent,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "B 站审批发评网络异常 (id=%s, oid=%d, error=%s)",
+                    item.approval_id,
+                    item.oid,
+                    type(exc).__name__,
+                )
+                self.approval_store.mark_failed(
+                    item.approval_id,
+                    reason=type(exc).__name__,
+                    now_ts=ts,
+                )
+                return BiliApprovalActionResult(
+                    ok=False,
+                    status="network_error",
+                    approval_id=item.approval_id,
+                    item_status="failed",
+                )
+
+            is_success = bool(res.ok and (res.rpid if item.kind == "main_comment" else True))
+            if is_success:
+                self.circuit_breaker.record_success()
+                self.rate_limiter.record(
+                    user_id=item.sender_mid,
+                    target_id=str(item.oid),
+                    thread_id=thread_id,
+                )
+                bot_rpid = int(res.rpid or 0)
+                if item.kind == "main_comment":
+                    ref = self.thread_store.register(
+                        oid=item.oid,
+                        bot_rpid=bot_rpid,
+                        root_rpid=bot_rpid,
+                        parent_rpid=bot_rpid,
+                        cache_key=item.cache_key or f"bili:oid:{item.oid}",
+                    )
+                    if ref is None:
+                        logger.warning(
+                            "B 站主评论成功但线程归属无法落盘 oid=%d rpid=%s",
+                            item.oid,
+                            res.rpid,
+                        )
+                else:
+                    self._register_reply_thread(
+                        meta={"cache_key": item.cache_key},
+                        oid=item.oid,
+                        root_rpid=item.root,
+                        bot_rpid=bot_rpid,
+                    )
+                self.approval_store.mark_sent(
+                    item.approval_id,
+                    sent_rpid=bot_rpid,
+                    now_ts=ts,
+                )
+                return BiliApprovalActionResult(
+                    ok=True,
+                    status="sent",
+                    approval_id=item.approval_id,
+                    item_status="sent",
+                    external_id=normalize_external_message_id(res.rpid or 1),
+                )
+
+            err_code = res.http_status if res.http_status == 412 else res.code
+            tripped = self.circuit_breaker.record_failure(
+                error_code=err_code,
+                reason=f"http={res.http_status} code={res.code} msg={res.message}",
+            )
+            logger.warning(
+                "B 站发评失败 (oid=%d, http=%d, code=%d, msg=%s, tripped=%s)",
+                item.oid,
+                res.http_status,
+                res.code,
+                res.message,
+                tripped,
+            )
+            if tripped:
+                self._risk_alert_message = (
+                    f"【B 站外设风控熔断告警】发评接口返回异常（HTTP {res.http_status} / code={res.code} / {res.message}），"
+                    "已自动将 B 站写通道切换为 6 小时只读模式，QQ 主通道不受影响。"
+                )
+            self.approval_store.mark_failed(
+                item.approval_id,
+                reason=f"http={res.http_status} code={res.code}",
+                now_ts=ts,
+            )
+            alert_message = self._risk_alert_message
+            if res.http_status == 412:
+                fail_status = "http_412"
+            elif res.http_status >= 500 or res.code == 599:
+                fail_status = "network_error"
+            else:
+                fail_status = "failed"
+
+        if alert_message:
+            await self._emit_risk_alert(alert_message)
+        return BiliApprovalActionResult(
+            ok=False,
+            status=fail_status,
+            approval_id=item.approval_id,
+            item_status="failed",
+        )
 
     def _register_reply_thread(
         self,
@@ -811,7 +1070,9 @@ class BilibiliAdapter(PlatformAdapter):
             return
         cache_key = str(meta.get("cache_key") or "").strip()
         if not cache_key:
-            cache_key = f"video:{BILI_SOURCE_PLATFORM}:{meta.get('bvid', '')}" if meta.get("bvid") else ""
+            cache_key = (
+                f"video:{BILI_SOURCE_PLATFORM}:{meta.get('bvid', '')}" if meta.get("bvid") else ""
+            )
         if not cache_key:
             cache_key = f"bili:oid:{oid}"
         ref = self.thread_store.register(
@@ -852,3 +1113,4 @@ class BilibiliAdapter(PlatformAdapter):
         async with self._send_lock:
             await self.client.aclose()
         self.thread_store.close()
+        self.approval_store.close()
