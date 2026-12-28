@@ -645,6 +645,7 @@ class BotBrain:
             has_images=has_images,
             has_pending_burst=has_pending_burst,
             is_direct_signal=is_direct_signal,
+            is_public_channel=bool(adapter.capabilities.is_public_channel),
             command_prefix=self.cfg.command_prefix,
             base_reply_probability=(
                 0.0 if is_private else self.cfg.get_reply_probability(session_id)

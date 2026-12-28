@@ -15,11 +15,21 @@ from typing import Any
 from google.genai import types
 
 from actions.base import ActionContext, ActionTool
-from core.identifiers import UserId, normalize_user_id
+from core.identifiers import UserId, extract_platform, normalize_user_id
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
 from core.memory import MemoryStore, StoredMessage, UserProfile, UserRelation
+from core.protocol import (
+    AdapterCapabilities,
+    ChannelProfile,
+    MemoryReadScope,
+    SessionScope,
+    derive_channel_profile,
+)
+from platform_constants import BILI_PLATFORM_NAME
 
 logger = logging.getLogger(__name__)
+
+_PUBLIC_PLATFORMS: frozenset[str] = frozenset({BILI_PLATFORM_NAME, "public"})
 
 RECALL_MEMBER_TOOL_NAME = "recall_member"
 SEARCH_MEMORY_TOOL_NAME = "search_memory"
@@ -139,6 +149,41 @@ class MemoryRecallAction(ActionTool):
         return func_name in MEMORY_RECALL_TOOL_NAMES
 
     @staticmethod
+    def _is_public_context(ctx: ActionContext) -> bool:
+        """复用 ChannelProfile 与 PrivacyMembrane 口径执行公域 fail-closed 判定。"""
+        explicit_public = bool(getattr(ctx, "is_public_channel", False))
+        if getattr(ctx, "memory_read_scope", None) is MemoryReadScope.PUBLIC_READONLY:
+            return True
+        profile_attr = getattr(ctx, "channel_profile", None)
+        if isinstance(profile_attr, ChannelProfile) and (
+            profile_attr.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+        ):
+            return True
+
+        platform = (ctx.platform or extract_platform(ctx.session_id, default="")).strip().lower()
+        if (
+            platform in _PUBLIC_PLATFORMS
+            or extract_platform(ctx.session_id, default="") in _PUBLIC_PLATFORMS
+        ):
+            return True
+
+        scope = SessionScope(
+            platform=platform or "qq",
+            session_id=ctx.session_id,
+            target_id=ctx.target_id,
+            is_private=ctx.is_private,
+            is_public_channel=explicit_public,
+        )
+        try:
+            profile = derive_channel_profile(
+                AdapterCapabilities(is_public_channel=explicit_public),
+                scope,
+            )
+        except ValueError:
+            return True
+        return profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+
+    @staticmethod
     def _contains_query(message: StoredMessage, query: str) -> bool:
         text = " ".join((message.nickname, message.content, message.image_caption))
         return MemoryRecallAction._match_score(query, text) > (0, 0)
@@ -176,18 +221,16 @@ class MemoryRecallAction(ActionTool):
 
     @staticmethod
     def _relation_text(relations: Iterable[UserRelation]) -> list[str]:
-        return [
-            f"{rel.nick_a} ↔ {rel.nick_b}：{rel.relation}"
-            for rel in relations
-            if rel.relation
-        ]
+        return [f"{rel.nick_a} ↔ {rel.nick_b}：{rel.relation}" for rel in relations if rel.relation]
 
     def _recall_member(self, ctx: ActionContext, args: dict[str, Any]) -> _RecallResult:
         nickname = str(args.get("nickname") or "").strip()
         if not nickname:
             return _RecallResult(False, error="缺少 nickname")
         uid = self.memory.find_user_id_by_nickname(ctx.session_id, nickname)
-        profile: UserProfile | None = self.memory.get_user_profile(ctx.session_id, uid) if uid else None
+        profile: UserProfile | None = (
+            self.memory.get_user_profile(ctx.session_id, uid) if uid else None
+        )
         if profile is None:
             for candidate in self.memory.get_session_profiles(ctx.session_id, limit=200):
                 haystack = f"{candidate.nickname} {candidate.memo} {candidate.traits}".casefold()
@@ -197,7 +240,9 @@ class MemoryRecallAction(ActionTool):
                     break
         if profile is None or not uid:
             return _RecallResult(True, result="本群没有找到匹配的成员档案。")
-        relations = self.memory.get_relations_for_users(ctx.session_id, [uid], limit=self.max_results)
+        relations = self.memory.get_relations_for_users(
+            ctx.session_id, [uid], limit=self.max_results
+        )
         lines = [self._profile_text(profile)]
         lines.extend(self._relation_text(relations))
         return _RecallResult(True, result="\n".join(lines))
@@ -207,14 +252,16 @@ class MemoryRecallAction(ActionTool):
 
     def _search_group_messages(self, ctx: ActionContext, query: str) -> list[str]:
         matches = [
-            (self._match_score(query, " ".join((msg.nickname, msg.content, msg.image_caption))), msg)
+            (
+                self._match_score(query, " ".join((msg.nickname, msg.content, msg.image_caption))),
+                msg,
+            )
             for msg in self.memory.get_recent_messages(ctx.session_id, limit=240)
             if self._contains_query(msg, query)
         ]
         matches = self._rank_matches(matches)
         return [
-            f"[{msg.created_at}] {msg.nickname}: "
-            f"{self._format_message_content(msg)}"
+            f"[{msg.created_at}] {msg.nickname}: {self._format_message_content(msg)}"
             for _, msg in matches[: self.max_results]
         ]
 
@@ -262,7 +309,9 @@ class MemoryRecallAction(ActionTool):
             if score > (0, 0):
                 lines.append((score, f"[{event.event_type}] {event.first_person_summary}"))
         if self.knowledge_maintainer is not None:
-            for note in self.knowledge_maintainer.search(query, limit=self.max_results, include_deprecated=False):
+            for note in self.knowledge_maintainer.search(
+                query, limit=self.max_results, include_deprecated=False
+            ):
                 score = self._match_score(query, f"{note.title} {note.content}")
                 if score > (0, 0):
                     lines.append((score, f"[{note.title}] {note.content}"))
@@ -298,7 +347,9 @@ class MemoryRecallAction(ActionTool):
                 if formatted:
                     lines.append(formatted)
             if self.knowledge_maintainer is not None:
-                for note in self.knowledge_maintainer.search(query, limit=3, include_deprecated=False):
+                for note in self.knowledge_maintainer.search(
+                    query, limit=3, include_deprecated=False
+                ):
                     lines.append(f"[{note.title}] {note.content}")
         except Exception as exc:
             logger.warning("按需知识检索失败，静默降级: %s", exc)
@@ -317,6 +368,14 @@ class MemoryRecallAction(ActionTool):
     ) -> dict[str, Any]:
         if not self._enabled():
             return _RecallResult(False, error="按需记忆工具未启用").as_dict()
+        if self._is_public_context(ctx):
+            logger.debug(
+                "公域上下文拒绝调用按需记忆/知识工具 (tool=%s, session=%s)",
+                func_name,
+                ctx.session_id,
+            )
+            blocked_msg = "公开渠道禁止调用私域记忆与知识检索工具。"
+            return _RecallResult(False, result=blocked_msg, error=blocked_msg).as_dict()
         if func_name == RECALL_MEMBER_TOOL_NAME:
             return self._recall_member(ctx, args).as_dict()
         if func_name == SEARCH_MEMORY_TOOL_NAME:

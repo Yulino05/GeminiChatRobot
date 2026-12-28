@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from core.identifiers import SessionId, extract_raw_id
+from core.identifiers import SessionId, extract_raw_id, normalize_external_message_id
 from core.memory.models import TimelineEvent
 from core.memory.timeline_store import TimelineRepository
 from core.persona.instance_manager import PresetData
@@ -392,11 +392,46 @@ class LifecycleScheduler:
             else:
                 final_text = short_rec[:120]
 
-        await adapter.send_text(
-            target_id=extract_raw_id(target_session_id),
-            text=final_text,
-            is_private=True,
-        )
+        try:
+            sent_message_id = await adapter.send_text(
+                target_id=extract_raw_id(target_session_id),
+                text=final_text,
+                is_private=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "主动分享发送异常，保持素材未分享且不推进状态 (session=%s, material_id=%s): %s",
+                target_session_id,
+                chosen_event.id,
+                exc,
+            )
+            return ProactiveDecision(
+                sent=False,
+                blocked_reason="send_error",
+                hook_quality=hook_quality,
+                material_id=str(chosen_event.id),
+                llm_called=True,
+            )
+
+        try:
+            normalized_sent_id = normalize_external_message_id(sent_message_id)
+        except TypeError:
+            normalized_sent_id = None
+
+        if not normalized_sent_id:
+            logger.warning(
+                "主动分享发送未返回有效消息 ID，保持素材未分享且不推进状态 (session=%s, material_id=%s, result=%r)",
+                target_session_id,
+                chosen_event.id,
+                sent_message_id,
+            )
+            return ProactiveDecision(
+                sent=False,
+                blocked_reason="send_failed",
+                hook_quality=hook_quality,
+                material_id=str(chosen_event.id),
+                llm_called=True,
+            )
 
         # 持久化防重 + 写入 proactive_share 时间线 + 递增连续未回复计数
         self.timeline.mark_shared(chosen_event.id, shared_at=ts)

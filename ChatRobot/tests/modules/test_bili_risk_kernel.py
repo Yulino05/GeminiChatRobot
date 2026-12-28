@@ -821,6 +821,109 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
             finally:
                 memory.close()
 
+    async def test_active_mode_live_without_runtime_state_repo_fails_closed(self) -> None:
+        """active 实弹模式缺失 runtime_state_repo 时严格 fail-closed：拒绝入队与发评，post_comment 调用 0 次。"""
+        now_ts = 1_768_000_000
+        post_calls = 0
+
+        def _transport(request: httpx.Request) -> httpx.Response:
+            nonlocal post_calls
+            if "/x/v2/reply/add" in str(request.url):
+                post_calls += 1
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "message": "0", "data": {"rpid": 9901}},
+                )
+            return httpx.Response(200, json={"code": 0, "data": {}})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text(
+                "BILI_DRY_RUN=false\nRISK_KERNEL_MODE=active\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            auth = BiliAuthManager(cfg.bili_credentials_path)
+            auth.save_credentials(
+                BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
+            )
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_transport)) as http_client:
+                adapter = BilibiliAdapter(
+                    cfg,
+                    object(),
+                    client=BilibiliClient(auth=auth, http_client=http_client),
+                    auth=auth,
+                    runtime_state_repo=None,
+                    approval_store=BiliApprovalStore(
+                        cfg.runtime_dir / "bili_approval_queue.json",
+                        clock=lambda: float(now_ts),
+                    ),
+                    send_delay_range=(0.0, 0.0),
+                    wall_clock=lambda: float(now_ts),
+                )
+                self.assertEqual(adapter.risk_kernel_mode, "active")
+                self.assertIsNone(adapter.runtime_state_repo)
+
+                # 1) 实弹入队前门禁直接拒绝，返回结构化 BiliSendResult(False, "rejected")
+                adapter._pending_public_tokens["bili-msg-norepo"] = {
+                    "oid": 654321,
+                    "root": 4201,
+                    "parent": 4201,
+                    "sender_mid": "70001",
+                    "cache_key": "video:bili:BV1xx411c7mD",
+                }
+                send_res = await adapter.send_thread_reply(
+                    public_token="bili-msg-norepo",
+                    text="缺少持久化仓库时不得发评",
+                )
+                self.assertEqual(send_res, BiliSendResult(False, "rejected"))
+                self.assertEqual(adapter.list_pending_approvals(now_ts=now_ts), [])
+
+                # 2) 即便审批队列中已有 pending 草稿，审批实弹发评也严格 fail-closed，0 次调用 post_comment
+                queued = adapter.approval_store.enqueue(
+                    kind="reply",
+                    oid=654321,
+                    root=4201,
+                    parent=4201,
+                    sender_mid="70001",
+                    text="预置待审草稿也不得绕过幂等发评",
+                    cache_key="video:bili:BV1xx411c7mD",
+                    public_token="bili-msg-norepo-approve",
+                    now_ts=now_ts,
+                )
+                assert queued is not None
+                approve_res = await adapter.approve_pending_comment(
+                    queued.approval_id,
+                    now_ts=now_ts,
+                )
+                self.assertFalse(approve_res.ok)
+                self.assertEqual(approve_res.status, "failed")
+                self.assertEqual(approve_res.item_status, "pending")
+                self.assertEqual(post_calls, 0)
+
+                # 3) 切换为演练模式（dry_run=True）时，不依赖持久化仓库的既有演练契约保持不变
+                env_path.write_text(
+                    "BILI_DRY_RUN=true\nRISK_KERNEL_MODE=active\n",
+                    encoding="utf-8",
+                )
+                adapter.cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+                adapter._pending_public_tokens["bili-msg-dryrun-ok"] = {
+                    "oid": 654321,
+                    "root": 4202,
+                    "parent": 4202,
+                    "sender_mid": "70002",
+                    "cache_key": "video:bili:BV1xx411c7mD",
+                }
+                dry_res = await adapter.send_thread_reply(
+                    public_token="bili-msg-dryrun-ok",
+                    text="演练模式继续放行",
+                )
+                self.assertTrue(dry_res.ok)
+                self.assertEqual(dry_res.status, "dry_run")
+                self.assertEqual(post_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

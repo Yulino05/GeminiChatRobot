@@ -10,6 +10,7 @@ from pathlib import Path
 import tests  # noqa: F401
 from actions import (
     RECALL_MEMBER_TOOL_NAME,
+    SEARCH_KNOWLEDGE_TOOL_NAME,
     SEARCH_MEMORY_TOOL_NAME,
     ActionContext,
     MemoryRecallAction,
@@ -31,7 +32,9 @@ class TestMemoryRecallAction(unittest.TestCase):
             memo="喜欢打捞",
             traits="嘴硬心软",
         )
-        self.memory.upsert_user_profile(self.other_group, "qq:user:20001", "卡丘", memo="另一群备注")
+        self.memory.upsert_user_profile(
+            self.other_group, "qq:user:20001", "卡丘", memo="另一群备注"
+        )
         self.memory.upsert_relation(self.group, "qq:user:20001", "qq:user:20002", "经常组队")
         self.memory.save_message(
             session_id=self.group,
@@ -223,7 +226,9 @@ class TestMemoryRecallAction(unittest.TestCase):
         self.assertIn("星际公民跑商路线", result["result"])
 
     def test_recall_result_has_single_result_field_and_description_guards(self) -> None:
-        declarations = {decl.name: decl.description for decl in self.action.get_ai_tool_declarations()}
+        declarations = {
+            decl.name: decl.description for decl in self.action.get_ai_tool_declarations()
+        }
         self.assertIn("日常闲聊与接梗无需调用", declarations[SEARCH_MEMORY_TOOL_NAME])
         self.assertNotIn("版本更新日志", declarations["search_knowledge"])
         result = asyncio.run(
@@ -240,7 +245,7 @@ class TestMemoryRecallAction(unittest.TestCase):
         async def _raise(_args: dict[str, object]) -> object:
             raise RuntimeError("vector store offline")
 
-        self.action._search_knowledge = _raise 
+        self.action._search_knowledge = _raise
         result = asyncio.run(
             self.action.execute_ai_tool("search_knowledge", {"query": "攻略"}, self._ctx())
         )
@@ -268,14 +273,118 @@ class TestMemoryRecallAction(unittest.TestCase):
             def format_chunks_for_prompt(_chunks: list[object]) -> str:
                 return ""
 
-        action = MemoryRecallAction(memory=self.memory, knowledge=_BrokenKnowledge()) 
+        action = MemoryRecallAction(memory=self.memory, knowledge=_BrokenKnowledge())
         result = asyncio.run(
             action.execute_ai_tool("search_knowledge", {"query": "攻略"}, self._ctx())
         )
         self.assertFalse(result["ok"])
         self.assertIn("失败", result["error"])
 
+    def test_public_channel_context_is_fail_closed_with_zero_queries(self) -> None:
+        query_calls: list[str] = []
+
+        class _SpyTimeline:
+            def get_recent_events(self, *_args: object, **_kwargs: object) -> list[object]:
+                query_calls.append("timeline.get_recent_events")
+                return []
+
+        class _SpyMemory:
+            timeline = _SpyTimeline()
+
+            def find_user_id_by_nickname(self, *_args: object, **_kwargs: object) -> str | None:
+                query_calls.append("find_user_id_by_nickname")
+                return None
+
+            def get_user_profile(self, *_args: object, **_kwargs: object) -> object | None:
+                query_calls.append("get_user_profile")
+                return None
+
+            def get_session_profiles(self, *_args: object, **_kwargs: object) -> list[object]:
+                query_calls.append("get_session_profiles")
+                return []
+
+            def get_relations_for_users(self, *_args: object, **_kwargs: object) -> list[object]:
+                query_calls.append("get_relations_for_users")
+                return []
+
+            def get_recent_messages(self, *_args: object, **_kwargs: object) -> list[object]:
+                query_calls.append("get_recent_messages")
+                return []
+
+            def get_owner_memories(self, *_args: object, **_kwargs: object) -> list[object]:
+                query_calls.append("get_owner_memories")
+                return []
+
+        class _SpyKnowledge:
+            async def search(self, *_args: object, **_kwargs: object) -> list[object]:
+                query_calls.append("knowledge.search")
+                return []
+
+            @staticmethod
+            def format_chunks_for_prompt(_chunks: list[object]) -> str:
+                return ""
+
+        class _SpyKnowledgeMaintainer:
+            def search(self, *_args: object, **_kwargs: object) -> list[object]:
+                query_calls.append("knowledge_maintainer.search")
+                return []
+
+        action = MemoryRecallAction(
+            memory=_SpyMemory(),
+            knowledge=_SpyKnowledge(),
+            knowledge_maintainer=_SpyKnowledgeMaintainer(),
+            owner_user_ids=[self.owner],
+        )
+
+        public_contexts = [
+            ActionContext(
+                session_id="bilibili:thread:bili-msg-tok123",
+                target_id="bili-msg-tok123",
+                user_id="bilibili:user:50001",
+                self_id="bilibili:user:888999",
+                text="",
+                is_private=False,
+                platform="bilibili",
+                is_public_channel=True,
+            ),
+            ActionContext(
+                session_id="qq:feed:daily_news",
+                target_id="daily_news",
+                user_id="qq:user:20001",
+                self_id="qq:user:99999",
+                text="",
+                is_private=False,
+                platform="qq",
+                is_public_channel=False,
+            ),
+            ActionContext(
+                session_id="custom:group:300003",
+                target_id="300003",
+                user_id="custom:user:30001",
+                self_id="custom:user:99999",
+                text="",
+                is_private=False,
+                platform="custom",
+                is_public_channel=True,
+            ),
+        ]
+
+        tool_invocations = [
+            (RECALL_MEMBER_TOOL_NAME, {"nickname": "卡丘"}),
+            (SEARCH_MEMORY_TOOL_NAME, {"query": "打捞", "scope": "group"}),
+            (SEARCH_MEMORY_TOOL_NAME, {"query": "热奶茶", "scope": "owner"}),
+            (SEARCH_MEMORY_TOOL_NAME, {"query": "打捞", "scope": "self"}),
+            (SEARCH_KNOWLEDGE_TOOL_NAME, {"query": "攻略"}),
+        ]
+
+        for ctx in public_contexts:
+            for tool_name, args in tool_invocations:
+                res = asyncio.run(action.execute_ai_tool(tool_name, args, ctx))
+                self.assertFalse(res["ok"], f"{ctx.session_id} / {tool_name} 应被公域门禁拒绝")
+                self.assertIn("公开渠道", res.get("error", ""))
+
+        self.assertEqual(query_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
-

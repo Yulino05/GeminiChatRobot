@@ -602,6 +602,165 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_proactive_share_send_failure_does_not_dirty_state_and_allows_retry(self) -> None:
+        class _ConfigurableSendAdapter(PlatformAdapter):
+            platform_name = "qq"
+
+            def __init__(self, caps: AdapterCapabilities) -> None:
+                self.capabilities = caps
+                self.outcomes: list[ExternalMessageId | None | Exception] = []
+                self.attempts: list[tuple[str, str, bool]] = []
+
+            async def send_text(
+                self,
+                *,
+                target_id: str,
+                text: str,
+                is_private: bool,
+                reply_message_id: ExternalMessageIdInput = None,
+            ) -> ExternalMessageId | None:
+                del reply_message_id
+                self.attempts.append((target_id, text, is_private))
+                outcome = self.outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+        with tempfile.TemporaryDirectory() as td:
+            preset = preview_fixture_persona(Path(td) / "instances")
+            store = MemoryStore(Path(td) / "memory.db")
+            try:
+                engine = StateEngine(
+                    store.db,
+                    knobs=preset.knobs,
+                    cue_overrides=preset.cue_overrides,
+                    rng=random.Random(23),
+                )
+                base_ts = int(datetime(2026, 12, 26, 14, 0).timestamp())
+                st = engine.get_state()
+                st.energy = 85.0
+                st.social_battery = 85.0
+                st.satiety = 80.0
+                st.satiety_updated_at = base_ts
+                st.activity_mode = "活跃"
+                st.last_active_ts = base_ts
+                engine.save_state(st)
+
+                mat_id = store.timeline.add_event(
+                    event_type="chat_highlight",
+                    first_person_summary="聊到了星际公民新飞船涂装",
+                    sanitized_source_platform="qq",
+                    timestamp=base_ts - 600,
+                )
+
+                async def _strong_llm(prompt: str, schema: dict) -> dict:
+                    del prompt
+                    self.assertEqual(schema, PROACTIVE_SCHEMA)
+                    return {
+                        "hook_quality": "strong",
+                        "should_send": True,
+                        "message": "刚才看到新飞船涂装实拍，感觉你会喜欢喵~",
+                        "material_id": str(mat_id),
+                        "timeline_note": "主动分享了飞船涂装",
+                    }
+
+                scheduler = LifecycleScheduler(
+                    state_engine=engine,
+                    timeline=store.timeline,
+                    preset=preset,
+                    prompt_path=PROACTIVE_PROMPT_PATH,
+                    llm_caller=_strong_llm,
+                    rng=random.Random(23),
+                )
+                adapter = _ConfigurableSendAdapter(
+                    AdapterCapabilities(
+                        supports_proactive=True,
+                        proactive_window_hours=24,
+                        supports_markdown=False,
+                        is_public_channel=False,
+                    )
+                )
+                adapter.outcomes = [
+                    None,
+                    "",
+                    RuntimeError("gateway_disconnected"),
+                    "msg-ok-1",
+                ]
+
+                failure_cases = [
+                    (base_ts, "send_failed"),
+                    (base_ts + 3700, "send_failed"),
+                    (base_ts + 7400, "send_error"),
+                ]
+                for attempt_ts, expected_reason in failure_cases:
+                    st = engine.get_state()
+                    st.energy = 85.0
+                    st.social_battery = 85.0
+                    st.satiety = 80.0
+                    st.satiety_updated_at = attempt_ts
+                    st.activity_mode = "活跃"
+                    st.last_active_ts = attempt_ts
+                    engine.save_state(st)
+
+                    dec = asyncio.run(
+                        scheduler.evaluate_and_maybe_send(
+                            adapter=adapter,
+                            target_session_id="qq:dm:10001",
+                            last_chat_ts=attempt_ts - 1800,
+                            now_ts=attempt_ts,
+                            local_hour=15,
+                        )
+                    )
+                    self.assertFalse(dec.sent)
+                    self.assertEqual(dec.blocked_reason, expected_reason)
+                    self.assertEqual(dec.material_id, str(mat_id))
+                    self.assertEqual(engine.get_state().consecutive_ignored, 0)
+                    unshared = store.timeline.get_unshared_events(event_types=("chat_highlight",))
+                    self.assertEqual([ev.id for ev in unshared], [mat_id])
+                    proactive_events = store.timeline.get_events_between(
+                        0,
+                        attempt_ts + 10,
+                        event_types=("proactive_share",),
+                    )
+                    self.assertEqual(proactive_events, [])
+
+                # 网关恢复并返回有效消息 ID 后，同一素材可成功重试并推进状态
+                retry_ts = base_ts + 11100
+                st = engine.get_state()
+                st.energy = 85.0
+                st.social_battery = 85.0
+                st.satiety = 80.0
+                st.satiety_updated_at = retry_ts
+                st.activity_mode = "活跃"
+                st.last_active_ts = retry_ts
+                engine.save_state(st)
+
+                dec_ok = asyncio.run(
+                    scheduler.evaluate_and_maybe_send(
+                        adapter=adapter,
+                        target_session_id="qq:dm:10001",
+                        last_chat_ts=retry_ts - 1800,
+                        now_ts=retry_ts,
+                        local_hour=16,
+                    )
+                )
+                self.assertTrue(dec_ok.sent)
+                self.assertEqual(dec_ok.material_id, str(mat_id))
+                self.assertEqual(len(adapter.attempts), 4)
+                self.assertEqual(engine.get_state().consecutive_ignored, 1)
+                self.assertEqual(
+                    store.timeline.get_unshared_events(event_types=("chat_highlight",)),
+                    [],
+                )
+                proactive_events = store.timeline.get_events_between(
+                    0,
+                    retry_ts + 10,
+                    event_types=("proactive_share",),
+                )
+                self.assertEqual(len(proactive_events), 1)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

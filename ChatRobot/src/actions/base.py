@@ -39,6 +39,7 @@ class ActionContext:
     has_images: bool = False
     has_pending_burst: bool = False
     is_direct_signal: bool = False
+    is_public_channel: bool = False
 
     # 运行时配置快照与能力回调
     command_prefix: str = "暮暮"
@@ -51,7 +52,9 @@ class ActionContext:
     can_reply: Callable[[SessionId, bool], bool] | None = None
     mark_cooldown: Callable[[SessionId], None] | None = None
     record_reply_sent: Callable[[SessionId, bool], None] | None = None
-    save_assistant_message: Callable[[SessionId, ExternalMessageId | None, UserId, str], None] | None = None
+    save_assistant_message: (
+        Callable[[SessionId, ExternalMessageId | None, UserId, str], None] | None
+    ) = None
     resolve_nickname_to_user_id: Callable[[SessionId, str], UserId | None] | None = None
     # 兼容旧版回调字段名
     resolve_nickname_to_qq: Callable[[SessionId, str], UserId | None] | None = None
@@ -62,7 +65,11 @@ class ActionContext:
         plat = self.platform or extract_platform(self.session_id, default="qq")
         self.platform = plat
         self.session_id = make_session_id(plat, self.session_id, is_private=self.is_private)
-        self.target_id = extract_raw_id(self.target_id) if str(self.target_id) else extract_raw_id(self.session_id)
+        self.target_id = (
+            extract_raw_id(self.target_id)
+            if str(self.target_id)
+            else extract_raw_id(self.session_id)
+        )
         self.user_id = make_user_id(plat, self.user_id)
         self.self_id = make_user_id(plat, self.self_id)
         self.at_user_ids = [make_user_id(plat, u) for u in self.at_user_ids]

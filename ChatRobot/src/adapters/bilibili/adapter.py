@@ -607,6 +607,15 @@ class BilibiliAdapter(PlatformAdapter):
             return True, self.circuit_breaker.remaining_seconds(float(now_ts))
         return False, 0.0
 
+    def _is_missing_required_runtime_state(self, *, use_dry_run_state: bool = False) -> bool:
+        """`active` 实弹路径下缺少持久化 `runtime_state_repo` 时严格 fail-closed。"""
+        return bool(
+            self.risk_kernel_mode == "active"
+            and not self.dry_run
+            and not use_dry_run_state
+            and self.runtime_state_repo is None
+        )
+
     def _evaluate_publish_gate(
         self,
         *,
@@ -618,7 +627,25 @@ class BilibiliAdapter(PlatformAdapter):
         count_thread_turn: bool,
         now_ts: int,
         use_dry_run_state: bool = False,
-    ) -> tuple[bool, Literal["", "breaker_open", "rate_limited"], str, RiskDecision]:
+    ) -> tuple[
+        bool,
+        Literal["", "breaker_open", "rate_limited", "missing_runtime_state"],
+        str,
+        RiskDecision,
+    ]:
+        if self._is_missing_required_runtime_state(use_dry_run_state=use_dry_run_state):
+            logger.warning(
+                "B 站风控 active 实弹模式缺少持久化 runtime_state_repo，按 fail-closed 拦截发布门禁 "
+                "(stage=%s, session=%s)",
+                stage,
+                thread_session_id,
+            )
+            return (
+                False,
+                "missing_runtime_state",
+                "missing_runtime_state_repo",
+                RiskDecision(allowed=False, reason="missing_runtime_state_repo"),
+            )
         local_date = self._local_date_for(now_ts)
         profile = self._derive_thread_profile(thread_session_id)
         global_state, thread_state = self._load_risk_states(
@@ -1305,7 +1332,7 @@ class BilibiliAdapter(PlatformAdapter):
         notify_message: str | None = None
         async with self._send_lock:
             now_ts = self._now_wall_ts()
-            gate_ok, _, _, _ = self._evaluate_publish_gate(
+            gate_ok, gate_status, _, _ = self._evaluate_publish_gate(
                 stage="main_precheck",
                 thread_session_id=main_thread_sid,
                 user_id=owner_uid,
@@ -1316,6 +1343,8 @@ class BilibiliAdapter(PlatformAdapter):
                 use_dry_run_state=self.dry_run,
             )
             if not gate_ok:
+                if gate_status == "missing_runtime_state":
+                    return BiliSendResult(False, "rejected")
                 return None
             if self.dry_run:
                 self._advance_dry_run_publish_succeeded(
@@ -1476,6 +1505,8 @@ class BilibiliAdapter(PlatformAdapter):
         if not gate_ok:
             if gate_status == "breaker_open":
                 return BiliSendResult(False, "breaker_open")
+            if gate_status == "missing_runtime_state":
+                return BiliSendResult(False, "rejected")
             logger.info(
                 "B 站发评被限流器拦截 (oid=%d, reason=%s, retry_after=%ds)。",
                 oid,
@@ -1664,6 +1695,13 @@ class BilibiliAdapter(PlatformAdapter):
                 now_ts=ts,
             )
             if not gate_ok:
+                if gate_status == "missing_runtime_state":
+                    return BiliApprovalActionResult(
+                        ok=False,
+                        status="failed",
+                        approval_id=item.approval_id,
+                        item_status="pending",
+                    )
                 return BiliApprovalActionResult(
                     ok=False,
                     status="breaker_open" if gate_status == "breaker_open" else "rate_limited",
@@ -1677,31 +1715,44 @@ class BilibiliAdapter(PlatformAdapter):
 
             intent_key = f"bili_approval:{item.approval_id}"
             intent_claimed = False
-            if not self.dry_run and self.runtime_state_repo is not None:
-                claim = self.runtime_state_repo.claim_outbound_intent(
-                    intent_key=intent_key,
-                    platform=self.platform_name,
-                    session_id=thread_session_id,
-                    now_ts=ts,
-                )
-                if not claim.claimed:
-                    logger.warning(
-                        "B 站出站幂等拦截重复预占 (id=%s, existing_status=%s)",
-                        item.approval_id,
-                        claim.intent.status.value,
-                    )
-                    self.approval_store.mark_failed(
-                        item.approval_id,
-                        reason="crash_uncertain",
+            if not self.dry_run:
+                if self.runtime_state_repo is None:
+                    if self.risk_kernel_mode == "active":
+                        logger.warning(
+                            "B 站风控 active 实弹模式缺少持久化 runtime_state_repo，跳过发评 (id=%s)",
+                            item.approval_id,
+                        )
+                        return BiliApprovalActionResult(
+                            ok=False,
+                            status="failed",
+                            approval_id=item.approval_id,
+                            item_status="pending",
+                        )
+                else:
+                    claim = self.runtime_state_repo.claim_outbound_intent(
+                        intent_key=intent_key,
+                        platform=self.platform_name,
+                        session_id=thread_session_id,
                         now_ts=ts,
                     )
-                    return BiliApprovalActionResult(
-                        ok=False,
-                        status="already_processed",
-                        approval_id=item.approval_id,
-                        item_status="failed",
-                    )
-                intent_claimed = True
+                    if not claim.claimed:
+                        logger.warning(
+                            "B 站出站幂等拦截重复预占 (id=%s, existing_status=%s)",
+                            item.approval_id,
+                            claim.intent.status.value,
+                        )
+                        self.approval_store.mark_failed(
+                            item.approval_id,
+                            reason="crash_uncertain",
+                            now_ts=ts,
+                        )
+                        return BiliApprovalActionResult(
+                            ok=False,
+                            status="already_processed",
+                            approval_id=item.approval_id,
+                            item_status="failed",
+                        )
+                    intent_claimed = True
 
             try:
                 res = await self.client.post_comment(
