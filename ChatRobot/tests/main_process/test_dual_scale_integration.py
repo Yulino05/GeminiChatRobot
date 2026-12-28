@@ -111,8 +111,8 @@ class TestDualScaleIntegration(unittest.TestCase):
             brain: BotBrain | None = None
             try:
                 brain, cfg = self._build_brain(tmp_root)
-                self.assertEqual(LATEST_SCHEMA_VERSION, 7)
-                self.assertEqual(get_schema_version(brain.memory.db.conn), 7)
+                self.assertGreaterEqual(LATEST_SCHEMA_VERSION, 7)
+                self.assertEqual(get_schema_version(brain.memory.db.conn), LATEST_SCHEMA_VERSION)
 
                 clock = _FakeClock(initial=500.0)
                 brain.global_attention = GlobalAttentionTracker(clock=clock)

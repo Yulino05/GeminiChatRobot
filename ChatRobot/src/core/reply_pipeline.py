@@ -20,14 +20,21 @@ from core.identifiers import (
     normalize_external_message_id,
 )
 from core.media import PreparedImage, download_and_prepare_images
-from core.memory import StoredMessage
+from core.memory import PrivacyMembrane, StoredMessage, render_living_memory_tail
 from core.pacing import (
     compute_bubble_typing_delay,
     is_pass_reply,
     split_human_bubbles,
 )
 from core.persona.state_math import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
-from core.protocol import ChannelAdapter, IncomingMessage, PublishGate, SessionScope
+from core.protocol import (
+    ChannelAdapter,
+    IncomingMessage,
+    MemoryReadScope,
+    PublishGate,
+    SessionScope,
+    derive_channel_profile,
+)
 from core.reply_context import (
     build_anti_repetition_hint,
     build_native_multiturn_contents,
@@ -90,7 +97,13 @@ class ReplyPipeline:
         self._brain = brain
         self._recent_stickers: dict[SessionId, deque[str]] = {}
 
-    def build_speaker_cards(self, session_id: SessionId, items: list[_PendingMessageItem]) -> str:
+    def build_speaker_cards(
+        self,
+        session_id: SessionId,
+        items: list[_PendingMessageItem],
+        *,
+        allow_profile_lookup: bool = True,
+    ) -> str:
         b = self._brain
         lines: list[str] = []
         seen_uids: set[UserId] = set()
@@ -98,14 +111,16 @@ class ReplyPipeline:
             if it.user_id in seen_uids:
                 continue
             seen_uids.add(it.user_id)
-            profile = b.memory.get_user_profile(session_id, it.user_id)
+            profile = (
+                b.memory.get_user_profile(session_id, it.user_id) if allow_profile_lookup else None
+            )
             traits = profile.traits if (profile and profile.traits) else "暂无"
             memo = profile.memo if (profile and profile.memo) else "暂无"
-            if b._is_owner(it.user_id):
+            if allow_profile_lookup and b._is_owner(it.user_id):
                 role_label = "主人"
-            elif b._is_admin(it.user_id):
+            elif allow_profile_lookup and b._is_admin(it.user_id):
                 role_label = "管理员"
-            elif it.user_id in b.cfg.bot_peer_users:
+            elif allow_profile_lookup and it.user_id in b.cfg.bot_peer_users:
                 role_label = "友军机器人"
             else:
                 role_label = "好友" if it.is_private else "群友"
@@ -431,7 +446,20 @@ class ReplyPipeline:
         started_at = last_item.received_at
 
         summary = self.summarize_burst_senders(items)
-        speaker_cards = self.build_speaker_cards(session_id, items)
+        scope = SessionScope(
+            platform=last_item.platform,
+            session_id=session_id,
+            target_id=last_item.target_id,
+            is_private=is_private,
+            is_public_channel=bool(adapter.capabilities.is_public_channel),
+        )
+        channel_profile = derive_channel_profile(adapter.capabilities, scope)
+        is_public_scope = channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+        speaker_cards = self.build_speaker_cards(
+            session_id,
+            items,
+            allow_profile_lookup=(not is_public_scope),
+        )
 
         async with b._get_session_lock(session_id):
             quoted_text, prepared_images, seen_reply_ids = await self.collect_quoted_and_images(
@@ -462,30 +490,30 @@ class ReplyPipeline:
             elif effective_profiles_mode == "minimal":
                 recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
                 profile_uids = {it.user_id for it in items} | recent_uids
-            profiles = b.memory.get_profiles_for_users(session_id, list(profile_uids))
-            if not is_private:
-                # 当前对话对象已在 speaker_cards 展开，群成员档案区只保留其余成员，避免完整重复。
-                current_speaker_uids = {it.user_id for it in items}
-                profiles = [p for p in profiles if p.user_id not in current_speaker_uids]
-            relation_uids = profile_uids
-            relations = (
-                []
-                if is_private or effective_profiles_mode != "full"
-                else b.memory.get_relations_for_users(
-                    session_id, list(relation_uids), limit=_GROUP_RELATIONS_LIMIT
-                )
-            )
-            owner_memory_context = (
-                ""
-                if adapter.capabilities.is_public_channel
-                else b._build_owner_memory_context(
+
+            membrane = getattr(b, "privacy_membrane", None) or PrivacyMembrane(b.memory)
+            mem_ctx = membrane.assemble(
+                scope=scope,
+                capabilities=adapter.capabilities,
+                channel_profile=channel_profile,
+                profile_user_ids=list(profile_uids),
+                exclude_speaker_user_ids=([it.user_id for it in items] if not is_private else ()),
+                relation_user_ids=list(profile_uids),
+                state_user_ids=list(active_uids),
+                include_relations=(not is_private and effective_profiles_mode == "full"),
+                relations_limit=_GROUP_RELATIONS_LIMIT,
+                owner_memory_builder=lambda: b._build_owner_memory_context(
                     session_id=session_id,
                     dm_peer_user_id=last_item.user_id,
                     is_private=is_private,
                     active_uids=active_uids,
                     query_text=query_text,
-                )
+                ),
+                timeline_limit=4,
             )
+            profiles = list(mem_ctx.profiles)
+            relations = list(mem_ctx.relations)
+            owner_memory_context = mem_ctx.owner_memory_context
 
             skill_injection = await b.skills.enrich_chat(
                 summary.current_content,
@@ -502,11 +530,7 @@ class ReplyPipeline:
                 if m.role == "user" and (m.content or "").strip()
             ][-_MEME_SCAN_RECENT_MESSAGES:]
             lore_context = ""
-            if (
-                b.cfg.enable_persona_lore
-                and not suppress_casual_extras
-                and not adapter.capabilities.is_public_channel
-            ):
+            if b.cfg.enable_persona_lore and not suppress_casual_extras and mem_ctx.allow_lore:
                 recent_user_texts = [
                     m.content
                     for m in recent_without_current[-b.cfg.persona_lore_scan_messages :]
@@ -522,7 +546,9 @@ class ReplyPipeline:
                     lore_context = "【可自然呼应的个人小设定（仅贴合语境时使用）】\n" + "\n".join(
                         f"- {item}" for item in matched_lore
                     )
-            session_memes = b.memory.get_session_memes(session_id)
+            session_memes = (
+                b.memory.get_session_memes(session_id) if mem_ctx.allow_session_memes else []
+            )
             meme_hits: list[Any] = []
             seen_meme_meanings: set[str] = set()
             for scan_text in [summary.current_content, *recent_human_texts]:
@@ -553,7 +579,7 @@ class ReplyPipeline:
                     include_deprecated=False,
                     category="memes",
                 )
-                if meme_hits
+                if (meme_hits and mem_ctx.allow_session_memes)
                 else []
             )
             if auto_memes:
@@ -587,7 +613,7 @@ class ReplyPipeline:
             if not is_direct and not is_private:
                 b.state_engine.observe_signal(burst_signal, engaged=True)
             tone_cue = b.state_engine.synthesize_tone_cue(burst_signal)
-            recent_timeline = b.memory.timeline.get_recent_events(limit=4)
+            recent_timeline = list(mem_ctx.timeline_events)
             recent_event_is_allowed = (not b.cfg.enable_memory_pull_tools) and (
                 not recent_without_current
                 or any(
@@ -612,7 +638,7 @@ class ReplyPipeline:
                 dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
                     tone_cue,
                     relevant_timeline,
-                    is_public_channel=bool(adapter.capabilities.is_public_channel),
+                    is_public_channel=is_public_scope,
                     slim=True,
                     somatic_cue=somatic_cue,
                 )
@@ -620,7 +646,7 @@ class ReplyPipeline:
                 dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
                     tone_cue,
                     relevant_timeline,
-                    is_public_channel=bool(adapter.capabilities.is_public_channel),
+                    is_public_channel=is_public_scope,
                     include_recent_memory=bool(relevant_timeline),
                 )
             anti_repeat_enabled = bool(b.cfg.enable_reply_anti_repeat) or not slim_prompt
@@ -639,6 +665,11 @@ class ReplyPipeline:
                 dynamic_tail_cue = (
                     f"{dynamic_tail_cue}\n{lore_context}" if dynamic_tail_cue else lore_context
                 )
+            living_tail = render_living_memory_tail(mem_ctx)
+            if living_tail:
+                dynamic_tail_cue = (
+                    f"{dynamic_tail_cue}\n{living_tail}" if dynamic_tail_cue else living_tail
+                )
             changelog_context = (
                 b.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
                 if (is_direct and b.changelog.is_update_query(query_text))
@@ -647,11 +678,7 @@ class ReplyPipeline:
             is_owner_dm_flag = is_private and b._is_owner(last_item.user_id)
             self_knowledge_context = (
                 b._build_self_knowledge_context(include_diary=is_owner_dm_flag)
-                if (
-                    is_direct
-                    and not adapter.capabilities.is_public_channel
-                    and b._is_self_reflection_query(query_text)
-                )
+                if (is_direct and not is_public_scope and b._is_self_reflection_query(query_text))
                 else ""
             )
             is_question_mode = bool(
@@ -663,7 +690,7 @@ class ReplyPipeline:
                 )
             )
 
-            if suppress_casual_extras or adapter.capabilities.is_public_channel:
+            if suppress_casual_extras or not channel_profile.supports_stickers:
                 available_stickers: list[str] = []
             else:
                 available_stickers = b._roll_available_stickers(session_id)
@@ -695,7 +722,7 @@ class ReplyPipeline:
                 if (
                     is_direct
                     and not suppress_casual_extras
-                    and not adapter.capabilities.is_public_channel
+                    and not is_public_scope
                     and (b.cfg.enable_ai_action_tools or b.cfg.enable_memory_pull_tools)
                 )
                 else []
@@ -752,7 +779,7 @@ class ReplyPipeline:
 
                 tool_executor = _execute_pull_tool
             effective_skill_guidance = skill_injection.length_guidance if skill_injection else ""
-            if adapter.capabilities.is_public_channel:
+            if is_public_scope:
                 public_hint = "当前为公开评论区，请用简短自然的纯文本回复，避免提及求赞、三连、关注、私信、外链或引流词。"
                 effective_skill_guidance = (
                     f"{effective_skill_guidance}\n{public_hint}"

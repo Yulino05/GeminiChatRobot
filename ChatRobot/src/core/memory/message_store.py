@@ -251,16 +251,23 @@ class MessageRepository(BaseRepository):
         summary_text: str = "",
         *,
         group_id: SessionId | int | None = None,
+        covered_start_id: int | None = None,
+        covered_end_id: int | None = None,
     ) -> int:
         sid = resolve_session_key(session_id, group_id)
         ts = int(time.time())
+        start_id = int(covered_start_id) if covered_start_id is not None else None
+        end_id = int(covered_end_id) if covered_end_id is not None else None
         with self._lock, self._conn:
             cursor = self._conn.execute(
                 """
-                INSERT INTO summaries (session_id, start_time, end_time, summary_text, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO summaries (
+                    session_id, start_time, end_time, summary_text, created_at,
+                    covered_start_id, covered_end_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (sid, start_time, end_time, summary_text, ts),
+                (sid, start_time, end_time, summary_text, ts, start_id, end_id),
             )
             return int(cursor.lastrowid or 0)
 

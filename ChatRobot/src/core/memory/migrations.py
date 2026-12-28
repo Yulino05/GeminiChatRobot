@@ -327,6 +327,126 @@ def _apply_v7_dual_scale_state(conn: sqlite3.Connection) -> None:
     )
 
 
+_V8_LIVING_MEMORY_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS memory_candidates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        subject_user_id TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'fact',
+        content TEXT NOT NULL,
+        source_message_ids TEXT NOT NULL DEFAULT '[]',
+        source_memory_ids TEXT NOT NULL DEFAULT '[]',
+        evidence_count INTEGER NOT NULL DEFAULT 1,
+        first_seen_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.5,
+        affect_intensity REAL NOT NULL DEFAULT 0.0,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'needs_approval', 'promoted', 'rejected', 'expired')),
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_candidates_scope_status
+        ON memory_candidates (session_id, status, updated_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS deep_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        subject_user_id TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'fact',
+        content TEXT NOT NULL,
+        source_candidate_id INTEGER,
+        source_memory_ids TEXT NOT NULL DEFAULT '[]',
+        affect_intensity REAL NOT NULL DEFAULT 0.0,
+        recall_count INTEGER NOT NULL DEFAULT 0,
+        retention_weight REAL NOT NULL DEFAULT 1.0,
+        last_confirmed_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'expired')),
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_deep_memories_scope_active
+        ON deep_memories (session_id, status, retention_weight DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_deep_memories_subject
+        ON deep_memories (subject_user_id, status)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS prospective_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        target_user_id TEXT NOT NULL DEFAULT '',
+        topic_hint TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        source_message_id INTEGER,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'done', 'expired', 'revoked')),
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_prospective_notes_scope_status
+        ON prospective_notes (session_id, status, expires_at ASC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS relation_state (
+        session_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        familiarity REAL NOT NULL DEFAULT 0.0,
+        affinity REAL NOT NULL DEFAULT 0.0,
+        recent_friction REAL NOT NULL DEFAULT 0.0,
+        interaction_count INTEGER NOT NULL DEFAULT 0,
+        last_interacted_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (session_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_tombstones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        target_table TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        content_hash TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        deleted_by TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_tombstones_target
+        ON memory_tombstones (target_table, target_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_memory_tombstones_hash
+        ON memory_tombstones (content_hash)
+    """,
+)
+
+_V8_SUMMARIES_COLUMN_SPECS: tuple[tuple[str, str], ...] = (
+    ("covered_start_id", "INTEGER"),
+    ("covered_end_id", "INTEGER"),
+)
+
+
+def _apply_v8_living_memory(conn: sqlite3.Connection) -> None:
+    """执行 v8 隐私膜与活体记忆增量建表，并幂等扩展 summaries 覆盖消息 ID 区间列。"""
+    for statement in _V8_LIVING_MEMORY_DDL_STATEMENTS:
+        conn.execute(statement)
+    existing_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(summaries)").fetchall()}
+    for col_name, col_ddl in _V8_SUMMARIES_COLUMN_SPECS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE summaries ADD COLUMN {col_name} {col_ddl}")
+
+
 def validate_migration_steps(steps: Sequence[MigrationStep]) -> tuple[MigrationStep, ...]:
     """校验迁移步骤列表非空、名称有效且版本号严格单调递增（禁止重复或乱序）。"""
     normalized = tuple(steps)
@@ -364,6 +484,11 @@ _PRODUCTION_MIGRATION_STEPS: tuple[MigrationStep, ...] = (
         version=7,
         name="v7_dual_scale_state_kernel",
         apply=_apply_v7_dual_scale_state,
+    ),
+    MigrationStep(
+        version=8,
+        name="v8_privacy_membrane_living_memory",
+        apply=_apply_v8_living_memory,
     ),
 )
 

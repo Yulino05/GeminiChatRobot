@@ -9,6 +9,15 @@ from core.memory.identity_store import (
     IdentityLinkRepository,
 )
 from core.memory.interest_store import InterestRepository
+from core.memory.living_memory_store import (
+    DeepMemory,
+    LivingMemoryRepository,
+    MemoryCandidate,
+    MemoryTombstone,
+    ProspectiveNote,
+    RelationState,
+    compute_content_hash,
+)
 from core.memory.message_store import MessageRepository
 from core.memory.migrations import (
     LATEST_SCHEMA_VERSION,
@@ -31,6 +40,13 @@ from core.memory.models import (
     UserRelation,
 )
 from core.memory.owner_store import OwnerMemoryRepository
+from core.memory.privacy_membrane import (
+    MAX_INJECTED_DEEP_MEMORIES,
+    MAX_INJECTED_PROSPECTIVE_NOTES,
+    PrivacyMembrane,
+    ScopedMemoryContext,
+    render_living_memory_tail,
+)
 from core.memory.profile_store import ProfileRepository
 from core.memory.runtime_state_store import (
     MAX_TRIP_REASON_CHARS,
@@ -48,6 +64,7 @@ from core.memory.timeline_store import TimelineRepository
 __all__ = [
     "AssetRepository",
     "BaseRepository",
+    "DeepMemory",
     "InterestItem",
     "InterestRepository",
     "IdentityLink",
@@ -56,9 +73,14 @@ __all__ = [
     "IdentityLinkNotFoundError",
     "IdentityLinkRepository",
     "LATEST_SCHEMA_VERSION",
+    "LivingMemoryRepository",
+    "MAX_INJECTED_DEEP_MEMORIES",
+    "MAX_INJECTED_PROSPECTIVE_NOTES",
     "MAX_TRIP_REASON_CHARS",
     "MIGRATION_STEPS",
+    "MemoryCandidate",
     "MemoryStore",
+    "MemoryTombstone",
     "MessageRepository",
     "MigrationStep",
     "OutboundClaimResult",
@@ -66,11 +88,15 @@ __all__ = [
     "OutboundIntentStatus",
     "OwnerMemory",
     "OwnerMemoryRepository",
+    "PrivacyMembrane",
     "ProfileRepository",
+    "ProspectiveNote",
     "RISK_GLOBAL_FEED_NAME",
+    "RelationState",
     "RuntimeStateRepository",
     "SQLiteDatabase",
     "ScopeRuntimeState",
+    "ScopedMemoryContext",
     "StoredMeme",
     "StoredMessage",
     "TimelineEvent",
@@ -79,8 +105,10 @@ __all__ = [
     "UserRelation",
     "apply_migrations",
     "backup_database",
+    "compute_content_hash",
     "get_schema_version",
     "make_risk_global_session_id",
+    "render_living_memory_tail",
     "restore_database_backup",
     "validate_migration_steps",
 ]

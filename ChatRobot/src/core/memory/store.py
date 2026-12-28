@@ -10,6 +10,7 @@ from core.memory.asset_store import AssetRepository
 from core.memory.database import SQLiteDatabase
 from core.memory.identity_store import IdentityLinkRepository
 from core.memory.interest_store import InterestRepository
+from core.memory.living_memory_store import LivingMemoryRepository
 from core.memory.message_store import MessageRepository
 from core.memory.models import (
     OwnerMemory,
@@ -42,6 +43,7 @@ class MemoryStore:
         self.interests = InterestRepository(self.db)
         self.identity_links = IdentityLinkRepository(self.db)
         self.runtime_state = RuntimeStateRepository(self.db)
+        self.living = LivingMemoryRepository(self.db)
 
     def close(self) -> None:
         self.db.close()
@@ -137,6 +139,8 @@ class MemoryStore:
         summary_text: str = "",
         *,
         group_id: SessionId | int | None = None,
+        covered_start_id: int | None = None,
+        covered_end_id: int | None = None,
     ) -> int:
         return self.messages.save_summary(
             session_id,
@@ -144,6 +148,8 @@ class MemoryStore:
             end_time,
             summary_text,
             group_id=group_id,
+            covered_start_id=covered_start_id,
+            covered_end_id=covered_end_id,
         )
 
     def clear_session_messages(self, session_id: SessionId | int) -> int:

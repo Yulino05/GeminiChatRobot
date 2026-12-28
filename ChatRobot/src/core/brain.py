@@ -54,7 +54,7 @@ from core.listening_window import GroupListeningWindowManager
 from core.llm import MAX_TOOL_ROUNDS, ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import download_and_prepare_images
-from core.memory import MemoryStore
+from core.memory import MemoryStore, PrivacyMembrane
 from core.owner_memory import OwnerMemoryService
 from core.pacing import (
     BotPeerBreaker,
@@ -114,6 +114,7 @@ class BotBrain:
         )
         self.instance_dir: Path = self.sealed_snapshot.instance_dir
         self.memory = MemoryStore(self.instance_dir / "memory.db")
+        self.privacy_membrane = PrivacyMembrane(self.memory)
         self.llm = GeminiLLM(cfg)
         self.dialogue_renderer = DialogueCueRenderer(cfg.dialogue_cue_template_path)
         self.fixed_system_prefix: str = (

@@ -11,7 +11,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import tests  # noqa: F401
+from actions import ActionRegistry
+from core.changelog_tool import ChangelogManager
+from core.commands.handler import CommandContext, CommandHandler
 from core.config import Settings
+from core.content_assets import CatchphraseManager, MemeManager, StickerManager
 from core.learning_scheduler import LearningScheduler
 from core.llm import GeminiLLM
 from core.memory import (
@@ -28,7 +32,10 @@ from core.memory import (
     get_schema_version,
     restore_database_backup,
 )
+from core.owner_memory import OwnerMemoryService
+from core.pacing import DynamicInterjectionTracker, MessageDebouncer
 from core.profile_growth import ProfileGrowthService
+from skills import SkillRegistry
 
 
 class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
@@ -309,6 +316,176 @@ class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.clear_session_messages(sid), 3)
         self.assertEqual(self.store.count_session_messages(sid), 0)
         self.assertEqual(self.store.get_last_growth_msg_id(sid), 0)
+
+    async def test_save_summary_with_and_without_covered_bounds_and_command_handler(
+        self,
+    ) -> None:
+        sid = "qq:group:100001"
+        base_ts = int(time.time()) - 120
+        m1_id = self.store.save_message(
+            session_id=sid,
+            message_id="sum-m1",
+            user_id="qq:user:20001",
+            nickname="甲",
+            role="user",
+            content="第一条讨论",
+            created_at=base_ts + 10,
+        )
+        self.store.save_message(
+            session_id=sid,
+            message_id="sum-m2",
+            user_id="qq:user:20002",
+            nickname="乙",
+            role="user",
+            content="第二条讨论",
+            created_at=base_ts + 20,
+        )
+        m3_id = self.store.save_message(
+            session_id=sid,
+            message_id="sum-m3",
+            user_id="qq:user:20001",
+            nickname="甲",
+            role="user",
+            content="第三条讨论",
+            created_at=base_ts + 30,
+        )
+
+        # 1) 省略 covered_start_id / covered_end_id（向后兼容旧调用方），两列落盘为 NULL
+        legacy_sum_id = self.store.save_summary(
+            sid,
+            base_ts + 10,
+            base_ts + 30,
+            "旧签名群聊总结",
+        )
+        repo_legacy_id = self.store.messages.save_summary(
+            sid,
+            base_ts + 10,
+            base_ts + 30,
+            "子仓库旧签名总结",
+        )
+
+        # 2) 显式传入 covered_start_id / covered_end_id，两列准确写入
+        explicit_sum_id = self.store.save_summary(
+            sid,
+            base_ts + 10,
+            base_ts + 30,
+            "带区间群聊总结",
+            covered_start_id=m1_id,
+            covered_end_id=m3_id,
+        )
+
+        rows = {
+            int(r["id"]): (
+                str(r["summary_text"]),
+                r["covered_start_id"],
+                r["covered_end_id"],
+            )
+            for r in self.store.db.conn.execute(
+                "SELECT id, summary_text, covered_start_id, covered_end_id FROM summaries"
+            ).fetchall()
+        }
+        self.assertEqual(rows[legacy_sum_id], ("旧签名群聊总结", None, None))
+        self.assertEqual(rows[repo_legacy_id], ("子仓库旧签名总结", None, None))
+        self.assertEqual(rows[explicit_sum_id], ("带区间群聊总结", m1_id, m3_id))
+
+        # 3) CommandHandler._handle_summary 自动写入 covered_start_id=messages[0].id, covered_end_id=messages[-1].id
+        self.store.save_message(
+            session_id=sid,
+            message_id="cmd-msg-99",
+            user_id="qq:user:20001",
+            nickname="甲",
+            role="user",
+            content="暮暮 /总结",
+            created_at=base_ts + 40,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text("COMMAND_PREFIX=暮暮\nBOT_NAME=极其猫\n", encoding="utf-8")
+            cfg = Settings(
+                env_path=env_path,
+                runtime_dir=root / "runtime",
+                logs_dir=root / "logs",
+            )
+
+            class _StubSummaryLLM:
+                async def summarize_chat(self, **kwargs: Any) -> str:
+                    del kwargs
+                    return "指令生成的群聊纪要"
+
+            llm_stub = cast(GeminiLLM, _StubSummaryLLM())
+            sent_replies: list[str] = []
+
+            async def _fake_send_text(**kwargs: Any) -> str:
+                sent_replies.append(str(kwargs.get("text", "")))
+                return "bot-reply-1"
+
+            async def _noop_flush(sid_arg: Any, items: list[Any]) -> None:
+                del sid_arg, items
+
+            handler = CommandHandler(
+                cfg=cfg,
+                memory=self.store,
+                llm=llm_stub,
+                skills=SkillRegistry(),
+                stickers=StickerManager(root / "stickers"),
+                catchphrases=CatchphraseManager(root / "catchphrases.txt"),
+                memes=MemeManager(root / "memes.json"),
+                interjection=DynamicInterjectionTracker(),
+                debouncer=MessageDebouncer(on_flush=_noop_flush, get_delay=lambda _: 0.0),
+                actions=ActionRegistry(),
+                growth=ProfileGrowthService(
+                    cfg=cfg,
+                    memory=self.store,
+                    llm=llm_stub,
+                    spawn_task=lambda c: c.close(),
+                ),
+                owner_memory=OwnerMemoryService(
+                    cfg=cfg,
+                    memory=self.store,
+                    llm=llm_stub,
+                    spawn_task=lambda c: c.close(),
+                ),
+                changelog=ChangelogManager(root / "UPDATELOG.md"),
+                muted_sessions=set(),
+                send_text=_fake_send_text,
+                get_runtime_stats=lambda: (0, 0),
+                on_reply_increment=lambda: None,
+            )
+            handled = await handler.handle(
+                CommandContext(
+                    session_id=sid,
+                    target_id="100001",
+                    user_id="qq:user:20001",
+                    self_id="qq:user:99999",
+                    message_id="cmd-msg-99",
+                    nickname="甲",
+                    text="暮暮 /总结",
+                    at_user_ids=[],
+                    is_private=False,
+                )
+            )
+            self.assertTrue(handled)
+            self.assertEqual(sent_replies, ["指令生成的群聊纪要"])
+
+        cmd_row = self.store.db.conn.execute(
+            """
+            SELECT summary_text, covered_start_id, covered_end_id
+            FROM summaries
+            WHERE summary_text = '指令生成的群聊纪要'
+            """
+        ).fetchone()
+        self.assertIsNotNone(cmd_row)
+        assert cmd_row is not None
+        self.assertEqual(int(cmd_row["covered_start_id"]), m1_id)
+        self.assertEqual(int(cmd_row["covered_end_id"]), m3_id)
+
+        # 4) get_recent_group_summaries_since 行为保持不变（兼容 NULL 与非 NULL 区间行）
+        recent_sums = self.store.get_recent_group_summaries_since(since_ts=base_ts - 60, limit=10)
+        self.assertEqual(
+            set(recent_sums),
+            {"旧签名群聊总结", "子仓库旧签名总结", "带区间群聊总结", "指令生成的群聊纪要"},
+        )
 
     async def test_public_and_non_group_sessions_excluded_from_reflection_learning_and_growth(
         self,
