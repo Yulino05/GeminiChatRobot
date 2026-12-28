@@ -1,3 +1,5 @@
+> **[SUPERSEDED]** 已合并入 `docs/ROADMAP.md`，仅作历史参考；文中旧路径与排期不再有效，以 ROADMAP 为准。当前唯一路线图：[ROADMAP.md](../../ROADMAP.md)。
+
 # MUAI 版本路线重制方案（v0.6.0 → v1.0.0）
 
 > 基线：**v0.6.0**（2026-12-28）。本方案依据两份评审结论重排：[design_review.md](file:///C:/Users/29916/.gemini/antigravity/brain/0e453678-3024-4878-87dd-ad949fc7fe4f/design_review.md)、[roadmap_review.md](file:///C:/Users/29916/.gemini/antigravity/brain/0e453678-3024-4878-87dd-ad949fc7fe4f/roadmap_review.md)。

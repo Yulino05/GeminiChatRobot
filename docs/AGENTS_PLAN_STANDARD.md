@@ -19,6 +19,11 @@
 
 - **起草与施工期**：存放于 `docs/v<主>.<次>.<修订>_<英文主题>_plan.md`（例如 `docs/v0.5.1_windowed_listening_plan.md`）。
 - **发布归档期**：对应版本通过验收、更新 `docs/UPDATELOG.md`（及必要时同步 `AGENTS.md`）后，移动归档至 `docs/archive/`，保持 `docs/` 根目录整洁。
+- **文档命名总则**（文件名一律纯 ASCII，禁用中文、连字符与中文子目录）：
+  - `docs/` 根目录稳定文档使用 `UPPER_SNAKE_CASE.md`；未来版本排期的唯一真相源是 `docs/ROADMAP.md`，版本范围与 schema 归属只在其中定义。
+  - 独立支线计划放 `docs/future/<topic>_plan.md`（小写 `snake_case`），只保留不依赖主线 schema 的支线，并在 `ROADMAP.md` 中双向索引。
+  - 已被合并或替代的历史草案放 `docs/archive/superseded/<ascii_snake_case>_v<基线版本>.md`，文件顶部加一行指向 `docs/ROADMAP.md` 的提示。
+  - 移动或重命名文档前，先全仓搜索旧路径引用并同步更新。
 
 ## 2. 必备章节结构（正式计划书缺一不可）
 

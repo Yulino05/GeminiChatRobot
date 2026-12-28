@@ -8,7 +8,7 @@
 - 首轮检索默认跳过 `logs/`、`instances/`、`knowledge/`、`runtime/`、`stickers/`、`personas/`。这些目录包含运行数据、静态资源或人设正文，不是代码导航入口。
 - 配置键以 `ChatRobot/.env.example` 和 `src/core/config.py` 为唯一事实来源。不要凭记忆新增同义键或修改本地 `ChatRobot/.env`。
 - 变更涉及三个以上文件、核心状态机、并发、风控或持久化时，先列出目标、边界、文件清单和验收用例，再落盘。
-- 版本计划书只承载阶段性文件清单、协议细节和迁移步骤；本文件只保留跨版本稳定的硬契约。实施时按对应的活跃版本计划逐阶段执行，已完成版本参考 `docs/archive/` 中的归档计划。
+- 版本计划书只承载阶段性文件清单、协议细节和迁移步骤；本文件只保留跨版本稳定的硬契约。实施时按对应的活跃版本计划逐阶段执行，已完成版本参考 `docs/archive/` 中的归档计划。未来版本排期与 schema 归属以 `docs/ROADMAP.md` 为唯一真相源；独立支线见 `docs/future/<topic>_plan.md`；`docs/archive/superseded/` 中的被替代草案不作为排期依据。
 
 ## 1. 目录与四层解耦边界
 

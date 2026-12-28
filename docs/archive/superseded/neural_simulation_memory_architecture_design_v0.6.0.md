@@ -1,3 +1,5 @@
+> **[SUPERSEDED]** 已合并入 `docs/ROADMAP.md`，仅作历史参考；文中旧路径与排期不再有效，以 ROADMAP 为准。当前唯一路线图：[ROADMAP.md](../../ROADMAP.md)。
+
 # MUAI 跨平台单一生命体神经仿真与记忆架构设计书
 
 > **架构定位**：服务于 **MUAI（Multi-platform Unified Agent Interface）——基于 Google Gemini API 的单一生命体跨平台陪伴机器人**。\

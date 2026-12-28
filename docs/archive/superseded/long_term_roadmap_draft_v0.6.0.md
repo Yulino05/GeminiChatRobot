@@ -1,3 +1,5 @@
+> **[SUPERSEDED]** 已合并入 `docs/ROADMAP.md`，仅作历史参考；文中旧路径与排期不再有效，以 ROADMAP 为准。当前唯一路线图：[ROADMAP.md](../../ROADMAP.md)。
+
 # MUAI v0.7.0 之后长期路线草案
 
 > **文档状态**：规划草案，不改写已冻结的 Phase 0 – Phase 9 文档，也不直接触发代码施工。

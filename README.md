@@ -13,10 +13,12 @@
 GeminiChatRobot/
 ├── docs/
 │   ├── UPDATELOG.md       # 版本更新日志（全项目动态版本号唯一真相源，机器人热读取）
-│   ├── v0.5.8_qq_napcat_modularization_plan.md # QQ / NapCat 模块化施工计划与阶段同步状态
+│   ├── ROADMAP.md         # 未来版本主路线图（v0.7.0 → v1.0.0 唯一真相源）
 │   ├── DATABASE_SCHEMA.md # SQLite 数据库表结构与首次建库说明（启动自动建表，无需手动执行 SQL）
 │   ├── PERSONA_AND_PROMPTS_GUIDE.md # 人设蓝图、提示词模板与表情包分桶开源自定义指南
-│   └── archive/           # 历史规划与旧版人设归档
+│   ├── AGENTS_PLAN_STANDARD.md # 版本计划书撰写与文档命名标准
+│   ├── future/            # 独立支线计划（<topic>_plan.md）
+│   └── archive/           # 已完成版本施工书、历史人设与 superseded/ 被替代草案
 ├── start_all.bat          # 一键联合启动（自动检测/启动 NapCat + 机器人）
 ├── NapCat/                # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
 │   └── start_napcat.bat   # 单独启动 NapCat

@@ -1,3 +1,5 @@
+> **[SUPERSEDED]** 已合并入 `docs/ROADMAP.md`，仅作历史参考；文中旧路径与排期不再有效，以 ROADMAP 为准。当前唯一路线图：[ROADMAP.md](../../ROADMAP.md)。
+
 # 评审报告：MUAI 跨平台单一生命体神经仿真与记忆架构设计书
 
 审查对象：[muai-跨平台单一生命体神经仿真与记忆架构设计书.md](file:///C:/Users/29916/Desktop/code/GeminiChatRobot/docs/future/muai-跨平台单一生命体神经仿真与记忆架构设计书.md)

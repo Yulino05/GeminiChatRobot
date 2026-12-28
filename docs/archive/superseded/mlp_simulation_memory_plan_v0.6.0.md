@@ -1,3 +1,5 @@
+> **[SUPERSEDED]** 已合并入 `docs/ROADMAP.md`，仅作历史参考；文中旧路径与排期不再有效，以 ROADMAP 为准。当前唯一路线图：[ROADMAP.md](../../ROADMAP.md)。
+
 # MUAI 本地 MLP、拟人仿真状态机与活体记忆架构计划
 
 > **文档定位**：合并并取代原有 `legacy_mlp_plan.md`、`future_local_mlp_memory_plan.md` 与 `future_mlp_simulation_architecture_plan.md`，作为 MUAI 顶层总纲下的 MLP、仿真状态和活体记忆施工子计划。

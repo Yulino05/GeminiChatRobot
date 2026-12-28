@@ -1,3 +1,5 @@
+> **[SUPERSEDED]** 已合并入 `docs/ROADMAP.md`，仅作历史参考；文中旧路径与排期不再有效，以 ROADMAP 为准。当前唯一路线图：[ROADMAP.md](../../ROADMAP.md)。
+
 # 评审报告：MUAI v0.7.0 之后长期路线草案
 
 审查对象：[long_term_roadmap_draft_v0.7_to_v1.0.md](file:///C:/Users/29916/Desktop/code/GeminiChatRobot/docs/future/v0.7.0后/long_term_roadmap_draft_v0.7_to_v1.0.md)
