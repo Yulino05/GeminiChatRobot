@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import stat
 import tempfile
 import time
 import unittest
@@ -23,9 +21,14 @@ import tests  # noqa: F401
 from actions import AI_ACTION_TOOL_NAME
 from adapters.qq import build_qq_adapter
 from core.brain import BotBrain
-from core.config import PERSONAS_DIR, Settings
+from core.config import Settings
 from core.llm import ChatReplyResult, ToolCallRequest
-from core.persona import InstanceManager
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    seal_fixture_instance,
+)
 
 
 class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
@@ -143,119 +146,126 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                 )
 
                 instances_dir = tmp / "instances"
-                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal(
-                    "jiqimao", "jiqimao_main"
-                )
-                cfg = Settings(
-                    env_path=env_file,
-                    knowledge_db_path=tmp / "knowledge_e2e.db",
-                    instances_dir=instances_dir,
-                    active_instance_id="jiqimao_main",
-                    summary_prompt_path=prompts_dir / "summary_prompt.md",
-                    catchphrases_path=prompts_dir / "catchphrases.txt",
-                    memes_path=prompts_dir / "memes.txt",
-                    attention_keywords_path=prompts_dir / "attention_keywords.txt",
-                    changelog_path=prompts_dir / "changelog.md",
-                    keyword_stickers_path=prompts_dir / "keyword_stickers.txt",
-                    stickers_dir=stickers_dir,
-                    knowledge_dir=kb_dir,
-                )
-
-                brain = BotBrain(cfg)
-                # 消除测试对本地挂钟休眠时段 [1, 8) 的时间依赖，确保 24 小时稳定可复现
-                brain.state_engine.knobs = replace(brain.state_engine.knobs, sleep_hours=(0, 0))
-                llm_calls: list[dict[str, Any]] = []
-                next_reply_queue: list[ChatReplyResult] = []
-
-                async def stub_chat_reply(**kwargs: Any) -> ChatReplyResult:
-                    llm_calls.append(kwargs)
-                    if next_reply_queue:
-                        return next_reply_queue.pop(0)
-                    return ChatReplyResult(text="默认测试回复喵~")
-
-                object.__setattr__(brain.llm, "chat_reply_with_tools", stub_chat_reply)
-                adapter = build_qq_adapter(cfg, brain)
-                runner_task = asyncio.create_task(adapter.run_forever())
-
-                async def wait_actions(expected_min: int, timeout: float = 4.0) -> None:
-                    deadline = time.monotonic() + timeout
-                    while len(recorded_actions) < expected_min:
-                        if time.monotonic() > deadline:
-                            self.fail(
-                                f"等待动作超时: 期望 >= {expected_min}, 实际 {len(recorded_actions)}"
-                            )
-                        await asyncio.sleep(0.03)
-
-                def action_text(act: dict[str, Any]) -> str:
-                    segs = (act.get("params") or {}).get("message") or []
-                    return "".join(
-                        str(s.get("data", {}).get("text", ""))
-                        for s in segs
-                        if isinstance(s, dict) and s.get("type") == "text"
-                    )
-
-                def action_has_image(act: dict[str, Any]) -> bool:
-                    segs = (act.get("params") or {}).get("message") or []
-                    return any(isinstance(s, dict) and s.get("type") == "image" for s in segs)
-
-                def action_at_qqs(act: dict[str, Any]) -> list[str]:
-                    segs = (act.get("params") or {}).get("message") or []
-                    return [
-                        str(s.get("data", {}).get("qq", ""))
-                        for s in segs
-                        if isinstance(s, dict) and s.get("type") == "at"
-                    ]
-
-                msg_id_counter = 100
-
-                async def send_group(
-                    uid: int, nick: str, text: str, at_bot: bool = False, msg_id: int | None = None
-                ) -> int:
-                    nonlocal msg_id_counter
-                    if msg_id is None:
-                        msg_id_counter += 1
-                        msg_id = msg_id_counter
-                    segs: list[dict[str, Any]] = []
-                    if at_bot:
-                        segs.append({"type": "at", "data": {"qq": str(self_id)}})
-                        segs.append({"type": "text", "data": {"text": f" {text}"}})
-                    else:
-                        segs.append({"type": "text", "data": {"text": text}})
-                    event = {
-                        "time": int(time.time()),
-                        "self_id": self_id,
-                        "post_type": "message",
-                        "message_type": "group",
-                        "sub_type": "normal",
-                        "message_id": msg_id,
-                        "group_id": group_id,
-                        "user_id": uid,
-                        "sender": {"user_id": uid, "nickname": nick, "card": nick},
-                        "message": segs,
-                        "raw_message": text,
-                    }
-                    await active_ws[0].send(json.dumps(event, ensure_ascii=False))
-                    return msg_id
-
-                async def send_private(uid: int, nick: str, text: str) -> int:
-                    nonlocal msg_id_counter
-                    msg_id_counter += 1
-                    event = {
-                        "time": int(time.time()),
-                        "self_id": self_id,
-                        "post_type": "message",
-                        "message_type": "private",
-                        "sub_type": "friend",
-                        "message_id": msg_id_counter,
-                        "user_id": uid,
-                        "sender": {"user_id": uid, "nickname": nick, "remark": nick},
-                        "message": [{"type": "text", "data": {"text": text}}],
-                        "raw_message": text,
-                    }
-                    await active_ws[0].send(json.dumps(event, ensure_ascii=False))
-                    return msg_id_counter
+                brain: BotBrain | None = None
+                adapter: Any = None
+                runner_task: asyncio.Task[Any] | None = None
 
                 try:
+                    seal_fixture_instance(instances_dir)
+                    cfg = Settings(
+                        env_path=env_file,
+                        knowledge_db_path=tmp / "knowledge_e2e.db",
+                        personas_dir=FIXTURE_PERSONAS_DIR,
+                        instances_dir=instances_dir,
+                        active_instance_id=FIXTURE_INSTANCE_ID,
+                        summary_prompt_path=prompts_dir / "summary_prompt.md",
+                        catchphrases_path=prompts_dir / "catchphrases.txt",
+                        memes_path=prompts_dir / "memes.txt",
+                        attention_keywords_path=prompts_dir / "attention_keywords.txt",
+                        changelog_path=prompts_dir / "changelog.md",
+                        keyword_stickers_path=prompts_dir / "keyword_stickers.txt",
+                        stickers_dir=stickers_dir,
+                        knowledge_dir=kb_dir,
+                    )
+
+                    brain = BotBrain(cfg)
+                    # 消除测试对本地挂钟休眠时段 [1, 8) 的时间依赖，确保 24 小时稳定可复现
+                    brain.state_engine.knobs = replace(brain.state_engine.knobs, sleep_hours=(0, 0))
+                    llm_calls: list[dict[str, Any]] = []
+                    next_reply_queue: list[ChatReplyResult] = []
+
+                    async def stub_chat_reply(**kwargs: Any) -> ChatReplyResult:
+                        llm_calls.append(kwargs)
+                        if next_reply_queue:
+                            return next_reply_queue.pop(0)
+                        return ChatReplyResult(text="默认测试回复喵~")
+
+                    object.__setattr__(brain.llm, "chat_reply_with_tools", stub_chat_reply)
+                    adapter = build_qq_adapter(cfg, brain)
+                    runner_task = asyncio.create_task(adapter.run_forever())
+
+                    async def wait_actions(expected_min: int, timeout: float = 4.0) -> None:
+                        deadline = time.monotonic() + timeout
+                        while len(recorded_actions) < expected_min:
+                            if time.monotonic() > deadline:
+                                self.fail(
+                                    f"等待动作超时: 期望 >= {expected_min}, 实际 {len(recorded_actions)}"
+                                )
+                            await asyncio.sleep(0.03)
+
+                    def action_text(act: dict[str, Any]) -> str:
+                        segs = (act.get("params") or {}).get("message") or []
+                        return "".join(
+                            str(s.get("data", {}).get("text", ""))
+                            for s in segs
+                            if isinstance(s, dict) and s.get("type") == "text"
+                        )
+
+                    def action_has_image(act: dict[str, Any]) -> bool:
+                        segs = (act.get("params") or {}).get("message") or []
+                        return any(isinstance(s, dict) and s.get("type") == "image" for s in segs)
+
+                    def action_at_qqs(act: dict[str, Any]) -> list[str]:
+                        segs = (act.get("params") or {}).get("message") or []
+                        return [
+                            str(s.get("data", {}).get("qq", ""))
+                            for s in segs
+                            if isinstance(s, dict) and s.get("type") == "at"
+                        ]
+
+                    msg_id_counter = 100
+
+                    async def send_group(
+                        uid: int,
+                        nick: str,
+                        text: str,
+                        at_bot: bool = False,
+                        msg_id: int | None = None,
+                    ) -> int:
+                        nonlocal msg_id_counter
+                        if msg_id is None:
+                            msg_id_counter += 1
+                            msg_id = msg_id_counter
+                        segs: list[dict[str, Any]] = []
+                        if at_bot:
+                            segs.append({"type": "at", "data": {"qq": str(self_id)}})
+                            segs.append({"type": "text", "data": {"text": f" {text}"}})
+                        else:
+                            segs.append({"type": "text", "data": {"text": text}})
+                        event = {
+                            "time": int(time.time()),
+                            "self_id": self_id,
+                            "post_type": "message",
+                            "message_type": "group",
+                            "sub_type": "normal",
+                            "message_id": msg_id,
+                            "group_id": group_id,
+                            "user_id": uid,
+                            "sender": {"user_id": uid, "nickname": nick, "card": nick},
+                            "message": segs,
+                            "raw_message": text,
+                        }
+                        await active_ws[0].send(json.dumps(event, ensure_ascii=False))
+                        return msg_id
+
+                    async def send_private(uid: int, nick: str, text: str) -> int:
+                        nonlocal msg_id_counter
+                        msg_id_counter += 1
+                        event = {
+                            "time": int(time.time()),
+                            "self_id": self_id,
+                            "post_type": "message",
+                            "message_type": "private",
+                            "sub_type": "friend",
+                            "message_id": msg_id_counter,
+                            "user_id": uid,
+                            "sender": {"user_id": uid, "nickname": nick, "remark": nick},
+                            "message": [{"type": "text", "data": {"text": text}}],
+                            "raw_message": text,
+                        }
+                        await active_ws[0].send(json.dumps(event, ensure_ascii=False))
+                        return msg_id_counter
+
                     await asyncio.wait_for(server_ws_ready.wait(), timeout=5.0)
 
                     # 1) 0 Token 斜杠指令路由
@@ -387,14 +397,17 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("本地测试纪念日", priv_mem_txt)
                     self.assertIn("小零食", priv_mem_txt)
                 finally:
-                    runner_task.cancel()
-                    try:
-                        await runner_task
-                    except asyncio.CancelledError:
-                        pass
-                    await adapter.close()
-                    await brain.shutdown()
-                    os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                    if runner_task is not None:
+                        runner_task.cancel()
+                        try:
+                            await runner_task
+                        except asyncio.CancelledError:
+                            pass
+                    if adapter is not None:
+                        await adapter.close()
+                    if brain is not None:
+                        await brain.shutdown()
+                    clear_readonly_tree(tmp)
 
 
 if __name__ == "__main__":

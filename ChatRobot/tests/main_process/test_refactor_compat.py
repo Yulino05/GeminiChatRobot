@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import stat
 import tempfile
 import unittest
 from datetime import datetime
@@ -25,14 +23,13 @@ from core.commands import (
     CommandHandler,
     extract_command_text,
 )
-from core.config import PERSONAS_DIR, Settings
+from core.config import Settings
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.learning_scheduler import LearningScheduler
 from core.llm import ChatReplyResult, GeminiLLM
 from core.llm_context import format_history, format_profiles, format_relations
 from core.persona import DEFAULT_CUE_POOL as PERSONA_DEFAULT_CUE_POOL
 from core.persona import DialogueCueRenderer as PersonaDialogueCueRenderer
-from core.persona import InstanceManager
 from core.persona import PhysicalSignal as PersonaPhysicalSignal
 from core.persona import StateEngine as PersonaStateEngine
 from core.persona.cue_renderer import (
@@ -65,6 +62,13 @@ from core.protocol import (
 )
 from core.reply_pipeline import ReplyPipeline, _BurstSummary, _PendingMessageItem
 from core.trigger_policy import TriggerPolicy, _TriggerDecision
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    close_brain_databases,
+    seal_fixture_instance,
+)
 
 
 class _SmokeAdapter(PlatformAdapter):
@@ -102,11 +106,7 @@ class _SmokeAdapter(PlatformAdapter):
 
 
 def _cleanup_readonly_snapshots(tmp_root: Path) -> None:
-    for p in tmp_root.rglob("id_snapshot.md"):
-        try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
+    clear_readonly_tree(tmp_root)
 
 
 class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
@@ -155,7 +155,9 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
         self.assertTrue(runtime.is_duplicate_event_message("qq:group:100001", "42"))
         self.assertFalse(runtime.is_duplicate_event_message("qq:group:100002", "42"))
         self.assertEqual(runtime.remember_bot_sent_id(99), "99")
-        self.assertIs(runtime.get_session_lock("qq:group:100001"), runtime.get_session_lock("qq:group:100001"))
+        self.assertIs(
+            runtime.get_session_lock("qq:group:100001"), runtime.get_session_lock("qq:group:100001")
+        )
         self.assertTrue(callable(dispatch_private_message))
 
     def test_phase3_runtime_contracts_keep_protocol_boundaries(self) -> None:
@@ -212,20 +214,21 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
         """串联验证：BotBrain 装配三大协作器 -> 群聊直呼触发 TriggerPolicy -> ReplyPipeline 生成记录 -> LearningScheduler 调度学习。"""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
+            brain: BotBrain | None = None
             try:
                 instances_dir = tmp_root / "instances"
                 env_path = tmp_root / ".env"
                 env_path.write_text("", encoding="utf-8")
-                InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+                seal_fixture_instance(instances_dir)
 
                 cfg = Settings(
                     env_path=env_path,
                     runtime_dir=tmp_root / "runtime",
                     logs_dir=tmp_root / "logs",
                     instances_dir=instances_dir,
-                    personas_dir=PERSONAS_DIR,
+                    personas_dir=FIXTURE_PERSONAS_DIR,
                 )
-                cfg.active_instance_id = "jiqimao_main"
+                cfg.active_instance_id = FIXTURE_INSTANCE_ID
                 cfg.allowed_groups = {"qq:group:100001"}
                 cfg.allowed_private_users = {"qq:user:10001"}
                 cfg.owner_users = {"qq:user:10001"}
@@ -321,9 +324,9 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
 
                 asyncio.run(_run())
             finally:
+                close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
 
 
 if __name__ == "__main__":
     unittest.main()
-

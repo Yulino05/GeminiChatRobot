@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import random
-import stat
 import tempfile
 import time
 import unittest
@@ -23,7 +22,6 @@ from core.commands import CommandContext, CommandHandler
 from core.config import (
     DIALOGUE_CUE_TEMPLATE_PATH,
     FOODS_PATH,
-    PERSONAS_DIR,
     PROACTIVE_PROMPT_PATH,
     Settings,
 )
@@ -47,7 +45,6 @@ from core.persona import (
     MAX_GROUP_WINDOW_MOOD_DELTA,
     MAX_TONE_CUE_CHARS,
     DialogueCueRenderer,
-    InstanceManager,
     LifecycleScheduler,
     PhysicalSignal,
     StateEngine,
@@ -55,6 +52,13 @@ from core.persona import (
 )
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
 from skills import SkillRegistry
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    preview_fixture_persona,
+    seal_fixture_instance,
+)
 
 
 class _FakeAdapter(PlatformAdapter):
@@ -105,18 +109,21 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
         enable_satiety: bool = True,
         decay_per_hour: float = 8.0,
     ) -> tuple[MemoryStore, StateEngine, Any]:
+        preset = preview_fixture_persona(Path(tmp_dir) / "instances")
         store = MemoryStore(Path(tmp_dir) / "memory.db")
-        mgr = InstanceManager(PERSONAS_DIR, Path(tmp_dir) / "instances")
-        preset = mgr.preview("jiqimao")
-        engine = StateEngine(
-            store.db,
-            knobs=preset.knobs,
-            cue_overrides=preset.cue_overrides,
-            rng=random.Random(seed),
-            enable_satiety=enable_satiety,
-            satiety_decay_per_hour=decay_per_hour,
-        )
-        return store, engine, preset
+        try:
+            engine = StateEngine(
+                store.db,
+                knobs=preset.knobs,
+                cue_overrides=preset.cue_overrides,
+                rng=random.Random(seed),
+                enable_satiety=enable_satiety,
+                satiety_decay_per_hour=decay_per_hour,
+            )
+            return store, engine, preset
+        except Exception:
+            store.close()
+            raise
 
     # 1. schema v5 原生包含饱食度字段且幂等初始化无损数据
     def test_v5_schema_includes_satiety_columns_and_is_idempotent(self) -> None:
@@ -426,7 +433,7 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                     get_runtime_stats=lambda: (3, 1),
                     on_reply_increment=lambda: None,
                     state_engine=engine,
-                    instance_id="jiqimao_main",
+                    instance_id=FIXTURE_INSTANCE_ID,
                     foods=FoodLexiconManager(FOODS_PATH),
                 )
 
@@ -511,21 +518,22 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
             cl_path = root / "CHANGELOG.md"
             cl_path.write_text("## v0.4.3 | 2026-12-25 | 测试\n- ok\n", encoding="utf-8")
             inst_dir = root / "instances"
-            sealed = InstanceManager(PERSONAS_DIR, inst_dir).seal("jiqimao", "jiqimao_main")
-
-            cfg = Settings(
-                env_path=env_path,
-                knowledge_db_path=root / "knowledge.db",
-                changelog_path=cl_path,
-                stickers_dir=s_dir,
-                foods_path=FOODS_PATH,
-                instances_dir=inst_dir,
-                active_instance_id="jiqimao_main",
-            )
-            brain = BotBrain(cfg)
+            brain: BotBrain | None = None
             adapter = _FakeAdapter()
 
             try:
+                seal_fixture_instance(inst_dir)
+                cfg = Settings(
+                    env_path=env_path,
+                    knowledge_db_path=root / "knowledge.db",
+                    changelog_path=cl_path,
+                    stickers_dir=s_dir,
+                    foods_path=FOODS_PATH,
+                    personas_dir=FIXTURE_PERSONAS_DIR,
+                    instances_dir=inst_dir,
+                    active_instance_id=FIXTURE_INSTANCE_ID,
+                )
+                brain = BotBrain(cfg)
                 decls = brain.actions.get_ai_tool_declarations()
                 tool_names = [d.name for d in decls]
                 self.assertIn(AI_FEED_TOOL_NAME, tool_names)
@@ -602,10 +610,11 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 decls_disabled = brain.actions.get_ai_tool_declarations()
                 self.assertNotIn(AI_FEED_TOOL_NAME, [d.name for d in decls_disabled])
             finally:
-                await brain.shutdown()
-                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                if brain is not None:
+                    await brain.shutdown()
+                clear_readonly_tree(root)
 
-    # 8. 主动分享门禁：satiety==0 + 休眠/低电量/退避期严格拦截；饭点且全门禁通过才生成低频素材
+    # 8. 主动分享门禁：satiety==0 + 休眠/低电量/退避期严格拦截；低饱食度不限饭点且全门禁通过才生成每日最多 1 条素材
     async def test_proactive_hunger_respects_all_hard_gates_and_daily_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store, engine, preset = self._make_engine(td)
@@ -688,10 +697,11 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(dec_backoff.blocked_reason, "cooldown_or_backoff")
                 self.assertEqual(llm_calls, 0)
 
-                # 场景 D：饭点 + satiety == 10 + 所有 7 项门禁全过 -> 自动补充 1 条饥饿素材并成功发送
+                # 场景 D：非饭点（15:00）+ satiety == 10 + 所有 7 项门禁全过 -> 自动补充 1 条饥饿素材并成功发送
+                afternoon_ts = int(datetime(2026, 12, 25, 15, 0, 0).timestamp())
                 st = engine.get_state()
                 st.satiety = 10.0
-                st.satiety_updated_at = noon_ts
+                st.satiety_updated_at = afternoon_ts
                 st.consecutive_ignored = 0
                 st.last_proactive_ts = 0
                 engine.save_state(st)
@@ -699,9 +709,9 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 dec_ok = await scheduler.evaluate_and_maybe_send(
                     adapter=adapter,
                     target_session_id="qq:dm:10001",
-                    last_chat_ts=noon_ts - 3600,
-                    now_ts=noon_ts,
-                    local_hour=12,
+                    last_chat_ts=afternoon_ts - 3600,
+                    now_ts=afternoon_ts,
+                    local_hour=15,
                 )
                 self.assertTrue(dec_ok.sent)
                 self.assertEqual(llm_calls, 1)
@@ -715,9 +725,9 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 dec_dup = await scheduler.evaluate_and_maybe_send(
                     adapter=adapter,
                     target_session_id="qq:dm:10001",
-                    last_chat_ts=noon_ts - 3600,
-                    now_ts=noon_ts + 300,
-                    local_hour=12,
+                    last_chat_ts=afternoon_ts - 3600,
+                    now_ts=afternoon_ts + 300,
+                    local_hour=15,
                 )
                 self.assertFalse(dec_dup.sent)
                 self.assertEqual(dec_dup.blocked_reason, "empty_material_pool")

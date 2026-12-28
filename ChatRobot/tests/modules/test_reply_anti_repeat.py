@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
-import os
 import shutil
-import stat
 import tempfile
 import time
 import unittest
@@ -17,13 +15,13 @@ from typing import Any
 
 import tests  # noqa: F401
 from core.brain import BotBrain
-from core.config import BASE_DIR, PERSONAS_DIR, STICKERS_DIR, Settings
+from core.config import BASE_DIR, STICKERS_DIR, Settings
 from core.content_assets import StickerManager, extract_sticker_tag
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.llm import ChatReplyResult, GeminiLLM
 from core.media import PreparedImage
 from core.memory import StoredMessage
-from core.persona import InstanceManager
+from core.persona import DEFAULT_CUE_POOL, InstanceManager
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
 from core.reply_context import extract_reply_opener
 from core.reply_pipeline import (
@@ -34,6 +32,15 @@ from integrations.bilibili.client import BiliCommentItem, BiliVideoInfo
 from skills.video_watcher.reader import (
     _format_objective_prompt,
     sample_long_subtitles,
+)
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONA_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    close_brain_databases,
+    preview_fixture_persona,
+    seal_fixture_instance,
 )
 
 
@@ -47,11 +54,7 @@ def _load_reseal_module():
 
 
 def _cleanup_readonly_snapshots(tmp_root: Path) -> None:
-    for p in tmp_root.rglob("id_snapshot.md"):
-        try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
+    clear_readonly_tree(tmp_root)
 
 
 class _CaptureAdapter(PlatformAdapter):
@@ -215,7 +218,7 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                 runtime_dir=tmp_root / "runtime",
                 logs_dir=tmp_root / "logs",
                 instances_dir=tmp_root / "instances",
-                personas_dir=PERSONAS_DIR,
+                personas_dir=FIXTURE_PERSONAS_DIR,
             )
             cfg.gemini_api_key = "test-key"
             cfg.gemini_model = "gemini-helium"
@@ -229,11 +232,9 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                 return SimpleNamespace(text="一只猫猫表情包")
 
             fake_client = SimpleNamespace(
-                aio=SimpleNamespace(
-                    models=SimpleNamespace(generate_content=_fake_generate_content)
-                )
+                aio=SimpleNamespace(models=SimpleNamespace(generate_content=_fake_generate_content))
             )
-            llm._get_client = lambda: fake_client  # type: ignore[method-assign]
+            object.__setattr__(llm, "_get_client", lambda: fake_client)
 
             img = PreparedImage(
                 data=b"\xff\xd8\xff\xd9",
@@ -249,23 +250,26 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
             level_val = str(gen_cfg.thinking_config.thinking_level).lower()
             self.assertIn("minimal", level_val)
 
-    def test_real_sqlite_pipeline_fixed_prefix_byte_identical_and_dynamic_tail_anti_repeat(self) -> None:
+    def test_real_sqlite_pipeline_fixed_prefix_byte_identical_and_dynamic_tail_anti_repeat(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
+            brain: BotBrain | None = None
             try:
                 instances_dir = tmp_root / "instances"
                 env_path = tmp_root / ".env"
                 env_path.write_text("", encoding="utf-8")
-                InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+                seal_fixture_instance(instances_dir)
 
                 cfg = Settings(
                     env_path=env_path,
                     runtime_dir=tmp_root / "runtime",
                     logs_dir=tmp_root / "logs",
                     instances_dir=instances_dir,
-                    personas_dir=PERSONAS_DIR,
+                    personas_dir=FIXTURE_PERSONAS_DIR,
                 )
-                cfg.active_instance_id = "jiqimao_main"
+                cfg.active_instance_id = FIXTURE_INSTANCE_ID
                 cfg.allowed_groups = {"qq:group:100001"}
                 cfg.owner_users = {"qq:user:10001"}
                 cfg.admin_users = {"qq:user:10001"}
@@ -289,13 +293,17 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                 async def _fake_chat_reply(**kwargs: Any) -> ChatReplyResult:
                     llm_invocations.append(
                         {
-                            "system_instruction_override": kwargs.get("system_instruction_override", ""),
+                            "system_instruction_override": kwargs.get(
+                                "system_instruction_override", ""
+                            ),
                             "dynamic_tail_cue": kwargs.get("dynamic_tail_cue", ""),
                         }
                     )
-                    return ChatReplyResult(text="直接接话没毛病", thinking_level="low", latency_sec=0.02)
+                    return ChatReplyResult(
+                        text="直接接话没毛病", thinking_level="low", latency_sec=0.02
+                    )
 
-                brain.llm.chat_reply_with_tools = _fake_chat_reply 
+                brain.llm.chat_reply_with_tools = _fake_chat_reply
 
                 async def _run() -> None:
                     try:
@@ -368,6 +376,7 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
 
                 asyncio.run(_run())
             finally:
+                close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
 
     def test_reseal_persona_tool_dry_run_and_lossless_memory_db(self) -> None:
@@ -377,10 +386,13 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
             try:
                 personas_dir = tmp_root / "personas"
                 instances_dir = tmp_root / "instances"
-                shutil.copytree(PERSONAS_DIR / "jiqimao", personas_dir / "jiqimao")
+                shutil.copytree(
+                    FIXTURE_PERSONAS_DIR / FIXTURE_PERSONA_ID,
+                    personas_dir / FIXTURE_PERSONA_ID,
+                )
 
                 mgr = InstanceManager(personas_dir, instances_dir)
-                initial = mgr.seal("jiqimao", "jiqimao_main")
+                initial = mgr.seal(FIXTURE_PERSONA_ID, FIXTURE_INSTANCE_ID)
 
                 # 模拟已存在的 memory.db，校验重封存前后字节级零改动
                 mem_db = initial.instance_dir / "memory.db"
@@ -388,7 +400,7 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                 db_hash_before = hashlib.sha256(mem_db.read_bytes()).hexdigest()
 
                 # 修改临时蓝图内容
-                persona_file = personas_dir / "jiqimao" / "persona.md"
+                persona_file = personas_dir / FIXTURE_PERSONA_ID / "persona.md"
                 persona_file.write_text(
                     persona_file.read_text(encoding="utf-8") + "\n- 测试重封存新增习惯\n",
                     encoding="utf-8",
@@ -396,20 +408,20 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
 
                 # 1. --dry-run 不落盘修改
                 dry_res = reseal_mod.reseal_persona(
-                    persona_id="jiqimao",
-                    instance_id="jiqimao_main",
+                    persona_id=FIXTURE_PERSONA_ID,
+                    instance_id=FIXTURE_INSTANCE_ID,
                     personas_dir=personas_dir,
                     instances_dir=instances_dir,
                     dry_run=True,
                 )
                 self.assertTrue(dry_res["dry_run"])
                 self.assertTrue(dry_res["changed"])
-                self.assertEqual(mgr.verify_snapshot("jiqimao_main").sha256, initial.sha256)
+                self.assertEqual(mgr.verify_snapshot(FIXTURE_INSTANCE_ID).sha256, initial.sha256)
 
                 # 2. 正式重封存 -> verify_snapshot 通过且 memory.db 零改动
                 real_res = reseal_mod.reseal_persona(
-                    persona_id="jiqimao",
-                    instance_id="jiqimao_main",
+                    persona_id=FIXTURE_PERSONA_ID,
+                    instance_id=FIXTURE_INSTANCE_ID,
                     personas_dir=personas_dir,
                     instances_dir=instances_dir,
                     dry_run=False,
@@ -417,7 +429,7 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                 self.assertFalse(real_res["dry_run"])
                 self.assertTrue(real_res["changed"])
                 self.assertNotEqual(real_res["new_sha256"], initial.sha256)
-                verified = mgr.verify_snapshot("jiqimao_main")
+                verified = mgr.verify_snapshot(FIXTURE_INSTANCE_ID)
                 self.assertEqual(verified.sha256, real_res["new_sha256"])
 
                 db_hash_after = hashlib.sha256(mem_db.read_bytes()).hexdigest()
@@ -468,10 +480,14 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
         self.assertGreater(counts["normal"], counts["low"] * 3)
 
         # 同时兼容 [sticker:标签名] 与 [表情:标签名] 解析
-        clean1, tag1 = extract_sticker_tag("哼才没有呢 [sticker:傲娇]", daily_labels, sticker_manager=sm)
+        clean1, tag1 = extract_sticker_tag(
+            "哼才没有呢 [sticker:傲娇]", daily_labels, sticker_manager=sm
+        )
         self.assertEqual(clean1, "哼才没有呢")
         self.assertEqual(tag1, "傲娇")
-        clean2, tag2 = extract_sticker_tag("先睡啦 [sticker:_困了晚安]", all_labels, sticker_manager=sm)
+        clean2, tag2 = extract_sticker_tag(
+            "先睡啦 [sticker:_困了晚安]", all_labels, sticker_manager=sm
+        )
         self.assertEqual(clean2, "先睡啦")
         self.assertEqual(tag2, "_困了晚安")
 
@@ -489,16 +505,20 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
         import main as bot_main
         from core.persona.cue_renderer import MAX_TONE_CUE_CHARS
 
-        # 1. MAX_TONE_CUE_CHARS 提升至 45，且 mumu 人设全部态势短句不超上限
+        # 1. MAX_TONE_CUE_CHARS 提升至 45，且默认池与夹具人设全部态势短句不超上限
         self.assertEqual(MAX_TONE_CUE_CHARS, 45)
-        mumu_preset = InstanceManager(PERSONAS_DIR, Path(tempfile.gettempdir())).preview("mumu")
-        for level, cues in mumu_preset.cue_overrides.items():
-            for cue in cues:
-                self.assertLessEqual(
-                    len(cue),
-                    MAX_TONE_CUE_CHARS,
-                    msg=f"mumu cue_overrides[{level}] 超出 {MAX_TONE_CUE_CHARS} 字: {cue}",
-                )
+        fixture_preset = preview_fixture_persona()
+        for source_name, pool in (
+            ("DEFAULT_CUE_POOL", DEFAULT_CUE_POOL),
+            ("fixture_preset", fixture_preset.cue_overrides),
+        ):
+            for level, cues in pool.items():
+                for cue in cues:
+                    self.assertLessEqual(
+                        len(cue),
+                        MAX_TONE_CUE_CHARS,
+                        msg=f"{source_name} cue[{level}] 超出 {MAX_TONE_CUE_CHARS} 字: {cue}",
+                    )
 
         # 2. 单测环境默认不创建生产日志文件
         with tempfile.TemporaryDirectory() as tmp:
@@ -521,11 +541,25 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
             split_logger.handlers.clear()
             split_logger.propagate = False
             try:
-                bot_main._setup_logging(logs_dir, enable_file_handlers=True, target_logger=split_logger)
+                bot_main._setup_logging(
+                    logs_dir, enable_file_handlers=True, target_logger=split_logger
+                )
                 for rec in (
-                    logging.LogRecord("jiqimao.brain", logging.INFO, __file__, 1, "业务回复正常", (), None),
-                    logging.LogRecord("httpx", logging.INFO, __file__, 2, "GET /x/msgfeed/at 200", (), None),
-                    logging.LogRecord("jiqimao.adapter.bilibili", logging.WARNING, __file__, 3, "HTTP 412 风控熔断", (), None),
+                    logging.LogRecord(
+                        "jiqimao.brain", logging.INFO, __file__, 1, "业务回复正常", (), None
+                    ),
+                    logging.LogRecord(
+                        "httpx", logging.INFO, __file__, 2, "GET /x/msgfeed/at 200", (), None
+                    ),
+                    logging.LogRecord(
+                        "jiqimao.adapter.bilibili",
+                        logging.WARNING,
+                        __file__,
+                        3,
+                        "HTTP 412 风控熔断",
+                        (),
+                        None,
+                    ),
                 ):
                     split_logger.handle(rec)
                 for h in list(split_logger.handlers):
@@ -553,4 +587,3 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

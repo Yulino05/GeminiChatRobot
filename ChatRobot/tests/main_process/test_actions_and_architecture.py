@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,8 +10,13 @@ from typing import Any
 import tests  # noqa: F401
 from adapters import IncomingMessage, PlatformAdapter
 from core.brain import BotBrain
-from core.config import PERSONAS_DIR, Settings
-from core.persona import InstanceManager
+from core.config import Settings
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    seal_fixture_instance,
+)
 
 
 class TestCoreBrainAndCustomStringIdAdapter(unittest.IsolatedAsyncioTestCase):
@@ -26,17 +29,12 @@ class TestCoreBrainAndCustomStringIdAdapter(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8",
             )
             ad_cl = ad_root / "changelog.md"
-            ad_cl.write_text("## v0.2.0 | 2026-12-24 | 大脑与外设解耦\n- 支持多平台外设接入\n", encoding="utf-8")
-            ad_instances = ad_root / "instances"
-            sealed = InstanceManager(PERSONAS_DIR, ad_instances).seal("jiqimao", "jiqimao_main")
-            ad_cfg = Settings(
-                env_path=ad_env,
-                knowledge_db_path=ad_root / "knowledge.db",
-                changelog_path=ad_cl,
-                instances_dir=ad_instances,
-                active_instance_id="jiqimao_main",
+            ad_cl.write_text(
+                "## v0.2.0 | 2026-12-24 | 大脑与外设解耦\n- 支持多平台外设接入\n",
+                encoding="utf-8",
             )
-            brain = BotBrain(ad_cfg)
+            ad_instances = ad_root / "instances"
+            brain: BotBrain | None = None
             sent_out: list[tuple[str, str, bool]] = []
 
             class _MockBilibiliAdapter(PlatformAdapter):
@@ -67,6 +65,16 @@ class TestCoreBrainAndCustomStringIdAdapter(unittest.IsolatedAsyncioTestCase):
                     return None
 
             try:
+                seal_fixture_instance(ad_instances)
+                ad_cfg = Settings(
+                    env_path=ad_env,
+                    knowledge_db_path=ad_root / "knowledge.db",
+                    changelog_path=ad_cl,
+                    personas_dir=FIXTURE_PERSONAS_DIR,
+                    instances_dir=ad_instances,
+                    active_instance_id=FIXTURE_INSTANCE_ID,
+                )
+                brain = BotBrain(ad_cfg)
                 self.assertEqual(brain.http_client.headers.get("User-Agent"), "JiqimaoBot/0.2.0")
                 adapter = _MockBilibiliAdapter()
 
@@ -120,8 +128,9 @@ class TestCoreBrainAndCustomStringIdAdapter(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sent_out[0][0], "room_90001")
                 self.assertIn("v0.2.0", sent_out[0][1])
             finally:
-                await brain.shutdown()
-                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                if brain is not None:
+                    await brain.shutdown()
+                clear_readonly_tree(ad_root)
 
 
 if __name__ == "__main__":

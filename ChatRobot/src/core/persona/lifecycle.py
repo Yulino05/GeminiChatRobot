@@ -25,7 +25,7 @@ from core.memory.models import TimelineEvent
 from core.memory.timeline_store import TimelineRepository
 from core.persona.instance_manager import PresetData
 from core.persona.state import StateEngine
-from core.persona.state_math import PhysicalSignal, is_in_meal_time, is_in_sleep_hours
+from core.persona.state_math import PhysicalSignal, is_in_sleep_hours
 from core.protocol import AdapterCapabilities, PlatformAdapter
 
 logger = logging.getLogger(__name__)
@@ -135,22 +135,44 @@ class LifecycleScheduler:
             if hours_since_chat > float(capabilities.proactive_window_hours):
                 return False, "proactive_window_expired", []
 
-        hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(now_ts).hour
+        hour = (
+            int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(now_ts).hour
+        )
         st = self.state_engine.get_state()
 
-        if is_muted or is_in_sleep_hours(hour, self.preset.knobs.sleep_hours) or st.activity_mode == "休眠":
+        if (
+            is_muted
+            or is_in_sleep_hours(hour, self.preset.knobs.sleep_hours)
+            or st.activity_mode == "休眠"
+        ):
             return False, "session_muted_blocked" if is_muted else "sleep_hours_blocked", []
         if st.energy <= 30.0:
             return False, "low_energy_blocked", []
         if st.social_battery <= 35.0:
             return False, "low_social_battery_blocked", []
 
-        # 全部硬门禁放行后，饭点极低饱食度每日最多补充 1 条低频生理候选素材
+        # 全部硬门禁放行后，低饱食度每日最多补充 1 条低频生理候选素材（不限饭点）
         self._maybe_seed_hunger_material(
             satiety=st.satiety,
             now_ts=now_ts,
             local_hour=local_hour,
         )
+
+        # 当天存在未分享的 hunger_nudge 时，本轮评估仅将其单独交给 LLM（不与其他素材竞争）
+        dt_day = datetime.fromtimestamp(now_ts)
+        day_start = int(dt_day.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        day_end = int(dt_day.replace(hour=23, minute=59, second=59, microsecond=0).timestamp())
+        today_unshared_hunger = [
+            ev
+            for ev in self.timeline.get_unshared_events(
+                limit=5,
+                event_types=("hunger_nudge",),
+                since_ts=day_start,
+            )
+            if ev.timestamp <= day_end
+        ]
+        if today_unshared_hunger:
+            return True, "", [today_unshared_hunger[0]]
 
         # 抽取近期（72 小时内）未分享素材；池空直接 0 Token 退出
         materials = self.timeline.get_unshared_events(
@@ -170,22 +192,32 @@ class LifecycleScheduler:
         now_ts: int,
         local_hour: int | None = None,
     ) -> bool:
-        """饭点且饱食度 < 25 且当日尚未生成饥饿冒泡时，向候选池补充一条低频生理素材。"""
+        """饱食度 < 25 且当日尚未生成饥饿冒泡时，向候选池补充一条低频生理素材。"""
+        del local_hour
         if not (self.enable_satiety and self.state_engine.enable_satiety):
             return False
         if satiety >= self.HUNGER_PROACTIVE_THRESHOLD:
             return False
-        if not is_in_meal_time(now_ts, local_hour=local_hour):
-            return False
 
         dt_day = datetime.fromtimestamp(now_ts)
         day_start = int(dt_day.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        if self.timeline.count_events(since_ts=day_start, event_types=("hunger_nudge",)) > 0:
+        day_end = int(dt_day.replace(hour=23, minute=59, second=59, microsecond=0).timestamp())
+        if (
+            len(
+                self.timeline.get_events_between(
+                    day_start,
+                    day_end,
+                    event_types=("hunger_nudge",),
+                    limit=1,
+                )
+            )
+            > 0
+        ):
             return False
 
         self.timeline.add_event(
             event_type="hunger_nudge",
-            first_person_summary="肚子有点饿了，正好到饭点，想问问今天吃啥",
+            first_person_summary="肚子有点饿了，想找点吃的或者问问今天吃啥",
             sanitized_source_platform="internal",
             source_ref_id=f"hunger:{dt_day.strftime('%Y-%m-%d')}",
             mood_tag="hungry",
@@ -292,7 +324,9 @@ class LifecycleScheduler:
             return ProactiveDecision(sent=False, blocked_reason="llm_error", llm_called=True)
         if not isinstance(raw, dict):
             self._last_error_ts = ts
-            return ProactiveDecision(sent=False, blocked_reason="malformed_llm_output", llm_called=True)
+            return ProactiveDecision(
+                sent=False, blocked_reason="malformed_llm_output", llm_called=True
+            )
 
         # 仅在 LLM 正常返回后记录本次评估时间戳（确保离线 12h 恢复单次评估，且异常不脏写）
         st = self.state_engine.get_state()
@@ -307,13 +341,17 @@ class LifecycleScheduler:
         raw_mid = raw.get("material_id")
         material_id = str(raw_mid).strip() if raw_mid is not None and str(raw_mid).strip() else None
         raw_note = raw.get("timeline_note")
-        timeline_note = str(raw_note).strip()[:120] if isinstance(raw_note, str) and raw_note.strip() else None
+        timeline_note = (
+            str(raw_note).strip()[:120] if isinstance(raw_note, str) and raw_note.strip() else None
+        )
 
         # 代码层二次硬复核：仅 hook_quality == "strong" 且 should_send is True 且文案非空才允许发送
         if hook_quality != "strong" or not should_send or not message:
             return ProactiveDecision(
                 sent=False,
-                blocked_reason="hook_quality_not_strong" if should_send and hook_quality != "strong" else "model_declined",
+                blocked_reason="hook_quality_not_strong"
+                if should_send and hook_quality != "strong"
+                else "model_declined",
                 hook_quality=hook_quality,
                 llm_called=True,
             )
@@ -332,7 +370,9 @@ class LifecycleScheduler:
 
         final_text = message if adapter.capabilities.supports_markdown else strip_markdown(message)
         if not final_text:
-            return ProactiveDecision(sent=False, blocked_reason="empty_after_strip", llm_called=True)
+            return ProactiveDecision(
+                sent=False, blocked_reason="empty_after_strip", llm_called=True
+            )
 
         # 视频分享硬约束（Section 4.4）：watched_video 仅允许推送到 QQ 主人私聊，且格式限定为「简短推荐语 + 视频直链」
         if chosen_event.event_type == "watched_video":
@@ -344,9 +384,9 @@ class LifecycleScheduler:
                     material_id=str(chosen_event.id),
                     llm_called=True,
                 )
-            bvid_match = _BVID_EXTRACT_RE.search(chosen_event.source_ref_id or "") or _BVID_EXTRACT_RE.search(
-                chosen_event.first_person_summary or ""
-            )
+            bvid_match = _BVID_EXTRACT_RE.search(
+                chosen_event.source_ref_id or ""
+            ) or _BVID_EXTRACT_RE.search(chosen_event.first_person_summary or "")
             short_rec = strip_markdown(final_text).strip()
             if bvid_match:
                 bvid = bvid_match.group(1)

@@ -8,13 +8,15 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-from tools.simulate_state import main
+import tools.simulate_state as simulate_state
+from tools.simulate_state import _resolve_persona_preset, main
 
-from core.config import PERSONAS_DIR
 from core.memory.database import SQLiteDatabase
 from core.persona.instance_manager import InstanceManager
 from core.persona.state import StateEngine
+from tests.support import FIXTURE_PERSONA_ID, FIXTURE_PERSONA_PATH, FIXTURE_PERSONAS_DIR
 
 
 class TestStateSimulator(unittest.TestCase):
@@ -32,7 +34,7 @@ class TestStateSimulator(unittest.TestCase):
     def test_all_standard_scripts_are_deterministic_and_isolated(self) -> None:
         args = [
             "--persona",
-            "jiqimao",
+            str(FIXTURE_PERSONA_PATH),
             "--scenario",
             "all",
             "--days",
@@ -95,6 +97,76 @@ class TestStateSimulator(unittest.TestCase):
     def test_persona_preview_is_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             instances_dir = Path(td) / "instances"
-            preset = InstanceManager(PERSONAS_DIR, instances_dir).preview("jiqimao")
-            self.assertEqual(preset.preset_id, "jiqimao")
+            preset = InstanceManager(FIXTURE_PERSONAS_DIR, instances_dir).preview(
+                FIXTURE_PERSONA_ID
+            )
+            self.assertEqual(preset.preset_id, FIXTURE_PERSONA_ID)
             self.assertFalse(instances_dir.exists())
+
+    def test_default_persona_and_dry_run_work_without_production_personas(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_personas = root / "empty_personas"
+            empty_personas.mkdir()
+
+            # 1) 生产 personas 为空时自动回退到离线测试夹具
+            fallback_preset = _resolve_persona_preset(
+                None,
+                personas_dir=empty_personas,
+                fixture_personas_dir=FIXTURE_PERSONAS_DIR,
+                active_instance_id="archived_main",
+            )
+            self.assertEqual(fallback_preset.preset_id, FIXTURE_PERSONA_ID)
+
+            # 2) ACTIVE_INSTANCE_ID 派生人设目录存在时优先匹配对应人设
+            custom_dir = root / "custom_personas" / "alpha"
+            custom_dir.mkdir(parents=True)
+            (custom_dir / "persona.md").write_text(
+                "---\npersona_id: alpha\ndisplay_name: 阿尔法\n---\n- 简短自然聊天。\n",
+                encoding="utf-8",
+            )
+            active_preset = _resolve_persona_preset(
+                None,
+                personas_dir=root / "custom_personas",
+                fixture_personas_dir=FIXTURE_PERSONAS_DIR,
+                active_instance_id="alpha_main",
+            )
+            self.assertEqual(active_preset.preset_id, "alpha")
+
+            # 3) CLI 省略 --persona 并传入 --dry-run 时在无生产人设目录的情况下正常运行
+            stream = io.StringIO()
+            with (
+                patch.object(
+                    simulate_state,
+                    "_resolve_persona_preset",
+                    side_effect=lambda raw: _resolve_persona_preset(
+                        raw,
+                        personas_dir=empty_personas,
+                        fixture_personas_dir=FIXTURE_PERSONAS_DIR,
+                        active_instance_id="archived_main",
+                    ),
+                ),
+                redirect_stdout(stream),
+            ):
+                rc = main(
+                    [
+                        "--scenario",
+                        "balanced_chat",
+                        "--days",
+                        "1",
+                        "--step-minutes",
+                        "120",
+                        "--start-ts",
+                        "2026-01-01T00:00:00Z",
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(stream.getvalue())
+            self.assertEqual(payload["persona"], FIXTURE_PERSONA_ID)
+            self.assertEqual(len(payload["results"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

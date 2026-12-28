@@ -1,110 +1,295 @@
-"""幂等 SQLite 架构版本管理与在线备份工具（当前基线为 schema v5）。"""
+"""有序、逐步骤原子提交、升级前自动备份的 SQLite 增量架构迁移执行器。
+
+职责与边界：
+- 负责 `schema_version` 版本追踪、步骤严格递增校验、升级前在线备份与轮转（保留最近 3 份）、
+  每步独立事务原子提交与失败单步回滚，以及过旧/过高版本数据库的启动保护；
+- 是 `core/memory` 全量表结构与索引 DDL 的唯一承载位置（`database.py` 不再持有任何 DDL）；
+- 不负责业务数据读写、跨进程连接池管理或实例文件权限管理；
+- 对外入口：`LATEST_SCHEMA_VERSION`、`MigrationStep`、`MIGRATION_STEPS`、
+  `validate_migration_steps`、`apply_migrations`、`get_schema_version`、
+  `backup_database`、`restore_database_backup`。
+"""
 
 from __future__ import annotations
 
 import logging
 import sqlite3
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-LATEST_SCHEMA_VERSION: int = 5
+MINIMUM_SUPPORTED_SCHEMA_VERSION: int = 5
+MAX_MIGRATION_BACKUPS: int = 3
 
 _SCHEMA_VERSION_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     applied_at INTEGER NOT NULL
-);
+)
 """
 
-_V5_FULL_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS global_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    mood REAL NOT NULL DEFAULT 60.0,
-    energy REAL NOT NULL DEFAULT 80.0,
-    social_battery REAL NOT NULL DEFAULT 80.0,
-    activity_mode TEXT NOT NULL DEFAULT '活跃',
-    last_active_ts INTEGER NOT NULL DEFAULT 0,
-    tomorrow_mood_bias REAL NOT NULL DEFAULT 0.0,
-    last_cue_id TEXT NOT NULL DEFAULT '',
-    owner_signal_note TEXT,
-    owner_signal_expires_ts INTEGER NOT NULL DEFAULT 0,
-    consecutive_ignored INTEGER NOT NULL DEFAULT 0,
-    last_proactive_ts INTEGER NOT NULL DEFAULT 0,
-    last_reflection_ts INTEGER NOT NULL DEFAULT 0,
-    last_drift_check_ts INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT 0,
-    satiety REAL NOT NULL DEFAULT 70.0,
-    last_fed_at INTEGER NOT NULL DEFAULT 0,
-    last_food TEXT NOT NULL DEFAULT '',
-    satiety_updated_at INTEGER NOT NULL DEFAULT 0
-);
+# v5 基线全量 DDL（合并原 database.py _CORE_SCHEMA_SQL 与 migrations.py _V5_FULL_SCHEMA_SQL；
+# 逐条 execute 执行，严禁使用会隐式提交事务的 executescript）。
+_V5_BASELINE_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        message_id TEXT,
+        user_id TEXT NOT NULL,
+        nickname TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        image_urls TEXT NOT NULL DEFAULT '[]',
+        image_caption TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_messages_session_time
+        ON messages (session_id, created_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_messages_session_id
+        ON messages (session_id, id DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_messages_session_msgid
+        ON messages (session_id, message_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS session_meta (
+        session_id TEXT PRIMARY KEY,
+        last_growth_msg_id INTEGER NOT NULL DEFAULT 0,
+        last_owner_mem_msg_id INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_profiles (
+        session_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        nickname TEXT NOT NULL,
+        memo TEXT NOT NULL DEFAULT '',
+        traits TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_relations (
+        session_id TEXT NOT NULL,
+        user_a TEXT NOT NULL,
+        user_b TEXT NOT NULL,
+        relation TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, user_a, user_b)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_relations_session
+        ON user_relations (session_id, updated_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS summaries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        start_time INTEGER NOT NULL,
+        end_time INTEGER NOT NULL,
+        summary_text TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_summaries_session_time
+        ON summaries (session_id, created_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS image_cache (
+        sha256 TEXT PRIMARY KEY,
+        caption TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS session_memes (
+        session_id TEXT NOT NULL,
+        keyword TEXT NOT NULL,
+        meaning TEXT NOT NULL,
+        auto_trigger INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, keyword)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS owner_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_id TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT '偏好',
+        content TEXT NOT NULL,
+        share_in_group INTEGER NOT NULL DEFAULT 1,
+        event_mmdd TEXT NOT NULL DEFAULT '',
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_owner_memories_lookup
+        ON owner_memories (owner_id, share_in_group, updated_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS global_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        mood REAL NOT NULL DEFAULT 60.0,
+        energy REAL NOT NULL DEFAULT 80.0,
+        social_battery REAL NOT NULL DEFAULT 80.0,
+        activity_mode TEXT NOT NULL DEFAULT '活跃',
+        last_active_ts INTEGER NOT NULL DEFAULT 0,
+        tomorrow_mood_bias REAL NOT NULL DEFAULT 0.0,
+        last_cue_id TEXT NOT NULL DEFAULT '',
+        owner_signal_note TEXT,
+        owner_signal_expires_ts INTEGER NOT NULL DEFAULT 0,
+        consecutive_ignored INTEGER NOT NULL DEFAULT 0,
+        last_proactive_ts INTEGER NOT NULL DEFAULT 0,
+        last_reflection_ts INTEGER NOT NULL DEFAULT 0,
+        last_drift_check_ts INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        satiety REAL NOT NULL DEFAULT 70.0,
+        last_fed_at INTEGER NOT NULL DEFAULT 0,
+        last_food TEXT NOT NULL DEFAULT '',
+        satiety_updated_at INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS self_timeline (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        sanitized_source_platform TEXT NOT NULL DEFAULT '',
+        event_type TEXT NOT NULL,
+        first_person_summary TEXT NOT NULL,
+        source_ref_id TEXT NOT NULL DEFAULT '',
+        mood_tag TEXT NOT NULL DEFAULT '',
+        shared_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_self_timeline_time
+        ON self_timeline (timestamp DESC, id DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_self_timeline_type
+        ON self_timeline (event_type, timestamp DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS interests (
+        topic TEXT PRIMARY KEY,
+        score REAL NOT NULL DEFAULT 50.0,
+        origin_type TEXT NOT NULL DEFAULT 'group_chat',
+        origin_note TEXT NOT NULL DEFAULT '',
+        stance_note TEXT NOT NULL DEFAULT '',
+        last_mentioned_ts INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_interests_score
+        ON interests (score DESC, updated_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS media_cache (
+        cache_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS identity_links (
+        link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        identity_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)),
+        source TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revoked_at INTEGER
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS identity_links_active_user_uq
+        ON identity_links (platform, user_id)
+        WHERE revoked_at IS NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS identity_links_identity_idx
+        ON identity_links (identity_id, updated_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS identity_links_lookup_idx
+        ON identity_links (platform, user_id, revoked_at)
+    """,
+)
 
-CREATE TABLE IF NOT EXISTS self_timeline (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp INTEGER NOT NULL,
-    sanitized_source_platform TEXT NOT NULL DEFAULT '',
-    event_type TEXT NOT NULL,
-    first_person_summary TEXT NOT NULL,
-    source_ref_id TEXT NOT NULL DEFAULT '',
-    mood_tag TEXT NOT NULL DEFAULT '',
-    shared_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
 
-CREATE INDEX IF NOT EXISTS idx_self_timeline_time
-    ON self_timeline (timestamp DESC, id DESC);
+@dataclass(frozen=True)
+class MigrationStep:
+    """单个有序增量迁移步骤（在独立事务内执行，不得调用 `executescript` 或手动 `commit`）。"""
 
-CREATE INDEX IF NOT EXISTS idx_self_timeline_type
-    ON self_timeline (event_type, timestamp DESC);
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]
 
-CREATE TABLE IF NOT EXISTS interests (
-    topic TEXT PRIMARY KEY,
-    score REAL NOT NULL DEFAULT 50.0,
-    origin_type TEXT NOT NULL DEFAULT 'group_chat',
-    origin_note TEXT NOT NULL DEFAULT '',
-    stance_note TEXT NOT NULL DEFAULT '',
-    last_mentioned_ts INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL
-);
 
-CREATE INDEX IF NOT EXISTS idx_interests_score
-    ON interests (score DESC, updated_at DESC);
+def _apply_v5_baseline(conn: sqlite3.Connection) -> None:
+    """执行 v5 基线全部核心表与索引建表语句。"""
+    for statement in _V5_BASELINE_DDL_STATEMENTS:
+        conn.execute(statement)
 
-CREATE TABLE IF NOT EXISTS media_cache (
-    cache_key TEXT PRIMARY KEY,
-    payload_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS identity_links (
-    link_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    identity_id TEXT NOT NULL,
-    platform TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)),
-    source TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    revoked_at INTEGER
-);
+def validate_migration_steps(steps: Sequence[MigrationStep]) -> tuple[MigrationStep, ...]:
+    """校验迁移步骤列表非空、名称有效且版本号严格单调递增（禁止重复或乱序）。"""
+    normalized = tuple(steps)
+    if not normalized:
+        raise ValueError("迁移步骤列表不能为空")
 
-CREATE UNIQUE INDEX IF NOT EXISTS identity_links_active_user_uq
-    ON identity_links (platform, user_id)
-    WHERE revoked_at IS NULL;
+    prev_version = 0
+    for step in normalized:
+        if isinstance(step.version, bool) or not isinstance(step.version, int) or step.version <= 0:
+            raise ValueError(f"迁移步骤版本号必须为正整数: {step.version!r}")
+        if not str(step.name or "").strip():
+            raise ValueError(f"迁移步骤 v{step.version} 缺少有效名称")
+        if not callable(step.apply):
+            raise ValueError(f"迁移步骤 v{step.version} ({step.name}) 的 apply 必须可调用")
+        if step.version <= prev_version:
+            raise ValueError(
+                f"迁移步骤版本号必须严格递增且不得重复: 发现 v{step.version} 跟在 v{prev_version} 之后"
+            )
+        prev_version = step.version
+    return normalized
 
-CREATE INDEX IF NOT EXISTS identity_links_identity_idx
-    ON identity_links (identity_id, updated_at DESC);
 
-CREATE INDEX IF NOT EXISTS identity_links_lookup_idx
-    ON identity_links (platform, user_id, revoked_at);
-"""
+_PRODUCTION_MIGRATION_STEPS: tuple[MigrationStep, ...] = (
+    MigrationStep(
+        version=5,
+        name="v5_identity_links_external_message_id",
+        apply=_apply_v5_baseline,
+    ),
+)
+
+# 模块加载时立即校验生产迁移链并推导最新版本号
+MIGRATION_STEPS: tuple[MigrationStep, ...] = validate_migration_steps(_PRODUCTION_MIGRATION_STEPS)
+LATEST_SCHEMA_VERSION: int = MIGRATION_STEPS[-1].version
 
 
 def get_schema_version(conn: sqlite3.Connection) -> int:
-    """查询当前数据库的最新 schema_version（未初始化时返回 0）。"""
+    """查询当前数据库的最新 `schema_version`（未初始化时返回 0）。"""
     row = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
     ).fetchone()
@@ -115,7 +300,7 @@ def get_schema_version(conn: sqlite3.Connection) -> int:
 
 
 def backup_database(conn: sqlite3.Connection, backup_path: Path) -> None:
-    """Create a consistent SQLite backup through the online backup API."""
+    """通过 `sqlite3.Connection.backup()` 创建一致性在线备份（兼容 WAL 模式）。"""
     path = Path(backup_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -128,7 +313,7 @@ def backup_database(conn: sqlite3.Connection, backup_path: Path) -> None:
 
 
 def restore_database_backup(conn: sqlite3.Connection, backup_path: Path) -> None:
-    """Restore an external SQLite backup into an existing connection."""
+    """从外部 SQLite 备份文件无损恢复至当前连接。"""
     path = Path(backup_path)
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -142,26 +327,146 @@ def restore_database_backup(conn: sqlite3.Connection, backup_path: Path) -> None
         source.close()
 
 
-def apply_migrations(conn: sqlite3.Connection) -> int:
-    """以幂等方式确保数据库处于 `LATEST_SCHEMA_VERSION`（v5）；拒绝已淘汰的历史旧版本库。"""
-    conn.executescript(_SCHEMA_VERSION_TABLE_SQL)
+def _resolve_backup_location(
+    conn: sqlite3.Connection,
+    backup_dir: Path | str | None,
+) -> tuple[Path, str] | None:
+    """解析升级前备份目录与数据库文件名前缀；纯内存库且未指定 `backup_dir` 时返回 `None`。"""
+    db_file_str = ""
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        if str(row[1]) == "main":
+            db_file_str = str(row[2] or "").strip()
+            break
+
+    if backup_dir is not None:
+        db_stem = Path(db_file_str).stem if db_file_str else "memory"
+        return Path(backup_dir), (db_stem or "memory")
+
+    if not db_file_str:
+        return None
+    db_path = Path(db_file_str).resolve()
+    return db_path.parent / "backups", (db_path.stem or "memory")
+
+
+def _create_pre_upgrade_backup(
+    conn: sqlite3.Connection,
+    *,
+    current_version: int,
+    target_version: int,
+    backup_dir: Path | str | None,
+    max_backups: int = MAX_MIGRATION_BACKUPS,
+) -> Path | None:
+    """对已有数据的数据库执行升级前在线备份，并按时间顺序仅保留最近 `max_backups` 份。"""
+    location = _resolve_backup_location(conn, backup_dir)
+    if location is None:
+        return None
+    target_dir, db_stem = location
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    ts_label = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+    candidate = target_dir / f"{db_stem}_{ts_label}_from_v{current_version}_to_v{target_version}.db"
+    seq = 1
+    while candidate.exists():
+        candidate = (
+            target_dir
+            / f"{db_stem}_{ts_label}_{seq:02d}_from_v{current_version}_to_v{target_version}.db"
+        )
+        seq += 1
+
+    if conn.in_transaction:
+        conn.execute("COMMIT")
+    backup_database(conn, candidate)
+    logger.info(
+        "SQLite 升级前已自动备份 (v%d -> v%d): %s",
+        current_version,
+        target_version,
+        candidate,
+    )
+
+    keep = max(1, int(max_backups))
+    existing_backups = sorted(target_dir.glob(f"{db_stem}_*_from_v*_to_v*.db"))
+    while len(existing_backups) > keep:
+        oldest = existing_backups.pop(0)
+        try:
+            oldest.unlink()
+        except OSError as exc:
+            logger.warning("清理旧迁移备份失败 (%s): %s", oldest, exc)
+
+    return candidate
+
+
+def apply_migrations(
+    conn: sqlite3.Connection,
+    *,
+    steps: Sequence[MigrationStep] | None = None,
+    backup_dir: Path | str | None = None,
+) -> int:
+    """有序、幂等地将数据库迁移至最新架构版本。
+
+    - 全新库（`current == 0`）：不创建备份，按序在独立事务中执行全部步骤；
+    - 已淘汰旧库（`0 < current < 5`）：拒绝并抛出 `RuntimeError`；
+    - 数据库版本高于代码版本（`current > latest`）：拒绝启动并抛出 `RuntimeError`；
+    - 已有库升级（`current >= 5` 且存在待执行步骤）：先自动备份到 `backups/`（最多保留 3 份），
+      再逐步骤独立事务提交；某步失败仅回滚该步，之前已提交步骤保持有效。
+    """
+    validated_steps = MIGRATION_STEPS if steps is None else validate_migration_steps(steps)
+    latest_version = validated_steps[-1].version
+
+    if conn.in_transaction:
+        conn.execute("COMMIT")
+    conn.execute(_SCHEMA_VERSION_TABLE_SQL)
+    if conn.in_transaction:
+        conn.execute("COMMIT")
+
     current = get_schema_version(conn)
 
-    if 0 < current < LATEST_SCHEMA_VERSION:
+    if 0 < current < MINIMUM_SUPPORTED_SCHEMA_VERSION:
         raise RuntimeError(
-            f"不支持已淘汰的 SQLite schema_version={current}（当前最低要求 v{LATEST_SCHEMA_VERSION}）。"
+            f"不支持已淘汰的 SQLite schema_version={current}"
+            f"（当前最低要求 v{MINIMUM_SUPPORTED_SCHEMA_VERSION}）。"
         )
 
-    if current == 0:
-        now = int(time.time())
-        conn.executescript(_V5_FULL_SCHEMA_SQL)
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO schema_version (version, name, applied_at)
-            VALUES (?, ?, ?)
-            """,
-            (LATEST_SCHEMA_VERSION, "v5_identity_links_external_message_id", now),
+    if current > latest_version:
+        raise RuntimeError(
+            f"数据库版本高于代码版本，请升级代码或从备份恢复"
+            f"（当前数据库 v{current}，代码最高支持 v{latest_version}）。"
         )
-        return LATEST_SCHEMA_VERSION
 
-    return current
+    pending_steps = [step for step in validated_steps if step.version > current]
+    if not pending_steps:
+        return current
+
+    if current >= MINIMUM_SUPPORTED_SCHEMA_VERSION:
+        _create_pre_upgrade_backup(
+            conn,
+            current_version=current,
+            target_version=pending_steps[-1].version,
+            backup_dir=backup_dir,
+        )
+
+    for step in pending_steps:
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            step.apply(conn)
+            if not conn.in_transaction:
+                raise RuntimeError(
+                    f"迁移步骤 v{step.version} ({step.name}) 破坏了事务原子性"
+                    "（步骤内部不得调用 executescript 或手动 commit）。"
+                )
+            applied_at = int(time.time())
+            conn.execute(
+                """
+                INSERT INTO schema_version (version, name, applied_at)
+                VALUES (?, ?, ?)
+                """,
+                (step.version, step.name, applied_at),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    return pending_steps[-1].version

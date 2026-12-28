@@ -8,9 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.config import KNOWLEDGE_PROMPT_PATH, PERSONAS_DIR
+from core.config import KNOWLEDGE_PROMPT_PATH
 from core.knowledge import KNOWLEDGE_SCHEMA, KnowledgeMaintainer
 from core.persona import InstanceManager
+from tests.support import FIXTURE_PERSONA_ID, FIXTURE_PERSONAS_DIR, clear_readonly_tree
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -158,55 +159,60 @@ class TestKnowledgeMaintainer(unittest.TestCase):
     def test_snapshot_restore_rotation_and_id_snapshot_protection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            mgr = InstanceManager(PERSONAS_DIR, root / "instances")
-            sealed = mgr.seal("jiqimao", "jiqimao_snap_test")
-            km = KnowledgeMaintainer(sealed.instance_dir, KNOWLEDGE_PROMPT_PATH, persona_name="极其猫")
+            try:
+                mgr = InstanceManager(FIXTURE_PERSONAS_DIR, root / "instances")
+                sealed = mgr.seal(FIXTURE_PERSONA_ID, "synthetic_snap_test")
+                km = KnowledgeMaintainer(
+                    sealed.instance_dir, KNOWLEDGE_PROMPT_PATH, persona_name="测试伙伴"
+                )
 
-            # 创建初始笔记并打快照 1
-            dec1 = km.validate(
-                {
-                    "reason_tag": "shared_memory",
-                    "action": "create",
-                    "category": "memes",
-                    "title": "老梗A",
-                    "content": "初始版本内容",
-                    "replace_target": None,
-                },
-                source_trust="shared_experience",
-                source_ref="qq:group:1",
-            )
-            note1 = km.commit(dec1, now_ts=1_700_000_100)
-            self.assertIsNotNone(note1)
-            snap1 = km.create_snapshot("v1", max_snapshots=2, now_ts=1_700_000_110)
+                # 创建初始笔记并打快照 1
+                dec1 = km.validate(
+                    {
+                        "reason_tag": "shared_memory",
+                        "action": "create",
+                        "category": "memes",
+                        "title": "老梗A",
+                        "content": "初始版本内容",
+                        "replace_target": None,
+                    },
+                    source_trust="shared_experience",
+                    source_ref="qq:group:1",
+                )
+                note1 = km.commit(dec1, now_ts=1_700_000_100)
+                self.assertIsNotNone(note1)
+                snap1 = km.create_snapshot("v1", max_snapshots=2, now_ts=1_700_000_110)
 
-            # 新增跑偏笔记并再打 2 次快照测试数量轮转（max_snapshots=2）
-            dec2 = km.validate(
-                {
-                    "reason_tag": "useful_reference",
-                    "action": "create",
-                    "category": "general",
-                    "title": "跑偏笔记B",
-                    "content": "不想要的内容",
-                    "replace_target": None,
-                },
-                source_trust="medium",
-                source_ref="qq:group:1",
-            )
-            km.commit(dec2, now_ts=1_700_000_200)
-            self.assertEqual(len(km.load_all_notes()), 2)
+                # 新增跑偏笔记并再打 2 次快照测试数量轮转（max_snapshots=2）
+                dec2 = km.validate(
+                    {
+                        "reason_tag": "useful_reference",
+                        "action": "create",
+                        "category": "general",
+                        "title": "跑偏笔记B",
+                        "content": "不想要的内容",
+                        "replace_target": None,
+                    },
+                    source_trust="medium",
+                    source_ref="qq:group:1",
+                )
+                km.commit(dec2, now_ts=1_700_000_200)
+                self.assertEqual(len(km.load_all_notes()), 2)
 
-            # 先回滚到 snap1，验证跑偏笔记被清除且老梗恢复，同时 id_snapshot.md 指纹完好
-            self.assertTrue(km.restore_snapshot(snap1.snapshot_id))
-            restored_notes = km.load_all_notes()
-            self.assertEqual(len(restored_notes), 1)
-            self.assertEqual(restored_notes[0].title, "老梗A")
-            verified = mgr.verify_snapshot("jiqimao_snap_test")
-            self.assertEqual(verified.sha256, sealed.sha256)
+                # 先回滚到 snap1，验证跑偏笔记被清除且老梗恢复，同时 id_snapshot.md 指纹完好
+                self.assertTrue(km.restore_snapshot(snap1.snapshot_id))
+                restored_notes = km.load_all_notes()
+                self.assertEqual(len(restored_notes), 1)
+                self.assertEqual(restored_notes[0].title, "老梗A")
+                verified = mgr.verify_snapshot("synthetic_snap_test")
+                self.assertEqual(verified.sha256, sealed.sha256)
 
-            # 验证快照数量轮转（max_snapshots=2）
-            km.create_snapshot("v2", max_snapshots=2, now_ts=1_700_000_300)
-            km.create_snapshot("v3", max_snapshots=2, now_ts=1_700_000_400)
-            self.assertEqual(len(km.list_snapshots()), 2)
+                # 验证快照数量轮转（max_snapshots=2）
+                km.create_snapshot("v2", max_snapshots=2, now_ts=1_700_000_300)
+                km.create_snapshot("v3", max_snapshots=2, now_ts=1_700_000_400)
+                self.assertEqual(len(km.list_snapshots()), 2)
+            finally:
+                clear_readonly_tree(root)
 
 
 if __name__ == "__main__":

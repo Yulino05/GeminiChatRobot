@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,10 +13,15 @@ import tests  # noqa: F401
 from adapters.bilibili import BilibiliAdapter
 from core.brain import BotBrain
 from core.commands import CommandContext
-from core.config import PERSONAS_DIR, Settings
-from core.persona import InstanceManager
+from core.config import Settings
 from integrations.bilibili import BiliAuthManager, BilibiliClient, BiliCredentials
 from skills.video_watcher import VideoWatcherReader, VideoWatcherSkill
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    seal_fixture_instance,
+)
 
 
 class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
@@ -49,17 +52,22 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
         cl_path = root / "UPDATELOG.md"
         cl_path.write_text("## v0.4.3 | 2026-12-25 | 测试\n- ok\n", encoding="utf-8")
         inst_dir = root / "instances"
-        sealed = InstanceManager(PERSONAS_DIR, inst_dir).seal("jiqimao", "jiqimao_main")
+        sealed = seal_fixture_instance(inst_dir)
 
         cfg = Settings(
             env_path=env_path,
             runtime_dir=root / "runtime",
             knowledge_db_path=root / "knowledge.db",
             changelog_path=cl_path,
+            personas_dir=FIXTURE_PERSONAS_DIR,
             instances_dir=inst_dir,
-            active_instance_id="jiqimao_main",
+            active_instance_id=FIXTURE_INSTANCE_ID,
         )
-        brain = BotBrain(cfg)
+        try:
+            brain = BotBrain(cfg)
+        except Exception:
+            clear_readonly_tree(root)
+            raise
         return cfg, brain, sealed
 
     async def test_phase4_auto_browse_gates_dedup_and_zero_writes(self) -> None:
@@ -131,12 +139,15 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg, brain, sealed = self._build_env_and_brain(
-                root,
-                extra_env="ENABLE_BILI_AUTO_BROWSE=false\nBILI_AUTO_BROWSE_INTERVAL_HOURS=3.0\n",
-            )
+            brain: BotBrain | None = None
             try:
-                async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+                cfg, brain, _sealed = self._build_env_and_brain(
+                    root,
+                    extra_env="ENABLE_BILI_AUTO_BROWSE=false\nBILI_AUTO_BROWSE_INTERVAL_HOURS=3.0\n",
+                )
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_handler)
+                ) as http_client:
                     auth = BiliAuthManager(cfg.bili_credentials_path)
                     bili_client = BilibiliClient(auth=auth, http_client=http_client)
                     reader = VideoWatcherReader(
@@ -161,13 +172,31 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                         {"bvid": "BV1SEEN000001", "title": "已经看过的视频"},
                     )
 
+                    # 设定模拟启动时间，先验证启动宽限期内非强制浏览不触发，再在宽限期满时刻（1_700_000_000）执行原有门禁验证
+                    brain._learning_scheduler._started_at_ts = (
+                        1_700_000_000 - cfg.bili_auto_browse_startup_grace_seconds
+                    )
+                    cfg.enable_bili_auto_browse = True
+                    self.assertIsNone(
+                        await brain.run_bili_auto_browse_tick(
+                            now_ts=brain._learning_scheduler._started_at_ts + 60,
+                            local_hour=10,
+                        )
+                    )
+                    self.assertEqual(search_calls, 0)
+                    cfg.enable_bili_auto_browse = False
+
                     # 1. 开关关闭 -> 0 搜索调用
-                    self.assertIsNone(await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=14))
+                    self.assertIsNone(
+                        await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=14)
+                    )
                     self.assertEqual(search_calls, 0)
 
                     # 2. 开启开关但处于休眠时段（03:00）-> 跳过
                     cfg.enable_bili_auto_browse = True
-                    self.assertIsNone(await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=3))
+                    self.assertIsNone(
+                        await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=3)
+                    )
                     self.assertEqual(search_calls, 0)
 
                     # 3. 低精力（刚更新，energy=25）-> 跳过
@@ -176,7 +205,9 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     st.last_active_ts = 1_700_000_000
                     st.updated_at = 1_700_000_000
                     brain.state_engine.save_state(st)
-                    self.assertIsNone(await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=14))
+                    self.assertIsNone(
+                        await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=14)
+                    )
                     self.assertEqual(search_calls, 0)
 
                     # 3b. 清晨出休眠时段：昨夜快照仍为休眠/低精力，先 advance_time 结算自然恢复后正常放行
@@ -188,13 +219,17 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     brain.state_engine.save_state(st)
 
                     # 4. 正常恢复 + 清醒时段 -> 跳过已看 BV1SEEN000001，读取 BV1NEW000002 并入库 watched_video
-                    report = await brain.run_bili_auto_browse_tick(now_ts=1_700_000_000, local_hour=10)
+                    report = await brain.run_bili_auto_browse_tick(
+                        now_ts=1_700_000_000, local_hour=10
+                    )
                     self.assertIsNotNone(report)
                     assert report is not None
                     self.assertEqual(report.source_id, "BV1NEW000002")
                     self.assertEqual(search_calls, 1)
                     self.assertEqual(post_calls, 0)
-                    self.assertIsNotNone(brain.memory.assets.get_media_cache("video:bili:BV1NEW000002"))
+                    self.assertIsNotNone(
+                        brain.memory.assets.get_media_cache("video:bili:BV1NEW000002")
+                    )
                     self.assertEqual(
                         brain.memory.timeline.count_events(event_types=("watched_video",)),
                         1,
@@ -235,8 +270,9 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     assert learning_loop_task is not None
                     self.assertFalse(learning_loop_task.done())
             finally:
-                await brain.shutdown()
-                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                if brain is not None:
+                    await brain.shutdown()
+                clear_readonly_tree(root)
 
     async def test_phase5_permissions_dynamic_env_whitelists_and_bili_commands(self) -> None:
         def _handler(request: httpx.Request) -> httpx.Response:
@@ -292,7 +328,7 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg, brain, sealed = self._build_env_and_brain(root)
+            brain: BotBrain | None = None
             replies: list[str] = []
             owner_dms: list[str] = []
 
@@ -304,13 +340,17 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                 owner_dms.append(text)
                 return True
 
-            brain.commands._notify_owners_text = _fake_notify_owners
-
             try:
-                async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+                cfg, brain, _sealed = self._build_env_and_brain(root)
+                brain.commands._notify_owners_text = _fake_notify_owners
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_handler)
+                ) as http_client:
                     auth = BiliAuthManager(cfg.bili_credentials_path)
                     auth.save_credentials(
-                        BiliCredentials(sessdata="SECRET_SESS", bili_jct="SECRET_CSRF", dede_user_id="888999")
+                        BiliCredentials(
+                            sessdata="SECRET_SESS", bili_jct="SECRET_CSRF", dede_user_id="888999"
+                        )
                     )
                     bili_client = BilibiliClient(auth=auth, http_client=http_client)
                     reader = VideoWatcherReader(
@@ -378,22 +418,42 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("管理员", replies[-1])
 
                     # 管理员可正常使用上述 4 项
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /学梗 梗A 意思A", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /学梗 梗A 意思A", uid="qq:user:10001")
+                        )
+                    )
                     self.assertIn("学会新梗", replies[-1])
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /记住 好人", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /记住 好人", uid="qq:user:10001"))
+                    )
                     self.assertIn("记在小本本", replies[-1])
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /看档案", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /看档案", uid="qq:user:10001"))
+                    )
                     self.assertIn("好人", replies[-1])
 
                     # 2. 动态白名单与友军指令（原子更新 .env、保留注释与 API Key、即时热重载）
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /加群 200002", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /加群 200002", uid="qq:user:10001"))
+                    )
                     self.assertIn("qq:group:200002", cfg.allowed_groups)
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /删群 200002", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /删群 200002", uid="qq:user:10001"))
+                    )
                     self.assertNotIn("qq:group:200002", cfg.allowed_groups)
 
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /加私聊 300003", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /加私聊 300003", uid="qq:user:10001")
+                        )
+                    )
                     self.assertIn("qq:user:300003", cfg.allowed_private_users)
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /删私聊 300003", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /删私聊 300003", uid="qq:user:10001")
+                        )
+                    )
                     self.assertNotIn("qq:user:300003", cfg.allowed_private_users)
 
                     self.assertTrue(
@@ -402,10 +462,16 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                     self.assertIn("qq:user:888888", cfg.bot_peer_users)
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /看白名单", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /看白名单", uid="qq:user:10001"))
+                    )
                     self.assertIn("888888", replies[-1])
                     self.assertNotIn("SECRET_KEY_MUST_NOT_LEAK", replies[-1])
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /删友军 888888", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /删友军 888888", uid="qq:user:10001")
+                        )
+                    )
                     self.assertNotIn("qq:user:888888", cfg.bot_peer_users)
 
                     env_after = cfg.env_path.read_text(encoding="utf-8")
@@ -413,15 +479,24 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("GEMINI_API_KEY=SECRET_KEY_MUST_NOT_LEAK", env_after)
 
                     # 3. QQ 侧 B 站普通指令：/搜B站、/看视频（普通用户可用；公开渠道不可用）
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /搜B站 星际", uid="qq:user:20001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /搜B站 星际", uid="qq:user:20001"))
+                    )
                     self.assertIn("搜索测试视频", replies[-1])
                     self.assertTrue(
-                        await brain.commands.handle(_ctx("暮暮 /看视频 BV1SRCH00001", uid="qq:user:20001"))
+                        await brain.commands.handle(
+                            _ctx("暮暮 /看视频 BV1SRCH00001", uid="qq:user:20001")
+                        )
                     )
                     self.assertIn("测试视频简介", replies[-1])
 
                     # 公开渠道（B站评论区）绝不暴露任何斜杠指令（含普通指令 /帮助、/搜B站、/投喂 等）
-                    for pub_cmd in ("暮暮 /帮助", "暮暮 /搜B站 星际", "暮暮 /投喂 小鱼干", "暮暮 /更新日志"):
+                    for pub_cmd in (
+                        "暮暮 /帮助",
+                        "暮暮 /搜B站 星际",
+                        "暮暮 /投喂 小鱼干",
+                        "暮暮 /更新日志",
+                    ):
                         self.assertFalse(
                             await brain.commands.handle(
                                 _ctx(pub_cmd, uid="qq:user:20001", is_public=True)
@@ -429,18 +504,32 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                         )
 
                     # 4. QQ 侧 B 站管理员指令：状态/演练模式/只读/恢复/白名单/刷一下
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /B站状态", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /B站状态", uid="qq:user:10001"))
+                    )
                     self.assertIn("UID=888999", replies[-1])
                     self.assertNotIn("SECRET_SESS", replies[-1])
 
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /B站演练模式 关", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /B站演练模式 关", uid="qq:user:10001")
+                        )
+                    )
                     self.assertFalse(cfg.bili_dry_run)
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /B站演练模式 开", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /B站演练模式 开", uid="qq:user:10001")
+                        )
+                    )
                     self.assertTrue(cfg.bili_dry_run)
 
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /B站只读", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /B站只读", uid="qq:user:10001"))
+                    )
                     self.assertTrue(bili_adapter.circuit_breaker.is_open())
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /B站恢复", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /B站恢复", uid="qq:user:10001"))
+                    )
                     self.assertFalse(bili_adapter.circuit_breaker.is_open())
 
                     self.assertTrue(
@@ -456,22 +545,35 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertNotIn("BV1TEST00001", cfg.bili_allowed_video_oids)
 
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /加B站用户 100000001", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /加B站用户 100000001", uid="qq:user:10001")
+                        )
+                    )
                     self.assertIn("100000001", cfg.bili_allowed_user_mids)
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /删B站用户 100000001", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(
+                            _ctx("暮暮 /删B站用户 100000001", uid="qq:user:10001")
+                        )
+                    )
                     self.assertNotIn("100000001", cfg.bili_allowed_user_mids)
 
                     # /B站刷一下：群内触发时将视频直链私聊发给主公，不直接贴到群里
-                    brain.memory.interests.upsert_interest(topic="测试", score=80.0, origin_type="group_chat")
+                    brain.memory.interests.upsert_interest(
+                        topic="测试", score=80.0, origin_type="group_chat"
+                    )
                     # 清掉前面 /看视频 写入的缓存以触发新视频浏览
                     with brain.memory.db.lock, brain.memory.db.conn:
                         brain.memory.db.conn.execute("DELETE FROM media_cache")
-                    self.assertTrue(await brain.commands.handle(_ctx("暮暮 /B站刷一下", uid="qq:user:10001")))
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /B站刷一下", uid="qq:user:10001"))
+                    )
                     self.assertEqual(len(owner_dms), 1)
                     self.assertIn("https://www.bilibili.com/video/BV1SRCH00001", owner_dms[0])
             finally:
-                await brain.shutdown()
-                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                if brain is not None:
+                    await brain.shutdown()
+                clear_readonly_tree(root)
 
 
 if __name__ == "__main__":

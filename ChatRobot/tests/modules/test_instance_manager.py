@@ -11,7 +11,7 @@ from pathlib import Path
 
 from adapters.base import AdapterCapabilities, PlatformAdapter
 from adapters.qq import QQAdapter
-from core.config import PERSONAS_DIR, Settings
+from core.config import Settings
 from core.identifiers import is_owner_dm
 from core.memory import LATEST_SCHEMA_VERSION, MemoryStore, apply_migrations, get_schema_version
 from core.persona import (
@@ -20,6 +20,13 @@ from core.persona import (
     SnapshotTamperedError,
     parse_preset_text,
 )
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONA_ID,
+    FIXTURE_PERSONA_PATH,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+)
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -27,18 +34,18 @@ _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
 
 
 class TestInstanceManager(unittest.TestCase):
-    def test_jiqimao_preset_preview_and_lint_rules(self) -> None:
+    def test_fixture_preset_preview_and_lint_rules(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             instances_dir = Path(td) / "instances"
-            mgr = InstanceManager(PERSONAS_DIR, instances_dir)
+            mgr = InstanceManager(FIXTURE_PERSONAS_DIR, instances_dir)
 
-            self.assertIn("jiqimao", mgr.list_presets())
-            preset = mgr.preview("jiqimao")
+            self.assertIn(FIXTURE_PERSONA_ID, mgr.list_presets())
+            preset = mgr.preview(FIXTURE_PERSONA_ID)
 
-            self.assertEqual(preset.preset_id, "jiqimao")
+            self.assertEqual(preset.preset_id, FIXTURE_PERSONA_ID)
             self.assertEqual(preset.version, "v0.4.0")
-            self.assertEqual(preset.display_name, "暮暮")
-            self.assertIn("暮暮", preset.aliases)
+            self.assertEqual(preset.display_name, "测试伙伴")
+            self.assertIn("伙伴", preset.aliases)
             self.assertEqual(preset.knobs.sleep_hours, (1, 8))
             self.assertAlmostEqual(preset.knobs.owner_dm_leniency, 0.75)
             self.assertTrue(preset.habits_section)
@@ -67,53 +74,56 @@ class TestInstanceManager(unittest.TestCase):
     def test_seal_isolation_tamper_detection_and_legacy_db_copy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            personas_dir = root / "personas"
-            instances_dir = root / "instances"
-            src_persona_dir = personas_dir / "jiqimao"
-            src_persona_dir.mkdir(parents=True)
-            src_persona_file = src_persona_dir / "persona.md"
-            src_persona_file.write_text(
-                (PERSONAS_DIR / "jiqimao" / "persona.md").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
+            try:
+                personas_dir = root / "personas"
+                instances_dir = root / "instances"
+                src_persona_dir = personas_dir / FIXTURE_PERSONA_ID
+                src_persona_dir.mkdir(parents=True)
+                src_persona_file = src_persona_dir / "persona.md"
+                src_persona_file.write_text(
+                    FIXTURE_PERSONA_PATH.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
 
-            mgr = InstanceManager(personas_dir, instances_dir)
-            sealed = mgr.seal("jiqimao", "jiqimao_main")
+                mgr = InstanceManager(personas_dir, instances_dir)
+                sealed = mgr.seal(FIXTURE_PERSONA_ID, FIXTURE_INSTANCE_ID)
 
-            self.assertTrue(sealed.snapshot_path.is_file())
-            self.assertTrue((sealed.instance_dir / "knowledge" / "auto_learned").is_dir())
-            self.assertTrue((sealed.instance_dir / "snapshots").is_dir())
-            self.assertEqual(len(sealed.sha256), 64)
+                self.assertTrue(sealed.snapshot_path.is_file())
+                self.assertTrue((sealed.instance_dir / "knowledge" / "auto_learned").is_dir())
+                self.assertTrue((sealed.instance_dir / "snapshots").is_dir())
+                self.assertEqual(len(sealed.sha256), 64)
 
-            # 重复封存同一实例必须报错
-            with self.assertRaises(FileExistsError):
-                mgr.seal("jiqimao", "jiqimao_main")
+                # 重复封存同一实例必须报错
+                with self.assertRaises(FileExistsError):
+                    mgr.seal(FIXTURE_PERSONA_ID, FIXTURE_INSTANCE_ID)
 
-            # 修改源 persona.md 不影响已封存实例
-            src_persona_file.write_text(
-                src_persona_file.read_text(encoding="utf-8").replace(
-                    "mood_baseline: 65", "mood_baseline: 20"
-                ),
-                encoding="utf-8",
-            )
-            verified = mgr.verify_snapshot("jiqimao_main")
-            self.assertEqual(verified.sha256, sealed.sha256)
-            self.assertAlmostEqual(verified.preset.knobs.mood_baseline, 65.0)
+                # 修改源 persona.md 不影响已封存实例
+                src_persona_file.write_text(
+                    src_persona_file.read_text(encoding="utf-8").replace(
+                        "mood_baseline: 65", "mood_baseline: 20"
+                    ),
+                    encoding="utf-8",
+                )
+                verified = mgr.verify_snapshot(FIXTURE_INSTANCE_ID)
+                self.assertEqual(verified.sha256, sealed.sha256)
+                self.assertAlmostEqual(verified.preset.knobs.mood_baseline, 65.0)
 
-            # 篡改 id_snapshot.md 必须触发校验异常
-            os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
-            tampered = sealed.snapshot_path.read_text(encoding="utf-8").replace(
-                "猫娘伙伴", "机器助手"
-            )
-            sealed.snapshot_path.write_text(tampered, encoding="utf-8")
-            with self.assertRaises(SnapshotTamperedError):
-                mgr.verify_snapshot("jiqimao_main")
+                # 篡改 id_snapshot.md 必须触发校验异常
+                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                original_snapshot = sealed.snapshot_path.read_text(encoding="utf-8")
+                tampered = original_snapshot.replace("日常测试伙伴", "机器助手")
+                self.assertNotEqual(original_snapshot, tampered)
+                sealed.snapshot_path.write_text(tampered, encoding="utf-8")
+                with self.assertRaises(SnapshotTamperedError):
+                    mgr.verify_snapshot(FIXTURE_INSTANCE_ID)
+            finally:
+                clear_readonly_tree(root)
 
     def test_invalid_instance_id_and_frontmatter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")
+            mgr = InstanceManager(FIXTURE_PERSONAS_DIR, Path(td) / "instances")
             with self.assertRaises(InstanceManagerError):
-                mgr.seal("jiqimao", "../escape")
+                mgr.seal(FIXTURE_PERSONA_ID, "../escape")
             with self.assertRaises(InstanceManagerError):
                 parse_preset_text("没有 frontmatter 的正文")
 
@@ -197,7 +207,7 @@ class TestInstanceManager(unittest.TestCase):
             env_file.write_text(
                 "\n".join(
                     [
-                        "ACTIVE_INSTANCE_ID=jiqimao_main",
+                        f"ACTIVE_INSTANCE_ID={FIXTURE_INSTANCE_ID}",
                         "OWNER_QQ=qq:user:12345,tg:user:888",
                         "GEMINI_MODEL=custom-chat-model",
                         "GEMINI_BG_MODEL=custom-bg-model",
@@ -210,8 +220,8 @@ class TestInstanceManager(unittest.TestCase):
                 encoding="utf-8",
             )
             cfg = Settings(env_path=env_file)
-            self.assertEqual(cfg.active_instance_id, "jiqimao_main")
-            self.assertEqual(cfg.active_instance_dir, cfg.instances_dir / "jiqimao_main")
+            self.assertEqual(cfg.active_instance_id, FIXTURE_INSTANCE_ID)
+            self.assertEqual(cfg.active_instance_dir, cfg.instances_dir / FIXTURE_INSTANCE_ID)
             self.assertIn("qq:user:12345", cfg.owner_users)
             self.assertIn("tg:user:888", cfg.owner_users)
             self.assertEqual(cfg.gemini_model, "custom-chat-model")

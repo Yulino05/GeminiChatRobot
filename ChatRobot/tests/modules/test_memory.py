@@ -18,8 +18,6 @@ from core.memory import (
     MessageRepository,
     OwnerMemoryRepository,
     ProfileRepository,
-)
-from core.memory.migrations import (
     apply_migrations,
     backup_database,
     get_schema_version,
@@ -155,6 +153,26 @@ class TestMemoryStore(unittest.TestCase):
                 apply_migrations(conn)
             self.assertEqual(get_schema_version(conn), 4)
             conn.close()
+
+            newer_db_path = Path(tmpdir) / "future_v99.db"
+            newer_conn = sqlite3.connect(newer_db_path)
+            newer_conn.executescript(
+                """
+                CREATE TABLE schema_version (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at INTEGER NOT NULL
+                );
+                INSERT INTO schema_version VALUES (99, 'v99_future', 1);
+                """
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "数据库版本高于代码版本，请升级代码或从备份恢复",
+            ):
+                apply_migrations(newer_conn)
+            self.assertEqual(get_schema_version(newer_conn), 99)
+            newer_conn.close()
 
     def test_messages_and_caption_update_with_namespaced_ids(self) -> None:
         sid = "qq:group:100001"

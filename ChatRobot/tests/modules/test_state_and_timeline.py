@@ -8,19 +8,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.config import DIALOGUE_CUE_TEMPLATE_PATH, PERSONAS_DIR
+from core.config import DIALOGUE_CUE_TEMPLATE_PATH
 from core.memory import LATEST_SCHEMA_VERSION, MemoryStore
 from core.persona import (
     MAX_GROUP_WINDOW_MOOD_DELTA,
     MAX_GROUP_WINDOW_SOCIAL_DELTA,
     PUBLIC_ALLOWED_CUE_LEVELS,
     DialogueCueRenderer,
-    InstanceManager,
     PhysicalSignal,
     StateEngine,
 )
 from core.persona.cue_renderer import _complete_sentence
 from core.persona.state_math import DEFAULT_SATIETY, MAX_GLOBAL_WINDOW_ENERGY_DELTA
+from tests.support import preview_fixture_persona
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -30,16 +30,19 @@ _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"极其猫|及其猫|暮暮|糖猫")
 
 class TestStateAndTimeline(unittest.TestCase):
     def _make_engine(self, tmp_dir: str, seed: int = 42) -> tuple[MemoryStore, StateEngine]:
+        preset = preview_fixture_persona(Path(tmp_dir) / "instances")
         store = MemoryStore(Path(tmp_dir) / "memory.db")
-        mgr = InstanceManager(PERSONAS_DIR, Path(tmp_dir) / "instances")
-        preset = mgr.preview("jiqimao")
-        engine = StateEngine(
-            store.db,
-            knobs=preset.knobs,
-            cue_overrides=preset.cue_overrides,
-            rng=random.Random(seed),
-        )
-        return store, engine
+        try:
+            engine = StateEngine(
+                store.db,
+                knobs=preset.knobs,
+                cue_overrides=preset.cue_overrides,
+                rng=random.Random(seed),
+            )
+            return store, engine
+        except Exception:
+            store.close()
+            raise
 
     def test_recent_memory_keeps_sentence_boundary_and_slim_tail_is_minimal(self) -> None:
         summary = "刚看了一个时长约5分钟的视频；看到有趣的AI整活视频，忍不住想分享给主人"
@@ -107,7 +110,7 @@ class TestStateAndTimeline(unittest.TestCase):
             store, engine = self._make_engine(td)
             try:
                 st = engine.get_state()
-                st.mood = 25.0  # 远低于 jiqimao_v1 基线 65.0
+                st.mood = 25.0  # 远低于夹具基线 65.0
                 st.social_battery = 25.0
                 st.last_active_ts = 1_700_000_000
                 engine.save_state(st)
@@ -240,7 +243,9 @@ class TestStateAndTimeline(unittest.TestCase):
 
                 renderer = DialogueCueRenderer(DIALOGUE_CUE_TEMPLATE_PATH)
                 recent_events = store.timeline.get_recent_events(limit=5)
-                pub_tail = renderer.render_dynamic_tail(pub_cue, recent_events, is_public_channel=True)
+                pub_tail = renderer.render_dynamic_tail(
+                    pub_cue, recent_events, is_public_channel=True
+                )
                 self.assertNotIn("主人聊了心事", pub_tail)
                 self.assertIn("公开科普视频", pub_tail)
 
@@ -277,15 +282,14 @@ class TestStateAndTimeline(unittest.TestCase):
         self.assertIsNone(_FORBIDDEN_HARDCODED_NAMES_RE.search(raw_tpl))
 
         with tempfile.TemporaryDirectory() as td:
-            mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")
-            preset = mgr.preview("jiqimao")
+            preset = preview_fixture_persona(Path(td) / "instances")
             renderer = DialogueCueRenderer(DIALOGUE_CUE_TEMPLATE_PATH)
 
             prefix_1 = renderer.render_fixed_prefix(preset)
             prefix_2 = renderer.render_fixed_prefix(preset)
             self.assertEqual(prefix_1, prefix_2)
             self.assertEqual(prefix_1.encode("utf-8"), prefix_2.encode("utf-8"))
-            self.assertIn("你是「暮暮」", prefix_1)
+            self.assertIn(f"你是「{preset.display_name}」", prefix_1)
             self.assertNotIn("2026-", prefix_1)
 
     def test_timeline_repository_crud_and_shared_tracking(self) -> None:

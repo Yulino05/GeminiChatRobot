@@ -12,7 +12,6 @@ from pathlib import Path
 
 from core.config import (
     DRIFT_CHECK_PROMPT_PATH,
-    PERSONAS_DIR,
     PROACTIVE_PROMPT_PATH,
     REFLECTION_PROMPT_PATH,
     VIDEO_WATCHER_PROMPT_PATH,
@@ -31,6 +30,12 @@ from core.persona import (
     strip_markdown,
 )
 from core.protocol import AdapterCapabilities, PlatformAdapter
+from tests.support import (
+    FIXTURE_PERSONA_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    preview_fixture_persona,
+)
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
 _FORBIDDEN_SLASH_COMMENT_RE = re.compile(r"(?m)(?:^|\s)//")
@@ -69,15 +74,18 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             self.assertIsNone(_FORBIDDEN_PSYCH_RE.search(raw), f"命中禁词: {path}")
             self.assertIsNone(_FORBIDDEN_SLASH_COMMENT_RE.search(raw), f"命中 // 注释: {path}")
             self.assertIsNone(_FORBIDDEN_JSON_BLOCK_RE.search(raw), f"命中 JSON 块: {path}")
-            self.assertIsNone(_FORBIDDEN_HARDCODED_NAMES_RE.search(raw), f"命中硬编码角色名: {path}")
+            self.assertIsNone(
+                _FORBIDDEN_HARDCODED_NAMES_RE.search(raw), f"命中硬编码角色名: {path}"
+            )
 
     def test_phase3_reflection_zero_token_skip_catchup_and_drift_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            mgr = InstanceManager(PERSONAS_DIR, root / "instances")
-            sealed = mgr.seal("jiqimao", "jiqimao_p3")
-            store = MemoryStore(sealed.instance_dir / "memory.db")
+            store: MemoryStore | None = None
             try:
+                mgr = InstanceManager(FIXTURE_PERSONAS_DIR, root / "instances")
+                sealed = mgr.seal(FIXTURE_PERSONA_ID, "synthetic_p3")
+                store = MemoryStore(sealed.instance_dir / "memory.db")
                 engine = StateEngine(
                     store.db,
                     knobs=sealed.preset.knobs,
@@ -148,17 +156,20 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 self.assertIsNotNone(drift)
                 self.assertTrue(drift.has_drift)
                 self.assertEqual(drift.drift_tag, "too_formal")
-                self.assertEqual(mgr.verify_snapshot("jiqimao_p3").sha256, sealed.sha256)
+                self.assertEqual(mgr.verify_snapshot("synthetic_p3").sha256, sealed.sha256)
             finally:
-                store.close()
+                if store is not None:
+                    store.close()
+                clear_readonly_tree(root)
 
     def test_phase0a_drift_missing_fields_do_not_advance_waterline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            mgr = InstanceManager(PERSONAS_DIR, root / "instances")
-            sealed = mgr.seal("jiqimao", "jiqimao_p0a")
-            store = MemoryStore(sealed.instance_dir / "memory.db")
+            store: MemoryStore | None = None
             try:
+                mgr = InstanceManager(FIXTURE_PERSONAS_DIR, root / "instances")
+                sealed = mgr.seal(FIXTURE_PERSONA_ID, "synthetic_p0a")
+                store = MemoryStore(sealed.instance_dir / "memory.db")
                 engine = StateEngine(
                     store.db,
                     knobs=sealed.preset.knobs,
@@ -189,13 +200,14 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 self.assertIsNone(asyncio.run(svc.run_weekly_drift_check(now_ts=ts, force=True)))
                 self.assertEqual(engine.get_state().last_drift_check_ts, before)
             finally:
-                store.close()
+                if store is not None:
+                    store.close()
+                clear_readonly_tree(root)
 
     def test_phase4_proactive_hard_gates_double_check_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            preset = preview_fixture_persona(Path(td) / "instances")
             store = MemoryStore(Path(td) / "memory.db")
-            mgr = InstanceManager(PERSONAS_DIR, Path(td) / "instances")
-            preset = mgr.preview("jiqimao")
             try:
                 engine = StateEngine(
                     store.db,
@@ -251,13 +263,76 @@ class TestReflectionAndLifecycle(unittest.TestCase):
 
                 # 2. 禁推通道 / 公开渠道 / 超时窗口 / 静音与休眠时段 / 低社交电量 / 低精力 均拦截
                 for label, caps, last_chat, hour, energy, social, is_muted, expected_reason in [
-                    ("no_proactive", AdapterCapabilities(supports_proactive=False), now_day - 600, 15, 80.0, 80.0, False, "adapter_no_proactive"),
-                    ("public", AdapterCapabilities(supports_proactive=True, is_public_channel=True), now_day - 600, 15, 80.0, 80.0, False, "public_channel_blocked"),
-                    ("window_expired", good_caps, now_day - 30 * 3600, 15, 80.0, 80.0, False, "proactive_window_expired"),
-                    ("session_muted", good_caps, now_day - 600, 15, 80.0, 80.0, True, "session_muted_blocked"),
-                    ("sleep_hour", good_caps, now_day - 600, 3, 80.0, 80.0, False, "sleep_hours_blocked"),
-                    ("low_energy", good_caps, now_day - 600, 15, 20.0, 80.0, False, "low_energy_blocked"),
-                    ("low_social", good_caps, now_day - 600, 15, 80.0, 20.0, False, "low_social_battery_blocked"),
+                    (
+                        "no_proactive",
+                        AdapterCapabilities(supports_proactive=False),
+                        now_day - 600,
+                        15,
+                        80.0,
+                        80.0,
+                        False,
+                        "adapter_no_proactive",
+                    ),
+                    (
+                        "public",
+                        AdapterCapabilities(supports_proactive=True, is_public_channel=True),
+                        now_day - 600,
+                        15,
+                        80.0,
+                        80.0,
+                        False,
+                        "public_channel_blocked",
+                    ),
+                    (
+                        "window_expired",
+                        good_caps,
+                        now_day - 30 * 3600,
+                        15,
+                        80.0,
+                        80.0,
+                        False,
+                        "proactive_window_expired",
+                    ),
+                    (
+                        "session_muted",
+                        good_caps,
+                        now_day - 600,
+                        15,
+                        80.0,
+                        80.0,
+                        True,
+                        "session_muted_blocked",
+                    ),
+                    (
+                        "sleep_hour",
+                        good_caps,
+                        now_day - 600,
+                        3,
+                        80.0,
+                        80.0,
+                        False,
+                        "sleep_hours_blocked",
+                    ),
+                    (
+                        "low_energy",
+                        good_caps,
+                        now_day - 600,
+                        15,
+                        20.0,
+                        80.0,
+                        False,
+                        "low_energy_blocked",
+                    ),
+                    (
+                        "low_social",
+                        good_caps,
+                        now_day - 600,
+                        15,
+                        80.0,
+                        20.0,
+                        False,
+                        "low_social_battery_blocked",
+                    ),
                 ]:
                     st = engine.get_state()
                     st.energy = energy
@@ -308,6 +383,10 @@ class TestReflectionAndLifecycle(unittest.TestCase):
 
                 # 4. 12 小时后恢复 -> strong 且剥离 Markdown 发送成功，且同素材不再重发
                 later_ts = now_day + 12 * 3600
+                st = engine.get_state()
+                st.satiety = 80.0
+                st.satiety_updated_at = later_ts
+                engine.save_state(st)
                 llm_replies.append(
                     {
                         "hook_quality": "strong",
@@ -329,7 +408,9 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 self.assertTrue(d_sent.sent)
                 self.assertEqual(d_sent.material_id, str(mat_id))
                 self.assertEqual(len(adapter.sent_messages), 1)
-                self.assertEqual(adapter.sent_messages[0][1], "刚刷到个乐高星际公民太绝了，你要不要瞄一眼？")
+                self.assertEqual(
+                    adapter.sent_messages[0][1], "刚刷到个乐高星际公民太绝了，你要不要瞄一眼？"
+                )
 
                 # 离线恢复单次评估后，立刻再评估被冷却拦截
                 d_again = asyncio.run(
@@ -345,7 +426,9 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 self.assertEqual(d_again.blocked_reason, "cooldown_or_backoff")
 
                 # 素材已被标记分享，即使冷却过后池子也已空不会重发同一素材
-                self.assertEqual(store.timeline.get_unshared_events(event_types=("watched_video",)), [])
+                self.assertEqual(
+                    store.timeline.get_unshared_events(event_types=("watched_video",)), []
+                )
                 self.assertEqual(engine.get_state().consecutive_ignored, 1)
                 scheduler.on_user_reply(later_ts + 120)
                 self.assertEqual(engine.get_state().consecutive_ignored, 0)
@@ -353,7 +436,9 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 store.close()
 
     def test_strip_markdown_helper(self) -> None:
-        self.assertEqual(strip_markdown("## 标题 **加粗** [链接](https://a.b) `code`"), "标题 加粗 链接 code")
+        self.assertEqual(
+            strip_markdown("## 标题 **加粗** [链接](https://a.b) `code`"), "标题 加粗 链接 code"
+        )
 
 
 if __name__ == "__main__":

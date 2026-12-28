@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import stat
 import tempfile
 import unittest
 from dataclasses import replace
@@ -18,12 +16,12 @@ import tests  # noqa: F401
 from adapters.bilibili import BilibiliAdapter
 from adapters.common import ProcessedEventStore, RateLimitConfig, SlidingWindowRateLimiter
 from core.brain import BotBrain
-from core.config import PERSONAS_DIR, PROACTIVE_PROMPT_PATH, Settings
+from core.config import PROACTIVE_PROMPT_PATH, Settings
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.llm import ChatReplyResult
 from core.media import PreparedImage
 from core.memory import MemoryStore
-from core.persona import InstanceManager, LifecycleScheduler, StateEngine
+from core.persona import LifecycleScheduler, StateEngine
 from core.protocol import AdapterCapabilities, PlatformAdapter
 from integrations.bilibili import (
     BiliAtNotification,
@@ -33,6 +31,13 @@ from integrations.bilibili import (
     BiliPostCommentResult,
 )
 from skills.video_watcher import VideoWatcherReader, VideoWatcherSkill
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    preview_fixture_persona,
+    seal_fixture_instance,
+)
 
 
 class _DummyPlatformAdapter(PlatformAdapter):
@@ -183,51 +188,53 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
             cl_path = root / "CHANGELOG.md"
             cl_path.write_text("## v0.4.3 | 2026-12-25 | 测试\n- ok\n", encoding="utf-8")
             inst_dir = root / "instances"
-            sealed = InstanceManager(PERSONAS_DIR, inst_dir).seal("jiqimao", "jiqimao_main")
+            brain: BotBrain | None = None
 
-            cfg = Settings(
-                env_path=env_path,
-                runtime_dir=root / "runtime",
-                knowledge_db_path=root / "knowledge.db",
-                changelog_path=cl_path,
-                instances_dir=inst_dir,
-                active_instance_id="jiqimao_main",
-            )
-            brain = BotBrain(cfg)
-            # 避免深夜测试时段触发休眠拦截
-            brain.state_engine.knobs = replace(brain.state_engine.knobs, sleep_hours=(0, 0))
-            # 写入一条主人私密记忆，验证公开渠道绝不注入
-            brain.memory.upsert_owner_memory(
-                owner_id="qq:user:10001",
-                category="secret",
-                content="绝密私聊信息_仅主人可见",
-                share_in_group=False,
-            )
-
-            captured_llm_kwargs: list[dict[str, Any]] = []
-
-            async def _mock_chat_reply(**kwargs: Any) -> ChatReplyResult:
-                captured_llm_kwargs.append(kwargs)
-                return ChatReplyResult(
-                    text="**哼谁是糖猫啊**\n《Pyro 星系实测》太真实了，详情见 https://evil.test/abc 哈哈~",
-                    tool_calls=[],
-                )
-
-            brain.llm.chat_reply_with_tools = _mock_chat_reply
-
-            cred_path = root / "runtime" / "bili_credentials.json"
-            auth = BiliAuthManager(cred_path)
-            auth.save_credentials(
-                BiliCredentials(
-                    sessdata="sess_test",
-                    bili_jct="csrf_test",
-                    dede_user_id="888999",
-                    refresh_token="ref_test",
-                )
-            )
-
-            transport = httpx.MockTransport(_http_handler)
             try:
+                seal_fixture_instance(inst_dir)
+                cfg = Settings(
+                    env_path=env_path,
+                    runtime_dir=root / "runtime",
+                    knowledge_db_path=root / "knowledge.db",
+                    changelog_path=cl_path,
+                    personas_dir=FIXTURE_PERSONAS_DIR,
+                    instances_dir=inst_dir,
+                    active_instance_id=FIXTURE_INSTANCE_ID,
+                )
+                brain = BotBrain(cfg)
+                # 避免深夜测试时段触发休眠拦截
+                brain.state_engine.knobs = replace(brain.state_engine.knobs, sleep_hours=(0, 0))
+                # 写入一条主人私密记忆，验证公开渠道绝不注入
+                brain.memory.upsert_owner_memory(
+                    owner_id="qq:user:10001",
+                    category="secret",
+                    content="绝密私聊信息_仅主人可见",
+                    share_in_group=False,
+                )
+
+                captured_llm_kwargs: list[dict[str, Any]] = []
+
+                async def _mock_chat_reply(**kwargs: Any) -> ChatReplyResult:
+                    captured_llm_kwargs.append(kwargs)
+                    return ChatReplyResult(
+                        text="**哼谁是糖猫啊**\n《Pyro 星系实测》太真实了，详情见 https://evil.test/abc 哈哈~",
+                        tool_calls=[],
+                    )
+
+                brain.llm.chat_reply_with_tools = _mock_chat_reply
+
+                cred_path = root / "runtime" / "bili_credentials.json"
+                auth = BiliAuthManager(cred_path)
+                auth.save_credentials(
+                    BiliCredentials(
+                        sessdata="sess_test",
+                        bili_jct="csrf_test",
+                        dede_user_id="888999",
+                        refresh_token="ref_test",
+                    )
+                )
+
+                transport = httpx.MockTransport(_http_handler)
                 async with httpx.AsyncClient(transport=transport) as http_client:
                     bili_client = BilibiliClient(auth=auth, http_client=http_client)
                     reader = VideoWatcherReader(client=bili_client, assets=brain.memory.assets)
@@ -263,7 +270,10 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("避免提及求赞", captured_llm_kwargs[0]["skill_guidance"])
                     self.assertIn("视频客观摘要", captured_llm_kwargs[0]["current_content"])
                     self.assertIn("UP主:星际老舰长", captured_llm_kwargs[0]["current_content"])
-                    self.assertIn("所在主评: Pyro 星系这波风险太高了", captured_llm_kwargs[0]["current_content"])
+                    self.assertIn(
+                        "所在主评: Pyro 星系这波风险太高了",
+                        captured_llm_kwargs[0]["current_content"],
+                    )
 
                     # 4. 模拟重启重建 Adapter：rpid=777001 已持久化去重，不会重复处理
                     adapter_restarted = BilibiliAdapter(
@@ -277,8 +287,9 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                     count2 = await adapter_restarted.poll_once()
                     self.assertEqual(count2, 0)
             finally:
-                await brain.shutdown()
-                os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                if brain is not None:
+                    await brain.shutdown()
+                clear_readonly_tree(root)
 
     async def test_risk_code_412_trips_circuit_breaker_and_alerts_owner(self) -> None:
         alerts: list[str] = []
@@ -305,7 +316,9 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                 BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
             )
 
-            async with httpx.AsyncClient(transport=httpx.MockTransport(_http_handler)) as http_client:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_http_handler)
+            ) as http_client:
                 bili_client = BilibiliClient(auth=auth, http_client=http_client)
                 adapter = BilibiliAdapter(
                     cfg,
@@ -477,17 +490,19 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
             adapter._pending_reply_meta[1] = {"oid": 123, "root": 1, "parent": 1, "sender_mid": "1"}
             adapter._pending_reply_meta[2] = {"oid": 123, "root": 2, "parent": 2, "sender_mid": "2"}
             results = await asyncio.gather(
-                adapter.send_text(target_id="123", text="one", is_private=False, reply_message_id=1),
-                adapter.send_text(target_id="123", text="two", is_private=False, reply_message_id=2),
+                adapter.send_text(
+                    target_id="123", text="one", is_private=False, reply_message_id=1
+                ),
+                adapter.send_text(
+                    target_id="123", text="two", is_private=False, reply_message_id=2
+                ),
             )
             self.assertEqual(calls, 1)
             self.assertEqual(sum(result is not None for result in results), 1)
 
     async def test_watched_video_proactive_share_locked_to_qq_owner_dm_with_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            store = MemoryStore(Path(td) / "memory.db")
-            preset = InstanceManager(PERSONAS_DIR, Path(td) / "instances").preview("jiqimao")
-            engine = StateEngine(store.db, knobs=preset.knobs)
+            preset = preview_fixture_persona(Path(td) / "instances")
             noon_ts = int(datetime(2026, 12, 25, 14, 0, 0).timestamp())
 
             async def _mock_llm(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
@@ -499,14 +514,16 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                     "timeline_note": "给主人分享了视频",
                 }
 
-            scheduler = LifecycleScheduler(
-                state_engine=engine,
-                timeline=store.timeline,
-                preset=preset,
-                prompt_path=PROACTIVE_PROMPT_PATH,
-                llm_caller=_mock_llm,
-            )
+            store = MemoryStore(Path(td) / "memory.db")
             try:
+                engine = StateEngine(store.db, knobs=preset.knobs)
+                scheduler = LifecycleScheduler(
+                    state_engine=engine,
+                    timeline=store.timeline,
+                    preset=preset,
+                    prompt_path=PROACTIVE_PROMPT_PATH,
+                    llm_caller=_mock_llm,
+                )
                 store.timeline.add_event(
                     event_type="watched_video",
                     first_person_summary="刚看了《Pyro 实测》：收益高但风险也大",

@@ -10,7 +10,16 @@ from core.memory.identity_store import (
 )
 from core.memory.interest_store import InterestRepository
 from core.memory.message_store import MessageRepository
-from core.memory.migrations import LATEST_SCHEMA_VERSION, apply_migrations, get_schema_version
+from core.memory.migrations import (
+    LATEST_SCHEMA_VERSION,
+    MIGRATION_STEPS,
+    MigrationStep,
+    apply_migrations,
+    backup_database,
+    get_schema_version,
+    restore_database_backup,
+    validate_migration_steps,
+)
 from core.memory.models import (
     IdentityLink,
     InterestItem,
@@ -37,8 +46,10 @@ __all__ = [
     "IdentityLinkNotFoundError",
     "IdentityLinkRepository",
     "LATEST_SCHEMA_VERSION",
+    "MIGRATION_STEPS",
     "MemoryStore",
     "MessageRepository",
+    "MigrationStep",
     "OwnerMemory",
     "OwnerMemoryRepository",
     "ProfileRepository",
@@ -50,5 +61,8 @@ __all__ = [
     "UserProfile",
     "UserRelation",
     "apply_migrations",
+    "backup_database",
     "get_schema_version",
+    "restore_database_backup",
+    "validate_migration_steps",
 ]

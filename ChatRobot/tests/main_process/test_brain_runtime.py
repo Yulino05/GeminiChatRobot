@@ -19,28 +19,27 @@ from typing import Any
 import httpx
 
 from core.brain import BotBrain, InstanceNotReadyError
-from core.config import PERSONAS_DIR, Settings
+from core.config import Settings
 from core.context_attention import AttentionKeywordRule
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.llm import ChatReplyResult
 from core.llm_providers.openai_compat import OpenAICompatProvider
 from core.persona import (
     PROACTIVE_SCHEMA,
-    InstanceManager,
     PhysicalSignal,
     SnapshotTamperedError,
 )
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    seal_fixture_instance,
+)
 
 
 def _clear_readonly(root: Path) -> None:
-    if not root.exists():
-        return
-    for p in [root, *root.rglob("*")]:
-        try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
+    clear_readonly_tree(root)
 
 
 class _CaptureAdapter(PlatformAdapter):
@@ -98,11 +97,12 @@ class TestBrainRuntime(unittest.TestCase):
                 encoding="utf-8",
             )
             instances_dir = root / "instances"
-            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+            seal_fixture_instance(instances_dir)
             cfg = Settings(
                 env_path=env_file,
+                personas_dir=FIXTURE_PERSONAS_DIR,
                 instances_dir=instances_dir,
-                active_instance_id="jiqimao_main",
+                active_instance_id=FIXTURE_INSTANCE_ID,
                 knowledge_db_path=root / "knowledge.db",
                 logs_dir=root / "logs",
             )
@@ -233,8 +233,9 @@ class TestBrainRuntime(unittest.TestCase):
 
             cfg = Settings(
                 env_path=env_file,
+                personas_dir=FIXTURE_PERSONAS_DIR,
                 instances_dir=instances_dir,
-                active_instance_id="jiqimao_main",
+                active_instance_id=FIXTURE_INSTANCE_ID,
             )
             # 未封存/缺失实例时直接 fail-fast（绝不回退旧库）
             with self.assertRaises(InstanceNotReadyError) as ctx:
@@ -242,10 +243,13 @@ class TestBrainRuntime(unittest.TestCase):
             self.assertIn("尚未封存", str(ctx.exception))
 
             # 篡改 id_snapshot.md 时抛 SnapshotTamperedError
-            sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+            sealed = seal_fixture_instance(instances_dir)
             os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+            original_snapshot = sealed.snapshot_path.read_text(encoding="utf-8")
+            tampered_snapshot = original_snapshot.replace("日常测试伙伴", "篡改角色")
+            self.assertNotEqual(original_snapshot, tampered_snapshot)
             sealed.snapshot_path.write_text(
-                sealed.snapshot_path.read_text(encoding="utf-8").replace("猫娘伙伴", "篡改角色"),
+                tampered_snapshot,
                 encoding="utf-8",
             )
             with self.assertRaises(SnapshotTamperedError):
@@ -282,11 +286,12 @@ class TestBrainRuntime(unittest.TestCase):
                 encoding="utf-8",
             )
             instances_dir = root / "instances"
-            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+            seal_fixture_instance(instances_dir)
             cfg = Settings(
                 env_path=env_file,
+                personas_dir=FIXTURE_PERSONAS_DIR,
                 instances_dir=instances_dir,
-                active_instance_id="jiqimao_main",
+                active_instance_id=FIXTURE_INSTANCE_ID,
                 knowledge_db_path=root / "knowledge.db",
                 logs_dir=root / "logs",
             )
@@ -341,7 +346,7 @@ class TestBrainRuntime(unittest.TestCase):
 
                     detail_text = adapter.sent_texts[2][1]
                     self.assertNotIn(secret_note, detail_text)
-                    self.assertIn("MUAI 实例：jiqimao_main", detail_text)
+                    self.assertIn(f"MUAI 实例：{FIXTURE_INSTANCE_ID}", detail_text)
                     self.assertIn("LLM 异常监控：", detail_text)
                     self.assertIn("- 当前情绪：", detail_text)
                     self.assertIn("社交电量", detail_text)
@@ -528,14 +533,14 @@ class TestBrainRuntime(unittest.TestCase):
         try:
             tmp = Path(td)
             instances_dir = tmp / "instances"
-            mgr = InstanceManager(PERSONAS_DIR, instances_dir)
-            mgr.seal("jiqimao", "jiqimao_main")
+            seal_fixture_instance(instances_dir)
 
             cfg = Settings(
                 env_path=tmp / ".env",
+                personas_dir=FIXTURE_PERSONAS_DIR,
                 instances_dir=instances_dir,
             )
-            cfg.active_instance_id = "jiqimao_main"
+            cfg.active_instance_id = FIXTURE_INSTANCE_ID
             cfg.allowed_groups = {"qq:group:100001"}
             cfg.allowed_groups = {"qq:group:100001"}
             cfg.allowed_private_users = {"qq:user:10001"}
@@ -764,10 +769,14 @@ class TestBrainRuntime(unittest.TestCase):
         try:
             tmp = Path(td)
             instances_dir = tmp / "instances"
-            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+            seal_fixture_instance(instances_dir)
 
-            cfg = Settings(env_path=tmp / ".env", instances_dir=instances_dir)
-            cfg.active_instance_id = "jiqimao_main"
+            cfg = Settings(
+                env_path=tmp / ".env",
+                personas_dir=FIXTURE_PERSONAS_DIR,
+                instances_dir=instances_dir,
+            )
+            cfg.active_instance_id = FIXTURE_INSTANCE_ID
             cfg.allowed_groups = {"qq:group:100001"}
             cfg.allowed_private_users = {"qq:user:10001"}
             cfg.owner_users = {"qq:user:10001"}
@@ -1016,10 +1025,14 @@ class TestBrainRuntime(unittest.TestCase):
         try:
             tmp = Path(td)
             instances_dir = tmp / "instances"
-            InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+            seal_fixture_instance(instances_dir)
 
-            cfg = Settings(env_path=tmp / ".env", instances_dir=instances_dir)
-            cfg.active_instance_id = "jiqimao_main"
+            cfg = Settings(
+                env_path=tmp / ".env",
+                personas_dir=FIXTURE_PERSONAS_DIR,
+                instances_dir=instances_dir,
+            )
+            cfg.active_instance_id = FIXTURE_INSTANCE_ID
             cfg.allowed_groups = {"qq:group:100001"}
             cfg.bot_peer_users = {"qq:user:888888"}
             cfg.bot_peer_max_rounds = 2

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import stat
 import tempfile
 import unittest
 from datetime import datetime
@@ -14,15 +12,21 @@ from typing import Any
 
 import tests  # noqa: F401
 from core.brain import BotBrain
-from core.config import PERSONAS_DIR, Settings
+from core.config import Settings
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.listening_window import (
     GroupListeningWindowManager,
     ListenMode,
 )
 from core.llm import ChatReplyResult
-from core.persona import InstanceManager
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    close_brain_databases,
+    seal_fixture_instance,
+)
 
 
 class _FakeAdapter(PlatformAdapter):
@@ -67,16 +71,16 @@ def _make_test_brain(tmp_root: Path, **cfg_overrides: Any) -> tuple[BotBrain, Se
     instances_dir = tmp_root / "instances"
     env_path = tmp_root / ".env"
     env_path.write_text("", encoding="utf-8")
-    InstanceManager(PERSONAS_DIR, instances_dir).seal("jiqimao", "jiqimao_main")
+    seal_fixture_instance(instances_dir)
 
     cfg = Settings(
         env_path=env_path,
         runtime_dir=tmp_root / "runtime",
         logs_dir=tmp_root / "logs",
         instances_dir=instances_dir,
-        personas_dir=PERSONAS_DIR,
+        personas_dir=FIXTURE_PERSONAS_DIR,
     )
-    cfg.active_instance_id = "jiqimao_main"
+    cfg.active_instance_id = FIXTURE_INSTANCE_ID
     cfg.allowed_groups = {"qq:group:100001"}
     cfg.allowed_private_users = {"qq:user:10001"}
     cfg.owner_users = {"qq:user:10001"}
@@ -99,11 +103,7 @@ def _make_test_brain(tmp_root: Path, **cfg_overrides: Any) -> tuple[BotBrain, Se
 
 
 def _cleanup_readonly_snapshots(tmp_root: Path) -> None:
-    for p in tmp_root.rglob("id_snapshot.md"):
-        try:
-            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
+    clear_readonly_tree(tmp_root)
 
 
 class TestListeningWindowStateMachine(unittest.TestCase):
@@ -139,7 +139,9 @@ class TestListeningWindowStateMachine(unittest.TestCase):
         # 休眠 / 低水位 / 休整期: 恒为 0
         self.assertEqual(mgr.compute_vitality("休眠", energy=90.0, social_battery=90.0), 0.0)
         self.assertEqual(mgr.compute_vitality("活跃", energy=20.0, social_battery=90.0), 0.0)
-        self.assertEqual(mgr.compute_vitality("活跃", energy=90.0, social_battery=90.0, in_rest=True), 0.0)
+        self.assertEqual(
+            mgr.compute_vitality("活跃", energy=90.0, social_battery=90.0, in_rest=True), 0.0
+        )
         self.assertEqual(mgr.compute_open_probability(0.0), 0.0)
 
     def test_roll_cooldown_blocks_spam_and_opens_random_window(self) -> None:
@@ -169,7 +171,9 @@ class TestListeningWindowStateMachine(unittest.TestCase):
 
         # 90 秒冷却期内连发 20 条刷屏消息，绝不再掷骰
         for i in range(1, 21):
-            ok, mode = mgr.evaluate_ambient(sid, "活跃", t0 + i * 3.0, energy=100.0, social_battery=100.0)
+            ok, mode = mgr.evaluate_ambient(
+                sid, "活跃", t0 + i * 3.0, energy=100.0, social_battery=100.0
+            )
             self.assertFalse(ok)
             self.assertEqual(mode, ListenMode.DORMANT)
         self.assertEqual(len(rolls), 1)
@@ -209,13 +213,16 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
     def test_dormant_skips_storage_caption_actions_and_direct_backfills_text_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
+            brain: BotBrain | None = None
             try:
                 brain, _cfg = _make_test_brain(tmp_root, listen_max_duty_cycle=0.0)
                 adapter = _FakeAdapter()
                 caption_calls: list[int] = []
                 action_dispatch_calls: list[str] = []
 
-                async def _spy_caption(row_id: int, image_urls: list[str], session_id: str = "") -> None:
+                async def _spy_caption(
+                    row_id: int, image_urls: list[str], session_id: str = ""
+                ) -> None:
                     caption_calls.append(row_id)
 
                 orig_dispatch = brain.actions.dispatch
@@ -305,11 +312,13 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
 
                 asyncio.run(_run())
             finally:
+                close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
 
     def test_slash_command_penetrates_dormant_and_detailed_status_shows_window(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
+            brain: BotBrain | None = None
             try:
                 brain, _cfg = _make_test_brain(tmp_root, listen_max_duty_cycle=0.0)
                 adapter = _FakeAdapter()
@@ -345,11 +354,13 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
 
                 asyncio.run(_run())
             finally:
+                close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
 
     def test_disable_windowed_listening_falls_back_and_private_and_public_unaffected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
+            brain: BotBrain | None = None
             try:
                 # 1) 关闭窗口开关时无损退回原常驻监听
                 brain, cfg = _make_test_brain(
@@ -371,7 +382,7 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                 async def _fake_chat_reply(**kwargs: Any) -> ChatReplyResult:
                     return ChatReplyResult(text="收到喵", thinking_level="low", latency_sec=0.05)
 
-                brain.llm.chat_reply_with_tools = _fake_chat_reply 
+                brain.llm.chat_reply_with_tools = _fake_chat_reply
 
                 async def _run() -> None:
                     try:
@@ -438,8 +449,12 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                         )
                         await asyncio.sleep(0.08)
 
-                        self.assertGreaterEqual(brain.memory.count_session_messages("qq:dm:10001"), 1)
-                        self.assertGreaterEqual(brain.memory.count_session_messages("bilibili:group:998877"), 1)
+                        self.assertGreaterEqual(
+                            brain.memory.count_session_messages("qq:dm:10001"), 1
+                        )
+                        self.assertGreaterEqual(
+                            brain.memory.count_session_messages("bilibili:group:998877"), 1
+                        )
                         self.assertTrue(any(t[0] == "10001" for t in qq_adapter.sent_texts))
                         self.assertTrue(any(t[0] == "998877" for t in bili_adapter.sent_texts))
                     finally:
@@ -447,11 +462,13 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
 
                 asyncio.run(_run())
             finally:
+                close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
 
     def test_reflection_model_diary_limit_qq_weight_and_watched_video_learning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
+            brain: BotBrain | None = None
             try:
                 brain, cfg = _make_test_brain(
                     tmp_root,
@@ -483,7 +500,9 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                             return {"has_drift": False, "drift_tag": "none", "drift_note": None}
                         # 返回 220 字日记与 50 字 tomorrow_hook，验证不再被旧 140/40 上限截断
                         long_diary = "今天和主公还有群友聊了好多有趣的事喵，" * 12  # 204 字
-                        long_hook = "明天顺便去看看星际公民新补丁的实机演示和评测视频"  # 24+ 字，构造 48 字
+                        long_hook = (
+                            "明天顺便去看看星际公民新补丁的实机演示和评测视频"  # 24+ 字，构造 48 字
+                        )
                         long_hook = long_hook + "然后再决定要不要推荐给主公一起看呢"  # 40 字以上
                         return {
                             "owner_signal": None,
@@ -515,7 +534,7 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                         return {"action": "skip", "reason": "trivial_chat"}
                     return []
 
-                brain.llm.generate_structured_json = _fake_structured_json 
+                brain.llm.generate_structured_json = _fake_structured_json
 
                 async def _run() -> None:
                     try:
@@ -587,7 +606,9 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                         # 再次运行 run_learning_tick：同一视频按 source_ref_id 去重，绝不重复加分
                         res2 = await brain.run_learning_tick(now_ts=run_ts + 60)
                         self.assertEqual(res2["interests_updated"], 0)
-                        vid_it_after = brain.memory.interests.find_by_normalized_topic("太空模拟飞行")
+                        vid_it_after = brain.memory.interests.find_by_normalized_topic(
+                            "太空模拟飞行"
+                        )
                         assert vid_it_after is not None
                         self.assertAlmostEqual(vid_it_after.score, 60.0, places=2)
                     finally:
@@ -595,9 +616,9 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
 
                 asyncio.run(_run())
             finally:
+                close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
 
 
 if __name__ == "__main__":
     unittest.main()
-

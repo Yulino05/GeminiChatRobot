@@ -43,11 +43,13 @@ class LearningScheduler:
         video_watcher_getter: Callable[[], Any] | None = None,
         sleep_hours_getter: Callable[[], tuple[int, int]] | None = None,
         bili_comment_callback: Callable[[Any], Any] | None = None,
+        started_at_ts: int | None = None,
     ) -> None:
         self._brain = brain
         self._video_watcher_getter = video_watcher_getter
         self._sleep_hours_getter = sleep_hours_getter
         self._bili_comment_callback = bili_comment_callback
+        self._started_at_ts = int(started_at_ts if started_at_ts is not None else time.time())
         self._bili_empty_backoff_until_ts = 0
         self._bili_interest_cursor = 0
         self._bili_interest_cooldowns: dict[str, int] = {}
@@ -411,15 +413,18 @@ class LearningScheduler:
         if not force:
             if not b.cfg.enable_bili_auto_browse:
                 return None
-            hour = (
-                int(local_hour) % 24
-                if local_hour is not None
-                else time.localtime(ts).tm_hour
+            grace_seconds = max(
+                0,
+                min(
+                    86400,
+                    int(getattr(b.cfg, "bili_auto_browse_startup_grace_seconds", 1800)),
+                ),
             )
+            if grace_seconds > 0 and (ts - self._started_at_ts) < grace_seconds:
+                return None
+            hour = int(local_hour) % 24 if local_hour is not None else time.localtime(ts).tm_hour
             sleep_hours = (
-                self._sleep_hours_getter()
-                if self._sleep_hours_getter is not None
-                else (0, 0)
+                self._sleep_hours_getter() if self._sleep_hours_getter is not None else (0, 0)
             )
             if is_in_sleep_hours(hour, sleep_hours):
                 return None
@@ -464,7 +469,9 @@ class LearningScheduler:
         )
         if not force:
             self._bili_interest_cooldowns[chosen_interest.topic] = ts + cooldown
-        video_watcher = self._video_watcher_getter() if self._video_watcher_getter is not None else None
+        video_watcher = (
+            self._video_watcher_getter() if self._video_watcher_getter is not None else None
+        )
         if video_watcher is None:
             return None
         outcome = await video_watcher.browse_once(chosen_interest.topic, limit=5)

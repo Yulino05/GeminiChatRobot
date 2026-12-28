@@ -24,10 +24,14 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from core.config import Settings  # noqa: E402
 from core.memory.database import SQLiteDatabase  # noqa: E402
-from core.persona.instance_manager import InstanceManager, PresetKnobs  # noqa: E402
+from core.persona.instance_manager import InstanceManager, PresetData, PresetKnobs  # noqa: E402
 from core.persona.state import GlobalStateSnapshot, StateEngine  # noqa: E402
 from core.persona.state_math import PhysicalSignal  # noqa: E402
+
+DEFAULT_FIXTURE_PERSONAS_DIR = ROOT / "tests" / "fixtures" / "personas"
+DEFAULT_FIXTURE_PERSONA_ID = "synthetic_companion"
 
 
 @dataclass(frozen=True)
@@ -392,10 +396,72 @@ def run_scenario(
     }
 
 
+def _candidate_personas_from_instance_id(active_instance_id: str) -> list[str]:
+    cleaned = (active_instance_id or "").strip()
+    if not cleaned:
+        return []
+    candidates: list[str] = [cleaned]
+    if cleaned.endswith("_main") and len(cleaned) > len("_main"):
+        candidates.append(cleaned[: -len("_main")])
+    prefix = cleaned.split("_", 1)[0].strip()
+    if prefix:
+        candidates.append(prefix)
+    deduped: list[str] = []
+    for item in candidates:
+        if item and item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+def _resolve_persona_preset(
+    raw_persona: str | None,
+    *,
+    personas_dir: Path | None = None,
+    fixture_personas_dir: Path | None = None,
+    active_instance_id: str | None = None,
+) -> PresetData:
+    prod_dir = personas_dir if personas_dir is not None else (ROOT / "personas")
+    fix_dir = (
+        fixture_personas_dir if fixture_personas_dir is not None else DEFAULT_FIXTURE_PERSONAS_DIR
+    )
+    unused_instances = ROOT / "runtime" / "state_simulator_instances"
+    prod_manager = InstanceManager(prod_dir, unused_instances)
+    fixture_manager = InstanceManager(fix_dir, unused_instances)
+
+    if raw_persona is not None and raw_persona.strip():
+        explicit = raw_persona.strip()
+        explicit_path = Path(explicit)
+        if explicit_path.is_file() or (explicit_path / "persona.md").is_file():
+            return prod_manager.preview(explicit_path)
+        try:
+            return prod_manager.preview(explicit)
+        except FileNotFoundError:
+            if (fix_dir / explicit / "persona.md").is_file():
+                return fixture_manager.preview(explicit)
+            raise
+
+    resolved_instance_id = (
+        active_instance_id if active_instance_id is not None else Settings().active_instance_id
+    )
+    for candidate in _candidate_personas_from_instance_id(resolved_instance_id):
+        if (prod_dir / candidate / "persona.md").is_file():
+            return prod_manager.preview(candidate)
+
+    available_prod = prod_manager.list_presets()
+    if available_prod:
+        return prod_manager.preview(available_prod[0])
+
+    return fixture_manager.preview(DEFAULT_FIXTURE_PERSONA_ID)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenario_positional", nargs="?", help="剧本名称，省略时运行全部标准剧本")
-    parser.add_argument("--persona", default="jiqimao", help="人设目录名或 persona.md 路径")
+    parser.add_argument(
+        "--persona",
+        default=None,
+        help="人设目录名或 persona.md 路径（省略时按 ACTIVE_INSTANCE_ID 或测试夹具解析）",
+    )
     parser.add_argument("--scenario", "--script", dest="scenario", help="剧本名称或 all")
     parser.add_argument("--days", type=_positive_int, default=7, help="仿真天数")
     parser.add_argument("--step-minutes", type=_positive_int, default=30, help="采样步长，单位分钟")
@@ -403,6 +469,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
     parser.add_argument("--timezone", default="UTC", help="IANA 时区名，例如 UTC 或 Asia/Shanghai")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="显式声明纯离线仿真模式（本工具默认即为 100%% 离线）",
+    )
     parser.add_argument("--list-scenarios", action="store_true", help="列出标准剧本后退出")
     return parser
 
@@ -428,8 +499,7 @@ def main(argv: list[str] | None = None) -> int:
         timezone = _resolve_timezone(args.timezone)
         start_ts = _parse_start_ts(args.start_ts, timezone)
         scenario_names = _resolve_scenario_names(args.scenario or args.scenario_positional)
-        manager = InstanceManager(ROOT / "personas", ROOT / "runtime" / "state_simulator_instances")
-        preset = manager.preview(args.persona)
+        preset = _resolve_persona_preset(args.persona)
         results = [
             run_scenario(
                 SCENARIOS[name],

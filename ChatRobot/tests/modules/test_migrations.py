@@ -1,0 +1,514 @@
+"""v0.6.1 Phase 2 增量迁移框架单元测试（100% 使用临时目录，不触碰生产 instances/）。"""
+
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import tests  # noqa: F401
+from core.memory import (
+    LATEST_SCHEMA_VERSION,
+    MIGRATION_STEPS,
+    MemoryStore,
+    MigrationStep,
+    SQLiteDatabase,
+    apply_migrations,
+    backup_database,
+    get_schema_version,
+    restore_database_backup,
+    validate_migration_steps,
+)
+
+# 精确复刻 v0.6.0 的建表脚本，用于构造真实的 v0.6.0 v5 历史样本库
+_V060_LEGACY_SAMPLE_SQL = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    message_id TEXT,
+    user_id TEXT NOT NULL,
+    nickname TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    image_urls TEXT NOT NULL DEFAULT '[]',
+    image_caption TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session_time
+    ON messages (session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_session_id
+    ON messages (session_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_session_msgid
+    ON messages (session_id, message_id);
+CREATE TABLE IF NOT EXISTS session_meta (
+    session_id TEXT PRIMARY KEY,
+    last_growth_msg_id INTEGER NOT NULL DEFAULT 0,
+    last_owner_mem_msg_id INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS user_profiles (
+    session_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    nickname TEXT NOT NULL,
+    memo TEXT NOT NULL DEFAULT '',
+    traits TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS user_relations (
+    session_id TEXT NOT NULL,
+    user_a TEXT NOT NULL,
+    user_b TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, user_a, user_b)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_session
+    ON user_relations (session_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS summaries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    start_time INTEGER NOT NULL,
+    end_time INTEGER NOT NULL,
+    summary_text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_summaries_session_time
+    ON summaries (session_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS image_cache (
+    sha256 TEXT PRIMARY KEY,
+    caption TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_memes (
+    session_id TEXT NOT NULL,
+    keyword TEXT NOT NULL,
+    meaning TEXT NOT NULL,
+    auto_trigger INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, keyword)
+);
+CREATE TABLE IF NOT EXISTS owner_memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '偏好',
+    content TEXT NOT NULL,
+    share_in_group INTEGER NOT NULL DEFAULT 1,
+    event_mmdd TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_owner_memories_lookup
+    ON owner_memories (owner_id, share_in_group, updated_at DESC);
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS global_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mood REAL NOT NULL DEFAULT 60.0,
+    energy REAL NOT NULL DEFAULT 80.0,
+    social_battery REAL NOT NULL DEFAULT 80.0,
+    activity_mode TEXT NOT NULL DEFAULT '活跃',
+    last_active_ts INTEGER NOT NULL DEFAULT 0,
+    tomorrow_mood_bias REAL NOT NULL DEFAULT 0.0,
+    last_cue_id TEXT NOT NULL DEFAULT '',
+    owner_signal_note TEXT,
+    owner_signal_expires_ts INTEGER NOT NULL DEFAULT 0,
+    consecutive_ignored INTEGER NOT NULL DEFAULT 0,
+    last_proactive_ts INTEGER NOT NULL DEFAULT 0,
+    last_reflection_ts INTEGER NOT NULL DEFAULT 0,
+    last_drift_check_ts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    satiety REAL NOT NULL DEFAULT 70.0,
+    last_fed_at INTEGER NOT NULL DEFAULT 0,
+    last_food TEXT NOT NULL DEFAULT '',
+    satiety_updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS self_timeline (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    sanitized_source_platform TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    first_person_summary TEXT NOT NULL,
+    source_ref_id TEXT NOT NULL DEFAULT '',
+    mood_tag TEXT NOT NULL DEFAULT '',
+    shared_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_self_timeline_time
+    ON self_timeline (timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_self_timeline_type
+    ON self_timeline (event_type, timestamp DESC);
+CREATE TABLE IF NOT EXISTS interests (
+    topic TEXT PRIMARY KEY,
+    score REAL NOT NULL DEFAULT 50.0,
+    origin_type TEXT NOT NULL DEFAULT 'group_chat',
+    origin_note TEXT NOT NULL DEFAULT '',
+    stance_note TEXT NOT NULL DEFAULT '',
+    last_mentioned_ts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_interests_score
+    ON interests (score DESC, updated_at DESC);
+CREATE TABLE IF NOT EXISTS media_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS identity_links (
+    link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    identity_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)),
+    source TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS identity_links_active_user_uq
+    ON identity_links (platform, user_id)
+    WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS identity_links_identity_idx
+    ON identity_links (identity_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS identity_links_lookup_idx
+    ON identity_links (platform, user_id, revoked_at);
+INSERT INTO schema_version (version, name, applied_at)
+VALUES (5, 'v5_identity_links_external_message_id', 1700000000);
+"""
+
+
+def _create_v060_sample_db(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(_V060_LEGACY_SAMPLE_SQL)
+        conn.execute(
+            """
+            INSERT INTO summaries (session_id, start_time, end_time, summary_text, created_at)
+            VALUES ('qq:group:100001', 1700000100, 1700000500, '历史群聊总结摘要', 1700000600)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO messages (session_id, message_id, user_id, nickname, role, content, created_at)
+            VALUES ('qq:group:100001', 'm-1', 'qq:user:10001', '测试员', 'user', 'v5 样本消息', 1700000200)
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _schema_catalog(
+    conn: sqlite3.Connection,
+) -> tuple[set[tuple[str, str]], dict[str, list[tuple[object, ...]]]]:
+    """提取用户表与索引集合（排除 sqlite_ 内部表与自动主键索引）及每张表的列结构。"""
+    rows = conn.execute(
+        """
+        SELECT type, name
+        FROM sqlite_master
+        WHERE type IN ('table', 'index')
+          AND name NOT LIKE 'sqlite_%'
+        """
+    ).fetchall()
+    objects = {(str(r[0]), str(r[1])) for r in rows}
+    columns: dict[str, list[tuple[object, ...]]] = {}
+    for obj_type, name in sorted(objects):
+        if obj_type == "table":
+            col_rows = conn.execute(f"PRAGMA table_info({name})").fetchall()
+            columns[name] = [tuple(r[1:6]) for r in col_rows]
+    return objects, columns
+
+
+class TestIncrementalMigrations(unittest.TestCase):
+    def test_fresh_db_reaches_v5_without_creating_backups_and_preserves_summaries_rw(self) -> None:
+        self.assertEqual(LATEST_SCHEMA_VERSION, 5)
+        self.assertEqual(MIGRATION_STEPS[-1].version, 5)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "fresh_memory.db"
+            store = MemoryStore(db_path)
+            try:
+                self.assertEqual(store.db.schema_version, 5)
+                self.assertEqual(get_schema_version(store.db.conn), 5)
+                self.assertFalse((root / "backups").exists())
+
+                # summaries 表纳入迁移链后读写行为保持无损
+                store.save_summary("qq:group:100001", 1_700_000_000, 1_700_000_600, "今日群聊纪要")
+                summaries = store.get_recent_group_summaries_since(
+                    since_ts=1_699_999_000,
+                    limit=5,
+                )
+                self.assertTrue(any("今日群聊纪要" in item for item in summaries))
+            finally:
+                store.close()
+
+    def test_v060_v5_sample_db_is_idempotent_produces_no_backup_and_matches_fresh_schema(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sample_path = root / "v060_sample.db"
+            fresh_path = root / "fresh_v5.db"
+            _create_v060_sample_db(sample_path)
+
+            store_sample = MemoryStore(sample_path)
+            store_fresh = MemoryStore(fresh_path)
+            try:
+                # 幂等重跑迁移，无待执行步骤时不得产生备份目录或备份文件
+                self.assertEqual(apply_migrations(store_sample.db.conn), 5)
+                self.assertFalse((root / "backups").exists())
+
+                sample_objs, sample_cols = _schema_catalog(store_sample.db.conn)
+                fresh_objs, fresh_cols = _schema_catalog(store_fresh.db.conn)
+                self.assertEqual(sample_objs, fresh_objs)
+                self.assertEqual(sample_cols, fresh_cols)
+
+                # 历史 summaries 与 messages 数据完整保留
+                msgs = store_sample.get_recent_messages("qq:group:100001", limit=5)
+                self.assertEqual(len(msgs), 1)
+                self.assertEqual(msgs[0].content, "v5 样本消息")
+                sums = store_sample.get_recent_group_summaries_since(since_ts=1_700_000_000)
+                self.assertTrue(any("历史群聊总结摘要" in s for s in sums))
+            finally:
+                store_sample.close()
+                store_fresh.close()
+
+    def test_step_validation_rejects_empty_duplicate_and_unordered_versions(self) -> None:
+        noop = lambda conn: None  # noqa: E731
+
+        with self.assertRaises(ValueError):
+            validate_migration_steps(())
+
+        with self.assertRaises(ValueError):
+            validate_migration_steps(
+                (
+                    MigrationStep(version=5, name="v5_base", apply=noop),
+                    MigrationStep(version=6, name="v6_first", apply=noop),
+                    MigrationStep(version=6, name="v6_dup", apply=noop),
+                )
+            )
+
+        with self.assertRaises(ValueError):
+            validate_migration_steps(
+                (
+                    MigrationStep(version=5, name="v5_base", apply=noop),
+                    MigrationStep(version=7, name="v7_early", apply=noop),
+                    MigrationStep(version=6, name="v6_late", apply=noop),
+                )
+            )
+
+        with self.assertRaises(ValueError):
+            validate_migration_steps((MigrationStep(version=0, name="v0_bad", apply=noop),))
+
+        with self.assertRaises(ValueError):
+            validate_migration_steps((MigrationStep(version=5, name="   ", apply=noop),))
+
+    def test_partial_upgrade_failure_rolls_back_only_failing_step_and_restores_from_backup(
+        self,
+    ) -> None:
+        def _step_v6(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                CREATE TABLE test_v6_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    note TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX idx_test_v6_note ON test_v6_audit (note)")
+            conn.execute("INSERT INTO test_v6_audit (note) VALUES ('committed_in_v6')")
+
+        def _step_v7_fail(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                CREATE TABLE test_v7_partial (
+                    id INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("INSERT INTO test_v7_partial (id, payload) VALUES (1, 'must_rollback')")
+            raise RuntimeError("synthetic v7 migration failure")
+
+        steps_fail = (
+            *MIGRATION_STEPS,
+            MigrationStep(6, "v6_audit", _step_v6),
+            MigrationStep(7, "v7_broken", _step_v7_fail),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "upgrade_test.db"
+            backups_dir = root / "custom_backups"
+            _create_v060_sample_db(db_path)
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                v5_objs_before, v5_cols_before = _schema_catalog(conn)
+
+                with self.assertRaisesRegex(RuntimeError, "synthetic v7 migration failure"):
+                    apply_migrations(conn, steps=steps_fail, backup_dir=backups_dir)
+
+                # 1) 升级前恰好生成 1 份备份，文件名含目标版本 v7 与时间戳
+                backup_files = sorted(backups_dir.glob("*.db"))
+                self.assertEqual(len(backup_files), 1)
+                self.assertIn("_to_v7.db", backup_files[0].name)
+
+                # 2) 数据库停留在已提交的 v6，v7 的表已完整回滚不存在
+                self.assertEqual(get_schema_version(conn), 6)
+                tables_at_v6 = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                self.assertIn("test_v6_audit", tables_at_v6)
+                self.assertNotIn("test_v7_partial", tables_at_v6)
+                v6_row = conn.execute("SELECT note FROM test_v6_audit").fetchone()
+                self.assertIsNotNone(v6_row)
+                assert v6_row is not None
+                self.assertEqual(v6_row[0], "committed_in_v6")
+
+                # 3) 从自动备份恢复后无损回到 v5 结构与原数据
+                restore_database_backup(conn, backup_files[0])
+                self.assertEqual(get_schema_version(conn), 5)
+                v5_objs_restored, v5_cols_restored = _schema_catalog(conn)
+                self.assertEqual(v5_objs_restored, v5_objs_before)
+                self.assertEqual(v5_cols_restored, v5_cols_before)
+                summary_row = conn.execute("SELECT summary_text FROM summaries").fetchone()
+                self.assertIsNotNone(summary_row)
+                assert summary_row is not None
+                self.assertEqual(summary_row[0], "历史群聊总结摘要")
+            finally:
+                conn.close()
+
+    def test_fresh_v7_and_upgraded_v7_have_identical_sqlite_master_and_backup_caps_at_three(
+        self,
+    ) -> None:
+        def _step_v6(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "CREATE TABLE test_v6_items (item_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)"
+            )
+            conn.execute("CREATE INDEX idx_test_v6_created ON test_v6_items (created_at DESC)")
+
+        def _step_v7(conn: sqlite3.Connection) -> None:
+            conn.execute("ALTER TABLE summaries ADD COLUMN start_msg_id INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE TABLE test_v7_tags (tag TEXT PRIMARY KEY)")
+
+        def _step_v8(conn: sqlite3.Connection) -> None:
+            conn.execute("CREATE TABLE test_v8_extra (id INTEGER PRIMARY KEY)")
+
+        def _step_v9(conn: sqlite3.Connection) -> None:
+            conn.execute("CREATE TABLE test_v9_extra (id INTEGER PRIMARY KEY)")
+
+        def _step_v10(conn: sqlite3.Connection) -> None:
+            conn.execute("CREATE TABLE test_v10_extra (id INTEGER PRIMARY KEY)")
+
+        steps_v7 = (
+            *MIGRATION_STEPS,
+            MigrationStep(6, "v6_items", _step_v6),
+            MigrationStep(7, "v7_summary_col", _step_v7),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fresh_v7_path = root / "fresh" / "memory.db"
+            upgraded_path = root / "upgraded" / "memory.db"
+            upgraded_path.parent.mkdir(parents=True, exist_ok=True)
+            _create_v060_sample_db(upgraded_path)
+
+            fresh_v7_path.parent.mkdir(parents=True, exist_ok=True)
+            conn_fresh = sqlite3.connect(str(fresh_v7_path))
+            conn_upg = sqlite3.connect(str(upgraded_path))
+            try:
+                self.assertEqual(apply_migrations(conn_fresh, steps=steps_v7), 7)
+                # 全新库升级不产生备份
+                self.assertFalse((fresh_v7_path.parent / "backups").exists())
+
+                self.assertEqual(apply_migrations(conn_upg, steps=steps_v7), 7)
+                # v5 样本库升级到 v7 生成 1 份默认目录 backups/ 下的备份
+                default_backups_dir = upgraded_path.parent / "backups"
+                self.assertEqual(len(list(default_backups_dir.glob("*.db"))), 1)
+
+                # 比对全新库与升级库的表、索引及列结构完全一致
+                fresh_objs, fresh_cols = _schema_catalog(conn_fresh)
+                upg_objs, upg_cols = _schema_catalog(conn_upg)
+                self.assertEqual(fresh_objs, upg_objs)
+                self.assertEqual(fresh_cols, upg_cols)
+
+                # 连续再执行 3 次升级（v7->v8, v8->v9, 以及手动再升 v10），验证备份最多保留最近 3 份
+                steps_v8 = (*steps_v7, MigrationStep(8, "v8_extra", _step_v8))
+                steps_v9 = (*steps_v8, MigrationStep(9, "v9_extra", _step_v9))
+                steps_v10 = (*steps_v9, MigrationStep(10, "v10_extra", _step_v10))
+                self.assertEqual(apply_migrations(conn_upg, steps=steps_v8), 8)
+                self.assertEqual(apply_migrations(conn_upg, steps=steps_v9), 9)
+                self.assertEqual(apply_migrations(conn_upg, steps=steps_v10), 10)
+
+                retained = sorted(default_backups_dir.glob("*.db"))
+                self.assertEqual(len(retained), 3)
+                self.assertTrue(retained[0].name.endswith("_to_v8.db"))
+                self.assertTrue(retained[1].name.endswith("_to_v9.db"))
+                self.assertTrue(retained[2].name.endswith("_to_v10.db"))
+            finally:
+                conn_fresh.close()
+                conn_upg.close()
+
+    def test_higher_schema_version_than_code_is_rejected_on_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            future_db = root / "future_v6.db"
+            _create_v060_sample_db(future_db)
+            conn = sqlite3.connect(str(future_db))
+            try:
+                conn.execute(
+                    "INSERT INTO schema_version (version, name, applied_at) VALUES (6, 'v6_future', 1750000000)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "数据库版本高于代码版本，请升级代码或从备份恢复",
+            ):
+                SQLiteDatabase(future_db)
+
+            # 拒绝启动时不得篡改版本号，也不得产生备份文件
+            self.assertFalse((root / "backups").exists())
+            check_conn = sqlite3.connect(str(future_db))
+            try:
+                self.assertEqual(get_schema_version(check_conn), 6)
+                backup_copy = root / "manual_check.bak"
+                backup_database(check_conn, backup_copy)
+                self.assertTrue(backup_copy.is_file())
+            finally:
+                check_conn.close()
+
+    def test_step_breaking_transaction_via_executescript_is_rejected(self) -> None:
+        def _bad_executescript_step(conn: sqlite3.Connection) -> None:
+            conn.executescript("CREATE TABLE bad_step_tbl (id INTEGER PRIMARY KEY);")
+
+        bad_steps = (
+            *MIGRATION_STEPS,
+            MigrationStep(6, "v6_bad_executescript", _bad_executescript_step),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "guard.db"
+            _create_v060_sample_db(db_path)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                with self.assertRaisesRegex(RuntimeError, "破坏了事务原子性"):
+                    apply_migrations(conn, steps=bad_steps)
+                self.assertEqual(get_schema_version(conn), 5)
+            finally:
+                conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

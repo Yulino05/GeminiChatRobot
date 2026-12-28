@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import stat
 import tempfile
 import time
 import unittest
@@ -17,14 +15,19 @@ import websockets
 import tests  # noqa: F401
 from adapters.qq import build_qq_adapter
 from core.brain import BotBrain
-from core.config import PERSONAS_DIR, Settings
+from core.config import Settings
 from core.llm_error_reporter import (
     LLMErrorEvent,
     LLMErrorReporter,
     classify_llm_error,
     sanitize_error_text,
 )
-from core.persona import InstanceManager
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    seal_fixture_instance,
+)
 
 
 class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
@@ -211,31 +214,34 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                     encoding="utf-8",
                 )
                 instances_dir = tmp / "instances"
-                sealed = InstanceManager(PERSONAS_DIR, instances_dir).seal(
-                    "jiqimao", "jiqimao_main"
-                )
-                cfg = Settings(
-                    env_path=env_file,
-                    knowledge_db_path=tmp / "knowledge.db",
-                    instances_dir=instances_dir,
-                    active_instance_id="jiqimao_main",
-                    summary_prompt_path=prompts_dir / "summary_prompt.md",
-                    changelog_path=prompts_dir / "changelog.md",
-                    stickers_dir=tmp / "stickers",
-                    knowledge_dir=tmp / "knowledge",
-                    logs_dir=logs_dir,
-                )
-                brain = BotBrain(cfg)
-
-                # 模拟底层 Gemini 客户端抛出 429 异常（含密钥串以验证脱敏）
-                def _failing_client():
-                    raise RuntimeError(f"429 RESOURCE_EXHAUSTED for key {fake_secret}")
-
-                object.__setattr__(brain.llm, "_get_client", _failing_client)
-                adapter = build_qq_adapter(cfg, brain)
-                runner = asyncio.create_task(adapter.run_forever())
+                brain: BotBrain | None = None
+                adapter: Any = None
+                runner: asyncio.Task[Any] | None = None
 
                 try:
+                    seal_fixture_instance(instances_dir)
+                    cfg = Settings(
+                        env_path=env_file,
+                        knowledge_db_path=tmp / "knowledge.db",
+                        personas_dir=FIXTURE_PERSONAS_DIR,
+                        instances_dir=instances_dir,
+                        active_instance_id=FIXTURE_INSTANCE_ID,
+                        summary_prompt_path=prompts_dir / "summary_prompt.md",
+                        changelog_path=prompts_dir / "changelog.md",
+                        stickers_dir=tmp / "stickers",
+                        knowledge_dir=tmp / "knowledge",
+                        logs_dir=logs_dir,
+                    )
+                    brain = BotBrain(cfg)
+
+                    # 模拟底层 Gemini 客户端抛出 429 异常（含密钥串以验证脱敏）
+                    def _failing_client():
+                        raise RuntimeError(f"429 RESOURCE_EXHAUSTED for key {fake_secret}")
+
+                    object.__setattr__(brain.llm, "_get_client", _failing_client)
+                    adapter = build_qq_adapter(cfg, brain)
+                    runner = asyncio.create_task(adapter.run_forever())
+
                     await asyncio.wait_for(server_ready.wait(), timeout=5.0)
                     event = {
                         "time": int(time.time()),
@@ -281,14 +287,17 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue((logs_dir / "llm_errors.log").is_file())
                     self.assertTrue((logs_dir / "llm_errors.jsonl").is_file())
                 finally:
-                    runner.cancel()
-                    try:
-                        await runner
-                    except asyncio.CancelledError:
-                        pass
-                    await adapter.close()
-                    await brain.shutdown()
-                    os.chmod(sealed.snapshot_path, stat.S_IWRITE | stat.S_IREAD)
+                    if runner is not None:
+                        runner.cancel()
+                        try:
+                            await runner
+                        except asyncio.CancelledError:
+                            pass
+                    if adapter is not None:
+                        await adapter.close()
+                    if brain is not None:
+                        await brain.shutdown()
+                    clear_readonly_tree(tmp)
 
 
 if __name__ == "__main__":
