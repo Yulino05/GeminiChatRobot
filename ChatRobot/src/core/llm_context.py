@@ -114,7 +114,11 @@ def format_history(messages: Sequence[StoredMessage]) -> str:
         text = message.content or "[非文本消息]"
         if message.image_caption:
             text = f"{text}（图片/表情包内容：{message.image_caption}）"
-        speaker = f"{message.nickname}(ID:{message.user_id})" if message.role == "user" else message.nickname
+        speaker = (
+            f"{message.nickname}(ID:{message.user_id})"
+            if message.role == "user"
+            else message.nickname
+        )
         lines.append(f"[{timestamp}] {speaker}: {text}")
     return "\n".join(lines)
 
@@ -235,7 +239,9 @@ def build_chat_prompt(
     if self_knowledge_context:
         prompt_sections.append(self_knowledge_context)
 
-    slim_native_mode = native_mode and str(getattr(settings, "prompt_profile", "full")).lower() == "slim"
+    slim_native_mode = (
+        native_mode and str(getattr(settings, "prompt_profile", "full")).lower() == "slim"
+    )
     if current_sender_is_owner:
         trigger_hint = f"主人「{current_sender}」正在和你对话"
     elif is_private:
@@ -383,9 +389,7 @@ def build_chat_prompt(
         # systemInstruction 是独立配置字段，不接受 role=user 的 contents 形状。
         raw_parts = raw_system_instruction.get("parts", [])
         system_instruction: Any = "\n".join(
-            str(part.get("text", ""))
-            for part in raw_parts
-            if isinstance(part, Mapping)
+            str(part.get("text", "")) for part in raw_parts if isinstance(part, Mapping)
         ).strip()
     else:
         system_instruction = str(raw_system_instruction or "").strip() or settings.system_prompt

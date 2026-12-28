@@ -55,7 +55,6 @@ def _extract_topic_terms(topic: str) -> list[str]:
     return terms
 
 
-
 class VideoWatcherSkill(BaseSkill):
     """跨平台视频理解技能：支持 QQ / B 站 / 未来微信共享 `media_cache` 客观视频摘要。"""
 
@@ -89,7 +88,9 @@ class VideoWatcherSkill(BaseSkill):
                 assets=memory.assets if memory is not None else None,
                 timeline=memory.timeline if memory is not None else None,
                 summary_caller=self._make_objective_llm_caller() if llm is not None else None,
-                prompt_path=getattr(cfg, "video_watcher_prompt_path", None) if cfg is not None else None,
+                prompt_path=getattr(cfg, "video_watcher_prompt_path", None)
+                if cfg is not None
+                else None,
             )
         else:
             self.reader = None
@@ -162,9 +163,7 @@ class VideoWatcherSkill(BaseSkill):
                 for item in await self.search_videos(clean_topic, limit=page_size, page=page):
                     ref = getattr(item, "ref", None)
                     source_id = str(
-                        getattr(ref, "source_id", "")
-                        or getattr(item, "source_id", "")
-                        or ""
+                        getattr(ref, "source_id", "") or getattr(item, "source_id", "") or ""
                     ).strip()
                     if source_id and source_id not in seen_ids:
                         seen_ids.add(source_id)
@@ -206,7 +205,9 @@ class VideoWatcherSkill(BaseSkill):
         topic_terms = _extract_topic_terms(topic_text)
         for item in candidates:
             ref = getattr(item, "ref", None)
-            source_id = str(getattr(ref, "source_id", "") or getattr(item, "source_id", "") or "").strip()
+            source_id = str(
+                getattr(ref, "source_id", "") or getattr(item, "source_id", "") or ""
+            ).strip()
             if not source_id or len(source_id) < 4:
                 skipped_invalid += 1
                 continue
@@ -226,8 +227,7 @@ class VideoWatcherSkill(BaseSkill):
                 )
                 continue
             searchable = " ".join(
-                str(getattr(item, field, "") or "")
-                for field in ("title", "description", "author")
+                str(getattr(item, field, "") or "") for field in ("title", "description", "author")
             ).casefold()
             # 标题相关性优先，按中英边界与中文二字词片匹配，避免无空格短语误杀有效候选。
             if topic_terms and not any(term in searchable for term in topic_terms):
@@ -257,19 +257,17 @@ class VideoWatcherSkill(BaseSkill):
             chosen_ref = SourceVideoRef(
                 source_platform=self.source_platform,
                 source_id=str(
-                    getattr(source_ref, "source_id", "")
-                    or getattr(chosen, "source_id", "")
-                    or ""
+                    getattr(source_ref, "source_id", "") or getattr(chosen, "source_id", "") or ""
                 ),
                 source_url=str(
-                    getattr(chosen, "source_url", "")
-                    or getattr(source_ref, "source_url", "")
-                    or ""
+                    getattr(chosen, "source_url", "") or getattr(source_ref, "source_url", "") or ""
                 ),
             )
             report = await self.reader.read_video(
                 chosen_ref,
-                source_url=str(getattr(chosen, "source_url", "") or getattr(chosen_ref, "source_url", "") or ""),
+                source_url=str(
+                    getattr(chosen, "source_url", "") or getattr(chosen_ref, "source_url", "") or ""
+                ),
                 record_timeline=True,
             )
         except Exception as exc:
@@ -282,7 +280,12 @@ class VideoWatcherSkill(BaseSkill):
             self._candidate_failures[chosen_ref.source_id] = (
                 self._candidate_failures.get(chosen_ref.source_id, 0) + 1
             )
-            return BrowseOutcome(BrowseStatus.FAILED, report=report, error_category="analysis_failed", retry_after_seconds=900)
+            return BrowseOutcome(
+                BrowseStatus.FAILED,
+                report=report,
+                error_category="analysis_failed",
+                retry_after_seconds=900,
+            )
         self._candidate_failures.pop(chosen_ref.source_id, None)
         return BrowseOutcome(BrowseStatus.SUCCESS, report=report)
 

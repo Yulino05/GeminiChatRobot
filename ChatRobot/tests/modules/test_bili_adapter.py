@@ -328,7 +328,7 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                     on_risk_alert=lambda msg: alerts.append(msg),
                     send_delay_range=(0.0, 0.0),
                 )
-                adapter._pending_reply_meta[777001] = {
+                adapter._pending_reply_meta["777001"] = {
                     "oid": 987654,
                     "root": 777001,
                     "parent": 777001,
@@ -501,8 +501,18 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                 ),
                 send_delay_range=(0.0, 0.0),
             )
-            adapter._pending_reply_meta[1] = {"oid": 123, "root": 1, "parent": 1, "sender_mid": "1"}
-            adapter._pending_reply_meta[2] = {"oid": 123, "root": 2, "parent": 2, "sender_mid": "2"}
+            adapter._pending_reply_meta["1"] = {
+                "oid": 123,
+                "root": 1,
+                "parent": 1,
+                "sender_mid": "1",
+            }
+            adapter._pending_reply_meta["2"] = {
+                "oid": 123,
+                "root": 2,
+                "parent": 2,
+                "sender_mid": "2",
+            }
             enqueue_results = await asyncio.gather(
                 adapter.send_text(
                     target_id="123", text="one", is_private=False, reply_message_id=1
