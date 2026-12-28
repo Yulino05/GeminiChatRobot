@@ -275,6 +275,24 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                         captured_llm_kwargs[0]["current_content"],
                     )
 
+                    # 3.5 验证入站会话已切换为 bilibili:thread:{public_token}（不含原生 oid/rpid），且不流入长期学习计数
+                    self.assertEqual(
+                        brain.memory.count_session_messages("bilibili:group:987654"),
+                        0,
+                    )
+                    stored_sids = [
+                        str(r[0])
+                        for r in brain.memory.db.conn.execute(
+                            "SELECT DISTINCT session_id FROM messages"
+                        ).fetchall()
+                    ]
+                    self.assertEqual(len(stored_sids), 1)
+                    self.assertTrue(stored_sids[0].startswith("bilibili:thread:bili-msg-"))
+                    self.assertNotIn("987654", stored_sids[0])
+                    self.assertNotIn("777001", stored_sids[0])
+                    self.assertEqual(brain._interest_pending_msgs, {})
+                    self.assertEqual(brain._knowledge_pending_msgs, {})
+
                     # 4. 模拟重启重建 Adapter：rpid=777001 已持久化去重，不会重复处理
                     adapter_restarted = BilibiliAdapter(
                         cfg,

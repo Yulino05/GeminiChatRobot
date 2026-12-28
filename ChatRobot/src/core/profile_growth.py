@@ -9,14 +9,17 @@ from typing import Any
 from core.config import Settings
 from core.identifiers import (
     SessionId,
+    SessionKind,
     UserId,
     extract_platform,
+    get_session_kind,
     is_private_session_id,
     normalize_session_id,
     normalize_user_id,
 )
 from core.llm import GeminiLLM
 from core.memory import MemoryStore
+from platform_constants import BILI_PLATFORM_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,19 @@ def _is_meaningful_message(msg: Any) -> bool:
     return content not in _MEDIA_ONLY_PLACEHOLDERS
 
 
+def _is_eligible_growth_session(session_id: SessionId) -> bool:
+    """仅允许非公域 `SessionKind.GROUP` 进入群友档案与关系提炼（排除 dm/feed/thread 及历史公域 `bilibili:group:*`）。"""
+    if not session_id:
+        return False
+    try:
+        return (
+            get_session_kind(session_id) is SessionKind.GROUP
+            and extract_platform(session_id) != BILI_PLATFORM_NAME
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 class ProfileGrowthService:
     def __init__(
         self,
@@ -53,8 +69,10 @@ class ProfileGrowthService:
         self._running_sessions: set[SessionId] = set()
 
     def maybe_schedule(self, session_id: SessionId | int) -> None:
-        """检查新用户消息数是否达到成长阈值；达标则异步调度后台提炼。"""
+        """检查非公域群聊新用户消息数是否达到成长阈值；达标则异步调度后台提炼。"""
         sid = normalize_session_id(session_id)
+        if not _is_eligible_growth_session(sid):
+            return
         if not self.cfg.auto_profile_growth or sid in self._running_sessions:
             return
         last_id = self.memory.get_last_growth_msg_id(sid)
@@ -84,7 +102,7 @@ class ProfileGrowthService:
             (updated_profiles, updated_relations, processed_user_msg_count)
         """
         sid = normalize_session_id(session_id)
-        if sid in self._running_sessions:
+        if not _is_eligible_growth_session(sid) or sid in self._running_sessions:
             return 0, 0, 0
         self._running_sessions.add(sid)
         try:

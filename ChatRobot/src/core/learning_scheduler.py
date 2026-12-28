@@ -11,8 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 from core.identifiers import (
     SessionId,
+    SessionKind,
     extract_platform,
+    get_session_kind,
     make_dm_session_id_for_user,
+    normalize_session_id,
 )
 from core.memory import StoredMessage
 from core.persona import ProactiveDecision, is_in_sleep_hours
@@ -77,12 +80,25 @@ class LearningScheduler:
         session_id: SessionId,
         display_content: str,
     ) -> None:
-        """记录有效群聊消息增量（仅限群聊，绝不纳入私聊原话）。"""
+        """记录有效非公域群聊消息增量（仅限非公域 SessionKind.GROUP，绝不纳入私聊或公域评论）。"""
+        raw_sid = str(session_id or "").strip()
+        if not raw_sid:
+            return
+        try:
+            norm_sid = normalize_session_id(raw_sid)
+            if (
+                not norm_sid
+                or get_session_kind(norm_sid) is not SessionKind.GROUP
+                or extract_platform(norm_sid) == BILI_PLATFORM_NAME
+            ):
+                return
+        except (TypeError, ValueError):
+            return
         if (display_content or "").strip() in _LEARNING_MEDIA_PLACEHOLDERS:
             return
         b = self._brain
-        b._interest_pending_msgs[session_id] = b._interest_pending_msgs.get(session_id, 0) + 1
-        b._knowledge_pending_msgs[session_id] = b._knowledge_pending_msgs.get(session_id, 0) + 1
+        b._interest_pending_msgs[norm_sid] = b._interest_pending_msgs.get(norm_sid, 0) + 1
+        b._knowledge_pending_msgs[norm_sid] = b._knowledge_pending_msgs.get(norm_sid, 0) + 1
 
     async def run_proactive_tick(
         self,

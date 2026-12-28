@@ -13,6 +13,7 @@ import httpx
 from adapters.bilibili import BilibiliAdapter, BiliThreadStore
 from adapters.common import ProcessedEventStore, RateLimitConfig, SlidingWindowRateLimiter
 from integrations.bilibili import (
+    BiliAtNotification,
     BiliAuthManager,
     BilibiliClient,
     BiliCredentials,
@@ -43,6 +44,7 @@ class _Brain:
 class _WriteFreeClient:
     def __init__(self) -> None:
         self.post_calls = 0
+        self.at_notifications: list[BiliAtNotification] = []
         self.reply_notifications: list[BiliReplyNotification] = []
 
     async def get_video_info(self, source_id: str) -> BiliVideoInfo:
@@ -59,8 +61,8 @@ class _WriteFreeClient:
     async def get_user_name(self, mid: str) -> str | None:
         return "公开主人"
 
-    async def get_at_notifications(self, *, limit: int = 20) -> list[Any]:
-        return []
+    async def get_at_notifications(self, *, limit: int = 20) -> list[BiliAtNotification]:
+        return self.at_notifications[:limit]
 
     async def get_reply_notifications(self, *, limit: int = 20) -> list[BiliReplyNotification]:
         return self.reply_notifications[:limit]
@@ -207,8 +209,11 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await adapter.poll_once(), 1)
             self.assertEqual(await adapter.poll_once(), 0)
             self.assertEqual(len(brain.incoming), 1)
-            self.assertEqual(brain.incoming[0].message_id, "owned-thread-token")
+            self.assertEqual(brain.incoming[0].session_id, "bilibili:thread:owned-thread-token")
             self.assertEqual(brain.incoming[0].target_id, "owned-thread-token")
+            self.assertTrue(str(brain.incoming[0].message_id).startswith("bili-msg-"))
+            self.assertNotIn("701", str(brain.incoming[0].message_id))
+            self.assertNotIn("123456", brain.incoming[0].session_id)
             self.assertTrue(brain.incoming[0].is_at_bot)
             self.assertEqual(len(adapter.dry_run_records), 1)
             self.assertEqual(adapter.dry_run_records[0].root, 700)
@@ -303,6 +308,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(posted), 0)
             pending_main = adapter.list_pending_approvals()
             self.assertEqual(len(pending_main), 1)
+            self.assertTrue(pending_main[0].public_token.startswith("bili-thread-"))
 
             main_approved = await adapter.approve_pending_comment(pending_main[0].approval_id)
             self.assertTrue(main_approved.ok)
@@ -310,6 +316,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             refs = adapter.thread_store.snapshot()["threads"]
             self.assertEqual(len(refs), 1)
             self.assertEqual(refs[0]["bot_rpid"], 701)
+            self.assertEqual(refs[0]["public_token"], pending_main[0].public_token)
             self.assertNotIn("701", refs[0]["public_token"])
 
             reply_enqueued = await adapter.send_thread_reply(
@@ -328,6 +335,139 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(posted[1]["oid"], 123456)
             self.assertEqual(posted[1]["root"], 701)
             self.assertEqual(posted[1]["parent"], 701)
+
+    async def test_first_at_approval_and_followup_replies_share_stable_thread_session_id(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.bili_dry_run = False
+            auth = BiliAuthManager(cfg.bili_credentials_path)
+            auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="99"))
+            client: Any = _WriteFreeClient()
+            posted: list[dict[str, Any]] = []
+
+            async def post_comment(**kwargs: Any) -> BiliPostCommentResult:
+                posted.append(kwargs)
+                return BiliPostCommentResult(
+                    ok=True,
+                    code=0,
+                    http_status=200,
+                    rpid=6000 + len(posted),
+                )
+
+            object.__setattr__(client, "post_comment", post_comment)
+            brain = _Brain()
+            adapter = BilibiliAdapter(
+                cfg,
+                brain,
+                client=client,
+                auth=auth,
+                rate_limiter=SlidingWindowRateLimiter(
+                    RateLimitConfig(
+                        min_global_interval_seconds=0,
+                        max_per_hour=10,
+                        max_per_day=15,
+                        per_user_cooldown_seconds=0,
+                        per_user_max_per_day=5,
+                        per_target_max_per_day=5,
+                        per_thread_max_total=5,
+                    )
+                ),
+                send_delay_range=(0.0, 0.0),
+            )
+
+            # 1) 首次 @ 入站（尚未归属线程）
+            client.at_notifications = [
+                BiliAtNotification(
+                    notify_id=1,
+                    rpid=5001,
+                    root_rpid=5001,
+                    parent_rpid=5001,
+                    oid=987654,
+                    bvid="BV1xx411c7mD",
+                    video_title="测试视频",
+                    sender_mid="42",
+                    sender_name="观众甲",
+                    content="@暮暮 这段怎么理解",
+                    created_at=1_700_000_100,
+                    root_content="@暮暮 这段怎么理解",
+                    parent_content="",
+                )
+            ]
+            self.assertEqual(await adapter.poll_once(), 1)
+            self.assertEqual(len(brain.incoming), 1)
+            first_msg = brain.incoming[0]
+            self.assertTrue(first_msg.session_id.startswith("bilibili:thread:bili-msg-"))
+            self.assertNotIn("987654", first_msg.session_id)
+            self.assertNotIn("5001", first_msg.session_id)
+
+            pending_first = adapter.list_pending_approvals()
+            self.assertEqual(len(pending_first), 1)
+            self.assertEqual(pending_first[0].public_token, first_msg.target_id)
+            self.assertEqual(
+                first_msg.session_id,
+                f"bilibili:thread:{pending_first[0].public_token}",
+            )
+
+            # 2) 审批发评后，线程登记复用同一个 public_token
+            approved_first = await adapter.approve_pending_comment(pending_first[0].approval_id)
+            self.assertTrue(approved_first.ok)
+            threads = adapter.thread_store.snapshot()["threads"]
+            self.assertEqual(len(threads), 1)
+            self.assertEqual(threads[0]["public_token"], first_msg.target_id)
+
+            # 3) 同楼连续两条后续路人回复：必须复用同一个 bilibili:thread:{public_token}，且事件 message_id 互异
+            client.at_notifications = []
+            client.reply_notifications = [
+                BiliReplyNotification(
+                    notify_id=2,
+                    rpid=5002,
+                    root_rpid=5001,
+                    parent_rpid=6001,
+                    oid=987654,
+                    bvid="BV1xx411c7mD",
+                    sender_mid="43",
+                    sender_name="路人乙",
+                    content="补充问一下细节",
+                    created_at=1_700_000_200,
+                    root_content="@暮暮 这段怎么理解",
+                    parent_content="路人回复已进入所属线程",
+                    video_title="测试视频",
+                ),
+                BiliReplyNotification(
+                    notify_id=3,
+                    rpid=5003,
+                    root_rpid=5001,
+                    parent_rpid=6001,
+                    oid=987654,
+                    bvid="BV1xx411c7mD",
+                    sender_mid="44",
+                    sender_name="路人丙",
+                    content="我也好奇这个问题",
+                    created_at=1_700_000_210,
+                    root_content="@暮暮 这段怎么理解",
+                    parent_content="路人回复已进入所属线程",
+                    video_title="测试视频",
+                ),
+            ]
+            self.assertEqual(await adapter.poll_once(), 2)
+            self.assertEqual(len(brain.incoming), 3)
+            second_msg, third_msg = brain.incoming[1], brain.incoming[2]
+            self.assertEqual(second_msg.session_id, first_msg.session_id)
+            self.assertEqual(third_msg.session_id, first_msg.session_id)
+            self.assertEqual(second_msg.target_id, first_msg.target_id)
+            self.assertEqual(third_msg.target_id, first_msg.target_id)
+            self.assertEqual(
+                len({first_msg.message_id, second_msg.message_id, third_msg.message_id}),
+                3,
+            )
+
+            pending_followups = adapter.list_pending_approvals()
+            self.assertEqual(len(pending_followups), 2)
+            for item in pending_followups:
+                self.assertEqual(item.public_token, first_msg.target_id)
 
 
 if __name__ == "__main__":

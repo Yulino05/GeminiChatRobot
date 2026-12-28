@@ -41,6 +41,7 @@ from core.identifiers import (
     ExternalMessageId,
     ExternalMessageIdInput,
     UserId,
+    make_thread_session_id,
     normalize_external_message_id,
 )
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
@@ -322,6 +323,9 @@ class BilibiliAdapter(PlatformAdapter):
     def _new_public_token(self) -> ExternalMessageId:
         return f"bili-msg-{secrets.token_urlsafe(18)}"
 
+    def _new_thread_token(self) -> ExternalMessageId:
+        return f"bili-thread-{secrets.token_urlsafe(18)}"
+
     def _pending_meta_for_token(self, token: ExternalMessageId) -> dict[str, Any] | None:
         meta = self._pending_public_tokens.get(token)
         if meta is not None:
@@ -336,37 +340,56 @@ class BilibiliAdapter(PlatformAdapter):
                 return value
         return None
 
-    def _public_token_for_notification(
+    def _remember_pending_public_token(
         self,
-        notif: BiliAtNotification | BiliReplyNotification,
-        *,
-        owned_ref: BiliThreadRef | None,
-    ) -> ExternalMessageId:
-        notif_cache_key = f"video:{BILI_SOURCE_PLATFORM}:{notif.bvid}" if notif.bvid else ""
-        if owned_ref is not None:
-            token = owned_ref.public_token
-            self._pending_public_tokens[token] = {
-                "oid": notif.oid,
-                "root": notif.root_rpid,
-                "parent": notif.rpid,
-                "sender_mid": notif.sender_mid,
-                "cache_key": notif_cache_key or owned_ref.cache_key,
-            }
-            return token
-        token = self._new_public_token()
-        self._pending_public_tokens[token] = {
-            "oid": notif.oid,
-            "root": notif.root_rpid,
-            "parent": notif.parent_rpid or notif.rpid,
-            "sender_mid": notif.sender_mid,
-            "cache_key": notif_cache_key,
-        }
+        token: ExternalMessageId,
+        meta: dict[str, Any],
+    ) -> None:
+        self._pending_public_tokens[token] = meta
         if len(self._pending_public_tokens) > _MAX_PENDING_REPLY_META:
             for old_key in list(self._pending_public_tokens)[
                 : len(self._pending_public_tokens) // 2
             ]:
                 self._pending_public_tokens.pop(old_key, None)
-        return token
+
+    def _tokens_for_notification(
+        self,
+        notif: BiliAtNotification | BiliReplyNotification,
+        *,
+        owned_ref: BiliThreadRef | None,
+    ) -> tuple[ExternalMessageId, ExternalMessageId]:
+        """返回 `(thread_public_token, event_message_token)`。
+
+        - `thread_public_token` 在同一评论楼全生命周期保持唯一稳定，用作 `bilibili:thread:{public_token}`；
+        - `event_message_token` 在同楼后续楼中楼回复时生成独立不透明事件键，避免被大脑按 `(session_id, message_id)` 误判重复事件。
+        """
+        notif_cache_key = f"video:{BILI_SOURCE_PLATFORM}:{notif.bvid}" if notif.bvid else ""
+        if owned_ref is not None:
+            thread_token = owned_ref.public_token
+            event_token = self._new_public_token()
+            meta = {
+                "oid": notif.oid,
+                "root": notif.root_rpid,
+                "parent": notif.rpid,
+                "sender_mid": notif.sender_mid,
+                "cache_key": notif_cache_key or owned_ref.cache_key,
+                "public_token": thread_token,
+            }
+            self._remember_pending_public_token(thread_token, meta)
+            self._remember_pending_public_token(event_token, meta)
+            return thread_token, event_token
+
+        thread_token = self._new_public_token()
+        meta = {
+            "oid": notif.oid,
+            "root": notif.root_rpid,
+            "parent": notif.parent_rpid or notif.rpid,
+            "sender_mid": notif.sender_mid,
+            "cache_key": notif_cache_key,
+            "public_token": thread_token,
+        }
+        self._remember_pending_public_token(thread_token, meta)
+        return thread_token, thread_token
 
     async def _build_objective_display_content(
         self, notif: BiliAtNotification | BiliReplyNotification
@@ -449,7 +472,7 @@ class BilibiliAdapter(PlatformAdapter):
                 logger.debug("跳过 B 站 @ 通知 rpid=%s: %s", notif.rpid, reason)
                 continue
 
-            public_token = self._public_token_for_notification(notif, owned_ref=owned_ref)
+            public_token, event_token = self._tokens_for_notification(notif, owned_ref=owned_ref)
             self._store_pending_reply_meta(
                 notif.rpid,
                 {
@@ -458,6 +481,7 @@ class BilibiliAdapter(PlatformAdapter):
                     "parent": notif.rpid,
                     "sender_mid": notif.sender_mid,
                     "cache_key": f"video:{BILI_SOURCE_PLATFORM}:{notif.bvid}" if notif.bvid else "",
+                    "public_token": public_token,
                 },
             )
 
@@ -465,11 +489,11 @@ class BilibiliAdapter(PlatformAdapter):
                 display_content = await self._build_objective_display_content(notif)
                 incoming = IncomingMessage(
                     platform=self.platform_name,
-                    session_id=f"bilibili:group:{notif.oid}",
+                    session_id=make_thread_session_id(self.platform_name, public_token),
                     target_id=public_token,
                     user_id=f"bilibili:user:{notif.sender_mid}",
                     self_id=f"bilibili:user:{self_mid}",
-                    message_id=public_token,
+                    message_id=event_token,
                     nickname=notif.sender_name,
                     text=notif.content,
                     display_content=display_content,
@@ -477,7 +501,7 @@ class BilibiliAdapter(PlatformAdapter):
                     # 线程归属本身是 B 站公开互动的显式触发信号，
                     # 让核心公共门控按直接回复处理，即使路人没有输入 @。
                     is_at_bot=(not is_reply_notification) or owned_ref is not None,
-                    reply_message_id=public_token,
+                    reply_message_id=event_token,
                     created_at=notif.created_at or int(time.time()),
                 )
                 await self.brain.handle_incoming(incoming, self)
@@ -683,6 +707,7 @@ class BilibiliAdapter(PlatformAdapter):
             )
             title_str = str(getattr(report, "title", "") or "").strip()[:40]
             target_hint = f"《{title_str}》({source_id})" if title_str else f"视频 {source_id}"
+            allocated_public_token = self._new_thread_token()
             item = self.approval_store.enqueue(
                 kind="main_comment",
                 oid=oid,
@@ -692,6 +717,7 @@ class BilibiliAdapter(PlatformAdapter):
                 text=clean_text,
                 cache_key=cache_key,
                 target_hint=target_hint,
+                public_token=allocated_public_token,
                 ttl_seconds=self._approval_ttl_seconds,
             )
             if item is None:
@@ -733,10 +759,28 @@ class BilibiliAdapter(PlatformAdapter):
 
         normalized_reply_id = normalize_external_message_id(reply_message_id)
         token = normalize_external_message_id(target_id) or ""
-        meta = self._pending_meta_for_token(normalized_reply_id or token) or {}
+        has_direct_public_token = bool(token and token in self._pending_public_tokens)
+        meta = (
+            (
+                self._pending_meta_for_token(normalized_reply_id or "")
+                if normalized_reply_id
+                else None
+            )
+            or self._pending_meta_for_token(token)
+            or {}
+        )
         ref = self.thread_store.resolve_public_token(token)
         if ref is None and normalized_reply_id:
             ref = self.thread_store.resolve_public_token(normalized_reply_id)
+
+        if ref is not None:
+            resolved_public_token = ref.public_token
+        elif str(meta.get("public_token") or "").strip():
+            resolved_public_token = str(meta["public_token"]).strip()
+        elif has_direct_public_token:
+            resolved_public_token = token
+        else:
+            resolved_public_token = self._new_thread_token()
 
         if ref is not None:
             oid = ref.oid
@@ -828,6 +872,7 @@ class BilibiliAdapter(PlatformAdapter):
             text=clean_text,
             cache_key=cache_key,
             target_hint=self._build_reply_target_hint(cache_key),
+            public_token=resolved_public_token,
             ttl_seconds=self._approval_ttl_seconds,
         )
         if item is None:
@@ -990,6 +1035,7 @@ class BilibiliAdapter(PlatformAdapter):
                         root_rpid=bot_rpid,
                         parent_rpid=bot_rpid,
                         cache_key=item.cache_key or f"bili:oid:{item.oid}",
+                        public_token=item.public_token or None,
                     )
                     if ref is None:
                         logger.warning(
@@ -1003,6 +1049,7 @@ class BilibiliAdapter(PlatformAdapter):
                         oid=item.oid,
                         root_rpid=item.root,
                         bot_rpid=bot_rpid,
+                        public_token=item.public_token,
                     )
                 self.approval_store.mark_sent(
                     item.approval_id,
@@ -1064,8 +1111,9 @@ class BilibiliAdapter(PlatformAdapter):
         oid: int,
         root_rpid: int,
         bot_rpid: int,
+        public_token: str = "",
     ) -> None:
-        """登记用户首次 @ 后生成的机器人回复，使后续楼中楼可继续对话。"""
+        """登记用户首次 @ 后生成的机器人回复，使后续楼中楼复用同一 public_token 继续对话。"""
         if bot_rpid <= 0:
             return
         cache_key = str(meta.get("cache_key") or "").strip()
@@ -1075,12 +1123,14 @@ class BilibiliAdapter(PlatformAdapter):
             )
         if not cache_key:
             cache_key = f"bili:oid:{oid}"
+        token_clean = str(public_token or meta.get("public_token") or "").strip() or None
         ref = self.thread_store.register(
             oid=oid,
             bot_rpid=bot_rpid,
-            root_rpid=root_rpid,
+            root_rpid=root_rpid or bot_rpid,
             parent_rpid=bot_rpid,
             cache_key=cache_key,
+            public_token=token_clean,
         )
         if ref is None:
             logger.warning("B 站回复成功但线程归属无法落盘 oid=%d rpid=%d", oid, bot_rpid)

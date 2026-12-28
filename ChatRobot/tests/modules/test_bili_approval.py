@@ -268,7 +268,10 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 pending = adapter.list_pending_approvals()
                 self.assertEqual(len(pending), 2)
                 self.assertEqual(pending[0].kind, "reply")
+                self.assertEqual(pending[0].public_token, "bili-msg-reply-token")
                 self.assertEqual(pending[1].kind, "main_comment")
+                self.assertTrue(pending[1].public_token.startswith("bili-thread-"))
+                self.assertNotIn("654321", pending[1].public_token)
                 self.assertTrue((root / "runtime" / "bili_approval_queue.json").exists())
 
                 # 通知文本必须含审批 ID、目标提示与预览，严禁泄漏 Cookie/凭证与非主人用户 ID
@@ -429,7 +432,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
 
                     # 公开渠道一律跳过斜杠指令
                     public_ctx = CommandContext(
-                        session_id="bilibili:group:654321",
+                        session_id="bilibili:thread:tok-1",
                         target_id="tok-1",
                         user_id="qq:user:100001",
                         self_id="bilibili:user:888999",
@@ -760,6 +763,112 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(overflow_res.status, "rejected")
                 self.assertEqual(len(adapter.list_pending_approvals()), 20)
                 self.assertEqual(len(post_requests), 0)
+
+    async def test_legacy_approval_queue_without_public_token_restores_and_approves_cleanly(
+        self,
+    ) -> None:
+        post_requests: list[dict[str, str]] = []
+        now = 1_760_000_000
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text("BILI_DRY_RUN=false\n", encoding="utf-8")
+            cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            auth = BiliAuthManager(cfg.bili_credentials_path)
+            auth.save_credentials(
+                BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
+            )
+
+            queue_path = root / "runtime" / "bili_approval_queue.json"
+            queue_path.parent.mkdir(parents=True, exist_ok=True)
+            legacy_payload = {
+                "schema_version": 1,
+                "items": [
+                    {
+                        "approval_id": "LEG001",
+                        "kind": "reply",
+                        "oid": 654321,
+                        "root": 8801,
+                        "parent": 8801,
+                        "sender_mid": "33301",
+                        "text": "旧版无 public_token 字段的待审回复",
+                        "cache_key": "video:bili:BV1xx411c7mD",
+                        "target_hint": "视频 BV1xx411c7mD 评论区",
+                        "created_at": now,
+                        "expires_at": now + 3600,
+                        "status": "pending",
+                        "updated_at": now,
+                        "sent_rpid": 0,
+                        "failure_reason": "",
+                    },
+                    {
+                        "approval_id": "LEG002",
+                        "kind": "main_comment",
+                        "oid": 654321,
+                        "root": 0,
+                        "parent": 0,
+                        "sender_mid": "900001",
+                        "text": "旧版无 public_token 字段的主评论",
+                        "cache_key": "video:bili:BV1xx411c7mD",
+                        "target_hint": "《测试》(BV1xx411c7mD)",
+                        "created_at": now + 1,
+                        "expires_at": now + 3600,
+                        "status": "pending",
+                        "updated_at": now + 1,
+                        "sent_rpid": 0,
+                        "failure_reason": "",
+                    },
+                ],
+            }
+            queue_path.write_text(
+                json.dumps(legacy_payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            legacy_store = BiliApprovalStore(queue_path, clock=lambda: float(now + 10))
+            self.assertFalse(legacy_store.safe_mode)
+            restored_pending = legacy_store.list_pending(now_ts=now + 10)
+            self.assertEqual([it.approval_id for it in restored_pending], ["LEG001", "LEG002"])
+            self.assertEqual(restored_pending[0].public_token, "")
+            self.assertEqual(restored_pending[1].public_token, "")
+
+            limiter = SlidingWindowRateLimiter(
+                RateLimitConfig(
+                    min_global_interval_seconds=0,
+                    max_per_hour=10,
+                    max_per_day=15,
+                    per_user_cooldown_seconds=0,
+                    per_user_max_per_day=5,
+                    per_target_max_per_day=5,
+                    per_thread_max_total=5,
+                )
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    _build_mock_bili_http_handler(post_requests=post_requests)
+                )
+            ) as http_client:
+                bili_client = BilibiliClient(auth=auth, http_client=http_client)
+                adapter = BilibiliAdapter(
+                    cfg,
+                    _StubBrain(),
+                    client=bili_client,
+                    auth=auth,
+                    approval_store=legacy_store,
+                    rate_limiter=limiter,
+                    send_delay_range=(0.0, 0.0),
+                )
+                r1 = await adapter.approve_pending_comment("LEG001", now_ts=now + 20)
+                r2 = await adapter.approve_pending_comment("LEG002", now_ts=now + 25)
+                self.assertTrue(r1.ok)
+                self.assertTrue(r2.ok)
+                self.assertEqual(len(post_requests), 2)
+                threads = adapter.thread_store.snapshot()["threads"]
+                self.assertEqual(len(threads), 2)
+                for th in threads:
+                    self.assertTrue(str(th["public_token"]).startswith("bili-thread-"))
+                    self.assertNotIn("654321", str(th["public_token"]))
 
     def test_layer_isolation_and_no_bilibili_fields_in_core_sqlite(self) -> None:
         approval_store_path = CHATROBOT_ROOT / "src" / "adapters" / "bilibili" / "approval_store.py"

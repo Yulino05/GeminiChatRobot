@@ -9,11 +9,28 @@ import time
 from core.identifiers import (
     ExternalMessageIdInput,
     SessionId,
+    SessionKind,
     UserId,
+    extract_platform,
+    get_session_kind,
     normalize_external_message_id,
 )
 from core.memory.database import BaseRepository
 from core.memory.models import StoredMessage, resolve_session_key, resolve_user_key
+from platform_constants import BILI_PLATFORM_NAME
+
+
+def _is_non_public_group_session(raw_session_id: str) -> bool:
+    """判定是否为非公域群聊会话（仅 SessionKind.GROUP 且排除历史公域 `bilibili:group:*`）。"""
+    cleaned = (raw_session_id or "").strip()
+    if not cleaned:
+        return False
+    try:
+        if get_session_kind(cleaned) is not SessionKind.GROUP:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return extract_platform(cleaned) != BILI_PLATFORM_NAME
 
 
 class MessageRepository(BaseRepository):
@@ -282,33 +299,50 @@ class MessageRepository(BaseRepository):
         since_ts: int,
         limit: int = 80,
     ) -> list[StoredMessage]:
-        """仅查询近期群聊消息（严格排除私聊 `:dm:`，避免私密原话流入反思/自我学习）。"""
+        """仅查询近期非公域群聊消息（严格排除私聊、feed、公域 thread 及历史 `bilibili:group:*`）。"""
+        eff_limit = max(1, int(limit))
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE session_id LIKE '%:group:%' AND created_at >= ?
+                WHERE created_at >= ?
+                  AND session_id LIKE '%:group:%'
                 ORDER BY id DESC
-                LIMIT ?
                 """,
-                (int(since_ts), max(1, int(limit))),
+                (int(since_ts),),
             ).fetchall()
-        return [self._row_to_message(row) for row in reversed(rows)]
+        matched: list[StoredMessage] = []
+        for row in rows:
+            if _is_non_public_group_session(str(row["session_id"] or "")):
+                matched.append(self._row_to_message(row))
+                if len(matched) >= eff_limit:
+                    break
+        matched.reverse()
+        return matched
 
     def get_recent_group_summaries_since(
         self,
         since_ts: int,
         limit: int = 10,
     ) -> list[str]:
-        """仅查询近期群聊总结文本（排除私聊），供夜间反思安全引用。"""
+        """仅查询近期非公域群聊总结文本（排除非 SessionKind.GROUP 及历史 `bilibili:group:*`），供夜间反思安全引用。"""
+        eff_limit = max(1, int(limit))
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT summary_text FROM summaries
-                WHERE session_id LIKE '%:group:%' AND created_at >= ?
-                ORDER BY created_at DESC
-                LIMIT ?
+                SELECT session_id, summary_text FROM summaries
+                WHERE created_at >= ?
+                ORDER BY created_at DESC, id DESC
                 """,
-                (int(since_ts), max(1, int(limit))),
+                (int(since_ts),),
             ).fetchall()
-        return [str(r["summary_text"]).strip() for r in rows if str(r["summary_text"] or "").strip()]
+        results: list[str] = []
+        for row in rows:
+            if not _is_non_public_group_session(str(row["session_id"] or "")):
+                continue
+            summary_text = str(row["summary_text"] or "").strip()
+            if summary_text:
+                results.append(summary_text)
+                if len(results) >= eff_limit:
+                    break
+        return results

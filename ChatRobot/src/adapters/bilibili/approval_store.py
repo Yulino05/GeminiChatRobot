@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import tempfile
 import time
@@ -35,6 +36,7 @@ ApprovalStatus = Literal["pending", "sent", "rejected", "expired", "failed"]
 
 _VALID_KINDS: frozenset[str] = frozenset({"reply", "main_comment"})
 _VALID_STATUSES: frozenset[str] = frozenset({"pending", "sent", "rejected", "expired", "failed"})
+_PUBLIC_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,7 @@ class BiliApprovalItem:
     updated_at: int = 0
     sent_rpid: int = 0
     failure_reason: str = ""
+    public_token: str = ""
 
 
 class BiliApprovalStore:
@@ -113,6 +116,8 @@ class BiliApprovalStore:
             updated_at = int(raw.get("updated_at", created_at) or created_at)
             sent_rpid = int(raw.get("sent_rpid", 0) or 0)
             failure_reason = str(raw.get("failure_reason", "") or "").strip()
+            raw_pub_tok = raw.get("public_token", "")
+            public_token = "" if raw_pub_tok is None else str(raw_pub_tok).strip()
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -126,6 +131,7 @@ class BiliApprovalStore:
             or not text
             or created_at <= 0
             or expires_at <= 0
+            or (public_token and not _PUBLIC_TOKEN_RE.fullmatch(public_token))
         ):
             return None
 
@@ -147,6 +153,7 @@ class BiliApprovalStore:
             updated_at=updated_at,
             sent_rpid=sent_rpid,
             failure_reason=failure_reason,
+            public_token=public_token,
         )
 
     def _trim_history(self) -> None:
@@ -298,6 +305,7 @@ class BiliApprovalStore:
         text: str,
         cache_key: str,
         target_hint: str = "",
+        public_token: str = "",
         ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
         now_ts: int | None = None,
     ) -> BiliApprovalItem | None:
@@ -334,6 +342,7 @@ class BiliApprovalStore:
                 "expires_at": ts + eff_ttl,
                 "status": "pending",
                 "updated_at": ts,
+                "public_token": public_token,
             }
         )
         if item is None:

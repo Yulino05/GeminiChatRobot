@@ -7,8 +7,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import tests  # noqa: F401
+from core.config import Settings
+from core.learning_scheduler import LearningScheduler
+from core.llm import GeminiLLM
 from core.memory import (
     LATEST_SCHEMA_VERSION,
     AssetRepository,
@@ -23,9 +28,10 @@ from core.memory import (
     get_schema_version,
     restore_database_backup,
 )
+from core.profile_growth import ProfileGrowthService
 
 
-class TestMemoryStore(unittest.TestCase):
+class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.db_file = Path(self._tmpdir.name) / "test_memory.db"
@@ -303,6 +309,158 @@ class TestMemoryStore(unittest.TestCase):
         self.assertEqual(self.store.clear_session_messages(sid), 3)
         self.assertEqual(self.store.count_session_messages(sid), 0)
         self.assertEqual(self.store.get_last_growth_msg_id(sid), 0)
+
+    async def test_public_and_non_group_sessions_excluded_from_reflection_learning_and_growth(
+        self,
+    ) -> None:
+        base_ts = 1_750_000_000
+        qq_group_sid = "qq:group:100001"
+        qq_dm_sid = "qq:dm:10001"
+        bili_feed_sid = "bilibili:feed:auto_browse"
+        bili_thread_sid = "bilibili:thread:bili-msg-abc"
+        legacy_bili_group_sid = "bilibili:group:987654"
+
+        # 先写入两条非公域 QQ 群消息与总结，随后写入更新时间戳的 dm/feed/thread 及历史 bilibili:group:* 数据
+        self.store.save_message(
+            session_id=qq_group_sid,
+            message_id="qg-1",
+            user_id="qq:user:20001",
+            nickname="群友甲",
+            role="user",
+            content="非公域群聊有效讨论 1",
+            created_at=base_ts + 10,
+        )
+        self.store.save_message(
+            session_id=qq_group_sid,
+            message_id="qg-2",
+            user_id="qq:user:20002",
+            nickname="群友乙",
+            role="user",
+            content="非公域群聊有效讨论 2",
+            created_at=base_ts + 20,
+        )
+        self.store.save_summary(qq_group_sid, base_ts, base_ts + 20, "QQ群聊纪要A")
+
+        excluded_sessions = (
+            (qq_dm_sid, "qq:user:10001", "私聊机密消息", "私聊总结不应泄漏"),
+            (bili_feed_sid, "bilibili:user:1", "浏览素材流消息", "Feed总结不应进入群反思"),
+            (bili_thread_sid, "bilibili:user:2", "B站新线程评论", "公域线程总结不应进入群反思"),
+            (
+                legacy_bili_group_sid,
+                "bilibili:user:3",
+                "历史B站group格式公域评论",
+                "历史B站group总结不应进入群反思",
+            ),
+        )
+        for offset, (sid, uid, msg_text, sum_text) in enumerate(excluded_sessions, start=1):
+            for rep in range(4):
+                self.store.save_message(
+                    session_id=sid,
+                    message_id=f"ex-{offset}-{rep}",
+                    user_id=uid,
+                    nickname="测试用户",
+                    role="user",
+                    content=f"{msg_text} #{rep}",
+                    created_at=base_ts + 100 + offset * 10 + rep,
+                )
+            self.store.save_summary(
+                sid,
+                base_ts + 100,
+                base_ts + 200,
+                sum_text,
+            )
+
+        # 1) get_recent_group_messages_since / get_recent_group_summaries_since 仅返回非公域 group，且不被新写入的公域行挤掉 limit
+        recent_group_msgs = self.store.get_recent_group_messages_since(
+            since_ts=base_ts,
+            limit=2,
+        )
+        self.assertEqual([m.session_id for m in recent_group_msgs], [qq_group_sid, qq_group_sid])
+        self.assertEqual(
+            [m.content for m in recent_group_msgs],
+            ["非公域群聊有效讨论 1", "非公域群聊有效讨论 2"],
+        )
+
+        recent_group_sums = self.store.get_recent_group_summaries_since(
+            since_ts=base_ts,
+            limit=1,
+        )
+        self.assertEqual(recent_group_sums, ["QQ群聊纪要A"])
+
+        # 2) 历史 bilibili:group:<oid> 行保持只读可按 session_id 直接查询，数据零丢失零篡改
+        self.assertEqual(self.store.count_session_messages(legacy_bili_group_sid), 4)
+        legacy_rows = self.store.get_recent_messages(legacy_bili_group_sid, limit=10)
+        self.assertEqual(len(legacy_rows), 4)
+        self.assertEqual(legacy_rows[0].session_id, legacy_bili_group_sid)
+        self.assertIn("历史B站group格式公域评论", legacy_rows[0].content)
+
+        # 3) LearningScheduler.record_group_learning_activity 彻底排除 dm / feed / thread / 历史 bilibili:group:*
+        fake_brain: Any = SimpleNamespace(
+            _interest_pending_msgs={},
+            _knowledge_pending_msgs={},
+        )
+        scheduler = LearningScheduler(fake_brain)
+        for sid, _, _, _ in excluded_sessions:
+            scheduler.record_group_learning_activity(sid, "公域或私聊文本不应计入长期学习")
+        self.assertEqual(fake_brain._interest_pending_msgs, {})
+        self.assertEqual(fake_brain._knowledge_pending_msgs, {})
+
+        scheduler.record_group_learning_activity(qq_group_sid, "真正的QQ群聊发言")
+        self.assertEqual(fake_brain._interest_pending_msgs, {qq_group_sid: 1})
+        self.assertEqual(fake_brain._knowledge_pending_msgs, {qq_group_sid: 1})
+
+        # 4) ProfileGrowthService.maybe_schedule 与 grow_session 同样仅允许非公域 SessionKind.GROUP
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text(
+                "AUTO_PROFILE_GROWTH=true\nPROFILE_GROWTH_INTERVAL=15\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env_path)
+            cfg.profile_growth_interval = 2
+            scheduled_coros: list[Any] = []
+            llm_extract_calls: list[str] = []
+
+            class _StubGrowthLLM:
+                async def extract_profiles_and_relations(self, **kwargs: Any) -> dict[str, Any]:
+                    llm_extract_calls.append(str(kwargs.get("session_id", "")))
+                    return {"profiles": [], "relations": []}
+
+            def _capture_task(coro: Any) -> None:
+                scheduled_coros.append(coro)
+
+            growth = ProfileGrowthService(
+                cfg=cfg,
+                memory=self.store,
+                llm=cast(GeminiLLM, _StubGrowthLLM()),
+                spawn_task=_capture_task,
+            )
+
+            for sid, _, _, _ in excluded_sessions:
+                growth.maybe_schedule(sid)
+                res = await growth.grow_session(sid, manual=True)
+                self.assertEqual(res, (0, 0, 0))
+
+            self.assertEqual(scheduled_coros, [])
+            self.assertEqual(llm_extract_calls, [])
+
+            # 非公域 QQ 群聊（补足 3 条消息以过 manual 阈值）可正常触发调度与提炼
+            self.store.save_message(
+                session_id=qq_group_sid,
+                message_id="qg-3",
+                user_id="qq:user:20001",
+                nickname="群友甲",
+                role="user",
+                content="非公域群聊有效讨论 3",
+                created_at=base_ts + 30,
+            )
+            growth.maybe_schedule(qq_group_sid)
+            self.assertEqual(len(scheduled_coros), 1)
+            for coro in scheduled_coros:
+                coro.close()
+            manual_res = await growth.grow_session(qq_group_sid, manual=True)
+            self.assertEqual(manual_res, (0, 0, 3))
+            self.assertEqual(llm_extract_calls, [qq_group_sid])
 
 
 if __name__ == "__main__":
