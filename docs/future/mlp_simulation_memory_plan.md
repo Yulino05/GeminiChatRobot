@@ -382,6 +382,8 @@ MLP 超时 / 异常 / NaN / 错配  → 对应 Legacy 规则评分器（打印�
 
 本节不另设独立排期。MLP 工作包服从运行时治理计划的统一 Phase 0 – Phase 9：
 
+版本归属与顶层总纲一致：v0.6.1 对应 Phase 0 – Phase 3，v0.6.2 对应 Phase 4 – Phase 6，v0.6.3 对应 Phase 7 – Phase 9。Soma（中文代号“灵枢”）仅作为 v0.7.0 发布代号，不用于 v0.6.x 施工。
+
 * **Phase 5**：落地共享感知帧、配置驱动的句向量编码、MLP-A、影子埋点和 `provocation` 风险信号，保持零业务写入。
 * **Phase 6**：把双时间尺度情绪接入最小 Reducer，并验收迟滞、全局注意力和 `INTERNAL_TICK`。
 * **Phase 7**：依次接入 `realtime_group`（QQ）、`passive_consume`（B 站）和 `public_comment`（B 站），每种模式独立回退。

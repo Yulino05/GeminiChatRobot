@@ -330,6 +330,8 @@ skills / actions
 
 完整跨平台细则收口于顶层设计纲领。本排期只安排 QQ 与 B 站，其他平台只保留 `ChannelProfile` 和 `scope_id` 的未来扩展约定，不建立实施 Phase。
 
+本排期拆分为三个维护版本：v0.6.1 交付 Phase 0 – Phase 3，v0.6.2 交付 Phase 4 – Phase 6，v0.6.3 交付 Phase 7 – Phase 9。Soma（中文代号“灵枢”）仅在 v0.7.0 发布时使用，不提前用于施工版本。
+
 1. **Phase 0，协议与基线冻结**
    - 固定 `scope_id`、`ChannelProfile`、能力枚举、标准化平台风险事件、单向隐私膜和 `id_snapshot.md` 只读规则。
    - 建立同会话乱序、取消、超时、公共频道和数据库异常的离线回放。
