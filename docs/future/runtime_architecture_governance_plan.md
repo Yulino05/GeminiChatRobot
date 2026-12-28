@@ -339,7 +339,7 @@ skills / actions
    - 完成统一能力门禁、SSRF 防护、doctor 和隐私扫描基础。
 3. **Phase 2，顺序提交与迁移底座**
    - 建立入站序号、有序提交、等待预算、取消释放和阶段观测。
-   - 建立 schema 迁移、SQLite backup、dirty 集合和恢复框架，只迁移本阶段的运行时状态表，不提前迁移 `media_cache` 或新记忆表。
+   - 建立 schema 迁移、SQLite backup、dirty 集合和恢复框架，明确并迁移本阶段运行时状态表 `scope_simulation_state`，不提前迁移 `media_cache` 或新记忆表。
 4. **Phase 3，B 站官方摘要读取与 `media_cache` 迁移**
    - 接入 B 站官方摘要 DTO、章节和字幕来源，转换为中立 `VideoReport`。
    - 只在本阶段迁移 `media_cache`，保持 `video:bili:<bvid>` 和时间线引用契约。
@@ -348,6 +348,7 @@ skills / actions
    - 接入评论接口的标准化检测、线程归属、dry-run、人工审批、严格白名单和发布门禁。
    - 在 Phase 5 的 `provocation` 信号与 Phase 7 的 `public_comment` 策略就位前，发评只能处于 `dry-run`、人工审批或严格白名单模式。
    - 将 412、429、验证码和风险拒绝转换为 reducer 事件，补充公域止损事件。
+   - 建立 `public_experience_log` 的最小评论去重、线程止损和风险审计记录，正式脱敏经历回流放到 Phase 8。
 6. **Phase 5，神经底座与 MLP-A**
    - 接入 `PerceptionFrame`、可选句向量编码和 MLP-A。
    - 允许 B 站公域执行兴趣匹配和 `provocation` 风险筛查，使用强情绪阻尼，不读取私域记忆，不写入私域关系。
@@ -359,7 +360,7 @@ skills / actions
    - 每种模式独立维护特征、模型产物、埋点、配额、延迟范围和回退路径。
    - 本阶段验收后清理被替换的旧节奏写入分支。通用公开渠道仍然没有主动发评能力。
 9. **Phase 8，记忆与 P1 睡眠巩固**
-   - 统一迁移 `relation_state`、`context_windows`、`memory_candidates`、`deep_memories` 和 `prospective_notes`。
+   - 统一迁移 `relation_state`、`context_windows`、`memory_candidates`、`deep_memories`、`prospective_notes` 和 `public_experience_log`，所有候选表使用 `scope_id`。
    - 完成候选、人工确认、受控晋升、过期、撤回和单向公共经历回流。
    - 本阶段验收后清理被替换的旧记忆写入分支。
 10. **Phase 9，最终兼容门面与废弃项清理**

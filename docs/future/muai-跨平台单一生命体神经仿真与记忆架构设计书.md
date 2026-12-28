@@ -1,7 +1,7 @@
 # MUAI 跨平台单一生命体神经仿真与记忆架构设计书
 
 > **架构定位**：服务于 **MUAI（Multi-platform Unified Agent Interface）——基于 Google Gemini API 的单一生命体跨平台陪伴机器人**。\
-> **文档性质**：全新统一的全局演进架构蓝图，原生兼容高频兴趣 IM（QQ）、半开放熟人社交（微信）与开放视频平台（B 站 / 抖音刷视频与发评论）。\
+> **文档性质**：全新统一的全局演进架构蓝图，当前施工聚焦高频兴趣 IM（QQ）与开放视频平台（B 站刷视频与发评论）。其他平台只在第三章未来平台扩展预留中保留契约。\
 > **施工原则**：严格按 Phase 逐阶段交付；每阶段均可独立离线验收与一键回滚，不破坏现有确定性安全护栏与 `memory.db` 契约。\
 > **创建日期**：2026-12-28
 
@@ -11,7 +11,7 @@
 
 过去将“拟人增强”局限在单一群聊管线、并用简单布尔值一刀切屏蔽公域的做法，会让多平台系统割裂为“QQ 拟人引擎 + 外挂视频脚本”。本架构的核心思想，是建立一套**与具体平台解耦的单一生命体内核**，通过三条铁律实现真正的跨平台统一：
 
-1. **灵魂与底盘全局唯一（Shared Single Lifeform）**：全系统仅维护一套双时间尺度情绪与精力底盘（`StateEngine`）、一个全局注意力焦点（`AttentionState`）、一个共享的本地中文句向量底座（`OnnxSentenceEncoder`）以及统一的 P1 休眠巩固事务。无论在 QQ 唠嗑、微信回消息还是刷抖音/B 站，背后都是同一个有情绪惯性、有精力极限的生命体。
+1. **灵魂与底盘全局唯一（Shared Single Lifeform）**：全系统仅维护一套双时间尺度情绪与精力底盘（`StateEngine`）、一个全局注意力焦点（`AttentionState`）、一个共享的本地中文句向量底座（`OnnxSentenceEncoder`）以及统一的 P1 休眠巩固事务。当前施工覆盖 QQ 与 B 站，未来平台通过同一生命体内核接入。
 2. **交互策略按渠道画像分叉（Forked by `ChannelProfile`）**：内核绝不写死平台名，而是由各平台 Adapter 注入不可变的 `ChannelProfile` 能力与风控画像。高频群聊、半开放熟人聊天、短视频内向消费、公域发评论共用同一条控制主干，但在节律模型、情绪阻尼、延迟区间与配额上自动分叉。
 3. **社交圈与隐私实行单向膜隔离（Unidirectional Privacy Membrane）**：不同平台的社交关系、群聊记忆与前瞻小纸条按命名空间 `scope_id` 彻底物理隔离；**公域刷视频与发评产生的脱敏经历可单向滋养私域聊天，私域与主人信息绝不允许倒灌公域**。
 
@@ -30,7 +30,7 @@
 
 ```text
 [多端感官与内源入口]
-  QQ 群/私聊  |  微信群/私聊/朋友圈  |  B 站/抖音刷视频与评论  |  定时时钟 (INTERNAL_TICK)
+  QQ 群/私聊  |  B 站刷视频与评论  |  定时时钟 (INTERNAL_TICK)
                                         │
                   (薄 Adapter 注入标准化 RuntimeEvent + ChannelProfile)
                                         ▼
@@ -41,7 +41,7 @@
 [Layer 2: 全局共享感知服务 (0-Token 本地底座)]
   PerceptionFrame (单次构建，向下游广播)
     ├── 清洗文本 + 词面统计
-    ├── 可选 OnnxSentenceEncoder (冻结 bge-small-zh-v1.5 INT8, 512d, CPU 5-15ms)
+    ├── 可选 OnnxSentenceEncoder (配置与元数据声明维度 D, CPU 5-15ms)
     └── 当前 scope 关系快照 (公域置空) + 全局注意力负载 (attention_load)
                                         │
                                         ▼
@@ -81,7 +81,7 @@
 
 ### 3.1 `ChannelProfile` 能力与风控画像
 
-废弃二元布尔值 `is_public_channel`，改由各平台 Adapter 在入站时注入不可变 `ChannelProfile`。核心层只认能力字段，不认平台名：
+`is_public_channel` 在过渡期继续作为兼容性的公共频道硬门禁，由各平台 Adapter 在入站时注入不可变 `ChannelProfile` 承接更细的能力画像，并在全部调用方迁移完成后逐步退场。核心层只认能力字段，不认平台名：
 
 ```python
 from dataclasses import dataclass
@@ -92,10 +92,10 @@ class ChannelProfile:
     interaction_mode: str              # "realtime_group" | "semi_open_im" | "semi_open_feed"
                                        # | "passive_consume" | "public_comment"
     risk_tier: str                     # "low" | "medium" | "strict"
-    supports_stickers: bool            # 抖音/B站评论等纯文本渠道为 False
+    supports_stickers: bool            # 纯文本公开评论渠道为 False
     allow_proactive_interject: bool    # 是否允许主动插话或主动发评
-    allow_online_residual: bool        # 微信与公域强制 False
-    affect_mood_cap: float             # 单次快情绪注入硬上限 (如 QQ 6.0 / 微信 4.0 / 公域 1.5)
+    allow_online_residual: bool        # 半开放渠道与公域强制 False
+    affect_mood_cap: float             # 单次快情绪注入硬上限（QQ、B 站公域分别配置）
     provocation_block_threshold: float # 高争议/引战直接静默熔断阈值 (公域更严格)
     delay_bounds: tuple[float, float]  # 响应延迟合法区间 (秒)
     max_thread_turns: int | None       # 单楼/单帖最大互动轮次 (公域止损，如 2；IM 可为 None)
@@ -104,22 +104,31 @@ class ChannelProfile:
     memory_write_scope: str            # "full_private" | "scope_only" | "experience_only"
 ```
 
+Adapter 只负责平台协议、签名、限速、风险事实检测和执行结果上报。核心 Reducer 与 `PublishGate` 统一负责冷却、平台日配额、`MAX_THREAD_TURNS` 单楼止损、风险状态和最终发布决策。
+
 ### 3.2 四类典型场景的能力映射矩阵
 
 | 平台场景 | `interaction_mode` | MLP-A 职责与情绪限幅 | 节律策略与延迟 | 状态机与风控约束 | 记忆读写权限 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **QQ 群聊** | `realtime_group` | 全开（含 14 桶表情），`affect_mood_cap=6.0` | `IM_MLP-B` + 可选有界残差，延迟 $0.8\text{--}12\text{ s}$ | `WAIT_FOLLOWUP` + 群动作预算 | 读写本群上下文、关系、深层与前瞻记忆 |
-| **微信群 / 私聊** | `semi_open_im` | 情绪与语境开启，表情按能力开关，`affect_mood_cap=4.0` | 受限 `IM_MLP-B`（禁用残差），延迟 $3.0\text{--}35\text{ s}$ | 严格日配额 + 强冷却，严控封号风险 | 读写本微信会话记忆（与 QQ 物理隔离） |
-| **B 站 / 抖音刷视频** | `passive_consume` | 语义兴趣共鸣 + 微幅情绪回流，`affect_mood_cap=2.0` | 浏览节奏控制，不占发评配额 | 消耗精力并抬高 `attention_load` | 仅写入脱敏个人观看经历 |
-| **B 站 / 抖音发评论与回复** | `public_comment` | 兴趣共鸣 + **高 `provocation` 一票否决**，`affect_mood_cap=1.5` | `PublicCommentPacing`（禁用残差），停留 $20\text{--}180\text{ s}$ | 平台日配额 + 412/频控指数退避 + 单楼 $\le 2$ 轮止损 | **禁读一切私域/关系/前瞻记忆**；仅写去重审计与脱敏经历 |
+| **B 站刷视频** | `passive_consume` | 语义兴趣共鸣 + 微幅情绪回流，`affect_mood_cap=2.0` | 浏览节奏控制，不占发评配额 | 消耗精力并抬高 `attention_load` | 仅写入脱敏个人观看经历 |
+| **B 站发评论与回复** | `public_comment` | 兴趣共鸣 + **高 `provocation` 一票否决**，`affect_mood_cap=1.5` | `PublicCommentPacing`（禁用残差），停留 $20\text{--}180\text{ s}$ | 平台日配额 + 412/频控指数退避 + 单楼 $\le 2$ 轮止损 | **禁读一切私域/关系/前瞻记忆**；仅写去重审计与脱敏经历 |
 
 ### 3.3 全局命名空间 `scope_id` 规范
 
 所有持久化表与状态快照的 `scope_id` 强制带平台与类型前缀，禁止任何隐式跨平台身份合并：
 
-* `qq:group:<id>` / `qq:private:<id>`
-* `wx:group:<id>` / `wx:private:<id>` / `wx:moments`
+* `qq:group:<id>` / `qq:dm:<id>`
+* `wx:group:<id>` / `wx:dm:<id>` / `wx:moments`（未来平台扩展预留）
 * `bili:feed` / `bili:comment:<oid>`
+
+### 3.4 未来平台扩展预留
+
+微信、抖音和其他平台只在本节保留契约预留，不进入当前 Phase 0 – Phase 9 施工排期。未来 Adapter 需要复用 `ChannelProfile`、规范化 `scope_id`、核心 Reducer、能力门禁和 `PublishGate`，平台 DTO、认证、线程字段和风控事实仍留在各自 integration 与 Adapter。
+
+预留示例：
+
+* `wx:group:<id>` / `wx:dm:<id>` / `wx:moments`
 * `dy:feed` / `dy:comment:<aweme_id>`
 
 ---
@@ -147,7 +156,7 @@ class PerceptionFrame:
     scope_id: str
     profile: ChannelProfile
     cleaned_text: str
-    embedding: tuple[float, ...] | None    # 512d 或 None (降级态)
+    embedding: tuple[float, ...] | None    # 由配置与模型元数据声明的 D 维或 None (降级态)
     lexical_features: tuple[float, ...]
     relation: RelationSnapshot | None      # 公域强制为 None
     attention_load: float                  # [0.0, 1.0]
@@ -188,7 +197,7 @@ class MemoryScore:
 ### 4.2 三大 Scorer 的全局分工
 
 1. **MLP-A（`AffectScorer`，全平台通用）**：
-   * 结构：`Linear(512+K+R, 64) -> ReLU -> 多任务头`，纯 NumPy 前向。
+   * 结构：`Linear(D+K+R, 64) -> ReLU -> 多任务头`，其中 `D` 由配置与模型元数据声明，纯 NumPy 前向。
    * 私域/半开放 IM 中提供情绪增量、语境分与 14 个日常表情包桶分布（遵守 `low_` $0.25\times$ 降权，不干涉 `_` 规则桶）。
    * 公域视频与评论中作为 **0-Token 兴趣共鸣 + 引战防御滤镜**：若 `provocation >= profile.provocation_block_threshold`，确定性门禁直接静默拦截，不消耗 Gemini Token 也不陷入对线；情绪增量受 `affect_mood_cap` 强阻尼，防止公域喷子污染私域心境。
 2. **MLP-B（`PacingScorer` 策略族，按 `interaction_mode` 隔离）**：
@@ -283,7 +292,7 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 
 * **私域 / 半开放 IM 读取**：固定保留项（当前连发批次、引用提及、权限上下文、最小时间尾部）永不被删除；候选池（滚动摘要、本域正式记忆、本域深层记忆、命中的前瞻小纸条、**以及公域脱敏个人经历线索**）经 `MemoryScorer` 重排后按 Token 预算确定性裁剪。
 * **公域发评读取**：仅允许读取不可变核心人设、公开兴趣标签、全局慢心境（只读）与当前视频/评论楼文本；物理禁止读取任何私聊/群聊、主人记忆、`relation_state`、`prospective_notes` 与 `deep_memories`。
-* **公域出站审查**：`PublishGate` 对所有发往 B 站/抖音的草稿执行确定性脱敏门禁，拦截包含主人称呼、私密群名或违禁词的文本。
+* **公域出站审查**：`PublishGate` 对当前开放平台草稿执行确定性脱敏门禁，拦截包含主人称呼、私密群名或违禁词的文本。
 
 ### 6.2 四层活体记忆与动态遗忘强化
 
@@ -359,22 +368,42 @@ ChatRobot/
 
 ## 八、分阶段施工、替换清理与离线验收
 
-### 8.1 分阶段施工路线（Phase 0 \~ Phase 6）
+### 8.1 统一施工路线（Phase 0 – Phase 9，仅 QQ + B 站）
 
-* **Phase 0：跨平台契约与共享感知底座**
-  * 落地 `ChannelProfile`、`PerceptionFrame`、`numpy_mlp.py`、`features.py` 与按 `interaction_mode` 分桶的脱敏埋点；确立带平台前缀的 `scope_id` 规范。默认零业务行为变更。
-* **Phase 1：Pacing 策略路由与 IM 节奏影子闭环**
-  * 落地 `pacing_scorer.py` 策略路由，优先接入 `realtime_group` 的 MLP-B 影子模式，其他模式（微信、公域发评）挂确定性策略占位。影子挂机 3–5 天确认分布无坍缩、触发率波动在基线 $\pm 25\%$ 内、P99 $< 2\text{ ms}$。
-* **Phase 2：ONNX 句向量、MLP-A 与双时间尺度情绪**
-  * 落地 `onnx_encoder.py`、`affect_scorer.py` 与 `state_math.py` 双尺度情绪方程；打通 B 站/抖音 `CONTENT_CONSUMED` 情绪微幅回流与公域高 `provocation` 熔断测试。验证无 ONNX 环境 100% 通过、编码+前向 P99 $< 25\text{ ms}$。
-* **Phase 3：单一主体仿真状态机与公域止损**
-  * 落地 `reducer.py` 与 `scope_simulation_state`；引入施密特迟滞、全局 `AttentionState`、`INTERNAL_TICK`、公域 412/频控指数退避与 `max_thread_turns` 单楼止损。
-* **Phase 4：单向隐私膜、上下文审计与 `MemoryScorer`**
-  * 扩展 `summaries` 并新增 `context_windows`、`public_experience_log`；接入 `MemoryScorer` 影子评分与单向隐私膜，验证固定保留项零丢失与公域出站脱敏。
-* **Phase 5：活体记忆闭环与 P1 睡眠巩固**
-  * 新增 `relation_state`、`prospective_notes`、`memory_candidates`、`deep_memories` 与 `sleep_consolidation.py`；先人工审批晋升，再放开受控自动晋升。
-* **Phase 6：分步实弹放量与可选有界残差**
-  * 切流顺序：**1. MLP-A 出站配图 -> 2. 公域 `provocation` 熔断与发评停留延迟 -> 3. IM 节奏与延迟抖动 -> 4. 双尺度情绪增量 -> 5. `MemoryScorer` 重排与前瞻呼应 -> 6. 仅在允许渠道开启 `MLP_RESIDUAL_ENABLED`**。
+完整跨平台细则收口于本总纲。当前施工只安排 QQ 与 B 站，微信、抖音和其他平台不建立实施 Phase，仅保留 ChannelProfile、scope_id 和 Adapter 扩展约定。
+
+* **Phase 0：协议与基线冻结**
+  * 固定 `ChannelProfile`、`scope_id`、能力枚举、标准化平台风险事件、单向隐私膜和 `id_snapshot.md` 只读规则。
+  * 建立乱序、取消、超时、公共频道和数据库异常的离线回放。
+* **Phase 1：运行时门禁与 Reducer 最小骨架**
+  * 建立 `core/simulation/reducer.py` 最小实现，先支持冷却、日配额、风险状态和 `MAX_THREAD_TURNS` 单楼止损。
+  * Adapter 只上报平台事实，核心 Reducer 与 `PublishGate` 负责风控决策。
+* **Phase 2：顺序提交与迁移底座**
+  * 建立入站序号、有序提交、等待预算、取消释放、SQLite backup 和迁移恢复框架。
+  * 只迁移本阶段运行时状态表 `scope_simulation_state`，不提前迁移 `media_cache` 或新记忆表。
+* **Phase 3：B 站官方摘要读取与 `media_cache` 迁移**
+  * 接入官方摘要、章节和字幕来源，转换为中立 `VideoReport`。
+  * 仅在本阶段迁移 `media_cache`，保持 `video:bili:<bvid>` 契约。
+* **Phase 4：B 站评论能力安全骨架**
+  * 接入评论检测、线程归属、dry-run、人工审批、严格白名单和标准化风险事件。
+  * 在 Phase 5 的 `provocation` 与 Phase 7 的 `public_comment` 就位前，发评只能使用 dry-run、人工审批或严格白名单。
+  * 追加公域事件和核心止损状态，不让 Adapter 自行维护业务冷却。
+  * 建立 `public_experience_log` 的最小评论去重、线程止损和风险审计记录，正式脱敏经历回流放到 Phase 8。
+* **Phase 5：神经底座与 MLP-A**
+  * 接入 `PerceptionFrame`、配置驱动的句向量编码、MLP-A 和 `provocation` 风险信号。
+  * B 站公域使用强情绪阻尼，物理阻断私域记忆、关系和主人信息。
+* **Phase 6：状态内核扩展**
+  * 在最小 Reducer 上追加双时间尺度情绪、施密特迟滞、全局 `AttentionState` 和 `INTERNAL_TICK`。
+  * 本阶段验收后清理被替换的旧状态写入分支。
+* **Phase 7：策略分叉与 B 站公域发评**
+  * 依次启用 `realtime_group`（QQ）、`passive_consume`（B 站）和 `public_comment`（B 站）。
+  * 本阶段验收后清理被替换的旧节奏写入分支。
+* **Phase 8：记忆与 P1 睡眠巩固**
+  * 统一迁移 `relation_state`、`context_windows`、`memory_candidates`、`deep_memories`、`prospective_notes` 和 `public_experience_log`。
+  * 本阶段验收后清理被替换的旧记忆写入分支。
+* **Phase 9：最终兼容门面与废弃项清理**
+  * 收敛兼容入口，删除无引用旧函数、旧写入路径、重复能力判断和废弃配置。
+  * 保留历史数据库读取和迁移所需的兼容代码，完成最终离线回放和备份恢复验收。
 
 ### 8.2 旧实现替换、清理与回滚纪律
 

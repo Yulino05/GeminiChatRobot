@@ -260,6 +260,7 @@ B 站官方 AI 摘要可以为当前视频模块补充整段摘要、章节时�
 - `media_cache` 继续使用 `video:bili:<bvid>`，B 站专属原始内容只能放在隔离的嵌套 payload 中。
 - 官方摘要读取与 `publish_bili_comment` 是两个独立能力，前者只读，后者继续由 B 站专用适配器控制。
 - 适配器只负责检测平台返回的 412、429、验证码和线程结果，并上报标准化事件，例如 `COMMENT_RISK_BLOCKED`。评论冷却、日配额、单楼轮次和最终发布决策由核心 reducer 与 `PublishGate` 统一处理。
+- 本计划不另定义状态表、记忆表或会话 ID。需要引用 scope 时遵循总纲的 `qq:dm:<id>` 等规范，状态表、`context_windows`、`memory_candidates` 和 `public_experience_log` 的唯一字段定义以总纲和运行时计划为准。
 - 任何失败都不得推进分享标记、时间线水位、已处理状态或业务退避计数。
 
 ### 10.3 替换施工顺序

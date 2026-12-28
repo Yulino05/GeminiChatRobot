@@ -1,6 +1,6 @@
 # MUAI 本地 MLP、拟人仿真状态机与活体记忆架构计划
 
-> **文档定位**：合并并取代原有 `legacy_mlp_plan.md`、`future_local_mlp_memory_plan.md` 与 `future_mlp_simulation_architecture_plan.md`，作为 MUAI 未来拟人化与准数字生命演进的唯一架构蓝图[cite: 1]。  
+> **文档定位**：合并并取代原有 `legacy_mlp_plan.md`、`future_local_mlp_memory_plan.md` 与 `future_mlp_simulation_architecture_plan.md`，作为 MUAI 顶层总纲下的 MLP、仿真状态和活体记忆施工子计划[cite: 1]。
 > **状态**：未来版本候选，按本文替换迁移方案严格逐 Phase 推进，一次仅交付一个 Phase，完成验收前保留可回退入口[cite: 1]。  
 > **总纲优先级**：跨平台 `ChannelProfile`、单向隐私膜、平台 Adapter 与核心风控分工以《MUAI 跨平台单一生命体神经仿真与记忆架构设计书》为唯一事实来源。本计划保留状态、记忆和神经替换步骤，遇到跨平台细则冲突时按总纲执行。
 > **修订日期**：2026-12-28
@@ -33,62 +33,15 @@
 
 ## 二、总体架构与现有模块映射
 
-### 2.1 在线主链路与离线睡眠巩固双循环
+### 2.1 在线链路与顶层主图
 
-```text
-入站消息 (群聊 / 私聊)                  低频时钟 (INTERNAL_TICK)
-        │                                         │
-        ▼                                         │
-[硬门禁前置] 公域物理隔离 / 斜杠指令 / P1休眠 / 黑白名单
-        │ (未短路)                                │
-        ▼                                         │
-[共享感知帧 PerceptionFrame]                      │
-  ├── 清洗文本 + 词面统计                         │
-  ├── 可选 OnnxSentenceEncoder (25MB INT8, 512d)  │
-  └── 当前关系快照 (熟悉度/亲近度/摩擦) + 全局注意力负载
-        │                                         │
-        ├──→ [MLP-A: AffectScorer]                │
-        │      ├── 快情绪/精力/电量受限增量 (tanh) │
-        │      ├── 语境分 (友善/挑衅/热度)         │
-        │      └── 14 桶日常表情包概率             │
-        │               │                         │
-        │               ▼                         │
-        │    [StateEngine 双时间尺度结算]          │
-        │      快情绪衰减 + 慢心境稳态回归          │
-        │               │                         │
-        ├──→ [MLP-B: PacingScorer + 有界分群残差]  │
-        │      ├── reply_probability              │
-        │      ├── delay_seconds (对数正态抖动)    │
-        │      └── pure_sticker_probability       │
-        │               │                         │
-        └───────────────┴─────────────────────────┤
-                                                  ▼
-                      [分层群聊仿真状态机 (纯 Reducer)]
-                        ├── 监听区域: DORMANT / RANDOM_WINDOW / ACTIVE_DIRECT
-                        ├── 社交区域: OBSERVE / ENGAGE / WAIT_FOLLOWUP / COOLDOWN
-                        ├── 安全区域: NORMAL / RATE_LIMITED / MUTED
-                        ├── 资源区域: ENERGETIC / TIRED / RESTING (施密特迟滞)
-                        └── 全局主体: AttentionState (焦点会话 + 剩余带宽)
-                                                  │
-                                                  ▼ (若允许行动)
-                      [上下文换新与活体记忆召回]
-                        ├── 固定保留项: 连发批次 / 引用提及 / 最小时间尾部 / 权限上下文
-                        ├── 候选池: 滚动摘要 / 正式记忆 / 深层记忆 / 命中前瞻小纸条
-                        ├── MemoryScorer 重排 (结合情绪强度与提取强化权重)
-                        └── Token 预算确定性裁剪
-                                                  │
-                                                  ▼
-                                   [确定性 PublishGate]
-                                                  │
-                                                  ▼
-                           LLM 生成 (+ MLP-A 出站配图) / 0-Token 纯表情 / 静默等待
+完整的跨平台在线链路、硬门禁、单向隐私膜、Adapter 边界和 P1 休眠循环以《MUAI 跨平台单一生命体神经仿真与记忆架构设计书》第二章主图为准。本节只保留 MLP 子计划的接入点：
 
-================================================================================
-[离线循环：P1 休眠海马体巩固事务 (无实时延迟影响)]
-  影子埋点与 120s 接话反馈 ──→ 候选记忆去重与规则门控晋升 (memory_candidates → deep_memories)
-                            ──→ 遗忘衰减结算 + 过期前瞻小纸条清理
-                            ──→ [统一 Phase 8 可选末段] 分群有界残差微调 ([-0.15, +0.15])
-```
+- 硬门禁完成后构建一次带 scope_id 与 ChannelProfile 的 PerceptionFrame。
+- MLP-A 提供跨平台的情绪、兴趣和 provocation 信号，公域使用强阻尼。
+- MLP-B 按 `realtime_group`（QQ）、`passive_consume`（B 站）和 `public_comment`（B 站）分叉。
+- StateEngine 与纯 Reducer 负责状态结算，MemoryScorer 只在权限和规则初筛后重排候选。
+- 最终生成、发布、记忆写入和睡眠巩固继续经过确定性门禁和事务边界。
 
 ### 2.2 与现有项目入口的对应关系
 
@@ -123,7 +76,7 @@
 | **`OnnxSentenceEncoder`** | 使用配置指定并由产物元数据校验的冻结句向量模型（经 `asyncio.to_thread` 设 200ms 超时） | 清洗后文本（截断 ≤128 token） | 按模型元数据声明的维度输出 L2 归一化向量；缺失或超时降级为空向量触发 legacy |
 | **`PerceptionFrame`** | 纯内存不可变快照（每条消息构建一次） | 入站事件 + Encoder 向量 + K 维词面统计 + `(scope, user)` 关系快照 + 全局注意力负载 | 向 MLP-A、MLP-B、`MemoryScorer` 广播统一特征视图 |
 | **MLP-A (`AffectScorer`)** | 纯 NumPy `Linear(D+K+R, 64) → ReLU → 多任务头`，其中 `D` 由句向量模型元数据声明 | `D` 维句向量 + 词面统计（长度、标点、是否 `@`、互动词）+ 关系亲近/摩擦分 | `Δfast_mood ∈ [-6, 6]`、`Δenergy ∈ [-3, 3]`、`Δsocial_battery ∈ [-4, 4]`；3 维语境分 `[0, 1]`；14 个日常表情包桶 Softmax（遵循 `low_` 0.25x 降权，不干涉 `_` 规则桶） |
-| **MLP-B (`PacingScorer`)** | 纯 NumPy `Linear(D, 32) → ReLU → 3头` + 可选有界群残差 | 18–24 维纯数值（小时 $\sin/\cos$、距上次发言秒数、近 5 分钟消息密度、兴趣命中分、双尺度情绪与四维状态、是否主人、关系熟悉度、全局注意力占用度、MLP-A 3 维语境分） | `reply_probability ∈ [0, 1]`、`delay_seconds ∈ [0.8, 12.0]`（叠加对数正态抖动）、`pure_sticker_probability ∈ [0, 1]` |
+| **MLP-B (`PacingScorer`)** | 纯 NumPy `Linear(D, 32) → ReLU → 3头` + 可选有界群残差 | 18–24 维纯数值（小时 $\sin/\cos$、距上次发言秒数、近 5 分钟消息密度、兴趣命中分、双尺度情绪与四维状态、是否主人、关系熟悉度、全局注意力占用度、MLP-A 3 维语境分） | `action_probability ∈ [0, 1]`、`delay_seconds` 按 `profile.delay_bounds` 裁剪（叠加对数正态抖动）、`pure_sticker_probability ∈ [0, 1]` |
 | **`MemoryScorer`** | 纯 NumPy 轻量打分网络（可选启用） | 时间距离、跨日跨度、出现次数、`recall_count`、`affect_intensity`、查询词法/语义相关度、引用与同话题信号、冲突数、范围权限 | `relevance_score`、`stability_score`、`promotion_score`、`conflict_score`、`budget_hint`（全为软建议值）[cite: 1] |
 
 ### 3.2 跨模块协议（`src/core/neural/contracts.py`）
@@ -168,8 +121,8 @@ class AffectSignal:
 
 @dataclass(frozen=True)
 class PacingDecision:
-    reply_probability: float       # [0.0, 1.0]
-    delay_seconds: float           # [0.8, 12.0]
+    action_probability: float      # [0.0, 1.0]，回复或公域发评概率
+    delay_seconds: float           # 由 profile.delay_bounds 裁剪
     pure_sticker_probability: float
     residual_applied: float        # 本次生效的分群残差幅值（审计用）
     source: str                    # "mlp" | "legacy"
@@ -196,7 +149,7 @@ class AffectScorer(Protocol):
 
 
 class PacingScorer(Protocol):
-    def decide(self, features: tuple[float, ...], group_residual: tuple[float, float] = (0.0, 0.0)) -> PacingDecision: ...
+    def decide(self, frame: PerceptionFrame, group_residual: tuple[float, float] = (0.0, 0.0)) -> PacingDecision: ...
 
 
 class MemoryScorer(Protocol):
@@ -255,9 +208,9 @@ class MemoryScorer(Protocol):
 
 ### 4.3 单一主体全局注意力（`AttentionState`）
 
-在分群隔离的 `GroupSimulationState` 之上，内存中维护唯一轻量对象 `AttentionState`（不跨群泄露聊天内容，只传递标量负载）：
+在按 `scope_id` 隔离的 `ScopeSimulationState` 之上，内存中维护唯一轻量对象 `AttentionState`（不跨 scope 泄露聊天内容，只传递标量负载）：
 
-* `focused_session_id`：当前正处于 `ACTIVE_DIRECT` 或 `WAIT_FOLLOWUP` 的主焦点会话。
+* `focused_scope_id`：当前正处于 `ACTIVE_DIRECT` 或 `WAIT_FOLLOWUP` 的主焦点 scope。
 * `attention_load` $\in [0.0, 1.0]$：随近期多群并发回复次数或后台浏览任务升高，随 `INTERNAL_TICK` 自然衰减。
 * **效果**：当她在 A 群聊得正热时，B 群收到的 `PerceptionFrame.attention_load` 偏高，MLP-B 自动拉长 `delay_seconds` 并小幅压低非直接点名的插嘴意愿，呈现“同一时间只能专心聊一边”的单一主体活人感，且重启后可无损重置。
 
@@ -266,9 +219,10 @@ class MemoryScorer(Protocol):
 状态演化严格收口为无副作用纯函数[cite: 1]：
 
 ```python
-new_group_state, new_attention, decision = reduce_simulation_state(
-    group_state=current_group_state,
+new_scope_state, new_attention, decision = reduce_simulation_state(
+    scope_state=current_scope_state,
     attention=current_attention,
+    profile=channel_profile,
     event=event,
     now_monotonic=now,
 )
@@ -278,6 +232,7 @@ new_group_state, new_attention, decision = reduce_simulation_state(
 
 ```text
 MESSAGE_RECEIVED / DIRECT_MENTIONED / BOT_REPLIED / FOLLOWUP_RECEIVED
+CONTENT_CONSUMED / PUBLIC_REPLY_RECEIVED / COMMENT_POSTED / COMMENT_RISK_BLOCKED
 WINDOW_EXPIRED / COOLDOWN_EXPIRED / QUOTA_EXHAUSTED
 ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 ```
@@ -339,12 +294,13 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 | 表名 | 类型 | 核心字段 | 用途与边界 |
 | :--- | :--- | :--- | :--- |
 | `summaries` | 扩展 | `covered_start_id`, `covered_end_id`, `estimated_tokens`, `model_name`, `model_version`, `prompt_version`, `source_hash`, `status` (`active`/`superseded`/`failed`) | 摘要水位与幂等审计 |
-| `context_windows` | 新增 | `id`, `session_id`, `start_message_id`, `end_message_id`, `input_token_estimate`, `selected_message_ids`, `selected_summary_ids`, `ranker_name`, `ranker_version`, `created_at` | 上下文选择审计（不存未脱敏全量 Prompt） |
-| `memory_candidates` | 新增 | `id`, `session_id`, `user_id`, `category`, `content`, `source_message_ids`, `source_memory_ids`, `confidence`, `affect_intensity`, `stability_score`, `promotion_score`, `conflict_score`, `model_name`, `model_version`, `feature_version`, `status`, `expires_at`, `created_at`, `updated_at` | 深层记忆晋升暂存队列 |
+| `context_windows` | 新增 | `id`, `scope_id`, `start_message_id`, `end_message_id`, `input_token_estimate`, `selected_message_ids`, `selected_summary_ids`, `ranker_name`, `ranker_version`, `created_at` | 上下文选择审计（不存未脱敏全量 Prompt） |
+| `memory_candidates` | 新增 | `id`, `scope_id`, `user_id`, `category`, `content`, `source_message_ids`, `source_memory_ids`, `confidence`, `affect_intensity`, `stability_score`, `promotion_score`, `conflict_score`, `model_name`, `model_version`, `feature_version`, `status`, `expires_at`, `created_at`, `updated_at` | 深层记忆晋升暂存队列 |
 | `deep_memories` | 新增 | `id`, `scope_id`, `category`, `content`, `source_memory_ids`, `affect_intensity`, `recall_count`, `stability_score`, `last_confirmed_at`, `model_name`, `model_version`, `feature_version`, `status`, `expires_at`, `created_at`, `updated_at` | 可追溯、可撤回的跨时间深层记忆 |
 | `prospective_notes` | 新增 | `id`, `scope_id`, `target_user_id`, `topic_hint`, `content`, `source_message_id`, `status` (`pending`/`done`/`expired`/`retracted`), `expires_at`, `created_at`, `updated_at` | 受控前瞻小纸条（按群隔离、自动过期） |
 | `relation_state` | 新增/扩展 | `scope_id`, `user_id`, `familiarity`, `affinity`, `recent_friction`, `interaction_count`, `last_interacted_at`, `updated_at` | 分人关系标量（供 MLP-A/B 感知亲疏） |
-| `group_simulation_state` | 新增 | `scope_id`, `listening_mode`, `social_mode`, `safety_mode`, `resource_mode`, `action_budget`, `cooldown_until`, `residual_reply`, `residual_sticker`, `state_version`, `updated_at` | 分群状态快照与有界残差持久化（静默环形缓存仍仅驻内存）[cite: 1] |
+| `public_experience_log` | 新增 | `id`, `platform`, `target_id`, `summary`, `affect_tag`, `thread_turns`, `risk_status`, `expires_at`, `created_at` | Phase 4 建立评论去重与止损审计，Phase 8 迁移为正式脱敏经历回流表 |
+| `scope_simulation_state` | 新增 | `scope_id`, `listening_mode`, `social_mode`, `safety_mode`, `resource_mode`, `action_budget`, `cooldown_until`, `residual_reply`, `residual_sticker`, `state_version`, `updated_at` | 分域状态快照与有界残差持久化（静默环形缓存仍仅驻内存）[cite: 1] |
 
 ### 6.2 拟定目录与文件清单
 
@@ -393,7 +349,7 @@ ChatRobot/
 
 * **只读冷启动抽取**：`tools/ml_export_samples.py` 强制通过 `sqlite3.Connection.backup()` 拷贝临时只读副本提取历史样本，绝不锁写生产 `memory.db`。
 * **MLP-B 样本（500–1500 条隐式反馈 + 50 条边界精标）**：以“机器人发言后 120 秒内是否产生群友自然接话或互动”为正负隐式标签；严禁直接拿旧规则 `if/else` 的输出当标签拟合，避免复制僵硬规则。
-* **MLP-A 样本（250–400 条精标多任务样本）**：覆盖夸奖哄人、玩梗互动、求助分享、吐槽抱怨、轻度调侃、踩雷冒犯与 14 个日常表情包桶，依托 512 维中文句向量先验，每类 20–30 条高质量样本即可稳健泛化。
+* **MLP-A 样本（250–400 条精标多任务样本）**：覆盖夸奖哄人、玩梗互动、求助分享、吐槽抱怨、轻度调侃、踩雷冒犯与 14 个日常表情包桶，依托配置和模型元数据声明维度 `D` 的中文句向量先验，每类 20–30 条高质量样本即可稳健泛化。
 * **过拟合与特征漂移约束**：隐藏层锁定宽度（32 / 64），启用 `Dropout(0.2–0.3)` + `Weight Decay(1e-2)` + 5 折交叉验证早停；所有 `tools/ml_train_*.py` 必须直接导入 `src/core/neural/features.py`，确保训练与线上特征 100% 一致[cite: 1]。
 
 ### 7.2 降级链与隐私边界
