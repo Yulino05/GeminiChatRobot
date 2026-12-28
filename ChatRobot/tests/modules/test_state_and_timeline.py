@@ -29,7 +29,13 @@ _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"极其猫|及其猫|暮暮|糖猫")
 
 
 class TestStateAndTimeline(unittest.TestCase):
-    def _make_engine(self, tmp_dir: str, seed: int = 42) -> tuple[MemoryStore, StateEngine]:
+    def _make_engine(
+        self,
+        tmp_dir: str,
+        seed: int = 42,
+        *,
+        state_kernel_mode: str = "dual_scale",
+    ) -> tuple[MemoryStore, StateEngine]:
         preset = preview_fixture_persona(Path(tmp_dir) / "instances")
         store = MemoryStore(Path(tmp_dir) / "memory.db")
         try:
@@ -38,6 +44,7 @@ class TestStateAndTimeline(unittest.TestCase):
                 knobs=preset.knobs,
                 cue_overrides=preset.cue_overrides,
                 rng=random.Random(seed),
+                state_kernel_mode=state_kernel_mode,
             )
             return store, engine
         except Exception:
@@ -107,7 +114,7 @@ class TestStateAndTimeline(unittest.TestCase):
 
     def test_two_hour_silence_rebound_toward_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            store, engine = self._make_engine(td)
+            store, engine = self._make_engine(td, state_kernel_mode="legacy")
             try:
                 st = engine.get_state()
                 st.mood = 25.0  # 远低于夹具基线 65.0
@@ -116,7 +123,7 @@ class TestStateAndTimeline(unittest.TestCase):
                 engine.save_state(st)
 
                 rebounded = engine.advance_time(1_700_000_000 + 7200, local_hour=14)
-                # 2 小时半衰期，情绪应明显回弹约一半（25 -> ~45）
+                # legacy 模式：2 小时半衰期，情绪应明显回弹约一半（25 -> ~45）
                 self.assertAlmostEqual(rebounded.mood, 45.0, delta=1.0)
                 self.assertGreater(rebounded.social_battery, 50.0)
             finally:
@@ -252,7 +259,8 @@ class TestStateAndTimeline(unittest.TestCase):
                 # 校准写入低落线索后，安静短消息命中 P6
                 st.social_battery = 80.0
                 st.energy = 80.0
-                st.mood = 55.0
+                st.mood_slow = 55.0
+                st.mood_fast = 0.0
                 engine.save_state(st)
                 engine.apply_reflection_calibration(
                     tomorrow_mood_shift=-1,
@@ -501,6 +509,7 @@ class TestStateAndTimeline(unittest.TestCase):
                 reloaded = StateEngine(store.db, knobs=engine.knobs).get_state()
                 self.assertAlmostEqual(reloaded.mood_fast, -12.5)
                 self.assertAlmostEqual(reloaded.mood_slow, 68.5)
+                self.assertAlmostEqual(reloaded.mood, 56.0)
                 self.assertEqual(reloaded.activity_mode_since, 1_700_123_456)
 
                 # 验证上下界钳制：mood_fast [-20, 20]、mood_slow [0, 100]、activity_mode_since >= 0

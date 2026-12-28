@@ -543,7 +543,8 @@ class TestRiskReducer(unittest.TestCase):
             self.assertEqual(asdict(g_in), g_snapshot)
             self.assertEqual(asdict(t_in), t_snapshot)
 
-        # AST 守卫：core/simulation/ 无 adapters/integrations/time/random 导入，且不含平台原生字段名
+        # AST 守卫：core/simulation/ 无 adapters/integrations/random 导入及平台原生字段名；
+        # 除使用单调时钟默认参数的 attention.py 外，其余纯归约模块严禁导入隐式时钟 time。
         py_files = sorted(_SIMULATION_DIR.glob("*.py"))
         self.assertGreaterEqual(len(py_files), 2)
         for path in py_files:
@@ -551,6 +552,9 @@ class TestRiskReducer(unittest.TestCase):
             self.assertIsNone(
                 _FORBIDDEN_BILI_FIELD_RE.search(source),
                 f"{path.name} 不得出现 B 站原生字段标识符",
+            )
+            forbidden_clock_or_rng = (
+                {"random"} if path.name == "attention.py" else {"time", "random"}
             )
             tree = ast.parse(source, filename=str(path))
             for node in ast.walk(tree):
@@ -571,7 +575,7 @@ class TestRiskReducer(unittest.TestCase):
                     )
                     self.assertNotIn(
                         mod,
-                        {"time", "random"},
+                        forbidden_clock_or_rng,
                         f"{path.name} 纯函数内核不得导入非确定性/隐式时钟模块: {mod}",
                     )
 

@@ -232,7 +232,8 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
             try:
                 base_ts = 1_700_000_000
                 st = engine.get_state()
-                st.mood = 50.0
+                st.mood_slow = 50.0
+                st.mood_fast = 0.0
                 st.satiety = 96.0
                 st.satiety_updated_at = base_ts
                 engine.save_state(st)
@@ -252,7 +253,8 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
 
                 # 连续投喂刷 mood 必须受 MAX_GROUP_WINDOW_MOOD_DELTA 限幅保护
                 st = engine.get_state()
-                st.mood = 50.0
+                st.mood_slow = 50.0
+                st.mood_fast = 0.0
                 st.satiety = 10.0
                 st.satiety_updated_at = base_ts + 10
                 engine.save_state(st)
@@ -290,7 +292,8 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 st.satiety_updated_at = base_ts
                 st.energy = 80.0
                 st.social_battery = 80.0
-                st.mood = 65.0
+                st.mood_slow = 65.0
+                st.mood_fast = 0.0
                 engine.save_state(st)
 
                 normal_sig = PhysicalSignal(

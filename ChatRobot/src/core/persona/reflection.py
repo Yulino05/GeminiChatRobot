@@ -188,10 +188,14 @@ class ReflectionService:
         ts = int(now_ts if now_ts is not None else time.time())
         st = self.state_engine.get_state()
 
-        if not force and not should_run_reflection(st.last_reflection_ts, ts, trigger_hour=trigger_hour):
+        if not force and not should_run_reflection(
+            st.last_reflection_ts, ts, trigger_hour=trigger_hour
+        ):
             return None
 
-        window_start = max(st.last_reflection_ts, ts - 86400) if st.last_reflection_ts > 0 else ts - 86400
+        window_start = (
+            max(st.last_reflection_ts, ts - 86400) if st.last_reflection_ts > 0 else ts - 86400
+        )
         day_events = [
             ev
             for ev in self.timeline.get_events_between(window_start, ts, limit=50)
@@ -201,9 +205,7 @@ class ReflectionService:
 
         # 当日无新事件且无新对话摘要：0 Token 跳过
         if not day_events and not clean_summaries:
-            st.last_reflection_ts = ts
-            st.updated_at = ts
-            self.state_engine.save_state(st)
+            self.state_engine.mark_reflection_completed(ts)
             return None
 
         if self._llm_caller is None:
@@ -231,20 +233,30 @@ class ReflectionService:
             return None
 
         raw_shift = raw.get("tomorrow_mood_shift", 0)
-        if isinstance(raw_shift, bool) or not isinstance(raw_shift, int) or raw_shift not in VALID_MOOD_SHIFTS:
+        if (
+            isinstance(raw_shift, bool)
+            or not isinstance(raw_shift, int)
+            or raw_shift not in VALID_MOOD_SHIFTS
+        ):
             shift = 0
         else:
             shift = raw_shift
 
         raw_signal = raw.get("owner_signal")
-        owner_signal = str(raw_signal).strip()[:120] if isinstance(raw_signal, str) and raw_signal.strip() else None
+        owner_signal = (
+            str(raw_signal).strip()[:120]
+            if isinstance(raw_signal, str) and raw_signal.strip()
+            else None
+        )
 
         diary = str(raw.get("diary") or "").strip()[:280]
         if not diary:
             return None
 
         raw_hook = raw.get("tomorrow_hook")
-        tomorrow_hook = str(raw_hook).strip()[:60] if isinstance(raw_hook, str) and raw_hook.strip() else None
+        tomorrow_hook = (
+            str(raw_hook).strip()[:60] if isinstance(raw_hook, str) and raw_hook.strip() else None
+        )
 
         # 慢语义校准写回 state.py（含限幅 tomorrow_mood_bias 与次日 P6 低落线索）
         self.state_engine.apply_reflection_calibration(
@@ -282,7 +294,9 @@ class ReflectionService:
         ts = int(now_ts if now_ts is not None else time.time())
         st = self.state_engine.get_state()
 
-        if not force and not should_run_drift_check(st.last_drift_check_ts, ts, interval_days=interval_days):
+        if not force and not should_run_drift_check(
+            st.last_drift_check_ts, ts, interval_days=interval_days
+        ):
             return None
 
         diaries = self.timeline.get_events_between(
@@ -292,9 +306,7 @@ class ReflectionService:
             limit=14,
         )
         if not diaries or self._llm_caller is None:
-            st.last_drift_check_ts = ts
-            st.updated_at = ts
-            self.state_engine.save_state(st)
+            self.state_engine.mark_drift_check_completed(ts)
             return None
         if self._last_error_ts > 0 and (ts - self._last_error_ts) < self._error_cooldown_seconds:
             return None
@@ -328,7 +340,9 @@ class ReflectionService:
         if drift_tag not in VALID_DRIFT_TAGS:
             drift_tag = "none"
         raw_note = raw.get("drift_note")
-        drift_note = str(raw_note).strip()[:120] if isinstance(raw_note, str) and raw_note.strip() else None
+        drift_note = (
+            str(raw_note).strip()[:120] if isinstance(raw_note, str) and raw_note.strip() else None
+        )
 
         ev_id: int | None = None
         if has_drift and drift_tag != "none" and drift_note:
@@ -341,10 +355,7 @@ class ReflectionService:
                 timestamp=ts,
             )
 
-        st = self.state_engine.get_state()
-        st.last_drift_check_ts = ts
-        st.updated_at = ts
-        self.state_engine.save_state(st)
+        self.state_engine.mark_drift_check_completed(ts)
 
         return DriftCheckResult(
             has_drift=has_drift and drift_tag != "none",

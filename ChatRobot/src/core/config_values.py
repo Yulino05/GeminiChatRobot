@@ -184,6 +184,7 @@ def _parse_qq_adapter_impl(raw: str, fallback: str = "modular") -> str:
 
 _VALID_LLM_PROVIDERS: frozenset[str] = frozenset({"gemini", "openai_compat"})
 _VALID_RISK_KERNEL_MODES: frozenset[str] = frozenset({"shadow", "active"})
+_VALID_STATE_KERNEL_MODES: frozenset[str] = frozenset({"dual_scale", "legacy"})
 
 
 def _parse_llm_provider(raw: str, fallback: str) -> str:
@@ -212,6 +213,22 @@ def _parse_risk_kernel_mode(raw: str, fallback: str = "shadow") -> str:
         return value
     logger.warning(
         ".env 中 RISK_KERNEL_MODE=%r 无效（可选 shadow/active），保留旧值 %s",
+        raw,
+        fallback,
+    )
+    return fallback
+
+
+def _parse_state_kernel_mode(raw: str, fallback: str = "dual_scale") -> str:
+    """解析状态内核运行模式（dual_scale / legacy，支持热重载）。"""
+
+    value = (raw or "").strip().lower()
+    if not value:
+        return fallback
+    if value in _VALID_STATE_KERNEL_MODES:
+        return value
+    logger.warning(
+        ".env 中 STATE_KERNEL_MODE=%r 无效（可选 dual_scale/legacy），保留旧值 %s",
         raw,
         fallback,
     )

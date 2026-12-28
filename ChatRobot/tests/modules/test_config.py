@@ -146,6 +146,78 @@ class TestConfigHotReload(unittest.TestCase):
             self.assertTrue(cfg.reload_if_changed())
             self.assertTrue(cfg.enable_cross_platform_identity_links)
 
+    def test_state_kernel_mode_default_invalid_fallback_and_hot_reload_sync(self) -> None:
+        import asyncio
+
+        from core.brain import BotBrain
+        from core.config import FOODS_PATH
+        from tests.support import (
+            FIXTURE_INSTANCE_ID,
+            FIXTURE_PERSONAS_DIR,
+            clear_readonly_tree,
+            seal_fixture_instance,
+        )
+
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("STATE_KERNEL_MODE=dual_scale", example)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = root / ".env"
+            env.write_text("BOT_NAME=状态核测试\n", encoding="utf-8")
+            cfg = Settings(env_path=env)
+            self.assertEqual(cfg.state_kernel_mode, "dual_scale")
+
+            time.sleep(0.05)
+            env.write_text("STATE_KERNEL_MODE=legacy\n", encoding="utf-8")
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.state_kernel_mode, "legacy")
+
+            time.sleep(0.05)
+            env.write_text("STATE_KERNEL_MODE=invalid_kernel\n", encoding="utf-8")
+            with self.assertLogs("core.config_values", level="WARNING") as cm:
+                self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.state_kernel_mode, "legacy")
+            self.assertTrue(any("STATE_KERNEL_MODE" in line for line in cm.output))
+
+            # 验证 BotBrain 初始化传入与 _sync_reloaded_config 热重载同步
+            cl_path = root / "CHANGELOG.md"
+            cl_path.write_text("## v0.6.2 | 2026-12-28 | 测试\n- ok\n", encoding="utf-8")
+            inst_dir = root / "instances"
+            brain: BotBrain | None = None
+            try:
+                seal_fixture_instance(inst_dir)
+                brain_cfg = Settings(
+                    env_path=env,
+                    knowledge_db_path=root / "knowledge.db",
+                    changelog_path=cl_path,
+                    stickers_dir=root / "stickers",
+                    foods_path=FOODS_PATH,
+                    personas_dir=FIXTURE_PERSONAS_DIR,
+                    instances_dir=inst_dir,
+                    active_instance_id=FIXTURE_INSTANCE_ID,
+                )
+                # env 中当前为非法值，启动默认回退 dual_scale
+                self.assertEqual(brain_cfg.state_kernel_mode, "dual_scale")
+                brain = BotBrain(brain_cfg)
+                self.assertEqual(brain.state_engine.state_kernel_mode, "dual_scale")
+
+                time.sleep(0.05)
+                env.write_text("STATE_KERNEL_MODE=legacy\n", encoding="utf-8")
+                self.assertTrue(brain_cfg.reload_if_changed())
+                brain._sync_reloaded_config()
+                self.assertEqual(brain.state_engine.state_kernel_mode, "legacy")
+
+                time.sleep(0.05)
+                env.write_text("STATE_KERNEL_MODE=dual_scale\n", encoding="utf-8")
+                self.assertTrue(brain_cfg.reload_if_changed())
+                brain._sync_reloaded_config()
+                self.assertEqual(brain.state_engine.state_kernel_mode, "dual_scale")
+            finally:
+                if brain is not None:
+                    asyncio.run(brain.shutdown())
+                clear_readonly_tree(root)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -109,11 +109,7 @@ class LifecycleScheduler:
     def on_user_reply(self, now_ts: int | None = None) -> None:
         """收到用户回复时清零连续被忽略计数。"""
         ts = int(now_ts if now_ts is not None else time.time())
-        st = self.state_engine.get_state()
-        if st.consecutive_ignored != 0:
-            st.consecutive_ignored = 0
-            st.updated_at = ts
-            self.state_engine.save_state(st)
+        self.state_engine.reset_consecutive_ignored(ts)
 
     def check_hard_gates(
         self,
@@ -329,10 +325,7 @@ class LifecycleScheduler:
             )
 
         # 仅在 LLM 正常返回后记录本次评估时间戳（确保离线 12h 恢复单次评估，且异常不脏写）
-        st = self.state_engine.get_state()
-        st.last_proactive_ts = ts
-        st.updated_at = ts
-        self.state_engine.save_state(st)
+        self.state_engine.mark_proactive_evaluated(ts)
 
         hook_quality = str(raw.get("hook_quality") or "none").strip().lower()
         should_send = bool(raw.get("should_send") is True)
@@ -415,10 +408,7 @@ class LifecycleScheduler:
             mood_tag="proactive",
             timestamp=ts,
         )
-        st = self.state_engine.get_state()
-        st.consecutive_ignored += 1
-        st.updated_at = ts
-        self.state_engine.save_state(st)
+        self.state_engine.increment_consecutive_ignored(ts)
 
         return ProactiveDecision(
             sent=True,

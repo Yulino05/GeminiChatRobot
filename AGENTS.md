@@ -36,7 +36,7 @@ ChatRobot/
     │   ├── config.py          # 热重载配置 + update_env_key() 原子写回
     │   ├── listening_window.py# 群聊动态监听窗口（0 Token，仅作用于非公开群聊）
     │   ├── persona/           # MUAI 单一生命体：state.py / state_math.py / cue_renderer.py / interests.py / reflection.py / lifecycle.py
-    │   ├── simulation/        # 纯确定性公域风控与仿真内核（reducer.py / provocation.py，严禁导入 adapters/* 或 integrations/*）
+    │   ├── simulation/        # 纯确定性公域风控与仿真内核（reducer.py / provocation.py / attention.py，严禁导入 adapters/* 或 integrations/*）
     │   ├── memory/            # SQLite 持久化（instances/<id>/memory.db，含 migrations.py 与 runtime_state_store.py）
     │   └── knowledge/         # 外部领域知识库与自我知识库（两者职责隔离）
     ├── adapters/
@@ -67,7 +67,8 @@ ChatRobot/
    - 严禁注入 `owner_memory_context` 与私密自省线索；态势短句仅限 `P3 / P5 / P7` 中性池；禁止主动发评。
    - 通用公开渠道路径始终禁止主动发评。v0.5.7 的 B 站公开互动若启用，只能由 B 站专用适配器触发，并同时满足显式互动模式、视频或用户白名单、线程归属、`BILI_DRY_RUN=false` 的人工审批、限流和 412 熔断。该路径不得调用通用公开渠道的主动发评能力。
 7. **全局单一状态机与边界不对称**：
-   - `mood`、`energy`、`social_battery`、`satiety` 统一由 `core/persona/state.py` 的 `StateEngine` 管理（`global_state id=1`）；后台判断精力/休眠前，必须先调用 `state_engine.advance_time(..., update_last_active=False)` 结算自然恢复。
+   - `mood`、`mood_fast`、`mood_slow`、`energy`、`social_battery`、`satiety` 与中文四档 `activity_mode`（`activity_mode_since`）统一由 `core/persona/state.py` 的 `StateEngine` 管理（`global_state id=1`，schema v7）；默认 `STATE_KERNEL_MODE=dual_scale` 使用快慢双尺度情绪稳态方程与施密特迟滞双阈值，`mood` 作为只由 `StateEngine` 写入的派生缓存列（保留 `legacy` 热回退开关至 v0.7.0 清理）。后台元数据更新必须使用窄字段原子更新方法，严禁整行读改写覆盖实时水位或推进 `updated_at`；后台判断精力/休眠前，必须先调用 `state_engine.advance_time(..., update_last_active=False)` 结算自然恢复。
+   - 纯内存全局注意力 `core/simulation/attention.py`（`GlobalAttentionTracker`）由单锁保护且临界区内严禁 I/O 或 `await`，仅对非直呼群聊施加标量概率/延迟调制，绝不落盘、不泄露其他会话内容、不拦截指令/直呼/主人私聊。
    - 低 `social_battery` 仅对主人私聊被动回复放宽（P2）；低 `energy`/休眠期（P1）及主动分享路径一律不放宽；显式斜杠指令走确定性路由不受休眠拦截，但群聊 `/状态` 须隐藏 `owner_signal_note` 等私密字段。
    - `owner_signal_note` 仅在主人私聊触发 P6，原文不得注入动态尾部，过期后惰性清除。
 8. **视频理解两段式**：

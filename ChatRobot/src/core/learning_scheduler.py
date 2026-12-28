@@ -490,6 +490,13 @@ class LearningScheduler:
         )
         if video_watcher is None:
             return None
+        global_attention = getattr(b, "global_attention", None)
+        if global_attention is not None:
+            global_attention.record_activity(
+                "bilibili:feed:auto_browse",
+                weight=0.25,
+                hold_seconds=45.0,
+            )
         outcome = await video_watcher.browse_once(chosen_interest.topic, limit=5)
         if not isinstance(outcome, BrowseOutcome):
             b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS

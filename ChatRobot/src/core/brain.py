@@ -75,6 +75,7 @@ from core.persona import (
 from core.profile_growth import ProfileGrowthService
 from core.protocol import ChannelAdapter, IncomingMessage
 from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
+from core.simulation import GlobalAttentionTracker
 from core.trigger_policy import TriggerPolicy
 from platform_constants import BILI_PLATFORM_NAME
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
@@ -126,6 +127,7 @@ class BotBrain:
             cue_overrides=self.sealed_snapshot.preset.cue_overrides,
             enable_satiety=cfg.enable_satiety,
             satiety_decay_per_hour=cfg.satiety_decay_per_hour,
+            state_kernel_mode=cfg.state_kernel_mode,
         )
         self.interest_service = InterestService(
             self.memory.interests,
@@ -236,6 +238,7 @@ class BotBrain:
         self.skills.register(self._video_watcher_skill)
 
         # 单一事实源运行时状态（由 BotBrain 持有，三大协作器通过引用共享）
+        self.global_attention = GlobalAttentionTracker()
         self._runtime = BrainRuntime()
         self._bg_tasks = self._runtime.bg_tasks
         self._adapters: dict[str, ChannelAdapter] = {}
@@ -497,6 +500,7 @@ class BotBrain:
         self.cooldown.per_group_seconds = dict(self.cfg.group_cooldowns)
         self.state_engine.enable_satiety = self.cfg.enable_satiety
         self.state_engine.satiety_decay_per_hour = self.cfg.satiety_decay_per_hour
+        self.state_engine.state_kernel_mode = self.cfg.state_kernel_mode
         self.lifecycle_scheduler.enable_satiety = self.cfg.enable_satiety
         self.listening_window.update_config(
             direct_window_seconds=self.cfg.direct_listen_window_seconds,

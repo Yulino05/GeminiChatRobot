@@ -106,6 +106,9 @@ async def dispatch_private_message(
     )
     if is_owner_dm(session_id, brain.cfg.owner_users):
         brain.lifecycle_scheduler.on_user_reply(msg.created_at)
+    global_attention = getattr(brain, "global_attention", None)
+    if global_attention is not None:
+        global_attention.record_activity(session_id, weight=0.35, hold_seconds=60.0)
 
     if session_id in brain._muted_sessions:
         return

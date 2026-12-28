@@ -351,6 +351,10 @@ class ReplyPipeline:
                 buf.append(sticker_category)
             sent_msg_id = sent_msg_id or img_msg_id
 
+        if sent_msg_id is not None:
+            global_attention = getattr(b, "global_attention", None)
+            if global_attention is not None:
+                global_attention.record_activity(session_id, weight=0.30, hold_seconds=60.0)
         b.cooldown.mark_replied(session_id)
         b.interjection.record_bot_reply(
             session_id,

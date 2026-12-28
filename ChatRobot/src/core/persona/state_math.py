@@ -1,11 +1,12 @@
 """人格状态机的纯计算与物理信号值对象。
 
 本模块不读写 SQLite，也不保存全局状态。它只提供确定性的时间、饱食度、
-活动模式和物理信号增量计算，``StateEngine`` 负责持久化与时间窗编排。
+快慢双尺度情绪、施密特迟滞活动模式和物理信号增量计算，``StateEngine`` 负责持久化与时间窗编排。
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -46,9 +47,38 @@ _MEAL_TIME_WINDOWS_MINUTES: tuple[tuple[int, int], ...] = (
 LOW_BATTERY_REST_MIN_SECONDS: int = 300
 LOW_BATTERY_REST_MAX_SECONDS: int = 900
 
+# === v0.6.3 双尺度情绪与施密特迟滞常数 ===
+MOOD_FAST_MIN: float = -20.0
+MOOD_FAST_MAX: float = 20.0
+TAU_FAST_SECONDS: float = 1500.0
+TAU_SLOW_SECONDS: float = 21600.0
+SLOW_COUPLING_ALPHA: float = 0.20
+FAST_WINDOW_SECONDS: int = 300
+MAX_FAST_WINDOW_MOOD_DELTA: float = 12.0
+PUBLIC_CHANNEL_MOOD_DELTA_CAP: float = 1.5
+HYSTERESIS_MIN_REST_SECONDS: int = 1800
+
 # 极弱兜底正负词（仅作最弱权重兜底，不主导状态）
-_WEAK_POSITIVE_WORDS: tuple[str, ...] = ("哈哈", "笑死", "好耶", "太棒", "厉害", "谢谢", "开心", "赞")
-_WEAK_NEGATIVE_WORDS: tuple[str, ...] = ("难受", "崩溃", "破防", "好累", "烦死", "无语", "惨", "寄了")
+_WEAK_POSITIVE_WORDS: tuple[str, ...] = (
+    "哈哈",
+    "笑死",
+    "好耶",
+    "太棒",
+    "厉害",
+    "谢谢",
+    "开心",
+    "赞",
+)
+_WEAK_NEGATIVE_WORDS: tuple[str, ...] = (
+    "难受",
+    "崩溃",
+    "破防",
+    "好累",
+    "烦死",
+    "无语",
+    "惨",
+    "寄了",
+)
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -110,6 +140,106 @@ def _derive_activity_mode(
     if social_battery <= 35.0 or energy <= 55.0:
         return "摸鱼"
     return "活跃"
+
+
+def derive_effective_mood(mood_slow: float, mood_fast: float) -> float:
+    """将慢心境水位与快情绪偏移合成为有效心境（钳制于 `[0.0, 100.0]`）。"""
+    return _clamp(float(mood_slow) + float(mood_fast), 0.0, 100.0)
+
+
+def advance_dual_scale_mood(
+    mood_fast: float,
+    mood_slow: float,
+    *,
+    target_mood: float,
+    dt_sec: float,
+) -> tuple[float, float, float]:
+    """按连续时间推进快情绪指数衰减与慢心境 OU 回归，返回 `(mood_fast', mood_slow', mood_eff')`。"""
+    e_fast = _clamp(mood_fast, MOOD_FAST_MIN, MOOD_FAST_MAX)
+    m_slow = _clamp(mood_slow, 0.0, 100.0)
+    m_target = _clamp(target_mood, 0.0, 100.0)
+    dt = float(dt_sec)
+
+    if dt <= 0.0:
+        return e_fast, m_slow, derive_effective_mood(m_slow, e_fast)
+
+    d_fast = math.exp(-dt / TAU_FAST_SECONDS)
+    d_slow = math.exp(-dt / TAU_SLOW_SECONDS)
+    if dt < 1e-6:
+        e_fast_bar = e_fast
+    else:
+        e_fast_bar = e_fast * (TAU_FAST_SECONDS / dt) * (1.0 - d_fast)
+
+    next_slow = _clamp(
+        m_target + (m_slow - m_target) * d_slow + SLOW_COUPLING_ALPHA * e_fast_bar * (1.0 - d_slow),
+        0.0,
+        100.0,
+    )
+    next_fast = _clamp(e_fast * d_fast, MOOD_FAST_MIN, MOOD_FAST_MAX)
+    return next_fast, next_slow, derive_effective_mood(next_slow, next_fast)
+
+
+def derive_activity_mode_hysteresis(
+    current_mode: str,
+    *,
+    energy: float,
+    social_battery: float,
+    local_hour: int,
+    sleep_hours: tuple[int, int],
+    mode_since_ts: int,
+    now_ts: int,
+    min_rest_seconds: int = HYSTERESIS_MIN_REST_SECONDS,
+) -> tuple[str, bool]:
+    """按施密特迟滞双阈值与最小休眠时长驱动中文四档 `activity_mode`，返回 `(next_mode, changed)`。"""
+    e = _clamp(energy, 0.0, 100.0)
+    s = _clamp(social_battery, 0.0, 100.0)
+    since_ts = int(mode_since_ts)
+    cur_ts = int(now_ts)
+    min_rest = max(0, int(min_rest_seconds))
+
+    if is_in_sleep_hours(local_hour, sleep_hours):
+        return "休眠", current_mode != "休眠"
+
+    if current_mode == "休眠":
+        rest_satisfied = since_ts <= 0 or cur_ts < since_ts or (cur_ts - since_ts) >= min_rest
+        if e >= 30.0 and rest_satisfied:
+            if e < 35.0:
+                next_mode = "犯困"
+            elif e < 55.0 or s < 35.0:
+                next_mode = "摸鱼"
+            else:
+                next_mode = "活跃"
+        else:
+            next_mode = "休眠"
+    elif current_mode == "犯困":
+        if e <= 15.0:
+            next_mode = "休眠"
+        elif e >= 45.0:
+            next_mode = "活跃" if (e >= 60.0 and s >= 45.0) else "摸鱼"
+        else:
+            next_mode = "犯困"
+    elif current_mode == "摸鱼":
+        if e <= 15.0:
+            next_mode = "休眠"
+        elif e <= 30.0:
+            next_mode = "犯困"
+        elif e >= 60.0 and s >= 45.0:
+            next_mode = "活跃"
+        else:
+            next_mode = "摸鱼"
+    elif current_mode == "活跃":
+        if e <= 15.0:
+            next_mode = "休眠"
+        elif e <= 30.0:
+            next_mode = "犯困"
+        elif e <= 50.0 or s <= 35.0:
+            next_mode = "摸鱼"
+        else:
+            next_mode = "活跃"
+    else:
+        next_mode = _derive_activity_mode(e, s, local_hour, sleep_hours)
+
+    return next_mode, next_mode != current_mode
 
 
 @dataclass(frozen=True)

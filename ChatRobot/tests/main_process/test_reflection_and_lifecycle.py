@@ -440,6 +440,168 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             strip_markdown("## 标题 **加粗** [链接](https://a.b) `code`"), "标题 加粗 链接 code"
         )
 
+    def test_interleaved_lifecycle_and_reflection_preserve_foreground_waterlines(self) -> None:
+        from core.persona.state_math import PhysicalSignal
+
+        with tempfile.TemporaryDirectory() as td:
+            preset = preview_fixture_persona(Path(td) / "instances")
+            store = MemoryStore(Path(td) / "memory.db")
+            try:
+                engine = StateEngine(
+                    store.db,
+                    knobs=preset.knobs,
+                    cue_overrides=preset.cue_overrides,
+                    rng=random.Random(19),
+                )
+                base_ts = int(datetime(2026, 12, 26, 15, 0).timestamp())
+                st = engine.get_state()
+                st.mood_slow = 65.0
+                st.mood_fast = 0.0
+                st.energy = 85.0
+                st.social_battery = 85.0
+                st.satiety = 80.0
+                st.satiety_updated_at = base_ts
+                st.last_active_ts = base_ts
+                st.updated_at = base_ts
+                engine.save_state(st)
+
+                mat_id = store.timeline.add_event(
+                    event_type="chat_highlight",
+                    first_person_summary="下午聊到了新相机镜头",
+                    sanitized_source_platform="qq",
+                    timestamp=base_ts - 600,
+                )
+
+                fg_after_proactive: list[float] = []
+
+                async def _interleaved_proactive_llm(prompt: str, schema: dict) -> dict:
+                    del prompt
+                    self.assertEqual(schema, PROACTIVE_SCHEMA)
+                    # 在后台 LLM 等待返回期间，前台收到消息并写入快情绪与能耗
+                    fg = engine.observe_signal(
+                        PhysicalSignal(
+                            session_id="qq:group:100001",
+                            user_id="qq:user:20001",
+                            text="哈哈太棒了好耶！！！",
+                            now_ts=base_ts + 30,
+                            local_hour=15,
+                            interest_hit_score=80.0,
+                            is_reply_or_followup=True,
+                            is_direct_call=True,
+                        ),
+                        engaged=True,
+                    )
+                    fg_after_proactive.extend([fg.mood_fast, fg.energy, float(fg.updated_at)])
+                    return {
+                        "hook_quality": "strong",
+                        "should_send": True,
+                        "message": "刚才想到那个镜头评测挺有意思的",
+                        "material_id": str(mat_id),
+                        "timeline_note": "主动聊了镜头评测",
+                    }
+
+                scheduler = LifecycleScheduler(
+                    state_engine=engine,
+                    timeline=store.timeline,
+                    preset=preset,
+                    prompt_path=PROACTIVE_PROMPT_PATH,
+                    llm_caller=_interleaved_proactive_llm,
+                    rng=random.Random(19),
+                )
+                adapter = _StubAdapter(
+                    AdapterCapabilities(
+                        supports_proactive=True,
+                        proactive_window_hours=24,
+                        supports_markdown=False,
+                        is_public_channel=False,
+                    )
+                )
+
+                dec = asyncio.run(
+                    scheduler.evaluate_and_maybe_send(
+                        adapter=adapter,
+                        target_session_id="qq:dm:10001",
+                        last_chat_ts=base_ts - 1800,
+                        now_ts=base_ts,
+                        local_hour=15,
+                    )
+                )
+                self.assertTrue(dec.sent)
+                after_proactive = engine.get_state()
+                self.assertAlmostEqual(after_proactive.mood_fast, fg_after_proactive[0], places=9)
+                self.assertAlmostEqual(after_proactive.energy, fg_after_proactive[1], places=9)
+                self.assertEqual(after_proactive.updated_at, int(fg_after_proactive[2]))
+                self.assertEqual(after_proactive.consecutive_ignored, 1)
+                self.assertEqual(after_proactive.last_proactive_ts, base_ts)
+
+                # 用户回复触发 on_user_reply 清零 consecutive_ignored，仍不改动数值水位与 updated_at
+                scheduler.on_user_reply(base_ts + 90)
+                after_reply = engine.get_state()
+                self.assertEqual(after_reply.consecutive_ignored, 0)
+                self.assertAlmostEqual(after_reply.mood_fast, fg_after_proactive[0], places=9)
+                self.assertEqual(after_reply.updated_at, int(fg_after_proactive[2]))
+
+                # 夜间反思与周度漂移在 LLM 挂起期间同样与前台 observe_signal 交错，验证零覆盖
+                fg_after_reflection: list[float] = []
+
+                async def _interleaved_reflection_llm(prompt: str, schema: dict) -> dict:
+                    del prompt
+                    fg2 = engine.observe_signal(
+                        PhysicalSignal(
+                            session_id="qq:group:100001",
+                            user_id="qq:user:20002",
+                            text="难受破防好累",
+                            now_ts=base_ts + 120,
+                            local_hour=15,
+                            burst_count=2,
+                            is_direct_call=True,
+                        ),
+                        engaged=True,
+                    )
+                    fg_after_reflection[:] = [fg2.mood_fast, fg2.energy, float(fg2.updated_at)]
+                    if schema == REFLECTION_SCHEMA:
+                        return {
+                            "owner_signal": None,
+                            "tomorrow_mood_shift": 1,
+                            "diary": "今天聊了镜头评测，挺充实的。",
+                            "tomorrow_hook": None,
+                        }
+                    return {
+                        "has_drift": False,
+                        "drift_tag": "none",
+                        "drift_note": None,
+                    }
+
+                svc = ReflectionService(
+                    state_engine=engine,
+                    timeline=store.timeline,
+                    interests=store.interests,
+                    preset=preset,
+                    reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                    drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                    llm_caller=_interleaved_reflection_llm,
+                )
+                ref_ts = base_ts + 10 * 3600
+                ref_res = asyncio.run(svc.run_daily_reflection(now_ts=ref_ts, force=True))
+                self.assertIsNotNone(ref_res)
+                after_ref = engine.get_state()
+                self.assertAlmostEqual(after_ref.mood_fast, fg_after_reflection[0], places=9)
+                self.assertAlmostEqual(after_ref.energy, fg_after_reflection[1], places=9)
+                self.assertEqual(after_ref.updated_at, int(fg_after_reflection[2]))
+                self.assertEqual(after_ref.last_reflection_ts, ref_ts)
+                self.assertAlmostEqual(after_ref.tomorrow_mood_bias, 5.0, places=6)
+
+                drift_ts = ref_ts + 60
+                drift_res = asyncio.run(svc.run_weekly_drift_check(now_ts=drift_ts, force=True))
+                self.assertIsNotNone(drift_res)
+                after_drift = engine.get_state()
+                self.assertAlmostEqual(after_drift.mood_fast, fg_after_reflection[0], places=9)
+                self.assertAlmostEqual(after_drift.energy, fg_after_reflection[1], places=9)
+                self.assertEqual(after_drift.updated_at, int(fg_after_reflection[2]))
+                self.assertEqual(after_drift.last_drift_check_ts, drift_ts)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

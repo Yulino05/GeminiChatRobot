@@ -239,6 +239,7 @@ class TriggerPolicy:
                 debounce_delay=debounce_delay,
             )
 
+        delay_multiplier = 1.0
         if meme_auto_trigger:
             trigger = b.cooldown.can_reply(msg.session_id, is_direct=True)
             is_direct = True
@@ -300,6 +301,17 @@ class TriggerPolicy:
                 interject_mode = act.mode_label
                 attn_score = act.score
 
+            global_attention = getattr(b, "global_attention", None)
+            if (
+                global_attention is not None
+                and getattr(b.cfg, "state_kernel_mode", "dual_scale") == "dual_scale"
+                and not is_direct_signal
+                and not meme_auto_trigger
+            ):
+                mod = global_attention.compute_modulation(msg.session_id)
+                eff_prob = max(0.0, min(1.0, eff_prob * mod.prob_multiplier))
+                delay_multiplier = mod.delay_multiplier
+
             trigger, is_direct = should_trigger_reply(
                 parsed=msg,
                 bot_aliases=b.cfg.bot_aliases,
@@ -309,6 +321,7 @@ class TriggerPolicy:
                 is_reply_to_bot=is_reply_to_bot,
             )
 
+        modulated_delay = debounce_delay if is_direct else debounce_delay * delay_multiplier
         if not trigger:
             if is_direct:
                 rem = b.cooldown.remaining_seconds(msg.session_id, is_direct=True)
@@ -329,13 +342,16 @@ class TriggerPolicy:
             return _TriggerDecision(
                 should_queue=False,
                 is_direct=False,
-                debounce_delay=debounce_delay,
+                debounce_delay=modulated_delay,
+                interject_mode=interject_mode,
+                attn_score=attn_score,
+                eff_prob=eff_prob,
             )
 
         return _TriggerDecision(
             should_queue=True,
             is_direct=is_direct,
-            debounce_delay=debounce_delay,
+            debounce_delay=modulated_delay,
             interject_mode=interject_mode,
             attn_score=attn_score,
             eff_prob=eff_prob,

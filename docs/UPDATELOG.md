@@ -4,6 +4,13 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.6.3 | 2026-12-29 | 双尺度状态内核、施密特迟滞与全局注意力（schema v7）
+- **schema v7 增量迁移与零跳变回填（Phase 1）**：`global_state` 幂等新增 `mood_fast`、`mood_slow` 与 `activity_mode_since` 三列（`LATEST_SCHEMA_VERSION = 7`），并在同事务对已有 v6 实例无损回填 `mood_slow = mood, mood_fast = 0.0`；既有无关单测同步解除硬编码 schema 版本断言
+- **纯计算双尺度情绪方程与施密特迟滞（Phase 2）**：`core/persona/state_math.py` 落地快情绪（$\tau_{\text{fast}}=25\text{ min}$、`[-20, 20]` 钳制）+ 慢心境（$\tau_{\text{slow}}=360\text{ min}$、$\alpha=0.20$、解析均值 $\bar{E}_{\text{fast}}$、回归基线 $M_0=\text{mood\_baseline}+\text{tomorrow\_mood\_bias}$）稳态方程，以及直接驱动中文四档 `activity_mode`（`活跃`/`摸鱼`/`犯困`/`休眠`）的施密特迟滞双阈值与最小休眠时长（30 分钟）
+- **单一状态机接入、防覆盖改造与热回退开关（Phase 3）**：新增热重载配置 `STATE_KERNEL_MODE=dual_scale|legacy`（默认 `dual_scale`，保留 `legacy` 观察一个版本至 v0.7.0 清理）；`StateEngine` 接入全局跨会话 5m 快窗（$\le 12$）+ 20m 单群（$\le 10$）/全局（$\le 15$）硬上限与公域阻尼，`mood` 强制作为派生缓存列写入；`lifecycle.py`（3 处）、`reflection.py`（3 处）与 `state.py` 内部元数据写入全面改为窄字段原子 `UPDATE`，彻底杜绝后台覆盖实时水位与 `updated_at`
+- **纯内存全局注意力与跨会话调制（Phase 4）**：新增 `core/simulation/attention.py`（`AttentionState`、`reduce_attention_state` 与单 `threading.Lock` 保护、零 `await` 的 `GlobalAttentionTracker`），在 `dual_scale` 下仅对异群非直呼插话施加标量概率/防抖延迟调制，绝不落盘、不泄露其他会话内容、不拦截指令/直呼/主人私聊；新增真实临时 SQLite v7 跨模块串联测试
+- **7 日双核对比仿真与离线验收（Phase 5）**：扩展 `tools/simulate_state.py` 支持 `--kernel-mode {dual_scale,legacy}` 与 `--compare-kernels`（`schema_version: 2` 容差门禁与切换次数对比），7 日对比返回退出码 `0` 且 `passed=true`；`v0.6.3_dual_scale_state_plan.md` 已归档至 `docs/archive/`，`python tools/verify_offline.py` 全部通过（全量离线单测 **344 项**通过，全推送区间 Ruff、Ruff Format、Mypy 全绿）
+
 ## v0.6.2 | 2026-12-29 | 公域风控内核、schema v6 持久化幂等与公域学习隔离
 - **schema v6 持久化底座（Phase 1）**：新增 `scope_runtime_state`（跨重启全局冷却/6h 熔断/本地日历日配额与单线程止损轮次）与 `outbound_intents`（实弹出站 `INSERT OR IGNORE` 幂等预占与重启 `pending -> aborted` 崩溃恢复）；新增 `RuntimeStateRepository` 并支持单 SQLite 事务双行原子写回（`save_risk_states`）
 - **纯函数风控内核与引战下限（Phase 2–3）**：新增 `core/simulation/` 核心子包（零 `adapters`/`integrations` 依赖），落地双状态纯函数 `reduce_risk_state`、`RuntimeEventKind`/`RuntimeEvent` 及严格 fail-closed 的 0-Token 确定性 `ProvocationFilter`（配热加载词表 `prompts/lexicon/provocation_rules.txt` 与 `BILI_PROVOCATION_THRESHOLD`）

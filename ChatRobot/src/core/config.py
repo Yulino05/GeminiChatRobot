@@ -23,6 +23,7 @@ from core.config_values import (
     _parse_qq_adapter_impl,
     _parse_reply_verbosity,
     _parse_risk_kernel_mode,
+    _parse_state_kernel_mode,
     _parse_str_list,
     _parse_thinking_level,
     _parse_user_id_set,
@@ -255,6 +256,7 @@ class Settings:
     persona_lore_time_cooldown_sec: float = 1800.0
     enable_satiety: bool = True
     satiety_decay_per_hour: float = 8.0
+    state_kernel_mode: str = "dual_scale"
     enable_video_watcher: bool = True
     enable_bilibili_adapter: bool = False
     bili_comment_mode: str = "at_only"
@@ -792,6 +794,10 @@ class Settings:
             field_name="SATIETY_DECAY_PER_HOUR",
             min_val=0.0,
             max_val=50.0,
+        )
+        self.state_kernel_mode = _parse_state_kernel_mode(
+            env.get("STATE_KERNEL_MODE", ""),
+            fallback=self.state_kernel_mode,
         )
         self.enable_video_watcher = _parse_bool(env.get("ENABLE_VIDEO_WATCHER", ""), default=True)
         self.enable_bilibili_adapter = _parse_bool(

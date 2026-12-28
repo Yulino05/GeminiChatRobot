@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 6`），无需手动导入 `.sql` 文件。  
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 7`），无需手动导入 `.sql` 文件。  
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
 ---
@@ -34,7 +34,7 @@ python tools/reseal_persona.py
 ## 三、主记忆库：`instances/<instance_id>/memory.db`
 
 建表与迁移源码位置：
-- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 6`，`database.py` 仅管理连接与锁，不再承载 DDL）。
+- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 7`，`database.py` 仅管理连接与锁，不再承载 DDL）。
 - **迁移与恢复机制（v0.6.1 起）**：按版本号严格递增逐步骤在独立 `BEGIN IMMEDIATE` 事务内执行，失败仅回滚当前步骤；已有库（`version >= 5`）存在待升级步骤时自动先通过 `sqlite3.Connection.backup()` 备份至同目录 `backups/`（最多保留最近 3 份）；数据库版本低于 v5 或高于当前代码版本时均拒绝启动，防止静默损坏。
 
 ### 1. 基础对话与记忆表（v2，v5 起 `messages.message_id` 为 `TEXT`）
@@ -50,12 +50,12 @@ python tools/reseal_persona.py
 | `session_memes` | 按会话隔离的 `/学梗` 专属热梗词典 | `(session_id, keyword)` |
 | `owner_memories` | 主人全局深层记忆胶囊（支持私密隔离与纪念日 `MM-DD`） | `id` 自增；索引 `(owner_id, share_in_group, updated_at DESC)` |
 
-### 2. MUAI 生命体与跨平台资产表（v3、v4、v5 & v6）
+### 2. MUAI 生命体与跨平台资产表（v3、v4、v5、v6 & v7）
 
 | 表名 | 用途 | 主键 / 索引 |
 | :--- | :--- | :--- |
-| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 6`） | `version` |
-| `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** | `id CHECK (id = 1)` |
+| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 7`） | `version` |
+| `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** + **v7 双尺度情绪与迟滞 3 字段**（`mood_fast`、`mood_slow`、`activity_mode_since`；v6→v7 迁移无损回填 `mood_slow = mood, mood_fast = 0.0`） | `id CHECK (id = 1)` |
 | `self_timeline` | 脱敏后的第一人称近期经历（`daily_diary`、`watched_video`、`fed_snack`、`drift_note` 等） | `id` 自增；索引 `(timestamp DESC, id DESC)`、`(event_type, timestamp DESC)` |
 | `interests` | 可培养兴趣与反回音室来源记录（含 7 天衰减与唤醒词导出） | `topic`；索引 `(score DESC, updated_at DESC)` |
 | `media_cache` | 跨平台共享媒体 JSON 缓存（B 站视频客观摘要键固定为 `video:bili:<bvid>`，视频学习去重键为 `learned_video:<ref>`） | `cache_key` |
@@ -66,7 +66,7 @@ python tools/reseal_persona.py
 ### 3. 核心表完整 DDL 参考
 
 ```sql
--- 全局单一状态机（含 schema_version=4 饱食度字段）
+-- 全局单一状态机（含 schema_version=4 饱食度字段与 schema_version=7 双尺度情绪/迟滞字段）
 CREATE TABLE IF NOT EXISTS global_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     mood REAL NOT NULL DEFAULT 60.0,
@@ -86,7 +86,10 @@ CREATE TABLE IF NOT EXISTS global_state (
     satiety REAL NOT NULL DEFAULT 70.0,
     last_fed_at INTEGER NOT NULL DEFAULT 0,
     last_food TEXT NOT NULL DEFAULT '',
-    satiety_updated_at INTEGER NOT NULL DEFAULT 0
+    satiety_updated_at INTEGER NOT NULL DEFAULT 0,
+    mood_fast REAL NOT NULL DEFAULT 0.0,
+    mood_slow REAL NOT NULL DEFAULT 60.0,
+    activity_mode_since INTEGER NOT NULL DEFAULT 0
 );
 
 -- 脱敏自我时间线
