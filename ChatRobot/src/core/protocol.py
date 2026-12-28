@@ -2,8 +2,9 @@
 
 职责与边界：
 - 定义 `SessionScope`、`ExecutionResult`、`PublishDecision`、`PublishGate`、`TaskSchedule`、
-  `ChannelAdapter`、`IncomingMessage`、`AdapterCapabilities`、`PlatformAdapter` 以及
-  `ChannelProfile`（含 `InteractionMode`、`MemoryReadScope`、`MemoryWriteScope` 与纯推导函数）；
+  `ChannelAdapter`、`IncomingMessage`、`AdapterCapabilities`、`PlatformAdapter`、
+  `ChannelProfile`（含 `InteractionMode`、`MemoryReadScope`、`MemoryWriteScope` 与纯推导函数）
+  以及核心风控事件协议 `RuntimeEventKind`、`RuntimeEvent`；
 - 不依赖 `adapters/*` 或 `integrations/*`，也不读取全局可变配置。
 """
 
@@ -330,6 +331,40 @@ def derive_channel_profile(
         memory_write_scope=MemoryWriteScope.SCOPE_ONLY,
         max_thread_turns=None,
     )
+
+
+class RuntimeEventKind(StrEnum):
+    """核心风控运行态事件类型枚举（仅定义确定有消费方的最小集合）。"""
+
+    PUBLISH_CHECK = "publish_check"
+    PUBLISH_SUCCEEDED = "publish_succeeded"
+    PUBLISH_FAILED = "publish_failed"
+    RISK_BLOCKED = "risk_blocked"
+    MANUAL_TRIP = "manual_trip"
+    MANUAL_RESET = "manual_reset"
+
+
+@dataclass(frozen=True)
+class RuntimeEvent:
+    """输入核心风控 Reducer 的不可变事件快照（平台无关，不含原生线程字段或敏感凭证）。"""
+
+    kind: RuntimeEventKind
+    reason: str = ""
+    error_code: str = ""
+    count_thread_turn: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.count_thread_turn, bool):
+            raise TypeError("count_thread_turn 必须为布尔值")
+        if isinstance(self.error_code, bool):
+            raise TypeError("error_code 不能为布尔值")
+        if not isinstance(self.reason, str):
+            raise TypeError("reason 必须为字符串")
+        if not isinstance(self.error_code, str):
+            raise TypeError("error_code 必须为字符串")
+        object.__setattr__(self, "kind", RuntimeEventKind(self.kind))
+        object.__setattr__(self, "reason", self.reason.strip())
+        object.__setattr__(self, "error_code", self.error_code.strip())
 
 
 class PlatformAdapter(ChannelAdapter):
