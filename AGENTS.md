@@ -18,7 +18,7 @@ ChatRobot/
 ├── instances/<id>/        # 运行期实例数据（只读 id_snapshot.md + memory.db + knowledge/auto_learned/）
 ├── prompts/               # 通用提示词与词典模板（热加载；严禁硬编码心理学术语、// 注释与手写 JSON 样例）
 ├── stickers/              # 表情包情绪分桶图库（14 日常桶 + `_` 前缀 0 Token 规则触发桶，支持 `low_` 0.25x 降权）
-├── tools/                 # 离线/运维 CLI（bili_login.py / reseal_persona.py / dev_cli.py）
+├── tools/                 # 离线/运维 CLI（bili_login.py / reseal_persona.py / dev_cli.py / ml_data_audit.py）
 ├── logs/                  # 三分流日志（bot.log 7天主业务 / error.log 14天告警 / http.log 3天网络；单测隔离不落盘）
 └── src/
     ├── core/              # 核心大脑与领域层（严禁直接 import integrations/* 或具体平台适配器）
@@ -36,7 +36,8 @@ ChatRobot/
     │   ├── config.py          # 热重载配置 + update_env_key() 原子写回
     │   ├── listening_window.py# 群聊动态监听窗口（0 Token，仅作用于非公开群聊）
     │   ├── persona/           # MUAI 单一生命体：state.py / state_math.py / cue_renderer.py / interests.py / reflection.py / lifecycle.py
-    │   ├── memory/            # SQLite 持久化（instances/<id>/memory.db，文件名保持与代码一致）
+    │   ├── simulation/        # 纯确定性公域风控与仿真内核（reducer.py / provocation.py，严禁导入 adapters/* 或 integrations/*）
+    │   ├── memory/            # SQLite 持久化（instances/<id>/memory.db，含 migrations.py 与 runtime_state_store.py）
     │   └── knowledge/         # 外部领域知识库与自我知识库（两者职责隔离）
     ├── adapters/
     │   ├── common/            # Layer 0：100% 平台无关外设基础设施（凭证/限流/熔断/去重/清洗/轮询）

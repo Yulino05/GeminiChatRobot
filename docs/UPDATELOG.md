@@ -4,6 +4,14 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.6.2 | 2026-12-29 | 公域风控内核、schema v6 持久化幂等与公域学习隔离
+- **schema v6 持久化底座（Phase 1）**：新增 `scope_runtime_state`（跨重启全局冷却/6h 熔断/本地日历日配额与单线程止损轮次）与 `outbound_intents`（实弹出站 `INSERT OR IGNORE` 幂等预占与重启 `pending -> aborted` 崩溃恢复）；新增 `RuntimeStateRepository` 并支持单 SQLite 事务双行原子写回（`save_risk_states`）
+- **纯函数风控内核与引战下限（Phase 2–3）**：新增 `core/simulation/` 核心子包（零 `adapters`/`integrations` 依赖），落地双状态纯函数 `reduce_risk_state`、`RuntimeEventKind`/`RuntimeEvent` 及严格 fail-closed 的 0-Token 确定性 `ProvocationFilter`（配热加载词表 `prompts/lexicon/provocation_rules.txt` 与 `BILI_PROVOCATION_THRESHOLD`）
+- **B 站线程键贯通与公域学习彻底隔离（Phase 4）**：B 站入站会话从历史 `bilibili:group:<oid>` 切换为 `bilibili:thread:{public_token}` 并贯通审批队列与线程登记；`message_store.py`、`learning_scheduler.py`、`profile_growth.py` 统一限定仅非公域 `SessionKind.GROUP` 进入夜间反思、兴趣演化、自我知识库与群友档案提炼
+- **影子比对、核心接管与出站幂等（Phase 5）**：新增 `RISK_KERNEL_MODE=shadow|active`（默认 `shadow`），接入入站/出站 `provocation` 门禁、启动持久熔断镜像同步与实弹崩溃防重发；`active` 模式由核心 Reducer 决策跨重启硬边界并保留内存细粒度附加护栏，不放宽 `BILI_DRY_RUN=false` 人工审批；`/b站状态`、`/b站只读`、`/b站恢复` 同步对接核心态
+- **数据轨 D1 只读盘点工具（Phase 6）**：新增 `tools/ml_data_audit.py`（`mode=ro` + `Connection.backup()` 零写盘、按 `(platform, session_kind, role)` 分离历史公域数据、零正文/昵称/ID 隐私守卫）
+- **归档与离线验收**：`v0.6.2_public_risk_kernel_plan.md` 已归档至 `docs/archive/`；`python tools/verify_offline.py` 全部通过（全量离线单测 **318 项**通过，增量与全推送区间 Ruff、Ruff Format、Mypy 全绿）
+
 ## v0.6.1 | 2026-12-28 | 地基加固：测试夹具解耦、增量迁移框架、新命名空间与 B 站人工审批
 - **测试基线解耦（Phase 0）**：新增中性合成人设测试夹具（`tests/fixtures/personas/synthetic_companion/`）与 `tests/support/` 清理辅助，16 个测试文件彻底脱离生产人设目录；`tools/simulate_state.py` 改按 `ACTIVE_INSTANCE_ID` 或测试夹具解析人设并支持 `--dry-run`
 - **v0.6.0 遗留项收口（Phase 1）**：为 B 站非强制自主浏览新增启动宽限期（`BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS`，默认 1800s，`/b站刷一下` 不受限）；主动求投喂（`hunger_nudge`）取消饭点前置条件、改为仅按饱食度触发并在当日未分享时单独优先送审，保留全部 7 项硬门禁与失败零脏写

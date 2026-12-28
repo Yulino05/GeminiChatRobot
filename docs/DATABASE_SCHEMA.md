@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 5`），无需手动导入 `.sql` 文件。  
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 6`），无需手动导入 `.sql` 文件。  
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
 ---
@@ -34,7 +34,7 @@ python tools/reseal_persona.py
 ## 三、主记忆库：`instances/<instance_id>/memory.db`
 
 建表与迁移源码位置：
-- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 5`，`database.py` 仅管理连接与锁，不再承载 DDL）。
+- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 6`，`database.py` 仅管理连接与锁，不再承载 DDL）。
 - **迁移与恢复机制（v0.6.1 起）**：按版本号严格递增逐步骤在独立 `BEGIN IMMEDIATE` 事务内执行，失败仅回滚当前步骤；已有库（`version >= 5`）存在待升级步骤时自动先通过 `sqlite3.Connection.backup()` 备份至同目录 `backups/`（最多保留最近 3 份）；数据库版本低于 v5 或高于当前代码版本时均拒绝启动，防止静默损坏。
 
 ### 1. 基础对话与记忆表（v2，v5 起 `messages.message_id` 为 `TEXT`）
@@ -50,16 +50,18 @@ python tools/reseal_persona.py
 | `session_memes` | 按会话隔离的 `/学梗` 专属热梗词典 | `(session_id, keyword)` |
 | `owner_memories` | 主人全局深层记忆胶囊（支持私密隔离与纪念日 `MM-DD`） | `id` 自增；索引 `(owner_id, share_in_group, updated_at DESC)` |
 
-### 2. MUAI 生命体与跨平台资产表（v3、v4 & v5）
+### 2. MUAI 生命体与跨平台资产表（v3、v4、v5 & v6）
 
 | 表名 | 用途 | 主键 / 索引 |
 | :--- | :--- | :--- |
-| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 5`） | `version` |
+| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 6`） | `version` |
 | `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** | `id CHECK (id = 1)` |
 | `self_timeline` | 脱敏后的第一人称近期经历（`daily_diary`、`watched_video`、`fed_snack`、`drift_note` 等） | `id` 自增；索引 `(timestamp DESC, id DESC)`、`(event_type, timestamp DESC)` |
 | `interests` | 可培养兴趣与反回音室来源记录（含 7 天衰减与唤醒词导出） | `topic`；索引 `(score DESC, updated_at DESC)` |
 | `media_cache` | 跨平台共享媒体 JSON 缓存（B 站视频客观摘要键固定为 `video:bili:<bvid>`，视频学习去重键为 `learned_video:<ref>`） | `cache_key` |
 | `identity_links` | **v5 新增**：默认关闭的跨平台身份映射表（仅通过独立 `IdentityLinkRepository` 访问，支持显式验证与保留历史撤销） | `link_id` 自增；部分唯一索引 `(platform, user_id) WHERE revoked_at IS NULL`；索引 `(identity_id, updated_at DESC)`、`(platform, user_id, revoked_at)` |
+| `scope_runtime_state` | **v6 新增**：跨重启公域风控运行态（UTC 墙钟秒冷却/熔断截止、连续失败计数、本地日历日配额、单线程止损轮次，单事务双行原子写回） | `session_id`（`{platform}:feed:risk_global` / `{platform}:thread:{opaque_key}`） |
+| `outbound_intents` | **v6 新增**：实弹出站幂等预占与崩溃防重发日志（`pending`/`sent`/`failed`/`aborted`，重启遗留 `pending` 自动转 `aborted` 不可重发） | `intent_key`；索引 `(platform, status, created_at DESC)`、`(session_id, created_at DESC)` |
 
 ### 3. 核心表完整 DDL 参考
 
