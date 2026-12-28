@@ -1,10 +1,13 @@
 """Layer 2：B 站评论区双向外设适配器（极薄胶水层，组合 Layer 0 adapters/common + Layer 1 integrations/bilibili）。
 
-安全默认策略（Phase 2 只读与 Phase 3 公开互动共用）：
-- `capabilities.is_public_channel=True`、`supports_proactive=False`、`supports_markdown=False`；
-- 默认 `BILI_COMMENT_MODE=at_only`，显式切换到 `reply_and_at` 后才处理线程内路人回复与自主评论；
-- `BILI_DRY_RUN=true` 时完整生成主评论和嵌套回复演练记录，但不调用发评接口；
-- 任何风控码或连续失败仅熔断 B 站写通道为 6 小时只读模式，绝不影响 QQ 主通道。
+职责与边界：
+- 负责公开通知轮询、入站/出站确定性 `provocation` 引战下限拦截（严格 fail-closed）、
+  `bilibili:thread:{public_token}` 会话键贯通、人工审批队列编排与实弹出站 `outbound_intents` 幂等保护；
+- 通过 `RISK_KERNEL_MODE=shadow|active` 衔接核心 `reduce_risk_state` 与 `RuntimeStateRepository`，
+  镜像同步内存 `CircuitBreaker` 并保留 `SlidingWindowRateLimiter` 进程内细粒度护栏；
+- 不负责对话认知与人格决策（统一委托 `BotBrain`），核心 SQLite 中绝不写入 B 站原生线程字段；
+- 对外入口：`DryRunCommentRecord`、`BiliSendResult`、`BiliApprovalActionResult`、
+  `BiliRiskStatusSnapshot`、`BilibiliAdapter`。
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import random
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +36,7 @@ from adapters.common import (
     PollingRunner,
     ProcessedEventStore,
     RateLimitConfig,
+    RateLimitDecision,
     SlidingWindowRateLimiter,
     sanitize_reply_text,
 )
@@ -40,11 +44,35 @@ from core.config import Settings
 from core.identifiers import (
     ExternalMessageId,
     ExternalMessageIdInput,
+    SessionId,
     UserId,
+    extract_raw_id,
     make_thread_session_id,
     normalize_external_message_id,
 )
-from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
+from core.memory.runtime_state_store import (
+    RuntimeStateRepository,
+    ScopeRuntimeState,
+    make_risk_global_session_id,
+)
+from core.protocol import (
+    AdapterCapabilities,
+    ChannelProfile,
+    IncomingMessage,
+    PlatformAdapter,
+    RuntimeEvent,
+    RuntimeEventKind,
+    SessionScope,
+    derive_channel_profile,
+)
+from core.simulation import (
+    DEFAULT_PROVOCATION_THRESHOLD,
+    ProvocationFilter,
+    ProvocationResult,
+    RiskConfig,
+    RiskDecision,
+    reduce_risk_state,
+)
 from integrations.bilibili import (
     BILI_RISK_ERROR_CODES,
     BiliAtNotification,
@@ -128,6 +156,24 @@ class BiliApprovalActionResult:
     external_id: str | None = None
 
 
+@dataclass(frozen=True)
+class BiliRiskStatusSnapshot:
+    """B 站风控内核与细粒度配额只读状态快照（供 `/b站状态` 与诊断读取）。"""
+
+    risk_kernel_mode: Literal["shadow", "active"]
+    breaker_open: bool
+    breaker_remaining_seconds: int
+    daily_quota_used: int
+    daily_quota_limit: int
+    daily_quota_remaining: int
+    local_date: str
+    hour_used: int
+    hour_limit: int
+    hour_remaining: int
+    shadow_compare_count: int
+    shadow_diff_count: int
+
+
 class BilibiliAdapter(PlatformAdapter):
     """B 站评论区双向适配器：仅做通知轮询、安全护栏与协议转换，所有认知与人格由 BotBrain 负责。"""
 
@@ -157,9 +203,18 @@ class BilibiliAdapter(PlatformAdapter):
         thread_store: BiliThreadStore | None = None,
         approval_store: BiliApprovalStore | None = None,
         http_client: httpx.AsyncClient | None = None,
+        runtime_state_repo: RuntimeStateRepository | None = None,
+        provocation_filter: ProvocationFilter | None = None,
+        risk_config: RiskConfig | None = None,
+        wall_clock: Callable[[], float] | None = None,
+        local_date_fn: Callable[[int], str] | None = None,
     ) -> None:
         self.cfg = cfg
         self.brain = brain
+        self._wall_clock: Callable[[], float] = wall_clock or time.time
+        self._local_date_fn: Callable[[int], str] = local_date_fn or (
+            lambda ts: time.strftime("%Y-%m-%d", time.localtime(ts))
+        )
         self.auth = auth or BiliAuthManager(cfg.bili_credentials_path)
         self.client = client or BilibiliClient(auth=self.auth, http_client=http_client)
         self._video_reader = video_reader
@@ -188,6 +243,29 @@ class BilibiliAdapter(PlatformAdapter):
             max_consecutive_failures=2,
             trip_error_codes=BILI_RISK_ERROR_CODES,
         )
+        resolved_repo = runtime_state_repo
+        if resolved_repo is None:
+            brain_memory = getattr(brain, "memory", None)
+            candidate_repo = getattr(brain_memory, "runtime_state", None)
+            if isinstance(candidate_repo, RuntimeStateRepository):
+                resolved_repo = candidate_repo
+        self.runtime_state_repo: RuntimeStateRepository | None = resolved_repo
+        self._global_risk_session_id: SessionId = make_risk_global_session_id(self.platform_name)
+        self._risk_config: RiskConfig = risk_config or RiskConfig(
+            cooldown_seconds=45,
+            daily_quota_limit=15,
+            max_consecutive_failures=2,
+            breaker_duration_seconds=int(_DEFAULT_CIRCUIT_BREAKER_SECONDS),
+            risk_error_codes=frozenset(str(c) for c in BILI_RISK_ERROR_CODES),
+        )
+        self._explicit_provocation_filter = provocation_filter is not None
+        self._provocation_filter: ProvocationFilter = provocation_filter or ProvocationFilter(
+            rules_path=getattr(cfg, "provocation_rules_path", None)
+        )
+        self._ephemeral_runtime_states: dict[SessionId, ScopeRuntimeState] = {}
+        self._dry_run_runtime_states: dict[SessionId, ScopeRuntimeState] = {}
+        self._shadow_compare_count: int = 0
+        self._shadow_diff_count: int = 0
         self._on_risk_alert = on_risk_alert
         self._send_delay_range = send_delay_range
         self.max_reply_chars = max(20, int(max_reply_chars))
@@ -201,6 +279,8 @@ class BilibiliAdapter(PlatformAdapter):
         self._closed = False
         self._risk_alert_message: str | None = None
         self._approval_notify_message: str | None = None
+
+        self._recover_persistent_risk_and_intents()
 
         sleep_hours = getattr(
             getattr(getattr(brain, "state_engine", None), "knobs", None),
@@ -223,6 +303,505 @@ class BilibiliAdapter(PlatformAdapter):
     @property
     def comment_mode(self) -> str:
         return str(getattr(self.cfg, "bili_comment_mode", "at_only") or "at_only").strip().lower()
+
+    @property
+    def risk_kernel_mode(self) -> Literal["shadow", "active"]:
+        raw = str(getattr(self.cfg, "risk_kernel_mode", "shadow") or "shadow").strip().lower()
+        return "active" if raw == "active" else "shadow"
+
+    @property
+    def shadow_compare_count(self) -> int:
+        return self._shadow_compare_count
+
+    @property
+    def shadow_diff_count(self) -> int:
+        return self._shadow_diff_count
+
+    def _now_wall_ts(self) -> int:
+        return max(0, int(self._wall_clock()))
+
+    def _local_date_for(self, now_wall_ts: int) -> str:
+        return self._local_date_fn(now_wall_ts)
+
+    def _derive_thread_profile(self, thread_session_id: SessionId) -> ChannelProfile:
+        max_turns = max(1, int(getattr(self.cfg, "bili_thread_max_replies", 2) or 2))
+        scope = SessionScope(
+            platform=self.platform_name,
+            session_id=thread_session_id,
+            target_id=extract_raw_id(thread_session_id),
+            is_private=False,
+            is_public_channel=True,
+        )
+        return derive_channel_profile(
+            self.capabilities,
+            scope,
+            max_thread_turns=max_turns,
+        )
+
+    def _get_provocation_filter(self) -> ProvocationFilter:
+        if self._explicit_provocation_filter:
+            return self._provocation_filter
+        raw_path = getattr(self.cfg, "provocation_rules_path", None)
+        resolved = Path(raw_path) if raw_path is not None else None
+        if resolved != self._provocation_filter.rules_path:
+            self._provocation_filter = ProvocationFilter(rules_path=resolved)
+        return self._provocation_filter
+
+    def _evaluate_provocation(
+        self,
+        texts: str | Sequence[str | None],
+        *,
+        profile: ChannelProfile,
+    ) -> ProvocationResult:
+        if hasattr(self.cfg, "bili_provocation_threshold"):
+            threshold: Any = self.cfg.bili_provocation_threshold
+        else:
+            threshold = DEFAULT_PROVOCATION_THRESHOLD
+        return self._get_provocation_filter().evaluate(
+            texts,
+            profile=profile,
+            threshold=threshold,
+        )
+
+    def _mirror_circuit_breaker_from_state(
+        self,
+        global_state: ScopeRuntimeState,
+        *,
+        now_wall_ts: int | None = None,
+    ) -> None:
+        """将持久化全局熔断运行态镜像同步至内存 `self.circuit_breaker`（含精确剩余冷却秒数）。"""
+        ts = int(now_wall_ts if now_wall_ts is not None else self._now_wall_ts())
+        if global_state.breaker_open_until_ts > ts:
+            self.circuit_breaker._open_until_ts = float(global_state.breaker_open_until_ts)
+            self.circuit_breaker._consecutive_failures = int(global_state.consecutive_failures)
+            self.circuit_breaker._last_trip_reason = str(
+                global_state.last_trip_reason or "persisted_breaker"
+            )
+        else:
+            self.circuit_breaker._open_until_ts = 0.0
+            self.circuit_breaker._consecutive_failures = int(global_state.consecutive_failures)
+            self.circuit_breaker._last_trip_reason = (
+                str(global_state.last_trip_reason) if global_state.consecutive_failures > 0 else ""
+            )
+
+    def _recover_persistent_risk_and_intents(self) -> None:
+        """启动初始化：镜像同步持久化熔断态，并将遗留 pending 出站意图恢复为 aborted / failed。"""
+        if self.runtime_state_repo is None:
+            return
+        ts = self._now_wall_ts()
+        global_state = self.runtime_state_repo.get_or_default(self._global_risk_session_id)
+        self._mirror_circuit_breaker_from_state(global_state, now_wall_ts=ts)
+
+        aborted_intents = self.runtime_state_repo.abort_pending_intents(
+            platform=self.platform_name,
+            error_category="crash_uncertain",
+            now_ts=ts,
+        )
+        for intent in aborted_intents:
+            if intent.intent_key.startswith("bili_approval:"):
+                aid = intent.intent_key[len("bili_approval:") :].strip()
+                if aid:
+                    self.approval_store.mark_failed(
+                        aid,
+                        reason="crash_uncertain",
+                        now_ts=ts,
+                    )
+
+        for pending_item in self.approval_store.list_pending(now_ts=ts):
+            existing = self.runtime_state_repo.get_outbound_intent(
+                f"bili_approval:{pending_item.approval_id}"
+            )
+            if existing is not None:
+                self.approval_store.mark_failed(
+                    pending_item.approval_id,
+                    reason="crash_uncertain",
+                    now_ts=ts,
+                )
+
+    def _load_global_risk_state(self) -> ScopeRuntimeState:
+        if self.runtime_state_repo is not None:
+            return self.runtime_state_repo.get_or_default(self._global_risk_session_id)
+        return self._ephemeral_runtime_states.get(
+            self._global_risk_session_id,
+            ScopeRuntimeState(session_id=self._global_risk_session_id),
+        )
+
+    def _load_risk_states(
+        self,
+        thread_session_id: SessionId,
+        *,
+        use_dry_run_state: bool = False,
+    ) -> tuple[ScopeRuntimeState, ScopeRuntimeState]:
+        if use_dry_run_state:
+            persisted_global = self._load_global_risk_state()
+            dry_global = self._dry_run_runtime_states.get(
+                self._global_risk_session_id,
+                ScopeRuntimeState(session_id=self._global_risk_session_id),
+            )
+            if persisted_global.breaker_open_until_ts > dry_global.breaker_open_until_ts:
+                dry_global = replace(
+                    dry_global,
+                    breaker_open_until_ts=persisted_global.breaker_open_until_ts,
+                    last_trip_reason=(
+                        persisted_global.last_trip_reason or dry_global.last_trip_reason
+                    ),
+                )
+            dry_thread = self._dry_run_runtime_states.get(
+                thread_session_id,
+                ScopeRuntimeState(session_id=thread_session_id),
+            )
+            return dry_global, dry_thread
+
+        if self.runtime_state_repo is not None:
+            global_state, thread_state = self.runtime_state_repo.get_risk_states(
+                self._global_risk_session_id,
+                thread_session_id,
+            )
+            assert thread_state is not None
+            return global_state, thread_state
+
+        return (
+            self._ephemeral_runtime_states.get(
+                self._global_risk_session_id,
+                ScopeRuntimeState(session_id=self._global_risk_session_id),
+            ),
+            self._ephemeral_runtime_states.get(
+                thread_session_id,
+                ScopeRuntimeState(session_id=thread_session_id),
+            ),
+        )
+
+    def _save_risk_states(
+        self,
+        global_state: ScopeRuntimeState,
+        thread_state: ScopeRuntimeState | None = None,
+        *,
+        now_ts: int,
+    ) -> None:
+        if self.runtime_state_repo is not None:
+            self.runtime_state_repo.save_risk_states(
+                global_state,
+                thread_state,
+                now_ts=now_ts,
+            )
+            return
+        self._ephemeral_runtime_states[global_state.session_id] = replace(
+            global_state, updated_at=now_ts
+        )
+        if thread_state is not None:
+            self._ephemeral_runtime_states[thread_state.session_id] = replace(
+                thread_state, updated_at=now_ts
+            )
+
+    def _advance_dry_run_publish_succeeded(
+        self,
+        *,
+        thread_session_id: SessionId,
+        count_thread_turn: bool,
+        now_ts: int,
+    ) -> None:
+        """演练模式下仅在内存副本推进风控运行态，绝不污染 SQLite 持久化表。"""
+        global_state, thread_state = self._load_risk_states(
+            thread_session_id,
+            use_dry_run_state=True,
+        )
+        next_global, next_thread, _ = reduce_risk_state(
+            global_state,
+            thread_state=thread_state,
+            profile=self._derive_thread_profile(thread_session_id),
+            event=RuntimeEvent(
+                kind=RuntimeEventKind.PUBLISH_SUCCEEDED,
+                count_thread_turn=count_thread_turn,
+            ),
+            config=self._risk_config,
+            now_wall_ts=now_ts,
+            local_date=self._local_date_for(now_ts),
+        )
+        self._dry_run_runtime_states[next_global.session_id] = next_global
+        if next_thread is not None:
+            self._dry_run_runtime_states[next_thread.session_id] = next_thread
+
+    def _evaluate_legacy_shared_dimensions(
+        self,
+        *,
+        cb_open: bool,
+        legacy_thread_id: str,
+        now_ts: float,
+    ) -> tuple[bool, str]:
+        """仅在核心与旧限流器共有的四个维度（熔断/全局间隔/日封顶/单楼轮次）上计算旧体系结论。"""
+        if cb_open:
+            return False, "breaker_open"
+        cfg_rl = self.rate_limiter.config
+        if cfg_rl.min_global_interval_seconds > 0 and self.rate_limiter._global_ts:
+            if (now_ts - self.rate_limiter._global_ts[-1]) < cfg_rl.min_global_interval_seconds:
+                return False, "global_cooldown"
+        if cfg_rl.max_per_day > 0 and len(self.rate_limiter._global_ts) >= cfg_rl.max_per_day:
+            return False, "daily_quota_cap"
+        thid = (legacy_thread_id or "").strip()
+        if thid and cfg_rl.per_thread_max_total > 0:
+            if self.rate_limiter._thread_counts.get(thid, 0) >= cfg_rl.per_thread_max_total:
+                return False, "thread_turn_cap"
+        return True, ""
+
+    def _check_fine_grained_rate_limits(
+        self,
+        *,
+        user_id: str,
+        target_id: str,
+        now_ts: float,
+    ) -> RateLimitDecision:
+        """在 active 模式下保留进程内细粒度附加护栏（小时封顶、单用户冷却/日封顶、单目标日封顶）。"""
+        summary = self.rate_limiter.quota_summary(now_ts)
+        cfg_rl = self.rate_limiter.config
+        if summary["max_hour"] > 0 and summary["used_hour"] >= summary["max_hour"]:
+            hour_cutoff = now_ts - 3600.0
+            hour_events = [t for t in self.rate_limiter._global_ts if t >= hour_cutoff]
+            retry = max(0.0, (hour_events[0] + 3600.0) - now_ts) if hour_events else 0.0
+            return RateLimitDecision(
+                allowed=False,
+                reason="global_hour_cap",
+                retry_after_seconds=retry,
+            )
+
+        uid = (user_id or "").strip()
+        if uid:
+            u_bucket = self.rate_limiter._user_ts.get(uid)
+            if u_bucket:
+                if cfg_rl.per_user_cooldown_seconds > 0:
+                    u_elapsed = now_ts - u_bucket[-1]
+                    if u_elapsed < cfg_rl.per_user_cooldown_seconds:
+                        return RateLimitDecision(
+                            allowed=False,
+                            reason="per_user_cooldown",
+                            retry_after_seconds=cfg_rl.per_user_cooldown_seconds - u_elapsed,
+                        )
+                if cfg_rl.per_user_max_per_day > 0 and len(u_bucket) >= cfg_rl.per_user_max_per_day:
+                    retry = max(0.0, (u_bucket[0] + 86400.0) - now_ts)
+                    return RateLimitDecision(
+                        allowed=False,
+                        reason="per_user_day_cap",
+                        retry_after_seconds=retry,
+                    )
+
+        tid = (target_id or "").strip()
+        if tid and cfg_rl.per_target_max_per_day > 0:
+            t_bucket = self.rate_limiter._target_ts.get(tid)
+            if t_bucket and len(t_bucket) >= cfg_rl.per_target_max_per_day:
+                retry = max(0.0, (t_bucket[0] + 86400.0) - now_ts)
+                return RateLimitDecision(
+                    allowed=False,
+                    reason="per_target_day_cap",
+                    retry_after_seconds=retry,
+                )
+
+        return RateLimitDecision(allowed=True)
+
+    def _is_breaker_currently_open(self, now_ts: int) -> tuple[bool, float]:
+        if self.risk_kernel_mode == "active":
+            global_state = self._load_global_risk_state()
+            self._mirror_circuit_breaker_from_state(global_state, now_wall_ts=now_ts)
+            if global_state.breaker_open_until_ts > now_ts:
+                return True, float(global_state.breaker_open_until_ts - now_ts)
+            return False, 0.0
+        if self.circuit_breaker.is_open(float(now_ts)):
+            return True, self.circuit_breaker.remaining_seconds(float(now_ts))
+        return False, 0.0
+
+    def _evaluate_publish_gate(
+        self,
+        *,
+        stage: Literal["reply_precheck", "main_precheck", "approve"],
+        thread_session_id: SessionId,
+        user_id: str,
+        target_id: str,
+        legacy_thread_id: str,
+        count_thread_turn: bool,
+        now_ts: int,
+        use_dry_run_state: bool = False,
+    ) -> tuple[bool, Literal["", "breaker_open", "rate_limited"], str, RiskDecision]:
+        local_date = self._local_date_for(now_ts)
+        profile = self._derive_thread_profile(thread_session_id)
+        global_state, thread_state = self._load_risk_states(
+            thread_session_id,
+            use_dry_run_state=use_dry_run_state,
+        )
+        settled_global, _, core_dec = reduce_risk_state(
+            global_state,
+            thread_state=thread_state,
+            profile=profile,
+            event=RuntimeEvent(
+                kind=RuntimeEventKind.PUBLISH_CHECK,
+                count_thread_turn=count_thread_turn,
+            ),
+            config=self._risk_config,
+            now_wall_ts=now_ts,
+            local_date=local_date,
+        )
+
+        cb_open = self.circuit_breaker.is_open(float(now_ts))
+        rl_dec = self.rate_limiter.check(
+            user_id=user_id,
+            target_id=target_id,
+            thread_id=legacy_thread_id,
+            now_ts=float(now_ts),
+        )
+        legacy_allowed = (not cb_open) and rl_dec.allowed
+        legacy_status: Literal["", "breaker_open", "rate_limited"] = (
+            "breaker_open" if cb_open else ("" if rl_dec.allowed else "rate_limited")
+        )
+        legacy_reason = "breaker_open" if cb_open else rl_dec.reason
+
+        if self.risk_kernel_mode == "shadow":
+            legacy_shared_allowed, legacy_shared_reason = self._evaluate_legacy_shared_dimensions(
+                cb_open=cb_open,
+                legacy_thread_id=legacy_thread_id,
+                now_ts=float(now_ts),
+            )
+            self._shadow_compare_count += 1
+            if legacy_shared_allowed != core_dec.allowed:
+                self._shadow_diff_count += 1
+                logger.warning(
+                    "B 站风控影子比对差异 (stage=%s, session=%s, legacy=%s/%s, core=%s/%s, diffs=%d/%d)",
+                    stage,
+                    thread_session_id,
+                    legacy_shared_allowed,
+                    legacy_shared_reason or "ok",
+                    core_dec.allowed,
+                    core_dec.reason or "ok",
+                    self._shadow_diff_count,
+                    self._shadow_compare_count,
+                )
+            return legacy_allowed, legacy_status, legacy_reason, core_dec
+
+        if not use_dry_run_state:
+            self._mirror_circuit_breaker_from_state(settled_global, now_wall_ts=now_ts)
+        if not core_dec.allowed:
+            active_status: Literal["breaker_open", "rate_limited"] = (
+                "breaker_open" if core_dec.reason == "breaker_open" else "rate_limited"
+            )
+            return False, active_status, core_dec.reason, core_dec
+
+        fg_dec = self._check_fine_grained_rate_limits(
+            user_id=user_id,
+            target_id=target_id,
+            now_ts=float(now_ts),
+        )
+        if not fg_dec.allowed:
+            return False, "rate_limited", fg_dec.reason, core_dec
+        return True, "", "", core_dec
+
+    def trip_breaker(
+        self,
+        reason: str = "admin_manual_readonly",
+        *,
+        now_ts: int | None = None,
+    ) -> RiskDecision:
+        """手动熔断 B 站写通道：持久化核心 `scope_runtime_state` 并同步镜像内存 `circuit_breaker`。"""
+        ts = int(now_ts if now_ts is not None else self._now_wall_ts())
+        global_state = self._load_global_risk_state()
+        profile = self._derive_thread_profile(
+            make_thread_session_id(self.platform_name, "manual_breaker")
+        )
+        next_global, _, decision = reduce_risk_state(
+            global_state,
+            thread_state=None,
+            profile=profile,
+            event=RuntimeEvent(
+                kind=RuntimeEventKind.MANUAL_TRIP,
+                reason=reason,
+                count_thread_turn=False,
+            ),
+            config=self._risk_config,
+            now_wall_ts=ts,
+            local_date=self._local_date_for(ts),
+        )
+        self._save_risk_states(next_global, None, now_ts=ts)
+        if self._global_risk_session_id in self._dry_run_runtime_states:
+            self._dry_run_runtime_states[self._global_risk_session_id] = replace(
+                self._dry_run_runtime_states[self._global_risk_session_id],
+                breaker_open_until_ts=next_global.breaker_open_until_ts,
+                last_trip_reason=next_global.last_trip_reason,
+                updated_at=ts,
+            )
+        self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+        return decision
+
+    def reset_breaker(self, *, now_ts: int | None = None) -> RiskDecision:
+        """手动解除 B 站写通道熔断：重置核心 `scope_runtime_state` 熔断态并镜像重置内存 `circuit_breaker`。"""
+        ts = int(now_ts if now_ts is not None else self._now_wall_ts())
+        global_state = self._load_global_risk_state()
+        profile = self._derive_thread_profile(
+            make_thread_session_id(self.platform_name, "manual_breaker")
+        )
+        next_global, _, decision = reduce_risk_state(
+            global_state,
+            thread_state=None,
+            profile=profile,
+            event=RuntimeEvent(
+                kind=RuntimeEventKind.MANUAL_RESET,
+                count_thread_turn=False,
+            ),
+            config=self._risk_config,
+            now_wall_ts=ts,
+            local_date=self._local_date_for(ts),
+        )
+        self._save_risk_states(next_global, None, now_ts=ts)
+        if self._global_risk_session_id in self._dry_run_runtime_states:
+            self._dry_run_runtime_states[self._global_risk_session_id] = replace(
+                self._dry_run_runtime_states[self._global_risk_session_id],
+                breaker_open_until_ts=0,
+                consecutive_failures=0,
+                last_trip_reason="",
+                updated_at=ts,
+            )
+        self.circuit_breaker.reset()
+        self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+        return decision
+
+    def get_risk_status_snapshot(self, *, now_ts: int | None = None) -> BiliRiskStatusSnapshot:
+        """获取当前风控内核模式、核心持久化配额/熔断与进程内小时余量的只读汇总快照。"""
+        ts = int(now_ts if now_ts is not None else self._now_wall_ts())
+        local_date = self._local_date_for(ts)
+        global_state = self._load_global_risk_state()
+        profile = self._derive_thread_profile(
+            make_thread_session_id(self.platform_name, "status_probe")
+        )
+        settled_global, _, core_dec = reduce_risk_state(
+            global_state,
+            thread_state=None,
+            profile=profile,
+            event=RuntimeEvent(
+                kind=RuntimeEventKind.PUBLISH_CHECK,
+                count_thread_turn=False,
+            ),
+            config=self._risk_config,
+            now_wall_ts=ts,
+            local_date=local_date,
+        )
+        mode = self.risk_kernel_mode
+        if mode == "active":
+            self._mirror_circuit_breaker_from_state(settled_global, now_wall_ts=ts)
+            breaker_open = core_dec.breaker_open
+            breaker_rem = core_dec.breaker_remaining_seconds
+        else:
+            breaker_open = self.circuit_breaker.is_open(float(ts))
+            breaker_rem = int(round(self.circuit_breaker.remaining_seconds(float(ts))))
+
+        q = self.rate_limiter.quota_summary(float(ts))
+        return BiliRiskStatusSnapshot(
+            risk_kernel_mode=mode,
+            breaker_open=breaker_open,
+            breaker_remaining_seconds=breaker_rem,
+            daily_quota_used=core_dec.daily_quota_used,
+            daily_quota_limit=self._risk_config.daily_quota_limit,
+            daily_quota_remaining=core_dec.daily_quota_remaining,
+            local_date=local_date,
+            hour_used=q["used_hour"],
+            hour_limit=q["max_hour"],
+            hour_remaining=q["remaining_hour"],
+            shadow_compare_count=self._shadow_compare_count,
+            shadow_diff_count=self._shadow_diff_count,
+        )
 
     @property
     def _approval_ttl_seconds(self) -> int:
@@ -472,6 +1051,39 @@ class BilibiliAdapter(PlatformAdapter):
                 logger.debug("跳过 B 站 @ 通知 rpid=%s: %s", notif.rpid, reason)
                 continue
 
+            inbound_thread_token = (
+                owned_ref.public_token if owned_ref is not None else "inbound_gate"
+            )
+            inbound_profile = self._derive_thread_profile(
+                make_thread_session_id(self.platform_name, inbound_thread_token)
+            )
+            prov_res = self._evaluate_provocation(
+                (notif.content, notif.parent_content, notif.root_content),
+                profile=inbound_profile,
+            )
+            if prov_res.blocked:
+                if prov_res.source == "rules":
+                    try:
+                        self.dedup_store.mark_processed(self.platform_name, notif.rpid)
+                    except Exception as mark_exc:
+                        logger.warning(
+                            "B 站引战通知去重标记写入失败 (rpid=%s): %s",
+                            notif.rpid,
+                            type(mark_exc).__name__,
+                        )
+                    logger.info(
+                        "跳过 B 站引战/挑衅通知 rpid=%s (score=%.2f, tags=%s)",
+                        notif.rpid,
+                        prov_res.score,
+                        ",".join(prov_res.matched_tags),
+                    )
+                else:
+                    logger.warning(
+                        "B 站 provocation 滤镜异常 (fail-closed)，暂跳过通知 rpid=%s（不写入去重）",
+                        notif.rpid,
+                    )
+                continue
+
             public_token, event_token = self._tokens_for_notification(notif, owned_ref=owned_ref)
             self._store_pending_reply_meta(
                 notif.rpid,
@@ -674,20 +1286,49 @@ class BilibiliAdapter(PlatformAdapter):
             max_chars=self.max_reply_chars,
             strip_urls=True,
         )
-        if not clean_text or self.circuit_breaker.is_open():
+        if not clean_text:
             return None
+
+        allocated_public_token = self._new_thread_token()
+        main_thread_sid = make_thread_session_id(self.platform_name, allocated_public_token)
+        main_profile = self._derive_thread_profile(main_thread_sid)
+        prov_res = self._evaluate_provocation(clean_text, profile=main_profile)
+        if prov_res.blocked:
+            logger.warning(
+                "B 站自主主评论草稿命中 provocation 拦截 (source=%s, score=%.2f, tags=%s)，拒绝发评。",
+                prov_res.source,
+                prov_res.score,
+                ",".join(prov_res.matched_tags),
+            )
+            return BiliSendResult(False, "rejected")
 
         notify_message: str | None = None
         async with self._send_lock:
-            decision = self.rate_limiter.check(
+            now_ts = self._now_wall_ts()
+            gate_ok, _, _, _ = self._evaluate_publish_gate(
+                stage="main_precheck",
+                thread_session_id=main_thread_sid,
                 user_id=owner_uid,
                 target_id=str(oid),
-                thread_id="",
+                legacy_thread_id="",
+                count_thread_turn=False,
+                now_ts=now_ts,
+                use_dry_run_state=self.dry_run,
             )
-            if not decision.allowed:
+            if not gate_ok:
                 return None
             if self.dry_run:
-                self.rate_limiter.record(user_id=owner_uid, target_id=str(oid), thread_id="")
+                self._advance_dry_run_publish_succeeded(
+                    thread_session_id=main_thread_sid,
+                    count_thread_turn=False,
+                    now_ts=now_ts,
+                )
+                self.rate_limiter.record(
+                    user_id=owner_uid,
+                    target_id=str(oid),
+                    thread_id="",
+                    now_ts=float(now_ts),
+                )
                 self.dry_run_records.append(
                     DryRunCommentRecord(
                         oid=oid,
@@ -695,7 +1336,7 @@ class BilibiliAdapter(PlatformAdapter):
                         parent=0,
                         sender_mid=owner_uid,
                         text=clean_text,
-                        created_at=time.time(),
+                        created_at=float(now_ts),
                     )
                 )
                 logger.info("[BILI_DRY_RUN] 拟发布自主主评论 oid=%d: %s", oid, clean_text)
@@ -707,7 +1348,6 @@ class BilibiliAdapter(PlatformAdapter):
             )
             title_str = str(getattr(report, "title", "") or "").strip()[:40]
             target_hint = f"《{title_str}》({source_id})" if title_str else f"视频 {source_id}"
-            allocated_public_token = self._new_thread_token()
             item = self.approval_store.enqueue(
                 kind="main_comment",
                 oid=oid,
@@ -719,6 +1359,7 @@ class BilibiliAdapter(PlatformAdapter):
                 target_hint=target_hint,
                 public_token=allocated_public_token,
                 ttl_seconds=self._approval_ttl_seconds,
+                now_ts=now_ts,
             )
             if item is None:
                 return BiliSendResult(False, "rejected")
@@ -748,10 +1389,24 @@ class BilibiliAdapter(PlatformAdapter):
         if not clean_text:
             return BiliSendResult(False, "rejected")
 
-        if self.circuit_breaker.is_open():
-            rem = self.circuit_breaker.remaining_seconds()
+        reply_draft_profile = self._derive_thread_profile(
+            make_thread_session_id(self.platform_name, "reply_draft_gate")
+        )
+        prov_res = self._evaluate_provocation(clean_text, profile=reply_draft_profile)
+        if prov_res.blocked:
             logger.warning(
-                "B 站写通道处于风控熔断只读期（剩余 %.0fs），拦截本次发评 (oid=%s)。",
+                "B 站回复草稿命中 provocation 拦截 (source=%s, score=%.2f, tags=%s)，拒绝发评。",
+                prov_res.source,
+                prov_res.score,
+                ",".join(prov_res.matched_tags),
+            )
+            return BiliSendResult(False, "rejected")
+
+        now_ts = self._now_wall_ts()
+        breaker_open, rem = self._is_breaker_currently_open(now_ts)
+        if breaker_open:
+            logger.warning(
+                "B 站写通道处于风控熔断只读期（剩余 %.0fs），拦截本次发评 (target=%s)。",
                 rem,
                 target_id,
             )
@@ -805,27 +1460,42 @@ class BilibiliAdapter(PlatformAdapter):
                 logger.warning("无效的 B 站评论线程，取消发评。")
                 return BiliSendResult(False, "rejected")
         sender_mid = str(meta.get("sender_mid") or "")
+        thread_session_id = make_thread_session_id(self.platform_name, resolved_public_token)
+        legacy_thread_id = str(root) if root > 0 else ""
 
-        decision = self.rate_limiter.check(
+        gate_ok, gate_status, gate_reason, core_dec = self._evaluate_publish_gate(
+            stage="reply_precheck",
+            thread_session_id=thread_session_id,
             user_id=sender_mid,
             target_id=str(oid),
-            thread_id=str(root) if root > 0 else "",
+            legacy_thread_id=legacy_thread_id,
+            count_thread_turn=True,
+            now_ts=now_ts,
+            use_dry_run_state=self.dry_run,
         )
-        if not decision.allowed:
+        if not gate_ok:
+            if gate_status == "breaker_open":
+                return BiliSendResult(False, "breaker_open")
             logger.info(
-                "B 站发评被限流器拦截 (oid=%d, reason=%s, retry_after=%.0fs)。",
+                "B 站发评被限流器拦截 (oid=%d, reason=%s, retry_after=%ds)。",
                 oid,
-                decision.reason,
-                decision.retry_after_seconds,
+                gate_reason,
+                core_dec.retry_after_seconds,
             )
             return BiliSendResult(False, "rate_limited")
 
-        # 演练模式：完整走完拉取→看视频→LLM→清洗→限流，但绝不调用发评 API
+        # 演练模式：完整走完拉取→看视频→LLM→清洗→限流，但绝不调用发评 API，也绝不写入 outbound_intents
         if self.dry_run:
+            self._advance_dry_run_publish_succeeded(
+                thread_session_id=thread_session_id,
+                count_thread_turn=True,
+                now_ts=now_ts,
+            )
             self.rate_limiter.record(
                 user_id=sender_mid,
                 target_id=str(oid),
-                thread_id=str(root) if root > 0 else "",
+                thread_id=legacy_thread_id,
+                now_ts=float(now_ts),
             )
             rec = DryRunCommentRecord(
                 oid=oid,
@@ -833,7 +1503,7 @@ class BilibiliAdapter(PlatformAdapter):
                 parent=parent,
                 sender_mid=sender_mid,
                 text=clean_text,
-                created_at=time.time(),
+                created_at=float(now_ts),
             )
             self.dry_run_records.append(rec)
             if reply_message_id is not None:
@@ -874,6 +1544,7 @@ class BilibiliAdapter(PlatformAdapter):
             target_hint=self._build_reply_target_hint(cache_key),
             public_token=resolved_public_token,
             ttl_seconds=self._approval_ttl_seconds,
+            now_ts=now_ts,
         )
         if item is None:
             return BiliSendResult(False, "rejected")
@@ -932,18 +1603,28 @@ class BilibiliAdapter(PlatformAdapter):
             item_status="rejected",
         )
 
+    def _resolve_approval_public_token(self, item: BiliApprovalItem) -> str:
+        if item.public_token:
+            return item.public_token
+        if item.root > 0:
+            owned = self.thread_store.owns(item.oid, item.root, item.parent)
+            if owned is not None and owned.public_token:
+                return owned.public_token
+        return self._new_thread_token()
+
     async def approve_pending_comment(
         self,
         approval_id: str,
         *,
         now_ts: int | None = None,
     ) -> BiliApprovalActionResult:
-        """在 `_send_lock` 内复核熔断与限流后真实发布一条待审评论（同一 ID 最多成功发送一次）。"""
+        """在 `_send_lock` 内按「状态校验 -> 风控与限流放行 -> 预占 outbound_intents -> 发评 -> 原子写回运行态」发布评论。"""
         alert_message: str | None = None
         fail_status: Literal["http_412", "network_error", "failed"] = "failed"
         async with self._send_lock:
             self._risk_alert_message = None
-            ts = int(now_ts if now_ts is not None else time.time())
+            ts = int(now_ts if now_ts is not None else self._now_wall_ts())
+            local_date = self._local_date_for(ts)
             item = self.approval_store.get(approval_id, now_ts=ts)
             if item is None:
                 return BiliApprovalActionResult(
@@ -966,25 +1647,26 @@ class BilibiliAdapter(PlatformAdapter):
                     item_status=item.status,
                 )
 
-            # 审批时熔断已打开或限流未通过：不调用 post_comment，条目保留 pending 以便解除后重试或手动拒绝
-            if self.circuit_breaker.is_open():
-                return BiliApprovalActionResult(
-                    ok=False,
-                    status="breaker_open",
-                    approval_id=item.approval_id,
-                    item_status="pending",
-                )
-
+            resolved_public_token = self._resolve_approval_public_token(item)
+            thread_session_id = make_thread_session_id(self.platform_name, resolved_public_token)
+            profile = self._derive_thread_profile(thread_session_id)
+            count_thread_turn = item.kind == "reply"
             thread_id = str(item.root) if (item.kind == "reply" and item.root > 0) else ""
-            decision = self.rate_limiter.check(
+
+            # 审批时熔断已打开或限流未通过：不预占 outbound_intents、不调用 post_comment，保留 pending 可稍后重试
+            gate_ok, gate_status, _, _ = self._evaluate_publish_gate(
+                stage="approve",
+                thread_session_id=thread_session_id,
                 user_id=item.sender_mid,
                 target_id=str(item.oid),
-                thread_id=thread_id,
+                legacy_thread_id=thread_id,
+                count_thread_turn=count_thread_turn,
+                now_ts=ts,
             )
-            if not decision.allowed:
+            if not gate_ok:
                 return BiliApprovalActionResult(
                     ok=False,
-                    status="rate_limited",
+                    status="breaker_open" if gate_status == "breaker_open" else "rate_limited",
                     approval_id=item.approval_id,
                     item_status="pending",
                 )
@@ -992,6 +1674,34 @@ class BilibiliAdapter(PlatformAdapter):
             low, high = self._send_delay_range
             if high > 0:
                 await asyncio.sleep(random.uniform(low, high) if high > low else low)
+
+            intent_key = f"bili_approval:{item.approval_id}"
+            intent_claimed = False
+            if not self.dry_run and self.runtime_state_repo is not None:
+                claim = self.runtime_state_repo.claim_outbound_intent(
+                    intent_key=intent_key,
+                    platform=self.platform_name,
+                    session_id=thread_session_id,
+                    now_ts=ts,
+                )
+                if not claim.claimed:
+                    logger.warning(
+                        "B 站出站幂等拦截重复预占 (id=%s, existing_status=%s)",
+                        item.approval_id,
+                        claim.intent.status.value,
+                    )
+                    self.approval_store.mark_failed(
+                        item.approval_id,
+                        reason="crash_uncertain",
+                        now_ts=ts,
+                    )
+                    return BiliApprovalActionResult(
+                        ok=False,
+                        status="already_processed",
+                        approval_id=item.approval_id,
+                        item_status="failed",
+                    )
+                intent_claimed = True
 
             try:
                 res = await self.client.post_comment(
@@ -1007,11 +1717,49 @@ class BilibiliAdapter(PlatformAdapter):
                     item.oid,
                     type(exc).__name__,
                 )
+                global_state, thread_state = self._load_risk_states(thread_session_id)
+                was_breaker_open = global_state.breaker_open_until_ts > ts
+                next_global, next_thread, exc_dec = reduce_risk_state(
+                    global_state,
+                    thread_state=thread_state,
+                    profile=profile,
+                    event=RuntimeEvent(
+                        kind=RuntimeEventKind.PUBLISH_FAILED,
+                        reason=type(exc).__name__,
+                        count_thread_turn=count_thread_turn,
+                    ),
+                    config=self._risk_config,
+                    now_wall_ts=ts,
+                    local_date=local_date,
+                )
+                self._save_risk_states(next_global, next_thread, now_ts=ts)
+                if intent_claimed and self.runtime_state_repo is not None:
+                    self.runtime_state_repo.mark_outbound_failed(
+                        intent_key,
+                        error_category="network_error",
+                        now_ts=ts,
+                    )
+                if self.risk_kernel_mode == "active":
+                    self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+                    exc_tripped = bool(exc_dec.breaker_open and not was_breaker_open)
+                else:
+                    exc_tripped = self.circuit_breaker.record_failure(
+                        reason=type(exc).__name__,
+                        now_ts=float(ts),
+                    )
+                if exc_tripped:
+                    self._risk_alert_message = (
+                        f"【B 站外设风控熔断告警】发评接口连续网络异常（{type(exc).__name__}），"
+                        "已自动将 B 站写通道切换为 6 小时只读模式，QQ 主通道不受影响。"
+                    )
+                    alert_message = self._risk_alert_message
                 self.approval_store.mark_failed(
                     item.approval_id,
                     reason=type(exc).__name__,
                     now_ts=ts,
                 )
+                if alert_message:
+                    await self._emit_risk_alert(alert_message)
                 return BiliApprovalActionResult(
                     ok=False,
                     status="network_error",
@@ -1021,13 +1769,38 @@ class BilibiliAdapter(PlatformAdapter):
 
             is_success = bool(res.ok and (res.rpid if item.kind == "main_comment" else True))
             if is_success:
-                self.circuit_breaker.record_success()
+                global_state, thread_state = self._load_risk_states(thread_session_id)
+                next_global, next_thread, _ = reduce_risk_state(
+                    global_state,
+                    thread_state=thread_state,
+                    profile=profile,
+                    event=RuntimeEvent(
+                        kind=RuntimeEventKind.PUBLISH_SUCCEEDED,
+                        count_thread_turn=count_thread_turn,
+                    ),
+                    config=self._risk_config,
+                    now_wall_ts=ts,
+                    local_date=local_date,
+                )
+                self._save_risk_states(next_global, next_thread, now_ts=ts)
+                bot_rpid = int(res.rpid or 0)
+                external_ref = normalize_external_message_id(res.rpid or 1)
+                if intent_claimed and self.runtime_state_repo is not None:
+                    self.runtime_state_repo.mark_outbound_sent(
+                        intent_key,
+                        external_ref=external_ref,
+                        now_ts=ts,
+                    )
+                if self.risk_kernel_mode == "active":
+                    self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+                else:
+                    self.circuit_breaker.record_success()
                 self.rate_limiter.record(
                     user_id=item.sender_mid,
                     target_id=str(item.oid),
                     thread_id=thread_id,
+                    now_ts=float(ts),
                 )
-                bot_rpid = int(res.rpid or 0)
                 if item.kind == "main_comment":
                     ref = self.thread_store.register(
                         oid=item.oid,
@@ -1035,7 +1808,7 @@ class BilibiliAdapter(PlatformAdapter):
                         root_rpid=bot_rpid,
                         parent_rpid=bot_rpid,
                         cache_key=item.cache_key or f"bili:oid:{item.oid}",
-                        public_token=item.public_token or None,
+                        public_token=resolved_public_token,
                     )
                     if ref is None:
                         logger.warning(
@@ -1049,7 +1822,7 @@ class BilibiliAdapter(PlatformAdapter):
                         oid=item.oid,
                         root_rpid=item.root,
                         bot_rpid=bot_rpid,
-                        public_token=item.public_token,
+                        public_token=resolved_public_token,
                     )
                 self.approval_store.mark_sent(
                     item.approval_id,
@@ -1061,14 +1834,62 @@ class BilibiliAdapter(PlatformAdapter):
                     status="sent",
                     approval_id=item.approval_id,
                     item_status="sent",
-                    external_id=normalize_external_message_id(res.rpid or 1),
+                    external_id=external_ref,
                 )
 
             err_code = res.http_status if res.http_status == 412 else res.code
-            tripped = self.circuit_breaker.record_failure(
-                error_code=err_code,
-                reason=f"http={res.http_status} code={res.code} msg={res.message}",
+            err_code_str = str(err_code)
+            if res.http_status == 412:
+                fail_status = "http_412"
+                error_category = "http_412"
+            elif res.http_status >= 500 or res.code == 599:
+                fail_status = "network_error"
+                error_category = "network_error"
+            else:
+                fail_status = "failed"
+                error_category = f"api_code_{res.code}" if res.code else "api_failed"
+
+            ev_kind = (
+                RuntimeEventKind.RISK_BLOCKED
+                if err_code_str in self._risk_config.risk_error_codes
+                else RuntimeEventKind.PUBLISH_FAILED
             )
+            fail_reason_str = f"http={res.http_status} code={res.code} msg={res.message}"
+            global_state, thread_state = self._load_risk_states(thread_session_id)
+            was_breaker_open = global_state.breaker_open_until_ts > ts
+            next_global, next_thread, fail_dec = reduce_risk_state(
+                global_state,
+                thread_state=thread_state,
+                profile=profile,
+                event=RuntimeEvent(
+                    kind=ev_kind,
+                    reason=fail_reason_str,
+                    error_code=err_code_str,
+                    count_thread_turn=count_thread_turn,
+                ),
+                config=self._risk_config,
+                now_wall_ts=ts,
+                local_date=local_date,
+            )
+            self._save_risk_states(next_global, next_thread, now_ts=ts)
+            if intent_claimed and self.runtime_state_repo is not None:
+                self.runtime_state_repo.mark_outbound_failed(
+                    intent_key,
+                    error_category=error_category,
+                    now_ts=ts,
+                )
+            if self.risk_kernel_mode == "active":
+                self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+                tripped = bool(
+                    fail_dec.breaker_open
+                    and (not was_breaker_open or ev_kind is RuntimeEventKind.RISK_BLOCKED)
+                )
+            else:
+                tripped = self.circuit_breaker.record_failure(
+                    error_code=err_code,
+                    reason=fail_reason_str,
+                    now_ts=float(ts),
+                )
             logger.warning(
                 "B 站发评失败 (oid=%d, http=%d, code=%d, msg=%s, tripped=%s)",
                 item.oid,
@@ -1088,12 +1909,6 @@ class BilibiliAdapter(PlatformAdapter):
                 now_ts=ts,
             )
             alert_message = self._risk_alert_message
-            if res.http_status == 412:
-                fail_status = "http_412"
-            elif res.http_status >= 500 or res.code == 599:
-                fail_status = "network_error"
-            else:
-                fail_status = "failed"
 
         if alert_message:
             await self._emit_risk_alert(alert_message)

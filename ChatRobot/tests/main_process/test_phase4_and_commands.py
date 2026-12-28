@@ -508,6 +508,8 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                         await brain.commands.handle(_ctx("暮暮 /B站状态", uid="qq:user:10001"))
                     )
                     self.assertIn("UID=888999", replies[-1])
+                    self.assertIn("风控内核：shadow", replies[-1])
+                    self.assertIn("今日核心配额 已用 0/15", replies[-1])
                     self.assertNotIn("SECRET_SESS", replies[-1])
 
                     self.assertTrue(
@@ -523,14 +525,36 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertTrue(cfg.bili_dry_run)
 
+                    # 热切 RISK_KERNEL_MODE=active 后，/B站只读 与 /B站恢复 同步读写持久化运行态并镜像 circuit_breaker
+                    cfg.update_env_key("RISK_KERNEL_MODE", "active")
+                    self.assertEqual(cfg.risk_kernel_mode, "active")
                     self.assertTrue(
                         await brain.commands.handle(_ctx("暮暮 /B站只读", uid="qq:user:10001"))
                     )
                     self.assertTrue(bili_adapter.circuit_breaker.is_open())
+                    persisted_trip = brain.memory.runtime_state.get_state(
+                        "bilibili:feed:risk_global"
+                    )
+                    self.assertIsNotNone(persisted_trip)
+                    assert persisted_trip is not None
+                    self.assertGreater(persisted_trip.breaker_open_until_ts, 0)
+                    self.assertEqual(persisted_trip.last_trip_reason, "admin_manual_readonly")
+
+                    self.assertTrue(
+                        await brain.commands.handle(_ctx("暮暮 /B站状态", uid="qq:user:10001"))
+                    )
+                    self.assertIn("风控内核：active", replies[-1])
+                    self.assertIn("熔断只读中（剩余", replies[-1])
+
                     self.assertTrue(
                         await brain.commands.handle(_ctx("暮暮 /B站恢复", uid="qq:user:10001"))
                     )
                     self.assertFalse(bili_adapter.circuit_breaker.is_open())
+                    persisted_reset = brain.memory.runtime_state.get_state(
+                        "bilibili:feed:risk_global"
+                    )
+                    assert persisted_reset is not None
+                    self.assertEqual(persisted_reset.breaker_open_until_ts, 0)
 
                     self.assertTrue(
                         await brain.commands.handle(

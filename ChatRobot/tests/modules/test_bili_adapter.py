@@ -628,6 +628,173 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
+    async def test_provocation_filter_inbound_rules_vs_error_dedup_and_outbound_fallback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rules_path = root / "provocation_rules.txt"
+            rules_path.write_text(
+                "flame_bait | keywords | 0.85 | 出来对线\n"
+                "direct_insult | keywords | 0.90 | 蠢货东西\n",
+                encoding="utf-8",
+            )
+            env_path = root / ".env"
+            env_path.write_text(
+                "ENABLE_BILIBILI_ADAPTER=true\n"
+                "BILI_COMMENT_MODE=reply_and_at\n"
+                "BILI_DRY_RUN=false\n"
+                "BILI_OWNER_UID=900001\n"
+                "BILI_ALLOWED_VIDEO_OIDS=BV1xx411c7mD,123456\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(
+                env_path=env_path,
+                runtime_dir=root / "runtime",
+                provocation_rules_path=rules_path,
+            )
+            auth = BiliAuthManager(cfg.bili_credentials_path)
+            auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="999"))
+
+            video_reader_calls = 0
+
+            class _CountingReader:
+                async def read_video(self, ref: Any, *, record_timeline: bool = True) -> Any:
+                    nonlocal video_reader_calls
+                    video_reader_calls += 1
+                    raise AssertionError("引战或词表异常拦截时绝不应调用视频摘要读取器")
+
+            at_batch: list[BiliAtNotification] = [
+                BiliAtNotification(
+                    notify_id=1,
+                    rpid=9101,
+                    root_rpid=9101,
+                    parent_rpid=9101,
+                    oid=123456,
+                    bvid="BV1xx411c7mD",
+                    video_title="测试视频",
+                    sender_mid="501",
+                    sender_name="挑衅者",
+                    content="@暮暮 有本事出来对线",
+                    created_at=1_700_000_010,
+                )
+            ]
+            post_calls = 0
+
+            class _StubBiliClient:
+                async def get_at_notifications(self, *, limit: int = 20) -> list[Any]:
+                    return list(at_batch)
+
+                async def get_reply_notifications(self, *, limit: int = 20) -> list[Any]:
+                    return []
+
+                async def get_video_info(self, source_id: str) -> Any:
+                    return type("Info", (), {"aid": 123456})()
+
+                async def get_user_name(self, mid: str) -> str:
+                    return "主公"
+
+                async def post_comment(self, **kwargs: Any) -> Any:
+                    nonlocal post_calls
+                    post_calls += 1
+                    return BiliPostCommentResult(ok=True, code=0, http_status=200, rpid=1)
+
+                async def aclose(self) -> None:
+                    return None
+
+            handled_incoming: list[Any] = []
+
+            class _CapturingBrain:
+                def register_adapter(self, adapter: Any) -> None:
+                    return None
+
+                async def handle_incoming(self, incoming: Any, adapter: Any) -> None:
+                    handled_incoming.append(incoming)
+
+            dedup = ProcessedEventStore(root / "runtime" / "dedup.json")
+            adapter = BilibiliAdapter(
+                cfg,
+                _CapturingBrain(),
+                client=_StubBiliClient(),
+                auth=auth,
+                video_reader=_CountingReader(),
+                dedup_store=dedup,
+                send_delay_range=(0.0, 0.0),
+            )
+
+            # 1) 入站命中 rules：0 次视频摘要 LLM、0 次进大脑、0 次入队、0 次发评，且写入 dedup_store
+            self.assertEqual(await adapter.poll_once(), 0)
+            self.assertEqual(video_reader_calls, 0)
+            self.assertEqual(handled_incoming, [])
+            self.assertEqual(adapter.list_pending_approvals(), [])
+            self.assertEqual(post_calls, 0)
+            self.assertTrue(dedup.contains("bilibili", 9101))
+
+            # 2) 词表热损坏触发 source="error"（fail-closed）：同样 0 次视频摘要/入队/发评，但不写入 dedup_store
+            rules_path.write_text("bad_rule | regex | 0.9 | (unclosed\n", encoding="utf-8")
+            at_batch[:] = [
+                BiliAtNotification(
+                    notify_id=2,
+                    rpid=9102,
+                    root_rpid=9102,
+                    parent_rpid=9102,
+                    oid=123456,
+                    bvid="BV1xx411c7mD",
+                    video_title="正常视频",
+                    sender_mid="502",
+                    sender_name="友善观众",
+                    content="@暮暮 这集拍得太棒啦",
+                    created_at=1_700_000_020,
+                )
+            ]
+            self.assertEqual(await adapter.poll_once(), 0)
+            self.assertEqual(video_reader_calls, 0)
+            self.assertEqual(handled_incoming, [])
+            self.assertFalse(dedup.contains("bilibili", 9102))
+
+            # 词表修复后，之前未写入去重的正常 @ 通知可被正常消费
+            rules_path.write_text(
+                "flame_bait | keywords | 0.85 | 出来对线\n"
+                "direct_insult | keywords | 0.90 | 蠢货东西\n",
+                encoding="utf-8",
+            )
+            adapter._video_reader = None
+            self.assertEqual(await adapter.poll_once(), 1)
+            self.assertEqual(len(handled_incoming), 1)
+            self.assertTrue(dedup.contains("bilibili", 9102))
+
+            # 3) 出站草稿兜底（回复 + 自主主评论）：命中时返回 rejected，不入队、不消耗配额
+            adapter._pending_public_tokens["bili-msg-out-block"] = {
+                "oid": 123456,
+                "root": 300,
+                "parent": 300,
+                "sender_mid": "502",
+            }
+            out_reply = await adapter.send_thread_reply(
+                public_token="bili-msg-out-block",
+                text="你这蠢货东西也配说话",
+            )
+            self.assertFalse(out_reply.ok)
+            self.assertEqual(out_reply.status, "rejected")
+            self.assertEqual(adapter.list_pending_approvals(), [])
+
+            bad_report = type(
+                "Rep",
+                (),
+                {
+                    "source_platform": "bili",
+                    "source_id": "BV1xx411c7mD",
+                    "cache_key": "video:bili:BV1xx411c7mD",
+                    "title": "正常标题",
+                    "summary": "有种出来对线较量",
+                },
+            )()
+            out_main = await adapter.maybe_comment_on_browsed_video(bad_report)
+            self.assertFalse(getattr(out_main, "ok", True))
+            self.assertEqual(getattr(out_main, "status", ""), "rejected")
+            self.assertEqual(adapter.list_pending_approvals(), [])
+            self.assertEqual(adapter.rate_limiter.quota_summary()["used_day"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

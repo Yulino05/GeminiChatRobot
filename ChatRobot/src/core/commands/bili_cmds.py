@@ -233,26 +233,54 @@ class BilibiliCommandsMixin:
             except Exception:
                 cred_status = "读取异常"
 
+            cfg_risk_mode = str(getattr(self.cfg, "risk_kernel_mode", "shadow") or "shadow")
+            risk_line = f"{cfg_risk_mode}（未挂载外设）"
             quota_line = "未挂载外设"
             cb_line = "未挂载外设"
             if bili_adapter is not None:
-                rl = getattr(bili_adapter, "rate_limiter", None)
-                if rl is not None and hasattr(rl, "quota_summary"):
-                    q = rl.quota_summary()
-                    quota_line = (
-                        f"小时余 {q['remaining_hour']}/{q['max_hour']} | "
-                        f"日余 {q['remaining_day']}/{q['max_day']}"
+                get_snap = getattr(bili_adapter, "get_risk_status_snapshot", None)
+                if callable(get_snap):
+                    snap = get_snap()
+                    risk_line = (
+                        f"{snap.risk_kernel_mode}（今日核心配额 已用 "
+                        f"{snap.daily_quota_used}/{snap.daily_quota_limit}，余 {snap.daily_quota_remaining}）"
                     )
-                cb = getattr(bili_adapter, "circuit_breaker", None)
-                if cb is not None:
-                    if cb.is_open():
-                        cb_line = f"熔断只读中（剩余 {cb.remaining_seconds():.0f}s）"
+                    if snap.risk_kernel_mode == "active":
+                        quota_line = (
+                            f"小时余 {snap.hour_remaining}/{snap.hour_limit} | "
+                            f"日余 {snap.daily_quota_remaining}/{snap.daily_quota_limit}"
+                        )
+                    else:
+                        rl = getattr(bili_adapter, "rate_limiter", None)
+                        if rl is not None and hasattr(rl, "quota_summary"):
+                            q = rl.quota_summary()
+                            quota_line = (
+                                f"小时余 {q['remaining_hour']}/{q['max_hour']} | "
+                                f"日余 {q['remaining_day']}/{q['max_day']}"
+                            )
+                    if snap.breaker_open:
+                        cb_line = f"熔断只读中（剩余 {snap.breaker_remaining_seconds}s）"
                     else:
                         cb_line = "正常"
+                else:
+                    rl = getattr(bili_adapter, "rate_limiter", None)
+                    if rl is not None and hasattr(rl, "quota_summary"):
+                        q = rl.quota_summary()
+                        quota_line = (
+                            f"小时余 {q['remaining_hour']}/{q['max_hour']} | "
+                            f"日余 {q['remaining_day']}/{q['max_day']}"
+                        )
+                    cb = getattr(bili_adapter, "circuit_breaker", None)
+                    if cb is not None:
+                        if cb.is_open():
+                            cb_line = f"熔断只读中（剩余 {cb.remaining_seconds():.0f}s）"
+                        else:
+                            cb_line = "正常"
 
             lines = [
                 "【B 站组件状态】",
                 f"- 评论外设：{'开' if self.cfg.enable_bilibili_adapter else '关'}（模式：{self.cfg.bili_comment_mode} | 演练模式：{'开' if self.cfg.bili_dry_run else '关'}）",
+                f"- 风控内核：{risk_line}",
                 f"- 凭证状态：{cred_status}",
                 f"- 发评余量：{quota_line}",
                 f"- 写通道熔断：{cb_line}",
@@ -288,8 +316,18 @@ class BilibiliCommandsMixin:
             if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
                 await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
                 return True
-            bili_adapter.circuit_breaker.trip("admin_manual_readonly")
-            await self._reply(ctx, "已手动熔断 B 站写通道，切换为只读模式（发 /B站恢复 可解除）~")
+            trip_fn = getattr(bili_adapter, "trip_breaker", None)
+            if callable(trip_fn):
+                dec = trip_fn("admin_manual_readonly")
+                rem_sec = int(getattr(dec, "breaker_remaining_seconds", 0) or 0)
+                rem_hint = f"（剩余 {rem_sec}s）" if rem_sec > 0 else ""
+            else:
+                bili_adapter.circuit_breaker.trip("admin_manual_readonly")
+                rem_hint = ""
+            await self._reply(
+                ctx,
+                f"已手动熔断 B 站写通道{rem_hint}，切换为只读模式（发 /B站恢复 可解除）~",
+            )
             return True
 
         if low_cmd == "/b站恢复":
@@ -297,7 +335,11 @@ class BilibiliCommandsMixin:
             if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
                 await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
                 return True
-            bili_adapter.circuit_breaker.reset()
+            reset_fn = getattr(bili_adapter, "reset_breaker", None)
+            if callable(reset_fn):
+                reset_fn()
+            else:
+                bili_adapter.circuit_breaker.reset()
             await self._reply(ctx, "已手动解除 B 站写通道熔断，恢复正常状态喵~")
             return True
 

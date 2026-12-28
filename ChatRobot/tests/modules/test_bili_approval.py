@@ -150,13 +150,16 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
     def test_approval_config_defaults_clamping_hot_reload_and_platform_snapshot(self) -> None:
         env_example = (CHATROBOT_ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertIn("BILI_APPROVAL_TTL_SECONDS=21600", env_example)
+        self.assertIn("RISK_KERNEL_MODE=shadow", env_example)
 
         with tempfile.TemporaryDirectory() as td:
             env_path = Path(td) / ".env"
             env_path.write_text("", encoding="utf-8")
             cfg = Settings(env_path=env_path, runtime_dir=Path(td) / "runtime")
             self.assertEqual(cfg.bili_approval_ttl_seconds, DEFAULT_APPROVAL_TTL_SECONDS)
+            self.assertEqual(cfg.risk_kernel_mode, "shadow")
             self.assertEqual(cfg.platform_config.bili_approval_ttl_seconds, 21600)
+            self.assertEqual(cfg.platform_config.risk_kernel_mode, "shadow")
             self.assertEqual(
                 cfg.platform_config.bili_auto_browse_startup_grace_seconds,
                 1800,
@@ -164,12 +167,21 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
 
             cfg.update_env_key("BILI_APPROVAL_TTL_SECONDS", "120")
             cfg.update_env_key("BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS", "900")
+            cfg.update_env_key("RISK_KERNEL_MODE", "active")
             self.assertEqual(cfg.bili_approval_ttl_seconds, 600)
             self.assertEqual(cfg.platform_config.bili_approval_ttl_seconds, 600)
+            self.assertEqual(cfg.risk_kernel_mode, "active")
+            self.assertEqual(cfg.platform_config.risk_kernel_mode, "active")
             self.assertEqual(
                 cfg.platform_config.bili_auto_browse_startup_grace_seconds,
                 900,
             )
+
+            # 非法 RISK_KERNEL_MODE 保留上一个有效值
+            cfg.update_env_key("RISK_KERNEL_MODE", "invalid_mode")
+            self.assertEqual(cfg.risk_kernel_mode, "active")
+            cfg.update_env_key("RISK_KERNEL_MODE", "shadow")
+            self.assertEqual(cfg.risk_kernel_mode, "shadow")
 
             cfg.update_env_key("BILI_APPROVAL_TTL_SECONDS", "999999")
             self.assertEqual(cfg.bili_approval_ttl_seconds, 172800)
@@ -347,6 +359,39 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(adapter.list_pending_approvals(), [])
                 self.assertEqual(alerts, [])
                 self.assertEqual(post_requests, [])
+
+            # 即使挂载真实 RuntimeStateRepository，BILI_DRY_RUN=true 也绝不写入 outbound_intents
+            memory = MemoryStore(root / "dry_run_memory.db")
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        _build_mock_bili_http_handler(post_requests=post_requests)
+                    )
+                ) as http_client:
+                    bili_client = BilibiliClient(auth=auth, http_client=http_client)
+                    adapter_with_repo = BilibiliAdapter(
+                        cfg,
+                        _StubBrain(),
+                        client=bili_client,
+                        auth=auth,
+                        runtime_state_repo=memory.runtime_state,
+                        send_delay_range=(0.0, 0.0),
+                    )
+                    adapter_with_repo._pending_public_tokens["bili-msg-dry-repo"] = {
+                        "oid": 654321,
+                        "root": 11,
+                        "parent": 11,
+                        "sender_mid": "5002",
+                        "cache_key": "video:bili:BV1xx411c7mD",
+                    }
+                    dry_res2 = await adapter_with_repo.send_thread_reply(
+                        public_token="bili-msg-dry-repo",
+                        text="演练不写意图日志",
+                    )
+                    self.assertTrue(dry_res2.ok)
+                    self.assertEqual(memory.runtime_state.list_outbound_intents(), [])
+            finally:
+                memory.close()
 
     async def test_admin_commands_list_approve_once_reject_and_permission_guard(self) -> None:
         post_requests: list[dict[str, str]] = []

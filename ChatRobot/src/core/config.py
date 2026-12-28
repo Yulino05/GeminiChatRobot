@@ -22,6 +22,7 @@ from core.config_values import (
     _parse_llm_provider,
     _parse_qq_adapter_impl,
     _parse_reply_verbosity,
+    _parse_risk_kernel_mode,
     _parse_str_list,
     _parse_thinking_level,
     _parse_user_id_set,
@@ -276,6 +277,7 @@ class Settings:
     bili_auto_browse_startup_grace_seconds: int = 1800
     bili_approval_ttl_seconds: int = 21600
     bili_provocation_threshold: float = 0.6
+    risk_kernel_mode: str = "shadow"
     sticker_reply_probability: float = 0.35
     catchphrase_probability: float = 0.06
     kb_auto_search: bool = True
@@ -367,6 +369,7 @@ class Settings:
             bili_auto_browse_startup_grace_seconds=self.bili_auto_browse_startup_grace_seconds,
             bili_approval_ttl_seconds=self.bili_approval_ttl_seconds,
             bili_provocation_threshold=self.bili_provocation_threshold,
+            risk_kernel_mode=self.risk_kernel_mode,
         )
 
     @property
@@ -896,6 +899,10 @@ class Settings:
             field_name="BILI_PROVOCATION_THRESHOLD",
             min_val=0.1,
             max_val=1.0,
+        )
+        self.risk_kernel_mode = _parse_risk_kernel_mode(
+            env.get("RISK_KERNEL_MODE", ""),
+            fallback=self.risk_kernel_mode,
         )
         self.sticker_reply_probability = _safe_float(
             env.get("STICKER_REPLY_PROBABILITY", ""),
