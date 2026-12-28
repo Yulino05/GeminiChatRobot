@@ -20,7 +20,7 @@
 3. **单一主体感与内源时钟**：保留分群状态机防串台优势，在其上叠加极轻量的全局 `AttentionState`（当前焦点会话与注意力带宽），并将低频 `INTERNAL_TICK` 纳入同一纯 Reducer，赋予生命体连续时间感而不引入并行触发链。
 4. **关系滤镜与前瞻小纸条**：将分人关系向量（熟悉度、亲近度、近期摩擦）直接作为 MLP-A / MLP-B 的常规输入特征；在记忆体系中增加受控的 `prospective_notes`（前瞻记忆），实现高体感的跨日自然呼应。
 5. **P1 休眠即“海马体睡眠巩固”**：把既有 P1 休眠期升级为结构化离线批处理事务，集中执行候选记忆结算、遗忘曲线更新、深层记忆晋升与过期清理，让“睡觉”具备真实认知功能。
-6. **冻结主干 + 有界分群残差（可选 Phase 6）**：MLP-A/B 主干权重继续离线训练与严格校验，仅在输出端挂接严格限幅的分群在线残差偏置，在休眠期随隐式反馈极慢速更新，实现可控的长期默契成长与一键清零回滚。
+6. **冻结主干 + 有界分群残差（统一 Phase 8 的可选末段）**：MLP-A/B 主干权重继续离线训练与严格校验，仅在输出端挂接严格限幅的分群在线残差偏置，在休眠期随隐式反馈极慢速更新，实现可控的长期默契成长与一键清零回滚。
 
 ### 不可逾越的红线（Non-Goals）
 
@@ -87,7 +87,7 @@
 [离线循环：P1 休眠海马体巩固事务 (无实时延迟影响)]
   影子埋点与 120s 接话反馈 ──→ 候选记忆去重与规则门控晋升 (memory_candidates → deep_memories)
                             ──→ 遗忘衰减结算 + 过期前瞻小纸条清理
-                            ──→ [可选 Phase 6] 分群有界残差微调 ([-0.15, +0.15])
+                            ──→ [统一 Phase 8 可选末段] 分群有界残差微调 ([-0.15, +0.15])
 ```
 
 ### 2.2 与现有项目入口的对应关系
@@ -111,8 +111,8 @@
 `ChannelProfile` 是跨平台神经层的路由输入。`PerceptionFrame` 必须携带当前 `scope_id` 和经核心校验的渠道画像，或者携带等价的不可变投影。Adapter 只提供平台事件、能力画像和平台事实，核心层负责隐私过滤、风控决策、配额和最终发布门禁。
 
 - MLP-A 跨平台复用，负责兴趣、语境和情绪信号。公域使用更强的情绪阻尼和 `affect_mood_cap`，高 `provocation` 只产生风险信号或确定性拦截，不能直接把公域情绪写入私域记忆。
-- MLP-B 按 `interaction_mode` 分叉。`realtime_group`、`semi_open_im`、`passive_consume` 和 `public_comment` 不能共用未经隔离的节奏模型、残差和埋点。不同模式可以复用纯计算组件，但特征、配额、延迟边界、模型产物和回退状态必须可区分。
-- `public_comment` 的节奏模型只能由对应平台 Adapter 在显式互动模式下调用。通用公开渠道不因拥有 `ChannelProfile` 就获得主动发评能力。
+- MLP-B 按 `interaction_mode` 分叉。当前施工只实现 `realtime_group`（QQ）、`passive_consume`（B 站）和 `public_comment`（B 站），不能共用未经隔离的节奏模型、残差和埋点。未来模式只保留在顶层总纲，不进入本计划排期。
+- `public_comment` 的节奏模型只能由 B 站 Adapter 在显式互动模式下调用。通用公开渠道不因拥有 `ChannelProfile` 就获得主动发评能力。
 - 显式指令、运维命令、记忆撤回、数据库操作和主人私聊的响应确定性永久绕过 PacingScorer 的概率采样。主人私聊可以使用 MLP-A 做理解和情绪辅助，但不能被模型随机判定为已读不回。
 - 公域的神经推理只允许处理公开输入和允许的公共状态。私域关系、主人记忆、前瞻记忆和未脱敏跨平台身份在进入神经层前都必须被物理阻断。
 
@@ -211,8 +211,8 @@ class MemoryScorer(Protocol):
   * `MLP_PACING_ENABLED=false`
   * `MLP_AFFECT_ENABLED=false`
   * `MLP_MEMORY_ENABLED=false`
-  * `MLP_PUBLIC_COMMENT_SCORER_ENABLED=false`（仅专用平台 Adapter 的 `public_comment` 模式可读取）
-  * `MLP_RESIDUAL_ENABLED=false`（Phase 6 分群有界残差独立开关）
+  * `MLP_PUBLIC_COMMENT_SCORER_ENABLED=false`（仅 B 站 Adapter 的 `public_comment` 模式可读取）
+  * `MLP_RESIDUAL_ENABLED=false`（统一 Phase 8 的分群有界残差独立开关）
   * `MLP_TELEMETRY_ENABLED=false`
   * `MLP_MODEL_DIR=runtime/models`
   * `MLP_ENCODER_MODEL_PATH=runtime/models/bge_small_zh_int8/model.onnx`
@@ -324,7 +324,7 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 
 1. **候选结算**：扫描 `memory_candidates`，对满足跨日/多源规则门控且无冲突的条目提交审批队列或（在人工放开后）晋升至 `deep_memories`。
 2. **记忆代谢**：批量更新记忆衰减分、归档过期的 `prospective_notes`、对已撤回正式记忆关联的深层记忆执行联级降权或失效标记。
-3. **隐式反馈与可选有界残差微调（Phase 6，默认关闭）**：若开启 `MLP_RESIDUAL_ENABLED=true`，汇总当日该群满足样本门槛（如有效发言 $N \ge 5$）的 120 秒接话正负反馈均值 $\bar{y}_g \in [-1, 1]$，按极小步长更新该群专属残差 $r_g = (r_{\text{reply}}, r_{\text{sticker}})$：
+3. **隐式反馈与可选有界残差微调（统一 Phase 8，默认关闭）**：若开启 `MLP_RESIDUAL_ENABLED=true`，汇总当日该群满足样本门槛（如有效发言 $N \ge 5$）的 120 秒接话正负反馈均值 $\bar{y}_g \in [-1, 1]$，按极小步长更新该群专属残差 $r_g = (r_{\text{reply}}, r_{\text{sticker}})$：
    $$r_g \leftarrow \text{clip}\!\left((1 - \lambda)\,r_g + \eta\,\bar{y}_g,\ -0.15,\ +0.15\right) \quad (\lambda=0.05,\ \eta=0.02)$$
    任何时候关闭开关或执行重置命令即可将 $r_g$ 清零回退。
 
@@ -333,6 +333,8 @@ ADMIN_MUTED / ADMIN_ACTIVATED / ENERGY_CHANGED / INTERNAL_TICK
 ## 六、数据库 Schema 扩展与目录清单
 
 ### 6.1 SQLite 扩展与新增表（保持现有 `memory.db` 契约兼容）
+
+表迁移服从统一 Phase 0 – Phase 9。Phase 2 只建立迁移、备份和恢复底座并迁移本阶段运行时状态表，Phase 3 负责 `media_cache`，Phase 8 统一迁移本节的新记忆表。禁止在早期 Phase 一次性创建并写入全部记忆表。
 
 | 表名 | 类型 | 核心字段 | 用途与边界 |
 | :--- | :--- | :--- | :--- |
@@ -414,35 +416,21 @@ MLP 超时 / 异常 / NaN / 错配  → 对应 Legacy 规则评分器（打印�
 | **ONNX 编码阻塞主循环** | 并发消息拖慢心跳与收发 | 统一经 `asyncio.to_thread()` 卸载，设 200ms 超时即回退 legacy |
 | **长期在线适应跑偏** | 机器人变得过吵、高冷或话风失真 | 主干权重冻结 + 分群残差硬限幅 `[-0.15, 0.15]` + L2 回归衰减 + 一键清零 |
 | **前瞻小纸条过度打扰** | 像机器人闹钟一样反复念叨 | 每群上限 ≤5 条、强制 TTL、单次触发即归档、仅在相关对象/语境出现时唤起 |
-| **公域误触发或隐私串台** | B 站或抖音评论区出现异常私密回复 | `is_public_channel=True` 物理阻断私域读取和写入，允许的 MLP-A / `public_comment` 路径只消费公开输入并经过核心门禁 |
+| **公域误触发或隐私串台** | B 站评论区出现异常私密回复 | `is_public_channel=True` 物理阻断私域读取和写入，允许的 MLP-A / `public_comment` 路径只消费公开输入并经过核心门禁 |
 
 ---
 
 ## 八、分阶段施工顺序与离线验收门禁
 
-### 8.1 分阶段施工路线（Phase 0 ~ Phase 6）
+### 8.1 统一 Phase 0 – Phase 9 中的 MLP 工作包
 
-* **Phase 0：统一神经推理底座与共享感知帧**
-  * 新增 `src/core/neural/{__init__,contracts,numpy_mlp,features,perception,telemetry}.py`、`tools/ml_export_samples.py` 与 `.env` 配置项。
-  * 开启低侵入脱敏埋点，沉淀真实样本与 legacy 基线，**零业务行为变更**。
-* **Phase 1：MLP-B 节奏模型与影子闭环**
-  * 落地 `pacing_scorer.py`、`ml_train_pacing.py`、`ml_eval_shadow.py`，接入 `trigger_policy.py` 与 `listening_window.py`。
-  * 跑通「导出 → 训练 → 导出 `.npz` → 影子挂机 3–5 天 → 分布评估」全闭环，确认 `p_reply` 无坍缩、触发频率波动在基线 ±25% 内且推理 P99 < 2ms[cite: 1]。
-* **Phase 2：ONNX 句向量、MLP-A 与双时间尺度情绪**
-  * 落地 `onnx_encoder.py`、`affect_scorer.py`、`ml_train_affect.py`，更新 `pyproject.toml` 可选依赖组 `neural`；在 `state_math.py` 实现快慢双尺度情绪公式与受限增量入口。
-  * 验证无 `onnxruntime` / 无模型文件环境 100% 通过单测，编码+前向 P99 < 25ms、常驻内存增量 < 220MB、7 天状态仿真无锁死[cite: 1]。
-* **Phase 3：分层仿真状态机增强（迟滞 + 全局注意力 + `INTERNAL_TICK`）**
-  * 落地 `core/simulation/reducer.py` 与 `group_simulation_state` 持久化；引入 `WAIT_FOLLOWUP`、`COOLDOWN`、每群动作预算、施密特迟滞阈值、全局 `AttentionState` 与低频 `INTERNAL_TICK`。
-  * 保持既有监听窗口硬门禁不变，补齐状态转换审计。
-* **Phase 4：上下文换新审计与 `MemoryScorer`**
-  * 扩展 `summaries` 字段并新增 `context_windows` 审计表；接入 `MemoryScorer` 影子评分与动态遗忘强化基线。
-  * 经离线回放验证固定保留项零丢失后，按开关开启规则门控后的上下文候选重排。
-* **Phase 5：活体记忆闭环与 P1 睡眠巩固**
-  * 新增 `relation_state`、`prospective_notes`、`memory_candidates`、`deep_memories` 表及 `sleep_consolidation.py`。
-  * 将关系标量接入 `PerceptionFrame`；P1 休眠期先以“候选生成 + 人工确认”模式运行，确认无噪声后再放开受控自动晋升；建立冲突、过期、撤回与来源追踪。
-* **Phase 6：分步实弹放量与可选有界分群残差**
-  * 严格按风险由低到高切流：**1. MLP-A 出站配图 → 2. MLP-B 回复延迟与插嘴概率 → 3. MLP-A 驱动双尺度情绪增量 → 4. `MemoryScorer` 重排与前瞻呼应 → 5. 开启 `MLP_RESIDUAL_ENABLED` 慢速分群适应**。
-  * 将实测边界样本（反话调侃、深夜冷场、多人连发、跨天呼应）固化为离线回归集。
+本节不另设独立排期。MLP 工作包服从运行时治理计划的统一 Phase 0 – Phase 9：
+
+* **Phase 5**：落地共享感知帧、配置驱动的句向量编码、MLP-A、影子埋点和 `provocation` 风险信号，保持零业务写入。
+* **Phase 6**：把双时间尺度情绪接入最小 Reducer，并验收迟滞、全局注意力和 `INTERNAL_TICK`。
+* **Phase 7**：依次接入 `realtime_group`（QQ）、`passive_consume`（B 站）和 `public_comment`（B 站），每种模式独立回退。
+* **Phase 8**：接入 `MemoryScorer`、记忆候选、P1 睡眠巩固和可选有界残差，完成统一迁移后再启用正式写入。
+* **Phase 9**：清理旧评分器、旧状态写入分支、废弃配置和兼容门面中的不可达路径。
 
 ### 8.2 离线验收清单与标准命令
 
@@ -505,14 +493,14 @@ python -m mypy --explicit-package-bases --follow-imports=skip <本轮修改的 P
 
 ### 9.4 替换切换与临时开关
 
-现有 Phase 0 到 Phase 6 保持原有方向，增加以下切换规则：
+统一 Phase 0 到 Phase 9 作为唯一施工排期，MLP 子计划遵循以下切换规则：
 
-- Phase 0 到 Phase 4 允许记录影子结果，但影子结果不能写业务状态。
-- Phase 1 的节奏替换先只影响内部评分，达到回放门槛后再替换触发建议。
-- Phase 2 的双时间情绪先通过 `StateEngine` 兼容入口提供有效情绪，再替换旧的规则增量计算。
-- Phase 3 的 `AttentionState` 和 reducer 先接管状态转移，再移除重复的旧转移分支。
-- Phase 4 和 Phase 5 的记忆评分、睡眠巩固必须先完成迁移和事务验收，之后才允许进入正式写入路径。
-- Phase 6 的残差开关只作为受控放量和回滚工具，不得成为新的隐式策略输入。
+- Phase 0 到 Phase 5 允许记录影子结果，但影子结果不能写业务状态。
+- Phase 5 的 MLP-A 先只提供感知、兴趣和风险信号，达到回放门槛后才允许进入状态辅助路径。
+- Phase 6 的双时间情绪和 `AttentionState` 先通过 `StateEngine` 兼容入口提供结果，再替换旧的规则状态写入分支。
+- Phase 7 的三种策略模式分别验收，完成每种模式的切换后清理对应旧节奏写入分支。
+- Phase 8 的记忆评分、睡眠巩固和迁移必须完成事务验收，之后才允许进入正式记忆写入路径。
+- Phase 9 只清理兼容门面、旧实现和废弃配置，不新增业务能力。
 
 开关名称和配置结构由施工 Agent 选择，但每个开关必须同时存在于 `.env.example` 和 `src/core/config.py`，必须写明默认值、读取位置、回滚效果和最终清理条件。开关不能决定公共频道硬门禁，也不能让模型绕过 `PublishGate`。
 
