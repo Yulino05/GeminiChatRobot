@@ -256,7 +256,7 @@ class Settings:
     persona_lore_scan_messages: int = 3
     persona_lore_time_cooldown_sec: float = 1800.0
     enable_satiety: bool = True
-    satiety_decay_per_hour: float = 8.0
+    satiety_decay_per_hour: float = 4.0
     state_kernel_mode: str = "dual_scale"
     enable_video_watcher: bool = True
     enable_bilibili_adapter: bool = False

@@ -54,7 +54,7 @@ ALPHA_CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     ConfigSpec("DIRECT_COOLDOWN_SECONDS", "float", "1.5", False, False, minimum=0.0),
     ConfigSpec("MESSAGE_DEBOUNCE_SECONDS", "float", "1.8", False, False, minimum=0.0, maximum=15.0),
     ConfigSpec("ENABLE_SATIETY", "bool", "true", False, False),
-    ConfigSpec("SATIETY_DECAY_PER_HOUR", "float", "8.0", False, False, minimum=0.0, maximum=50.0),
+    ConfigSpec("SATIETY_DECAY_PER_HOUR", "float", "4.0", False, False, minimum=0.0, maximum=50.0),
     ConfigSpec(
         "DIRECT_LISTEN_WINDOW_SECONDS", "float", "300", False, False, minimum=10.0, maximum=3600.0
     ),
