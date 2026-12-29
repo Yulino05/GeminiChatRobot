@@ -4,6 +4,7 @@ chcp 65001 >nul
 cd /d "%~dp0" || exit /b 1
 
 set "ROBOT_DIR=%~dp0ChatRobot"
+set "NAPCAT_DIR=%~dp0NapCat\"
 set "PANEL_PORT=8765"
 set "NAPCAT_PORT=6099"
 
@@ -26,7 +27,7 @@ echo [2/3] 正在优雅停止 MUAI 机器人与 Supervisor（等待安全断开�
 
 echo.
 echo [3/3] 正在停止后台 NapCat 协议端（端口 %NAPCAT_PORT%）...
-powershell -NoProfile -Command "$conns = Get-NetTCPConnection -LocalPort %NAPCAT_PORT% -State Listen -ErrorAction SilentlyContinue; if ($conns) { $conns | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { & taskkill /PID $_ /T /F 2>&1 | Out-Null }; Write-Output '      NapCat 已停止。' } else { Write-Output '      NapCat 未在运行，跳过。' }"
+powershell -NoProfile -Command "$dir = [System.IO.Path]::GetFullPath($env:NAPCAT_DIR); $pids = New-Object System.Collections.Generic.HashSet[int]; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [void]$pids.Add([int]$_.ProcessId) }; Get-NetTCPConnection -LocalPort %NAPCAT_PORT% -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [void]$pids.Add([int]$_.OwningProcess) }; if ($pids.Count -gt 0) { $pids | ForEach-Object { & taskkill /PID $_ /T /F 2>&1 | Out-Null }; Write-Output ('      NapCat 已停止（共结束 ' + $pids.Count + ' 个进程）。') } else { Write-Output '      NapCat 未在运行，跳过。' }"
 
 echo.
 echo ==================================================

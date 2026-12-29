@@ -15,7 +15,7 @@ echo ==================================================
 echo.
 
 REM 1. 检测 NapCat 是否已在运行（默认 WebUI 端口 6099）
-netstat -ano | findstr ":6099 " | findstr "LISTENING" >nul 2>&1
+netstat -ano | findstr /C:":6099 " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (
     echo [1/2] 检测到 NapCat 已在运行（端口 6099），跳过重复启动。
 ) else (

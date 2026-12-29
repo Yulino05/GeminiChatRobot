@@ -20,7 +20,7 @@ echo   NapCat + 无黑框常驻 Supervisor + 星光控制面板
 echo ==================================================
 echo.
 
-netstat -ano | findstr ":6099 " | findstr "LISTENING" >nul 2>&1
+netstat -ano | findstr /C:":6099 " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 goto napcat_running
 if not exist "%NAPCAT_SCRIPT%" goto napcat_missing
 echo [1/3] 正在后台静默启动 NapCat 协议端（无黑框，如需扫码请访问 http://127.0.0.1:6099/webui）...
@@ -44,7 +44,7 @@ if errorlevel 1 goto supervisor_failed
 
 echo.
 echo [3/3] 正在准备星光控制面板 http://127.0.0.1:%PANEL_PORT% ...
-netstat -ano | findstr "127.0.0.1:%PANEL_PORT% " | findstr "LISTENING" >nul 2>&1
+netstat -ano | findstr /C:"127.0.0.1:%PANEL_PORT% " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 goto open_browser
 start "" "%PYTHONW_EXE%" "%ROBOT_DIR%\tools\alpha_panel\server.py" --project-root "%ROBOT_DIR%" --port %PANEL_PORT%
 timeout /t 1 /nobreak >nul
