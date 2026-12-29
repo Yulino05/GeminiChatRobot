@@ -435,7 +435,7 @@ def stop_supervisor(
         pass
 
     deadline = time.monotonic() + max(0.0, timeout_seconds)
-    stopped_at: float | None = None
+    exited_at: float | None = None
     while True:
         current = probe_supervisor(disc, timeout=probe_timeout)
         if not current.running or current.pid != record["pid"]:
@@ -450,16 +450,17 @@ def stop_supervisor(
                     pid=record["pid"],
                     status=shutdown_status,
                 )
-            if stopped_at is None:
-                stopped_at = time.monotonic()
-            elif not alive and time.monotonic() - stopped_at >= 1.0:
-                return _res(
-                    True,
-                    False,
-                    f"Supervisor 已停止（PID={record['pid']}）",
-                    pid=record["pid"],
-                    status=shutdown_status,
-                )
+            if not alive:
+                if exited_at is None:
+                    exited_at = time.monotonic()
+                elif time.monotonic() - exited_at >= 1.0:
+                    return _res(
+                        True,
+                        False,
+                        f"Supervisor 已停止（PID={record['pid']}）",
+                        pid=record["pid"],
+                        status=shutdown_status,
+                    )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break

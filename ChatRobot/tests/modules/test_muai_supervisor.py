@@ -495,3 +495,28 @@ class TestMuaiSupervisor(unittest.TestCase):
                 self.assertTrue(supervisor.wait_for_shutdown(timeout=0.0))
             finally:
                 supervisor.close()
+
+    def test_restart_while_running_does_not_race_into_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            supervisor = Supervisor(
+                root, command=[sys.executable, "-c", _CHILD], auto_restart=False
+            )
+            supervisor.start_service()
+            try:
+                first = supervisor.start()
+                self.assertEqual(first["state"], SupervisorState.RUNNING.value)
+                first_pid = first["child_pid"]
+                self.assertIsNotNone(first_pid)
+
+                restarted = supervisor.restart()
+                self.assertEqual(restarted["state"], SupervisorState.RUNNING.value)
+                self.assertIsNotNone(restarted["child_pid"])
+                self.assertNotEqual(restarted["child_pid"], first_pid)
+                self.assertFalse(restarted["pending_restart"])
+
+                time.sleep(0.1)
+                self.assertEqual(supervisor.state, SupervisorState.RUNNING)
+                self.assertEqual(supervisor.status()["crash_count"], 0)
+            finally:
+                supervisor.close()

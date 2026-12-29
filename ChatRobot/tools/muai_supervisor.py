@@ -252,7 +252,7 @@ class Supervisor:
                     target=self._read_stream, args=(stream, level), daemon=True
                 ).start()
             self._monitor_thread = threading.Thread(
-                target=self._monitor, name="muai-monitor", daemon=True
+                target=self._monitor, args=(process,), name="muai-monitor", daemon=True
             )
             self._monitor_thread.start()
             return self.status()
@@ -260,6 +260,7 @@ class Supervisor:
     def stop(self) -> dict[str, Any]:
         with self._lock:
             process = self._runtime.process
+            monitor = self._monitor_thread
             if process is None or process.poll() is not None:
                 self._state = SupervisorState.STOPPED
                 return self.status()
@@ -282,8 +283,13 @@ class Supervisor:
                     stream.close()
                 except OSError:
                     pass
+        if monitor is not None and monitor is not threading.current_thread():
+            monitor.join(timeout=2.0)
         with self._lock:
-            self._runtime.process = None
+            if self._runtime.process is process:
+                self._runtime.process = None
+            if self._monitor_thread is monitor:
+                self._monitor_thread = None
             self._state = SupervisorState.STOPPED
         return self.status()
 
@@ -347,13 +353,16 @@ class Supervisor:
             return {"status": self.status(), "config": "ok"}
         raise ValueError(f"未知 method：{method}")
 
-    def _monitor(self) -> None:
-        process = self._runtime.process
+    def _monitor(self, process: subprocess.Popen[str] | None = None) -> None:
+        if process is None:
+            process = self._runtime.process
         if process is None:
             return
         code = process.wait()
         self._close_process_streams(process)
         with self._lock:
+            if self._runtime.process is not process:
+                return
             intentional = self._runtime.intentional_stop or self._closed
             if (
                 self._runtime.started_at
