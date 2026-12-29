@@ -10,10 +10,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.muai_launcher import (
+    _LAUNCHED_PROCESSES,
     BOOT_LOG_TAIL_MAX_CHARS,
     DEFAULT_PROJECT_ROOT,
     LaunchResult,
     ProbeResult,
+    _is_pid_alive,
+    _posix_proc_state,
+    _register_launched_process,
     build_detached_popen_kwargs,
     build_supervisor_command,
     default_boot_log_path,
@@ -112,6 +116,55 @@ class TestMuaiLauncher(unittest.TestCase):
         self.assertEqual(posix_kwargs, {"start_new_session": True})
         self.assertNotIn("creationflags", posix_kwargs)
         self.assertNotIn("shell", posix_kwargs)
+
+    def test_posix_is_pid_alive_treats_zombie_and_reaped_child_as_exited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc_root = Path(tmpdir)
+            (proc_root / "4242").mkdir()
+            # 含空格与右括号的 comm 字段，验证使用 rfind(')') 正确解析状态位
+            (proc_root / "4242" / "stat").write_text(
+                "4242 (python (3.13)) Z 1 4242 4242 0 -1 0\n", encoding="utf-8"
+            )
+            (proc_root / "4243").mkdir()
+            (proc_root / "4243" / "stat").write_text(
+                "4243 (python3) S 1 4243 4243 0 -1 0\n", encoding="utf-8"
+            )
+
+            self.assertEqual(_posix_proc_state(4242, proc_root=proc_root), "Z")
+            self.assertEqual(_posix_proc_state(4243, proc_root=proc_root), "S")
+            self.assertEqual(_posix_proc_state(9999, proc_root=proc_root), "")
+            self.assertIsNone(_posix_proc_state(4242, proc_root=proc_root / "missing_proc"))
+
+            with (
+                patch("tools.muai_launcher.sys.platform", "linux"),
+                patch("tools.muai_launcher.os.kill", return_value=None),
+                patch(
+                    "tools.muai_launcher._posix_proc_state",
+                    side_effect=lambda pid: _posix_proc_state(pid, proc_root=proc_root),
+                ),
+            ):
+                self.assertFalse(_is_pid_alive(4242))
+                self.assertTrue(_is_pid_alive(4243))
+                self.assertFalse(_is_pid_alive(9999))
+
+            # 验证 start_supervisor 登记的 Popen 退出后会被回收并从追踪表移除
+            class _FakeProc:
+                def __init__(self, pid: int) -> None:
+                    self.pid = pid
+                    self._code: int | None = None
+
+                def poll(self) -> int | None:
+                    return self._code
+
+            fake_proc = _FakeProc(55123)
+            _register_launched_process(fake_proc)  # type: ignore[arg-type]
+            self.assertIn(55123, _LAUNCHED_PROCESSES)
+            try:
+                fake_proc._code = 0
+                self.assertFalse(_is_pid_alive(55123))
+                self.assertNotIn(55123, _LAUNCHED_PROCESSES)
+            finally:
+                _LAUNCHED_PROCESSES.pop(55123, None)
 
     def test_probe_supervisor_handles_missing_corrupt_and_unreachable_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

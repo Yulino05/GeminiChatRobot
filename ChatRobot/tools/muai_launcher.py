@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -42,6 +43,8 @@ BOOT_LOG_TAIL_LINES = 20
 BOOT_LOG_TAIL_MAX_CHARS = 2000
 _BOOT_LOG_READ_BYTES = 16 * 1024
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/-]+")
+_LAUNCHED_LOCK = threading.Lock()
+_LAUNCHED_PROCESSES: dict[int, subprocess.Popen[Any]] = {}
 
 
 @dataclass(frozen=True)
@@ -160,8 +163,55 @@ def _read_boot_log_tail(
     return _redact_text("\n".join(lines)[-max_chars:], secret_tokens=secret_tokens)
 
 
+def _register_launched_process(process: subprocess.Popen[Any]) -> None:
+    """登记本进程拉起的子进程句柄，以便停止或探活时及时回收，避免 POSIX 僵尸进程与句柄泄漏。"""
+    pid = getattr(process, "pid", None)
+    poll = getattr(process, "poll", None)
+    if not isinstance(pid, int) or pid <= 0 or not callable(poll):
+        return
+    with _LAUNCHED_LOCK:
+        finished = [p for p, proc in _LAUNCHED_PROCESSES.items() if proc.poll() is not None]
+        for finished_pid in finished:
+            _LAUNCHED_PROCESSES.pop(finished_pid, None)
+        if poll() is None:
+            _LAUNCHED_PROCESSES[pid] = process
+
+
+def _reap_launched_process(pid: int) -> bool:
+    """仅回收由本进程 start_supervisor 启动且已退出的子进程，不干扰其他模块的 Popen。"""
+    with _LAUNCHED_LOCK:
+        proc = _LAUNCHED_PROCESSES.get(pid)
+    if proc is None:
+        return False
+    if proc.poll() is not None:
+        with _LAUNCHED_LOCK:
+            if _LAUNCHED_PROCESSES.get(pid) is proc:
+                _LAUNCHED_PROCESSES.pop(pid, None)
+        return True
+    return False
+
+
+def _posix_proc_state(pid: int, proc_root: Path = Path("/proc")) -> str | None:
+    """读取 procfs 中 /proc/<pid>/stat 的状态单字符；无 procfs 或不可读时返回 None。"""
+    if not proc_root.is_dir():
+        return None
+    try:
+        raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    tail = raw[rparen + 1 :].lstrip()
+    return tail[:1] if tail else None
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
+        return False
+    if _reap_launched_process(pid):
         return False
     if sys.platform == "win32":
         windll = getattr(ctypes, "windll", None)
@@ -182,11 +232,14 @@ def _is_pid_alive(pid: int) -> bool:
             kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
-        return True
     except PermissionError:
         return True
     except OSError:
         return False
+    state = _posix_proc_state(pid)
+    if state is not None and (state == "" or state in {"Z", "X", "x"}):
+        return False
+    return True
 
 
 def _read_discovery(discovery_path: Path) -> tuple[dict[str, Any] | None, bool, str]:
@@ -349,6 +402,7 @@ def start_supervisor(
     while True:
         probe = probe_supervisor(disc, timeout=probe_timeout)
         if probe.running:
+            _register_launched_process(process)
             return _res(
                 True,
                 True,
@@ -373,6 +427,9 @@ def start_supervisor(
         if remaining <= 0:
             break
         time.sleep(min(0.05, remaining))
+
+    if early_exit_code is None:
+        _register_launched_process(process)
 
     msg = (
         f"Supervisor 启动后提前退出（exit_code={early_exit_code}），请查看 {boot_log}"
