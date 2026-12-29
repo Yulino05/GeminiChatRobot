@@ -1,8 +1,8 @@
 # MUAI Local Alpha：Supervisor、配置编辑与 Codex 控制插件支线计划
 
 > **目标形态**：本地源码先行版，不打包 `.exe`。
-> **运行目标**：Codex 插件提供控制面板，Python Supervisor 独立托管 MUAI 主进程。关闭 Codex 后，Supervisor 和 MUAI 继续运行；重新打开 Codex 后，插件重新连接现有 Supervisor。
-> **架构归属**：`ChatRobot/tools/`、可选的独立桌面/插件桥接目录、本机 IPC 与进程生命周期管理。MUAI `core/`、SQLite 业务写入链路、风控、隐私膜和状态机保持不变。
+> **运行目标**：宿主无关的 Python Supervisor 独立托管 MUAI 主进程。独立启动器或 Windows Task Scheduler 负责关闭 Codex 后的持续运行；Codex、MCP 或 CLI 只作为后置薄客户端，通过本机 IPC 连接 Supervisor。
+> **架构归属**：`ChatRobot/tools/`、必要的 `ChatRobot/src/main.py` 外部退出通道、本机 IPC 与进程生命周期管理。MUAI `core/`、SQLite 业务写入链路、风控、隐私膜和状态机保持不变。
 > **一句话定位**：先交付一个可长期本地运行、可安全编辑现有 `.env`、可以替代命令行启停的 Python Alpha，不引入 `.exe`、新数据库 schema 或远程服务。
 
 > [!IMPORTANT]
@@ -13,10 +13,10 @@
 ### 1.1 做什么
 
 1. 使用独立 Python Supervisor 托管 MUAI 主进程。
-2. 提供本机 IPC，让 Codex 控制插件查询状态、读取日志并发送启停/重启/健康检查命令。
-3. 提供配置 Schema 和保注释配置编辑器，支持校验、备份、原子写入和重启提示。
-4. 将 Codex 插件作为控制面，不让插件直接操作 SQLite、实例目录或业务仓储。
-5. 允许 MUAI 在 Codex 关闭后继续运行，Codex 重新打开时可以重新连接。
+2. 提供宿主无关的本机 IPC，让任意薄客户端查询状态、读取日志并发送启停、重启和健康检查命令。
+3. 提供独立配置 Schema 和保注释 `ConfigEditor`，支持校验、备份、原子写入和重启提示。
+4. 由独立启动器或 Windows Task Scheduler 负责持续运行，不把保活职责交给 Codex。
+5. 将 Codex、MCP 或 CLI 接入后置为薄客户端，不让任何客户端直接操作 SQLite、实例目录或业务仓储。
 
 ### 1.2 绝不做什么
 
@@ -24,7 +24,7 @@
 - 不新增数据库表、列、schema 版本或业务持久化键。
 - 不修改 `src/core/` 的对话、状态、记忆、风控、隐私膜、适配器和后台任务语义。
 - 不把 PySide6、Codex SDK 或插件宿主依赖导入 `core/`、`integrations/` 或 `adapters/common/`。
-- 不让 Codex 插件直接写 `.env`。配置写入统一经过 Supervisor 的配置编辑服务。
+- 不让 Codex、MCP 或 CLI 客户端直接写 `.env`。配置写入统一经过 Supervisor 的配置编辑服务。
 - 不访问公网，不上传日志，不读取真实生产凭证用于测试。
 - 不自动迁移、删除或重命名用户配置键。用户点击保存属于明确操作，但仍须校验并保留备份。
 - 不因 Codex 关闭而自动停止 Supervisor 或 MUAI，除非用户明确点击停止，或 Supervisor 达到崩溃重启上限。
@@ -45,8 +45,9 @@ MUAI Python 主进程
 
 - Supervisor 不持有业务状态，不直接写业务 SQLite。
 - MUAI 主进程仍是业务数据库唯一写入者。
-- Codex 插件只使用结构化 DTO，不传 SQL、Python 表达式、Cookie 或 API Key。
-- Supervisor 和 MUAI 的进程间关系不得依赖 Codex 的 stdin/stdout 生命周期。
+- 所有客户端只使用结构化 DTO，不传 SQL、Python 表达式、Cookie 或 API Key。
+- Supervisor 和 MUAI 的进程间关系可以使用由 Supervisor 专门开启的 `--control-stdio` 控制管道，但不得依赖 Codex、MCP 或 CLI 的 stdin/stdout 生命周期。
+- 关闭 Codex 后的保活由独立启动器或 Windows Task Scheduler 负责，不由客户端保证。
 
 ## 二、核心协议与数据契约
 
@@ -71,11 +72,16 @@ RUNNING → CRASHED → RESTART_BACKOFF → STARTING
 
 ### 2.2 本机 IPC
 
-Alpha 需要定义一套与宿主无关的本机协议。实现方式由执行 Agent 在 Phase 0 审计后选择：
+Alpha 使用宿主无关的标准库 HTTP/JSON 本机协议：
 
-- Windows 优先可使用 Named Pipe；
-- 跨平台基础实现可使用 `127.0.0.1` 随机端口；
+- 使用 `http.server.ThreadingHTTPServer` + `BaseHTTPRequestHandler`，在独立守护线程绑定 `("127.0.0.1", 0)`；
+- 统一使用 `POST /rpc`，请求体包含 `protocol_version`、`request_id`、`method` 和 `params`；
+- 使用 `Authorization: Bearer <token>` 配合 `hmac.compare_digest()` 鉴权，禁止在 URL 查询参数中传 Token；
+- 请求体上限为 64 KiB，单请求处理超时目标为 5 秒；
+- 使用 `threading.RLock` 保护启停状态转换和幂等性；
 - 每次 Supervisor 启动生成高熵随机 Token；
+- 启动后原子写入 `runtime/supervisor_ipc.json` 发现文件，至少包含 `pid`、`host`、`port`、`token` 和 `protocol_version`；
+- 发现文件纳入 `.gitignore`，Supervisor 正常退出时清理，异常退出时下次启动校验 PID 并覆盖；
 - Token 不写入业务数据库，不写入普通日志；
 - IPC 请求必须包含协议版本、请求 ID 和操作名；
 - 响应必须区分成功值、用户输入错误、Supervisor 错误和 MUAI 子进程错误。
@@ -94,6 +100,14 @@ Alpha 需要定义一套与宿主无关的本机协议。实现方式由执行 A
 | `validate_config` | 只校验，不写入文件 |
 | `save_config` | 经校验、备份和原子替换后写入配置 |
 | `health_check` | 返回数据库、配置、模型和进程健康摘要 |
+
+`read_config` 和 `get_config_schema` 合并为客户端可调用的 `config.get`，`save_config` 对外命名为 `config.update`。`config.update` 必须返回 `restart_required`，运行状态必须暴露 `pending_restart`。修改任何需重启字段后，`pending_restart=true`，执行成功的 `restart` 后清零。
+
+发现文件清理和残留处理必须满足：
+
+- POSIX 使用 `os.open(..., 0o600)` 写临时文件后再 `os.replace()`；Windows 不调用 `icacls`，依靠本机回环、32 字节高熵 Token 和 `.gitignore` 保护。
+- 启动发现既有文件时，不能只看 PID。必须读取其中的 `port` 和 `token`，以 500ms 短超时调用 `status` 探活并校验返回 `pid` 一致。探活成功则拒绝双开，探活失败或文件损坏则视为残留并原子覆盖。
+- 正常退出删除发现文件前，必须再次校验磁盘文件中的 `pid` 和 `token` 与当前实例一致。
 
 ### 2.3 配置 Schema 与 `.env` 编辑
 
@@ -124,6 +138,16 @@ hot_reload_supported
 
 本支线不新增配置键，因此配置表只登记已有键的展示和校验能力。若执行 Agent 发现现有解析契约无法安全生成 Schema，必须在 Phase 0 停下报告，不得在桌面层复制一套不一致的配置默认值。
 
+第一批 Alpha 白名单已经确认，共 15 个现役键，分为三档：
+
+1. 敏感且需重启：`NAPCAT_ACCESS_TOKEN`、`GEMINI_API_KEY`。
+2. 非敏感但需重启：`NAPCAT_WS_URL`、`LLM_PROVIDER`、`GEMINI_MODEL`、`ENABLE_BILIBILI_ADAPTER`、`BILI_DRY_RUN`。
+3. 可热重载：`GROUP_COOLDOWN_SECONDS`、`DIRECT_COOLDOWN_SECONDS`、`MESSAGE_DEBOUNCE_SECONDS`、`ENABLE_SATIETY`、`SATIETY_DECAY_PER_HOUR`、`DIRECT_LISTEN_WINDOW_SECONDS`、`ENABLE_INTERACTION_TELEMETRY`、`TELEMETRY_TTL_DAYS`。
+
+数据库路径、内部迁移/兼容键和已退役配置键明确排除。若当前配置事实无法安全归类，拒绝把该键加入 Alpha 白名单。
+
+额外校验约束：`NAPCAT_WS_URL` 必须是 `ws://` 或 `wss://` 且包含非空主机名；敏感字段只返回 `is_sensitive`、`has_value` 和脱敏掩码，禁止把掩码占位符写回 `.env`，未提交的键保持不变。
+
 ## 三、实现边界与目标文件
 
 候选文件名由执行 Agent 在 Phase 0 最终确认，建议范围如下：
@@ -149,7 +173,7 @@ ChatRobot/src/integrations/**
 ChatRobot/src/skills/**
 ChatRobot/src/actions/**
 ChatRobot/instances/**
-ChatRobot/runtime/**
+ChatRobot/runtime/**（业务运行数据禁止触碰，`runtime/supervisor_ipc.json` 及其临时文件为本支线唯一允许的 Supervisor 控制元数据例外）
 ChatRobot/logs/**
 ChatRobot/personas/**
 ChatRobot/.env
@@ -166,59 +190,77 @@ ChatRobot/.env.example
 
 **动作**：
 
-1. 确认 Codex 插件能够启动脱离宿主生命周期的本地进程，或确认可以调用 Windows Task Scheduler。
-2. 确认插件 manifest、控制面板 UI、消息通道和权限模型的实际 API。未确认的 API 不得写死。
-3. 审计现有主程序启动入口、停止信号、stdout/stderr 输出和退出码。
-4. 审计 `.env.example` 与 `src/core/config.py` 的键、默认值、范围和热重载行为，记录无法自动生成 Schema 的项。
-5. 执行当前标准离线基线：`python tools/verify_offline.py`、`python -m unittest discover -s tests -v`。
+1. 将 Codex 插件 SDK、manifest、脱离宿主保活和 Task Scheduler 调用能力登记为后置薄客户端阶段的可选验证项，不把它们作为宿主无关底座的准出阻塞条件。
+2. 审计现有主程序启动入口、停止信号、stdout/stderr 输出和退出码。
+3. 审计 `.env.example` 与 `src/core/config.py` 的键、默认值、范围和热重载行为，记录无法自动生成 Schema 的项。
+4. 执行当前标准离线基线：`python tools/verify_offline.py`、`python -m unittest discover -s tests -v`。
 
-**验收**：形成宿主能力矩阵、启动命令、停止协议、配置 Schema 来源和不可行项清单。
+**验收**：形成启动命令、现有停止收口、配置 Schema 来源和宿主无关底座准入记录。准入条件是：已确认 `ChatRobot/src/main.py` 的启动入口和退出收口位置，已确认配置事实来源，离线基线 369 项起通过且 `verify_offline.py` 退出码为 0，且没有发现必须依赖 Codex 才能实现 Supervisor 的技术条件。
 
-**停顿审查点**：如果 Codex 无法托管脱离宿主的本地进程，停止并改用“独立 Supervisor + Codex 连接器”方案，不进入 Phase 1。
+**停顿审查点**：完成宿主无关底座准入记录后停下。Codex 宿主能力未确认不阻塞 Phase 1，后置薄客户端阶段不得提前施工。
 
-### Phase 1：Supervisor 最小进程托管
+### Phase 1：宿主无关底座
 
-**允许修改**：仅新增 Supervisor 文件及其新测试。
+**允许修改**：`ChatRobot/src/main.py`；新增 Supervisor、IPC、配置 Schema、`ConfigEditor` 文件及其新测试。不得修改 `ChatRobot/src/core/config.py` 的既有 `Config.update_env_key()` 实现。
+
+#### 子模块 A：Windows 优雅退出协议与 Supervisor 托管
+
+- 为 `ChatRobot/src/main.py` 设计显式外部优雅退出通道。禁止依赖 Windows `CTRL_C_EVENT` 或 `KeyboardInterrupt`，避免控制台进程组误伤。Supervisor 启动主进程时传入 `--control-stdio`，仅在该显式开关下启用专控 stdin 管道，读取单行 JSON 指令，例如 `{"op":"shutdown"}\n`，由轻量守护线程通过 `loop.call_soon_threadsafe(stop_event.set)` 通知事件循环收口。该管道只经 `stdin` 接收单行 JSON，不向 `stdout` 写控制回包，`stdout` / `stderr` 始终保持纯日志流。手动执行 `python src/main.py` 时不启用该通道。
+- 先检查既有单测是否断言四个 `restart_required` 键的热重载行为。若无冲突，运行期 `.env` mtime 变化不得重新应用 `GEMINI_API_KEY`、`GEMINI_MODEL`、`ENABLE_BILIBILI_ADAPTER`、`BILI_DRY_RUN`，它们只在启动强制加载分支生效。若存在既有兼容断言，受管模式使用 `MUAI_FREEZE_RESTART_KEYS=1` 冻结这些键，手动运行路径保持原有行为。
+- 停止指令必须触发事件循环有序收口，复用现有适配器关闭、`brain.shutdown()` 和 `SingleInstanceLock` 释放逻辑。
+- Supervisor 维护生命周期状态、宽限期和超时强杀兜底。固定命令使用参数数组，子进程使用独立进程组。
+- 暴露最小本机回环控制接口，绑定 `127.0.0.1` 随机端口并使用本地鉴权令牌。接口支持 `status`、`start`、`stop`、`restart`、`config.get`、`config.update` 和有界日志读取。
+- 实现 stdout/stderr 有界读取、脱敏日志缓存、崩溃检测、有限次自动重启和退避。
+- 崩溃策略为 10 分钟滑动窗口最多 5 次，退避为 `2s → 4s → 8s → 16s → 30s`，上限 60 秒。主进程稳定运行满 60 秒后清零连续崩溃计数，超过上限进入 `FAILED`，停止自动拉起。停止宽限期为 10 秒。
+- Windows 使用 `creationflags=subprocess.CREATE_NEW_PROCESS_GROUP`，非 Windows 环境必须通过 `sys.platform == "win32"` 分支隔离该常量。超时强杀按平台选择进程树终止方式，不能让 Linux 离线 CI 引用不存在的 Windows 常量。
+
+#### 子模块 B：独立安全配置编辑层
+
+- 保留 `ChatRobot/src/core/config.py` 中的 `Config.update_env_key()`，不以 Alpha 配置编辑器替代或改造既有内部调用。
+- 新增独立配置 Schema 与 `ConfigEditor`。未注册键拒绝写入，类型和值域校验失败时不写文件。
+- 标记敏感字段并脱敏读取，不向前端或客户端回传明文密钥。
+- 写入前生成 `.env.bak`，再通过临时文件和 `os.replace()` 原子替换。
+- 保留 `.env` 原有注释、空行和未编辑行，并使用自动化测试验证。
+- 明确区分可热重载字段和需重启字段。写入 `restart_required` 字段时不自动调用 `reload_if_changed()`，只返回需重启状态标记。
+- Supervisor 维护 `pending_restart` 状态。必须核对主进程是否存在按 `.env` 修改时间自动触发 `reload_if_changed()` 的轮询，避免需重启字段被主进程悄悄热重载一半。若现有轮询无法按字段区分，Alpha 对需重启字段必须以重启为唯一生效路径并在验收中留证。
+
+**验收**：
+
+- 使用 `tempfile.TemporaryDirectory` 和假的子进程完成启动、停止、优雅退出、超时强杀、崩溃、重启上限和日志有界测试。
+- 验证停止路径不依赖 `CTRL_C_EVENT` 或 `KeyboardInterrupt`，并验证适配器关闭、`brain.shutdown()` 和实例锁释放顺序未被破坏。
+- 验证 `status`、`start`、`stop`、`restart` 和日志读取的本机鉴权、幂等性、错误响应和长度限制。
+- 验证 `config.get` 和 `config.update` 的白名单校验、脱敏读取、`restart_required` 返回值、`pending_restart` 设置与重启清零。
+- 验证配置白名单、类型和值域、敏感字段脱敏、`.env.bak`、原子替换、注释保留、未编辑行保留和 `restart_required` 语义。
+- 验证 `NAPCAT_WS_URL` 的 `ws://` / `wss://` scheme 和非空主机名校验，验证敏感字段掩码不会回写到 `.env`。
+- 不启动真实 MUAI，不访问真实网络、LLM、WebSocket、生产数据库或真实 `.env`。
+
+**停顿审查点**：提交进程树、退出码、显式退出协议、崩溃恢复、IPC 鉴权和配置编辑差异证据后停下。
+
+### Phase 2：独立启动器与本地长期运行
+
+**允许修改**：独立启动器、Windows Task Scheduler 注册/移除脚本及对应测试和文档。不得修改 MUAI 核心链路。
 
 **动作**：
 
-- 实现固定命令启动、优雅停止、重启和退出码记录。
-- 实现 stdout/stderr 有界读取和脱敏日志缓存。
-- 实现崩溃检测、有限次自动重启和退避。
-- 不接入 Codex UI，不接触业务 SQLite。
+- 在不打包 `.exe` 的前提下，提供独立启动入口，使 Supervisor 不依赖 Codex 常驻。
+- 可选注册 Windows Task Scheduler，支持登录后启动、停止、移除和状态查询。
+- 保持 Phase 1 的 Python 直接运行路径可用，系统级副作用必须显式执行。
 
-**验收**：使用 `tempfile.TemporaryDirectory` 和假的子进程命令完成启动、停止、崩溃、重启上限和日志有界测试。不得启动真实 MUAI、真实网络或真实 WebSocket。
-
-**停顿审查点**：提交进程树、退出码、崩溃恢复和日志脱敏证据后停下。
-
-### Phase 2：配置 Schema 与安全编辑器
-
-**允许修改**：新增配置 Schema/编辑器文件及其测试。不得修改核心配置文件和 `.env.example`。
-
-**动作**：
-
-- 从已确认的配置事实来源生成或读取 Schema。
-- 实现保注释解析、类型校验、敏感字段处理、`.env.bak`、临时文件和原子替换。
-- 校验失败时不写文件。
-- 备份失败时不写文件。
-- 证明未编辑的行字节内容保持不变，除被编辑键外不改动其它配置。
-
-**验收**：覆盖非法键、非法范围、换行注入、敏感值日志泄漏、备份失败、原子替换失败和重复保存幂等。测试只使用临时目录，不能读取或写入真实 `.env`。
+**验收**：演练 Codex 未启动或已关闭时 Supervisor 仍可启动和托管 MUAI。任务注册、移除和失败恢复均可离线测试或通过脱敏手工证据验证。
 
 **停顿审查点**：提交配置差异样例和敏感信息扫描结果后停下。
 
-### Phase 3：本机 IPC 与 Codex 控制桥
+### Phase 3：后置薄客户端适配
 
-**允许修改**：新增 IPC、桥接模块和对应测试。Codex 宿主文件只在 Phase 0 已确认安装位置后按宿主要求新增。
+**允许修改**：Codex、MCP 或 CLI 薄客户端适配文件和对应测试。不得修改 Supervisor 协议，不得把宿主依赖引入核心层。
 
 **动作**：
 
-- 实现 `get_status`、启停、重启、日志、配置校验/保存和健康检查。
-- 校验协议版本、请求 ID、Token 和输入长度。
-- 对重复启停请求保持幂等。
+- 只通过 Phase 1 的本机 IPC 实现 `get_status`、启停、重启、日志、配置校验/保存和健康检查。
+- 在宿主实际支持时验证 manifest、SDK、MCP 或 CLI 接入方式。未确认的宿主能力不得写死。
 - 断开、超时和 MUAI 崩溃时返回可判定错误，不阻塞 Supervisor。
 
-**验收**：用真实临时 Supervisor 与假的 MUAI 子进程完成一条跨模块串联测试。验证 Codex 客户端断开后 Supervisor 仍运行，重新连接能读取正确状态。
+**验收**：用真实临时 Supervisor 与假的 MUAI 子进程完成一条跨模块串联测试。验证客户端断开后 Supervisor 仍运行，重新连接能读取正确状态。若 Codex 宿主能力不可用，保留协议兼容的 CLI/MCP 适配，不阻塞宿主无关底座交付。
 
 **停顿审查点**：提交 IPC DTO、错误码和重连证据后停下。
 

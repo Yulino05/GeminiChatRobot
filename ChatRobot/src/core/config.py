@@ -462,7 +462,8 @@ class Settings:
 
         env = {**_INITIAL_OS_ENV, **file_values}
 
-        # 启动首次加载时也读取连接参数
+        # 启动时读取连接、模型供应商和公域安全开关。
+        # 这些字段是 restart_required，运行期 mtime 变化不得半热切换。
         if force:
             self.napcat_ws_url = (
                 env.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001").strip() or "ws://127.0.0.1:3001"
@@ -481,13 +482,18 @@ class Settings:
             self.openai_compat_embedding_model = env.get(
                 "OPENAI_COMPAT_EMBEDDING_MODEL", ""
             ).strip()
+            self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
+            self.gemini_model = env.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
+            self.enable_bilibili_adapter = _parse_bool(
+                env.get("ENABLE_BILIBILI_ADAPTER", ""),
+                default=False,
+            )
+            self.bili_dry_run = _parse_bool(env.get("BILI_DRY_RUN", ""), default=True)
 
         # 以下为可安全热重载的运行时参数
         self.active_instance_id = env.get(
             "ACTIVE_INSTANCE_ID", self.active_instance_id or "mumu_main"
         ).strip()
-        self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
-        self.gemini_model = env.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
         self.gemini_bg_model = env.get("GEMINI_BG_MODEL", "").strip()
         self.gemini_reflection_model = env.get("GEMINI_REFLECTION_MODEL", "").strip()
         self.gemini_summary_model = env.get("GEMINI_SUMMARY_MODEL", "").strip()
@@ -817,15 +823,10 @@ class Settings:
             fallback=self.state_kernel_mode,
         )
         self.enable_video_watcher = _parse_bool(env.get("ENABLE_VIDEO_WATCHER", ""), default=True)
-        self.enable_bilibili_adapter = _parse_bool(
-            env.get("ENABLE_BILIBILI_ADAPTER", ""),
-            default=False,
-        )
         raw_bili_mode = env.get("BILI_COMMENT_MODE", "at_only").strip().lower()
         self.bili_comment_mode = (
             raw_bili_mode if raw_bili_mode in {"at_only", "reply_and_at"} else "at_only"
         )
-        self.bili_dry_run = _parse_bool(env.get("BILI_DRY_RUN", ""), default=True)
         self.bili_owner_uid = env.get("BILI_OWNER_UID", "").strip()
         self.bili_credential_notify_owner = _parse_bool(
             env.get("BILI_CREDENTIAL_NOTIFY_OWNER", ""),

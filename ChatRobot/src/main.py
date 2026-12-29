@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
 import logging
 import os
 import re
 import sys
+import threading
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -325,7 +328,40 @@ async def _run_bili_startup_credential_check(
     await bili_adapter.refresh_credentials_if_needed()
 
 
-async def main() -> None:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="MUAI 主程序")
+    parser.add_argument(
+        "--control-stdio",
+        action="store_true",
+        help="启用 Supervisor 专用 stdin 单向 JSON 停止通道",
+    )
+    return parser.parse_args(argv)
+
+
+def _start_control_stdio(loop: asyncio.AbstractEventLoop, stop_event: asyncio.Event) -> None:
+    """启动仅从 stdin 接收 shutdown 指令的守护线程，stdout/stderr 保持纯日志流。"""
+
+    def read_commands() -> None:
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("收到无效的 Supervisor 控制指令，已忽略")
+                    continue
+                if isinstance(payload, dict) and payload.get("op") == "shutdown":
+                    loop.call_soon_threadsafe(stop_event.set)
+                    return
+        except (OSError, ValueError):
+            return
+
+    threading.Thread(target=read_commands, name="muai-control-stdio", daemon=True).start()
+
+
+async def main(*, control_stdio: bool = False) -> None:
     lock = SingleInstanceLock(
         lock_path=settings.runtime_dir / "bot.lock",
         pid_path=settings.runtime_dir / "bot.pid",
@@ -371,7 +407,24 @@ async def main() -> None:
         run_tasks = [ad.run_forever() for ad in adapters]
         if bili_adapter is not None:
             run_tasks.append(_run_bili_startup_credential_check(napcat_adapter, bili_adapter))
-        await asyncio.gather(*run_tasks)
+        if not control_stdio:
+            await asyncio.gather(*run_tasks)
+        else:
+            stop_event = asyncio.Event()
+            _start_control_stdio(asyncio.get_running_loop(), stop_event)
+            adapter_tasks = [asyncio.create_task(task) for task in run_tasks]
+            stop_task = asyncio.create_task(stop_event.wait())
+            done, _ = await asyncio.wait(
+                [*adapter_tasks, stop_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done:
+                for task in adapter_tasks:
+                    task.cancel()
+                await asyncio.gather(*adapter_tasks, return_exceptions=True)
+            else:
+                await asyncio.gather(*done - {stop_task})
+                stop_task.cancel()
     finally:
         try:
             # 先停止适配器事件接收与轮询，再关闭核心后台任务。
@@ -385,6 +438,6 @@ async def main() -> None:
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        asyncio.run(main(control_stdio=_parse_args().control_stdio))
     except KeyboardInterrupt:
         pass
