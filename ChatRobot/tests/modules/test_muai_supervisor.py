@@ -6,12 +6,19 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from tools.muai_supervisor import DEFAULT_PROJECT_ROOT, Supervisor, SupervisorState
+from tools.muai_supervisor import (
+    DEFAULT_PROJECT_ROOT,
+    Supervisor,
+    SupervisorState,
+    _parse_args,
+    main,
+)
 
 _CHILD = (
     "import json,sys,time\n"
@@ -355,3 +362,136 @@ class TestMuaiSupervisor(unittest.TestCase):
         self.assertEqual(Path(data["root"]), DEFAULT_PROJECT_ROOT)
         self.assertEqual(Path(data["env"]), DEFAULT_PROJECT_ROOT / ".env")
         self.assertEqual(Path(data["main"]), DEFAULT_PROJECT_ROOT / "src" / "main.py")
+
+    def test_parse_args_auto_start_flag_defaults_false(self) -> None:
+        default_args = _parse_args([])
+        self.assertFalse(default_args.auto_start)
+        self.assertEqual(default_args.project_root, DEFAULT_PROJECT_ROOT)
+
+        enabled_args = _parse_args(["--auto-start"])
+        self.assertTrue(enabled_args.auto_start)
+
+    def test_main_auto_start_behavior_and_clean_exit(self) -> None:
+        for argv, expect_start in (([], False), (["--auto-start"], True)):
+            call_order: list[str] = []
+            fake_sup = MagicMock()
+            fake_sup.start_service.side_effect = lambda order=call_order: order.append(
+                "start_service"
+            )
+            fake_sup.start.side_effect = lambda order=call_order: order.append("start")
+            fake_sup.wait_for_shutdown.return_value = True
+            fake_sup.close.side_effect = lambda order=call_order: order.append("close")
+
+            with patch("tools.muai_supervisor.Supervisor", return_value=fake_sup):
+                exit_code = main(argv)
+
+            self.assertEqual(exit_code, 0)
+            if expect_start:
+                self.assertEqual(call_order, ["start_service", "start", "close"])
+            else:
+                self.assertEqual(call_order, ["start_service", "close"])
+                fake_sup.start.assert_not_called()
+
+    def test_shutdown_rpc_gracefully_stops_child_exits_main_and_cleans_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            discovery = root / "runtime" / "supervisor_ipc.json"
+            real_supervisor = Supervisor(
+                root,
+                command=[sys.executable, "-c", _CHILD],
+                discovery_path=discovery,
+                auto_restart=False,
+            )
+            result_box: dict[str, int] = {}
+
+            def _run_main() -> None:
+                result_box["code"] = main(["--project-root", str(root), "--auto-start"])
+
+            with patch("tools.muai_supervisor.Supervisor", return_value=real_supervisor):
+                thread = threading.Thread(target=_run_main, daemon=True)
+                thread.start()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not discovery.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(discovery.is_file())
+
+                    while (
+                        real_supervisor.state != SupervisorState.RUNNING
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.02)
+                    self.assertEqual(real_supervisor.state, SupervisorState.RUNNING)
+
+                    info = json.loads(discovery.read_text(encoding="utf-8"))
+                    conn = http.client.HTTPConnection(info["host"], int(info["port"]), timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/rpc",
+                            body=json.dumps(
+                                {
+                                    "protocol_version": 1,
+                                    "request_id": "shutdown-1",
+                                    "method": "shutdown",
+                                    "params": {},
+                                }
+                            ),
+                            headers={
+                                "Content-Type": "application/json",
+                                "Authorization": f"Bearer {info['token']}",
+                            },
+                        )
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        payload = json.loads(response.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                    self.assertTrue(payload["ok"])
+                    self.assertTrue(payload["result"]["shutting_down"])
+                    self.assertEqual(
+                        payload["result"]["status"]["state"], SupervisorState.STOPPED.value
+                    )
+                    self.assertIsNone(payload["result"]["status"]["child_pid"])
+
+                    thread.join(timeout=5.0)
+                    self.assertFalse(thread.is_alive(), msg="main() 未在 shutdown RPC 后按期退出")
+                    self.assertEqual(result_box.get("code"), 0)
+                    self.assertFalse(discovery.exists())
+
+                    with self.assertRaises(OSError):
+                        probe = http.client.HTTPConnection(
+                            info["host"], int(info["port"]), timeout=1
+                        )
+                        try:
+                            probe.connect()
+                        finally:
+                            probe.close()
+                finally:
+                    if thread.is_alive():
+                        real_supervisor.close()
+                        thread.join(timeout=3.0)
+
+    def test_shutdown_dispatch_when_stopped_signals_event(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            supervisor = Supervisor(
+                root, command=[sys.executable, "-c", _CHILD], auto_restart=False
+            )
+            supervisor.start_service()
+            try:
+                self.assertFalse(supervisor.wait_for_shutdown(timeout=0.0))
+                result = supervisor.dispatch(
+                    {
+                        "protocol_version": 1,
+                        "request_id": "shutdown-idle",
+                        "method": "shutdown",
+                        "params": {},
+                    }
+                )
+                self.assertTrue(result["shutting_down"])
+                self.assertEqual(result["status"]["state"], SupervisorState.STOPPED.value)
+                self.assertTrue(supervisor.wait_for_shutdown(timeout=0.0))
+            finally:
+                supervisor.close()

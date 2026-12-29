@@ -242,27 +242,29 @@ ChatRobot/.env.example
 
 **动作**：
 
-- 在不打包 `.exe` 的前提下，提供独立启动入口，使 Supervisor 不依赖 Codex 常驻。
-- 可选注册 Windows Task Scheduler，支持登录后启动、停止、移除和状态查询。
-- 保持 Phase 1 的 Python 直接运行路径可用，系统级副作用必须显式执行。
+- 在不打包 `.exe` 的前提下，提供独立启动入口（如 `ChatRobot/tools/muai_launcher.py`），使 Supervisor 不依赖 Codex 或任何终端常驻。
+- Windows 无控制台常驻启动优先使用 `pythonw.exe` 或 `CREATE_NO_WINDOW` / `DETACHED_PROCESS`，并将 Supervisor 启动期 stderr/异常落盘到独立启动日志（如 `logs/supervisor_boot.log`），避免无黑框模式下静默失败。
+- 可选注册 Windows Task Scheduler（固定任务名如 `MUAI-Local-Alpha-Supervisor`），支持登录后启动、停止、移除、状态查询与 `--dry-run` 预览。停止操作优先通过 `runtime/supervisor_ipc.json` 触发优雅收口，不直接 `schtasks /End` 绕过 10 秒宽限期。
+- 保持 Phase 1 的 Python 直接运行路径可用，系统级副作用必须显式执行；单元测试层仅测命令构造与 mock 执行，严禁在 `unittest` 中调用真实 `schtasks`。
 
-**验收**：演练 Codex 未启动或已关闭时 Supervisor 仍可启动和托管 MUAI。任务注册、移除和失败恢复均可离线测试或通过脱敏手工证据验证。
+**验收**：演练终端/客户端未启动或已关闭时 Supervisor 仍可启动和托管 MUAI。启动器防双开、优雅停止、任务注册/移除和失败恢复均有 100% 离线单测覆盖或脱敏手工证据。
 
-**停顿审查点**：提交配置差异样例和敏感信息扫描结果后停下。
+**停顿审查点**：提交启动器与计划任务脚本的命令参数、幂等启停/注册/移除单测和离线验收结果后停下。
 
-### Phase 3：后置薄客户端适配
+### Phase 3：宿主无关可复用薄客户端（IPC Client + CLI + MCP Bridge）
 
-**允许修改**：Codex、MCP 或 CLI 薄客户端适配文件和对应测试。不得修改 Supervisor 协议，不得把宿主依赖引入核心层。
+**允许修改**：薄客户端核心库、CLI 入口、标准 MCP 桥接文件及对应测试（如 `ChatRobot/tools/muai_ipc_client.py`、`ChatRobot/tools/muai_ctl.py`、`ChatRobot/tools/muai_mcp_bridge.py`）。不得修改 Supervisor 协议，不得把宿主依赖引入核心层。
 
 **动作**：
 
-- 只通过 Phase 1 的本机 IPC 实现 `get_status`、启停、重启、日志、配置校验/保存和健康检查。
-- 在宿主实际支持时验证 manifest、SDK、MCP 或 CLI 接入方式。未确认的宿主能力不得写死。
-- 断开、超时和 MUAI 崩溃时返回可判定错误，不阻塞 Supervisor。
+- 封装宿主无关的纯标准库 IPC Client，自动读取 `runtime/supervisor_ipc.json` 发现文件并携带 `Authorization: Bearer <token>`，统一支持 `status`、`start`、`stop`、`restart`、`logs`、`config.get`、`config.update` 和 `health_check`。
+- 提供统一 CLI（`muai_ctl.py`）支持人类可读与 `--json` 输出，便于终端运维、脚本自动化与跨宿主复用。
+- 提供标准 MCP stdio 桥接（`muai_mcp_bridge.py`），将上述只读/控制操作暴露为结构化 MCP 工具，使 Antigravity、Codex 或任意标准 MCP 宿主均可直接接入，不写死任何单一宿主私有 API。
+- 断开、发现文件缺失/过期、超时和 MUAI 崩溃时返回可判定结构化错误码，不阻塞 Supervisor，也不在客户端本地直接读写 `.env` 或 SQLite。
 
-**验收**：用真实临时 Supervisor 与假的 MUAI 子进程完成一条跨模块串联测试。验证客户端断开后 Supervisor 仍运行，重新连接能读取正确状态。若 Codex 宿主能力不可用，保留协议兼容的 CLI/MCP 适配，不阻塞宿主无关底座交付。
+**验收**：用真实临时 Supervisor 与假的 MUAI 子进程完成一条跨模块串联测试。验证客户端断开后 Supervisor 仍运行，重新连接能读取正确状态，且 CLI 与 MCP 桥接均复用同一套 IPC Client 逻辑。
 
-**停顿审查点**：提交 IPC DTO、错误码和重连证据后停下。
+**停顿审查点**：提交 IPC DTO、错误码、CLI/MCP 复用结构和重连证据后停下。
 
 ### Phase 4：Alpha 控制面板接入
 

@@ -22,6 +22,9 @@ ChatRobot/instances/*
 NapCat/NapCat.Shell.Windows.OneKey/
 NapCat/start_napcat.bat
 
+# === Agent Team 看板运行态目录 ===
+.agent-team/
+
 # === Python 虚拟环境与缓存 ===
 **/.venv/
 **/__pycache__/

@@ -66,39 +66,43 @@ class _RpcHandler(http.server.BaseHTTPRequestHandler):
         self.server.owner._append_log("INFO", "rpc " + (fmt % args))
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/rpc":
-            self._send_json(404, {"ok": False, "error": {"code": "not_found"}})
-            return
-        length_raw = self.headers.get("Content-Length", "")
+        self.server.owner._begin_rpc()
         try:
-            length = int(length_raw)
-        except ValueError:
-            length = -1
-        if length < 0 or length > MAX_BODY_BYTES:
-            self._send_json(413, {"ok": False, "error": {"code": "body_too_large"}})
-            return
-        body = self.rfile.read(length)
-        if not hmac.compare_digest(
-            self.headers.get("Authorization", ""),
-            "Bearer " + self.server.owner.token,
-        ):
-            self._send_json(401, {"ok": False, "error": {"code": "unauthorized"}})
-            return
-        try:
-            payload = json.loads(body.decode("utf-8"))
-            result = self.server.owner.dispatch(payload)
-            self._send_json(200, {"ok": True, "result": result})
-        except ConfigValidationError as exc:
-            self._send_json(
-                400, {"ok": False, "error": {"code": "invalid_config", "message": str(exc)}}
-            )
-        except ValueError as exc:
-            self._send_json(
-                400, {"ok": False, "error": {"code": "invalid_request", "message": str(exc)}}
-            )
-        except Exception as exc:
-            self.server.owner._append_log("ERROR", f"rpc failure: {type(exc).__name__}")
-            self._send_json(500, {"ok": False, "error": {"code": "internal_error"}})
+            if self.path != "/rpc":
+                self._send_json(404, {"ok": False, "error": {"code": "not_found"}})
+                return
+            length_raw = self.headers.get("Content-Length", "")
+            try:
+                length = int(length_raw)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": {"code": "body_too_large"}})
+                return
+            body = self.rfile.read(length)
+            if not hmac.compare_digest(
+                self.headers.get("Authorization", ""),
+                "Bearer " + self.server.owner.token,
+            ):
+                self._send_json(401, {"ok": False, "error": {"code": "unauthorized"}})
+                return
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                result = self.server.owner.dispatch(payload)
+                self._send_json(200, {"ok": True, "result": result})
+            except ConfigValidationError as exc:
+                self._send_json(
+                    400, {"ok": False, "error": {"code": "invalid_config", "message": str(exc)}}
+                )
+            except ValueError as exc:
+                self._send_json(
+                    400, {"ok": False, "error": {"code": "invalid_request", "message": str(exc)}}
+                )
+            except Exception as exc:
+                self.server.owner._append_log("ERROR", f"rpc failure: {type(exc).__name__}")
+                self._send_json(500, {"ok": False, "error": {"code": "internal_error"}})
+        finally:
+            self.server.owner._end_rpc()
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -152,6 +156,20 @@ class Supervisor:
         )
         self._monitor_thread: threading.Thread | None = None
         self._closed = False
+        self._shutdown_event = threading.Event()
+        self._rpc_cond = threading.Condition()
+        self._active_rpcs = 0
+        self._rpc_started = False
+
+    def _begin_rpc(self) -> None:
+        with self._rpc_cond:
+            self._active_rpcs += 1
+
+    def _end_rpc(self) -> None:
+        with self._rpc_cond:
+            self._active_rpcs = max(0, self._active_rpcs - 1)
+            if self._active_rpcs == 0:
+                self._rpc_cond.notify_all()
 
     @property
     def state(self) -> SupervisorState:
@@ -163,20 +181,42 @@ class Supervisor:
         address = self._rpc_server.server_address
         return str(address[0]), int(address[1])
 
+    def wait_for_shutdown(self, timeout: float | None = None) -> bool:
+        return self._shutdown_event.wait(timeout)
+
     def start_service(self) -> None:
+        self._rpc_started = True
         self._rpc_thread.start()
         self._write_discovery()
+
+    def shutdown(self) -> dict[str, Any]:
+        with self._lock:
+            self._closed = True
+        status = self.stop()
+        self._shutdown_event.set()
+        return {"shutting_down": True, "status": status}
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
+        self._shutdown_event.set()
         self.stop()
-        self._rpc_server.shutdown()
+        if self._rpc_started:
+            self._rpc_server.shutdown()
+            deadline = time.monotonic() + 1.0
+            with self._rpc_cond:
+                while self._active_rpcs > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._rpc_cond.wait(timeout=remaining)
         self._rpc_server.server_close()
         self._remove_discovery_if_owner()
 
     def start(self) -> dict[str, Any]:
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Supervisor 正在关闭，无法启动子进程")
             if self._runtime.process is not None and self._runtime.process.poll() is None:
                 return self.status()
             if self._state == SupervisorState.FAILED:
@@ -289,6 +329,8 @@ class Supervisor:
             return self.stop()
         if method == "restart":
             return self.restart()
+        if method == "shutdown":
+            return self.shutdown()
         if method == "logs":
             return {"items": self._logs[-100:]}
         if method == "config.get":
@@ -473,6 +515,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_PROJECT_ROOT,
         help="MUAI 项目根目录（默认基于脚本位置自动定位 ChatRobot/）",
     )
+    parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        default=False,
+        help="启动 RPC 服务并写入发现文件后自动拉起 MUAI 子进程",
+    )
     return parser.parse_args(argv)
 
 
@@ -481,9 +529,13 @@ def main(argv: list[str] | None = None) -> int:
     supervisor = Supervisor(args.project_root)
     supervisor.start_service()
     try:
-        while True:
-            time.sleep(1)
+        if args.auto_start:
+            supervisor.start()
+        while not supervisor.wait_for_shutdown(timeout=0.5):
+            pass
     except KeyboardInterrupt:
+        pass
+    finally:
         supervisor.close()
     return 0
 
