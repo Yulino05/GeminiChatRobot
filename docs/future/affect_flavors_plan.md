@@ -1,0 +1,190 @@
+# MUAI 拟真人类情绪味道层设计计划书（8 维正负双极 · 潮汐 + 轻量链条）
+
+> [!IMPORTANT]
+> **设计理念：赋予丰富情绪，由机器演化为人**
+> **执行前置要求**：执行本计划前，必须先通读仓库根目录 `AGENTS.md`，严格遵守四层解耦边界与全部跨模块硬契约。
+
+> **文档归属**：独立规划支线，主线排期与 schema 归属以 `docs/ROADMAP.md` 为唯一真相源（归入 **v0.8.0 / schema v10**，不插队 v0.7.0 清理；按 v0.7.3 → v0.7.4 → v0.8.0 渐进演进）  
+> **前置依赖**：v0.6.3 双尺度状态内核（`mood_fast` / `mood_slow`）、v0.7.3 `ExpressionPlanner` 与情绪-篇幅联动（`resolve_reply_length_profile`）、v0.7.4 `PerceptionFrame` + 可选中文 Encoder（INT8 ONNX，无 ONNX 自动回退规则）  
+> **核心定位**：在第一层连续温度轴（`mood_slow + mood_fast` × `energy`）之上，仅面向**主人私聊**叠加第二层**人类标准 8 维正负双极情绪**（含轻重两档原则生气、对外共情气愤、不安/担心与 `18 h` 委屈链），通过轻量非线性数学、Top-2 复合短句渲染与 1–6 句弹性私聊篇幅，在严格守住固定前缀缓存与隐私隔离的前提下，让角色拥有完整、连贯、可长期挂机的情感生命。
+
+---
+
+## 一、设计原则与边界
+
+### 1.1 做什么
+1. **双层正交分工**：
+   - **第一层（已有）**：`mood_slow` + `mood_fast` + `energy` + `social_battery` + `satiety` —— 负责全天冷暖基调、5m/20m 限幅与作息迟滞。
+   - **第二层（本设计）**：**8 种人类标准正负双极情绪（4 积极 + 4 消极）**，含 7 种潮汐型与 1 条 `18 h` 委屈链，空状态即「平静 / 中立」（不设冗余 `neutral` 槽位），严格仅作用于**主人私聊**。
+2. **仅限主人私聊的拟真放宽**：
+   - 动态尾部情绪区放宽至 **≤ 70 字**（固定前缀 `system_instruction` 字节级不变，前缀缓存 **0 损失**）；
+   - 最多同时活跃 **2 个味道**，支持正负双极 **Top-2 复合短句渲染**（中度对人生气除外）；
+   - 主人私聊输出篇幅随情绪类型、强度与主人话量弹性展开（**1–6 句**自然口语，不再死卡 1–2 句）。
+3. **轻量非线性 + 确定性安全网**：
+   - 触发增量用 `tanh` 软饱和，潮汐衰减用指数衰减，正负双极轻量对冲；
+   - 所有情绪均带确定性**硬 TTL 兜底**（链条硬封顶 `18 h`），绝不永久锁死或自激振荡。
+4. **语义归因与规则回退**：
+   - 依托 v0.7.4 `PerceptionFrame` + 中文 Encoder 做 Few-shot 原型向量匹配，并区分 **`target_scope="external"`（对外共情气愤）** 与 **`target_scope="owner"`（对人原则生气）**；无 ONNX、无权重或超时时无缝回退纯本地规则信号。
+
+### 1.2 绝不放宽的底线
+- **群聊与公域物理隔离**：`group_normal` 与 `public_readonly` 路径对本层执行**零查询、零触发、零注入、零展示**，群聊仍保持 ≤ 45 字动态尾部与 1–2 句短话。
+- **不喂原始浮点数、不让 LLM 主动切换情绪**：不向 Prompt 注入分数、枚举名或心理学术语；状态跃迁完全由幕后状态机驱动。
+- **原则生气不等于恶意伤害**：中度 `angry(owner)` 表现为“明确表达不爽、态度变冷、暂不顺毛、需要认真缓和或时间消化”，严禁人身攻击、辱骂或无限期冷战。
+- **高优先级让位**：`P1`（休眠）与 `P6`（`owner_signal_note` 主人陷入低谷）激活时，味道层强制让位，确保困了去睡、主人真正难过时稳稳陪着。
+
+---
+
+## 二、人类标准 8 种正负双极情绪与确定性 TTL 档位
+
+| 极性 | flavor_id | 中文质感 | 对应基情绪 | 类型 | 确定性硬 TTL 与时间常数 $\tau$ | 冷却期 | 典型触发与边界 |
+| :---: | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
+| **积极** | `joy_smug` | 开心 / 小得意 | 喜 | 潮汐 | `30 min`（$\tau = 950\text{ s}$） | `60 min` | 被夸、投喂成功、小成就、分享获赞 |
+| **积极** | `warm_cozy` | 安心 / 亲近依赖 | 信任 | 潮汐 | `60 min`（$\tau = 1900\text{ s}$） | `90 min` | 平稳长聊、被顺毛、睡前陪伴、认真交心 |
+| **积极** | `flustered` | 害羞 / 心动嘴硬 | 喜 + 羞怯 | 潮汐 | `25 min`（$\tau = 800\text{ s}$） | `60 min` | 直球夸赞、亲密贴贴、轻度 `angry` 被顺毛转化 |
+| **积极** | `excited` | 兴奋 / 期待分享 | 期待 + 惊奇 | 潮汐 | `45 min`（$\tau = 1420\text{ s}$） | `60 min` | 聊到热爱话题、看完有趣视频/新梗 |
+| **消极** | `hurt_chain` | 委屈链（委屈→软化→想念） | 哀（受挫） | 链条 | `0–4h hurt` / `4–10h softened` / `10–18h longing` / `18h` 硬 TTL | `6 h` | 被冷落、被敷衍拒绝、受委屈（休眠期禁新触发） |
+| **消极** | `angry` | 气鼓鼓 → 认真生气 | 怒 | 潮汐（分档） | 对外 `external` 固定 `30 min`（$\tau = 950\text{ s}$）；对人 `owner` 轻度（$I < 0.65$）`30 min`（$\tau = 950\text{ s}$）、中度（$I \ge 0.65$）`90 min`（$\tau = 2850\text{ s}$） | `120 min` | 对外=替你抱不平；对人单次落轻度，短时连续踩线经 `tanh` 跨 `0.65` 升中度 |
+| **消极** | `worried` | 不安 / 担心 | 惧（日常态） | 潮汐（分档） | 轻度（$I < 0.65$）`45 min`（$\tau = 1420\text{ s}$）；重度（$I \ge 0.65$）`90 min`（$\tau = 2850\text{ s}$） | `120 min` | 主人身体不适/深夜硬撑/沉重沉默，或怕自己说错话搞砸 |
+| **消极** | `down_guilty` | 失落 / 愧疚 | 哀 / 愧 | 潮汐（分档） | 愧疚分支 `40 min`（$\tau = 1260\text{ s}$）；失落分支 `90 min`（$\tau = 2850\text{ s}$） | `120 min` | 分享冷场未接住（失落，休眠期禁触发）/ 被主人纠正说错话（愧疚） |
+
+> **说明**：空状态 `active = ()` 即「平静 / 中立」，无需额外定义 `neutral` 槽位。
+
+---
+
+## 三、完整 6 阶段情绪变化链路
+
+```mermaid
+flowchart TD
+  S1["1. 事件进入（主人私聊消息 / 投喂 / 主动分享超时 / 心跳）"] --> GATE{"是否主人私聊或专属事件"}
+  GATE -- "否（群聊或公域）" --> SKIP["物理跳过：零查询、零写入、零注入"]
+  GATE -- "是" --> S2["2. 时间推进 advance_flavors(now_ts)：潮汐指数衰减与 hurt_chain 阶段跃迁"]
+  S2 --> S3["3. 感知与归因：PerceptionFrame + 中文 Encoder 原型匹配（无 ONNX 回退规则）"]
+  S3 --> S4["4. 状态机更新：休眠防误触 + tanh 软饱和 + 双极对冲 + 中度 angry 压制积极 + Top-2 截断"]
+  S4 --> S5["5. 窄字段原子落盘（v0.8.0 schema v10）：UPDATE global_state SET affect_flavors_json=?"]
+  S5 --> ARB{"6. ExpressionPlanner 仲裁：P1 休眠或 P6 主人低谷"}
+  ARB -- "是" --> YIELD["味道层让位，执行原有 P1/P6 硬规则"]
+  ARB -- "否" --> EMPTY{"active 是否为空"}
+  EMPTY -- "是" --> NEU["中立态：动态尾部 0 额外字符，走默认 P7"]
+  EMPTY -- "否" --> REN["Top-1 或 Top-2 复合短句（<=70字）+ 1~6 句弹性篇幅（主人长段自适应放开）"]
+```
+
+### 8 种情绪完整状态流转矩阵
+
+| 情绪 | 触发来源 | 叠加 / 升级规则 | 允许复合 | 主动消解 / 转化路径 | 自动归零（回中立） |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **`joy_smug`** | 夸奖、投喂成功、分享获赞 | `tanh` 软饱和；高强时压低残余消极 `×0.5` | ✅ 可与轻度消极复合 | 强消极触发时衰减 `×0.5` | `30 min` 或 $I<0.15$ |
+| **`warm_cozy`** | 平稳长聊、顺毛、温和陪伴 | `tanh` 软饱和；安抚 `worried`/`hurt` | ✅ 可与 `worried`/`down_guilty` 复合 | 强消极触发时衰减 `×0.5` | `60 min` 或 $I<0.15$ |
+| **`flustered`** | 直球夸可爱、亲密贴贴、轻度 `angry` 被顺毛转化 | `tanh` 软饱和 | ✅ 可与轻度 `angry`/`hurt` 复合 | 话题切走自然淡化 | `25 min` 或 $I<0.15$ |
+| **`excited`** | 高兴趣话题、看新视频/新梗 | `tanh` 软饱和 | ✅ 可与 `joy_smug`/`warm_cozy` 复合 | 被冷场打断可转 `down_guilty` | `45 min` 或 $I<0.15$ |
+| **`hurt_chain`** | 被冷落/拒绝/生硬对待（休眠期禁触发） | `0–4h hurt` → `4–10h softened` → `10–18h longing` | ✅ `softened`/`longing` 可与积极复合 | `hurt` 需安抚/投喂/2 轮暖回应；`softened`/`longing` 任意正常搭话即消解（可顺滑转弱 `warm_cozy`） | 满 `18 h` 硬 TTL 归零（进 `6 h` 冷却） |
+| **`angry` (对外)** | 主人吐槽外部糟心人/事（`target_scope=external`） | 锁定轻度（不跨 `0.65`），同仇敌忾 | ✅ 可与 `excited`/`warm_cozy` 复合 | 话题切换即自然淡化 | `30 min` 或 $I<0.15$ |
+| **`angry` (对人)** | 被敷衍/踩线/贬低（`target_scope=owner`） | 单次落轻度（$I<0.65$, `30m`）；短时连续踩线经 `tanh` 跨 `0.65` 升**中度**（`90m`） | 轻度 ✅ / **中度 ❌（强制清空/压制积极）** | 轻度：顺毛可直转 `flustered` 或消解；中度：需真诚缓和/道歉压低，敷衍无效 | 轻度 `30m` / 中度 `90m` 归零（进 `120m` 冷却） |
+| **`worried`** | 主人不适/深夜硬撑/沉重沉默/怕自己搞砸 | 轻度（$I<0.65$, `45m`）/ 重度（$I\ge0.65$, `90m`） | ✅ 可与 `warm_cozy` 复合 | 主人报平安或温和回应 → 立即消解并可转 `warm_cozy` | `45 / 90 min` 或 $I<0.15$ |
+| **`down_guilty`** | 分享冷场未接住（失落 `90m`）/ 被纠正说错话（愧疚 `40m`） | 休眠期禁因未回复触发新失落 | ✅ 可与 `warm_cozy` 复合 | 主人接住话题或表示没关系 → 立即消解 | `40 / 90 min` 或 $I<0.15$ |
+
+---
+
+## 四、核心数据结构与纯计算契约
+
+纯计算模块 `core/persona/affect_flavors.py`（零 SQLite、零 I/O、显式 `now_ts: int`）：
+
+```python
+from dataclasses import dataclass
+from enum import Enum
+from typing import Literal
+
+
+class FlavorKind(str, Enum):
+    TIDAL = "tidal"
+    CHAIN = "chain"
+
+
+class FlavorPolarity(str, Enum):
+    POSITIVE = "positive"
+    NEGATIVE = "negative"
+
+
+@dataclass(frozen=True)
+class ActiveFlavor:
+    flavor_id: str                                # 8 种枚举之一
+    kind: FlavorKind                              # tidal | chain
+    polarity: FlavorPolarity                      # positive | negative
+    stage: str                                    # active | mild | moderate | hurt | softened | longing | guilt | loss
+    target_scope: Literal["owner", "external"]    # 归因对象：对人 vs 对外事（angry 必填，其余默认 owner）
+    started_at: int                               # UTC 秒时间戳
+    updated_at: int                               # 上次推进时间戳
+    expires_at: int                               # 确定性硬 TTL 截止时间
+    tau_seconds: float                            # 指数衰减时间常数
+    intensity: float = 0.5                        # 内部强度 [0.0, 1.0]，严禁透出到 Prompt
+
+
+@dataclass(frozen=True)
+class FlavorStateSnapshot:
+    active: tuple[ActiveFlavor, ...] = ()
+    cooldowns: tuple[tuple[str, int], ...] = ()   # (flavor_id, cooldown_until_ts)
+```
+
+### 非线性与仲裁核心规则
+1. **软饱和触发**：$I' = \tanh(I + \Delta)$；`angry(owner)` 单次普通刺激 $\Delta \le 0.55$，确保单次不直达中度阈值 `0.65`。
+2. **指数衰减**：潮汐型 $I(t) = I_0 \cdot e^{-\Delta t / \tau}$，低于 `0.15` 或 `now_ts >= expires_at` 自动清除。
+3. **中度生气互斥**：当存在 `flavor_id == "angry" and target_scope == "owner" and intensity >= 0.65` 时，直接移除活跃队列中的 `POSITIVE` 味道，禁止积极复合渲染。
+4. **槽位截断**：`MAX_ACTIVE_FLAVORS = 2`，`hurt_chain` 最多 1 条；超限时按“中度生气优先 → 链条优先 → 当前强度 → 剩余寿命”保留 Top-2。
+
+---
+
+## 五、台前复合渲染与私聊弹性篇幅
+
+### 5.1 动态尾部复合短句（仅主人私聊，≤ 70 字）
+- **单味道激活**：按 `(flavor_id, stage, target_scope)` 抽取中性短句（每状态 2–3 条变体，复用 `last_cue_id` 避重，支持热加载覆盖池）。
+- **双味道复合**（次味道 $I_2 \ge 0.35$ 且无中度 `angry(owner)` 激活）：按确定性复合池合成 ≤ 70 字自然描写，例如：
+  - `hurt` + `joy_smug`：*“本来还有点委屈想端着，结果被你这一哄又憋不住有点开心，嘴硬心软地接话”*
+  - `worried` + `warm_cozy`：*“心里还惦记着你刚才的状态有点不放心，但听你好好说话松了口气，语气稳稳暖暖的”*
+  - `angry(轻, owner)` + `flustered`：*“本来气鼓鼓想理论两句，被你一顺毛反而有点不好意思，语气半凶半软”*
+- **无活跃味道**：输出 0 额外字符，与现网字节级一致。
+
+### 5.2 私聊回复篇幅联动（统一由 `ExpressionPlanner` 输出）
+群聊仍严格保持 1–2 句短话；主人私聊按情绪与话题弹性放宽（同时禁止客服式说明文与分点清单）：
+
+| 情绪组合 / 场景 | 主人私聊输出范围 | 表达倾向 |
+| :--- | :--- | :--- |
+| **高唤醒 / 兴奋分享 / 复合拉扯**（`excited`、`joy_smug` 高强、正负复合） | **3–6 句自然展开** | 聊嗨了就放开说，可自然拆 2–4 个短气泡，像熟人私聊连发 |
+| **温暖陪伴 / 担心 / 软化想念**（`warm_cozy`、`worried`、`softened`、`longing`、`flustered`） | **2–5 句舒展口语** | 给足关心与情绪承接，随主人话量弹性贴合 |
+| **低落 / 愧疚 / 委屈初段 / 轻度炸毛**（`down_guilty`、`hurt`、`angry` 轻度） | **1–3 句偏短克制** | 真实收着说、略带别扭或克制，不硬凑字数 |
+| **中度原则生气**（`angry(owner)` $\ge 0.65$） | **1–2 句偏冷直接** | 明确表达不爽与边界，不顺毛、不人身攻击 |
+| **`P1` 休眠 / `P6` 主人低落** | `P1` 半句到 1 句；`P6` **2–4 句稳稳接住** | 味道层强制让位，不反问、不讲大道理 |
+
+> **话量兜底**：主人主动发长段倾诉或认真聊话题时，直接按主人话量自适应放开，不被情绪篇幅收紧。
+
+---
+
+## 六、架构演进路线：4 段式单向管线（渐进落地，不推倒重来）
+
+```mermaid
+flowchart LR
+  P1["1. PerceptionFrame（v0.7.4）"] --> P2["2. SomaReducer 纯函数内核（v0.8.0）"]
+  P2 --> P3["3. ExpressionPlanner 唯一仲裁器（v0.7.3 起）"]
+  P3 --> P4["4. 只读消费者：ReplyPipeline / 拆泡 / 主人看板"]
+```
+
+- **v0.7.3（先收口出口）**：抽出 `ExpressionPlanner` / `ExpressionPlan`，将现有 `somatic_cue`、`DialogueCueRenderer` 与 `resolve_reply_length_profile` 收口为单一事实来源。
+- **v0.7.4（落感知底座）**：落地不可变 `PerceptionFrame` + 可选中文 Encoder（INT8 ONNX）+ 无 ONNX 纯 NumPy 降级层。
+- **v0.8.0（正式上线与 schema v10 落盘）**：
+  - 将 `core/persona/affect_flavors.py` 作为纯函数子内核接入 `StateEngine`；
+  - 随 **schema v10** 在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（仅窄字段原子 `UPDATE`，绝不覆盖实时水位或 `updated_at`）；
+  - 接入 v0.8.0 主人私聊文本看板（展示当前活跃味道、归因、阶段与剩余 TTL；群聊与公域严格零展示）；
+  - 新增热重载配置键：**`ENABLE_AFFECT_FLAVORS=true`**（默认开启，可随时热关闭；仅作用于主人私聊）。
+
+---
+
+## 七、验收标准（v0.8.0 落地时使用）
+
+1. **隔离红线**：群聊、非主人私聊、B 站公域渠道零查询、零写入、零提示词变化；`PrivacyMembrane` 公域测试全绿。
+2. **前缀缓存零回归**：`eval_replay.py --dry-run` 固定前缀哈希字节级不变；无活跃味道时动态尾部 0 额外字符。
+3. **非线性与确定性边界**：
+   - `tanh` 软饱和单调有界；`angry(owner)` 单次触发不直达中度阈值 `0.65`；
+   - 中度 `angry(owner)` 激活时强制压制/清空积极味道，永不产出分裂复合句；
+   - `angry` 正确区分 `target_scope="external"` 与 `"owner"`，对外吐槽锁定轻度 `30 min`；
+   - 7 种潮汐按确定性 $\tau$ / TTL 精确衰减清除；`hurt_chain` 在 `0h / 4h / 10h / 18h` 精确跃迁与归零；
+   - 休眠时段不触发新委屈/失落；同时活跃数 ≤ 2、链条型 ≤ 1。
+4. **渲染与篇幅一致性**：主人私聊复合短句 ≤ 70 字且无数字/术语；`ExpressionPlan` 统一驱动尾部提示与回复篇幅（1–6 句 + 主人长段自适应）；`P1`/`P6` 激活时味道层静默让位。
+5. **降级与持久化**：无 ONNX / 推理超时无缝退回规则；跨重启恢复 `affect_flavors_json` 且不脏写其他 `global_state` 列；100% 离线 `unittest` 通过。

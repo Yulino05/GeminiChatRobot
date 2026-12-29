@@ -163,7 +163,7 @@ v0.7.0 要删除过渡分支，必须先用真实运行证明新内核可以独�
 - 私域对话和夜间反思按确定性门槛接入 `memory_candidates` 与 `prospective_notes`，公域物理禁止写入；深层记忆命中时更新召回次数，小纸条兑现或明确完成后置为 `done`。
 - `needs_approval` 仅作为有界候选队列保留，必须有数量上限和 TTL，超过上限时停止新增或降级为 `pending`。v0.7.3–v0.7.5 期间不得自动晋升，不得绕过主人审批。
 - 近期记录、摘要（利用 `covered_start_id` / `covered_end_id` 判断已覆盖消息）、时间线、自我知识库之间的重复注入去重；用 `tools/dev_cli.py inspect-prompt` 做减法审计。此阶段只使用关键词和确定性规则，不依赖 Encoder、ONNX 或 MLP。
-- 在 `resolve_reply_length_profile` 上叠加情绪与篇幅联动，不破坏固定前缀与必保上下文项。
+- 在 `resolve_reply_length_profile` 上叠加情绪与篇幅联动，抽出 `ExpressionPlanner` / `ExpressionPlan` 将 `somatic_cue`、动态尾部与篇幅档位收口为单一出口，不破坏固定前缀与必保上下文项。
 
 ### v0.7.3 → v0.8.0 工程接缝
 - v0.7.3 负责生产候选和维护有界 `needs_approval` 队列。
@@ -219,12 +219,16 @@ D3–D5 **不阻塞 v0.7.0**，只是 v0.7.4 的开训前置。导出样本须�
 ## 八、📋 v0.8.0　主人治理与防注入（视需要 schema v10）
 
 ### 8.1 主人看板
-- 先做主人私聊文本看板：情绪曲线摘要、前瞻小纸条、巩固结果、风控状态。
+- 先做主人私聊文本看板：情绪曲线摘要、活跃瞬态情绪味道（归因/阶段/TTL）、前瞻小纸条、巩固结果、风控状态。
 - Web 看板可选：默认只绑定 `127.0.0.1`，强制鉴权；写操作和导出二次确认并留审计；导出默认去除第三方 `user_id` 与昵称；看板故障不阻塞主对话。
 
 ### 8.1a `needs_approval` 主人审批
 - 提供主人私聊审批指令和候选审计，承接 v0.7.3–v0.7.5 期间产生的有界候选。
 - 审批通过、拒绝、过期和重复操作均需幂等，未审批候选不得自动晋升。
+
+### 8.1b 拟真人类情绪味道层（仅主人私聊，schema v10）
+- 详见独立支线设计 [docs/future/affect_flavors_plan.md](future/affect_flavors_plan.md)（设计理念：赋予丰富情绪，由机器演化为人）。
+- 依托 v0.7.3 `ExpressionPlanner` 与 v0.7.4 `PerceptionFrame`/中文 Encoder（无 ONNX 自动回退规则），仅在主人私聊落地 8 种人类标准正负双极情绪（含轻重两档原则生气、对外共情区分、不安/担心与 `18 h` 委屈链）、`tanh` 软饱和/指数衰减、≤70 字 Top-2 复合短句与 1–6 句弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`，群聊与公域物理隔离）；随 schema v10 在 `global_state` 新增窄字段 `affect_flavors_json`。
 
 ### 8.2 删除传播（补齐 v0.6.4 墓碑缺口）
 v0.6.4 的 `memory_tombstones(target_table, target_id, content_hash, ...)` 已接入活体记忆查询、候选入队与 P1 巩固，以下派生路径仍未覆盖：
@@ -273,6 +277,7 @@ v0.6.4 的 `memory_tombstones(target_table, target_id, content_hash, ...)` 已�
 | :--- | :--- | :--- | :--- |
 | B 站视频能力 | `docs/future/bili_video_capabilities_plan.md` | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、Range Seek、按接口熔断、分级取材调度 | B 站相关 `doctor` 检查项归 v0.7.1；按接口熔断不得另建日配额或单楼轮次 |
 | 运行时治理 | `docs/future/runtime_architecture_governance_plan.md` | 同会话入站序号与顺序提交、阶段性能观测与等待预算、增量持久化、扩展边界 | `doctor` 归 v0.7.1；能力门禁与 SSRF 归 v0.8.0；代码与数据分离、隐私扫描归 v0.9.0 |
+| 拟真人类情绪味道层 | `docs/future/affect_flavors_plan.md` | 仅主人私聊的 8 维正负双极情绪（潮汐 + 18h 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | `ExpressionPlanner` 出口收口归 v0.7.3；语义感知复用 v0.7.4 `PerceptionFrame`/中文 Encoder；正式落地与 `global_state.affect_flavors_json` 归 v0.8.0（schema v10） |
 
 支线施工时另起 `docs/v<版本>_<topic>_plan.md`。若支线需要新 schema，必须先在本文第十二章登记 schema 归属。
 
@@ -287,7 +292,7 @@ v0.6.4 的 `memory_tombstones(target_table, target_id, content_hash, ...)` 已�
 | v7 | v0.6.3 | `global_state` 新增 `mood_fast`、`mood_slow`、`activity_mode_since` | ✅ |
 | v8 | v0.6.4 | `memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`、`memory_tombstones`；`summaries` 新增 `covered_start_id`、`covered_end_id` | ✅ 当前 |
 | v9 | v0.7.1 | 独立 Token 预算计数 | 📋 |
-| v10（视需要） | v0.8.0 | 治理相关（导出审计；`summaries` 内容哈希仅在区间策略不足时） | 📋 |
+| v10 | v0.8.0 | 治理与拟真情绪相关（`global_state.affect_flavors_json`；导出审计；`summaries` 内容哈希仅在区间策略不足时） | 📋 |
 | — | v0.9.0 | 不新增 schema，冻结核心契约 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |
 
