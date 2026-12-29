@@ -8,6 +8,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -33,6 +34,20 @@ TASKKILL_TIMEOUT_SECONDS = 2.0
 CRASH_WINDOW_SECONDS = 600.0
 CRASH_LIMIT = 5
 STABLE_RESET_SECONDS = 60.0
+_MUAI_INFO_LINE_RE = re.compile(r"^\d{2}:\d{2}:\d{2}\s+[\w.-]+:")
+
+
+def _infer_stream_level(default_level: str, message: str) -> str:
+    """根据子进程日志前缀还原真实日志级别，避免 Python StreamHandler(stderr) 误标为 ERROR。"""
+    if "[CRITICAL]" in message or "[ERROR]" in message:
+        return "ERROR"
+    if "[WARNING]" in message or "[WARN]" in message:
+        return "WARNING"
+    if default_level == "ERROR" and _MUAI_INFO_LINE_RE.match(message):
+        return "INFO"
+    return default_level
+
+
 BACKOFF_SECONDS = (2.0, 4.0, 8.0, 16.0, 30.0)
 
 
@@ -63,7 +78,8 @@ class _RpcHandler(http.server.BaseHTTPRequestHandler):
         self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        self.server.owner._append_log("INFO", "rpc " + (fmt % args))
+        del fmt, args
+        return
 
     def do_POST(self) -> None:  # noqa: N802
         self.server.owner._begin_rpc()
@@ -394,7 +410,8 @@ class Supervisor:
         if stream is None:
             return
         for line in stream:
-            self._append_log(level, line.rstrip())
+            text = line.rstrip()
+            self._append_log(_infer_stream_level(level, text), text)
 
     def _append_log(self, level: str, message: str) -> None:
         safe = message.replace(self.token, "<redacted>")
@@ -477,7 +494,14 @@ class Supervisor:
             if payload.get("pid") == os.getpid() and hmac.compare_digest(
                 str(payload.get("token", "")), self.token
             ):
-                self.discovery_path.unlink(missing_ok=True)
+                for attempt in range(5):
+                    try:
+                        self.discovery_path.unlink(missing_ok=True)
+                        return
+                    except PermissionError:
+                        if attempt == 4:
+                            return
+                        time.sleep(0.02)
         except (OSError, ValueError, TypeError):
             return
 

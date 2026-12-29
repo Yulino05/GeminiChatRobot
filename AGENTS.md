@@ -18,7 +18,7 @@ ChatRobot/
 ├── instances/<id>/        # 运行期实例数据（只读 id_snapshot.md + memory.db + knowledge/auto_learned/）
 ├── prompts/               # 通用提示词与词典模板（热加载；严禁硬编码心理学术语、// 注释与手写 JSON 样例）
 ├── stickers/              # 表情包情绪分桶图库（14 日常桶 + `_` 前缀 0 Token 规则触发桶，支持 `low_` 0.25x 降权）
-├── tools/                 # 离线/运维 CLI（bili_login.py / reseal_persona.py / dev_cli.py / ml_data_audit.py）
+├── tools/                 # 离线/运维 CLI（bili_login.py / reseal_persona.py / dev_cli.py / ml_data_audit.py / muai_supervisor.py / alpha_panel/）
 ├── logs/                  # 三分流日志（bot.log 7天主业务 / error.log 14天告警 / http.log 3天网络；单测隔离不落盘）
 └── src/
     ├── core/              # 核心大脑与领域层（严禁直接 import integrations/* 或具体平台适配器）
@@ -88,6 +88,7 @@ ChatRobot/
 15. **双轨模型网关与可观测性边界**：`core/llm_providers/` 只传递供应商无关的 DTO。Gemini、OpenAI-compatible 及第三方 SDK 对象只能留在各自 Provider 实现内，`GeminiLLM` 作为兼容门面统一接入 `LLMProvider`、`LLMErrorReporter` 和 `TokenLedger`。Provider 失败必须返回可判定的失败信息并静默降级，不得脏写业务状态。
    - `LLM_PROVIDER` 由配置驱动，默认使用 `gemini`，`openai_compat` 仅在显式配置时启用。`TokenLedger` 只按 UTC 日期记录脱敏的供应商、任务、模型、Token、耗时和错误类别，受 `ENABLE_TOKEN_LEDGER` 控制，写入失败不得阻断主流程，也不得写入提示词正文、密钥或 Cookie。
    - `tools/dev_cli.py inspect-prompt`、`tools/simulate_state.py` 和 `tools/eval_replay.py` 必须复用生产上下文、状态机和 Provider 函数。`--dry-run` 与公共 CI 保持全离线，`--live` 只能由维护者在受控本地环境显式触发。
+16. **本地常驻运维与前端控制层隔离**：`tools/muai_*`（Supervisor/启动器/计划任务/IPC/CLI/MCP 桥接）与独立前端子包 `tools/alpha_panel/`（及未来 `v0.8.0` 的根目录 `Desktop/`）仅限本机 `127.0.0.1` 回环通信并带鉴权/CSRF 校验；严禁被 `src/` 反向导入、严禁直连业务 SQLite、严禁客户端绕过 `tools/muai_config_editor.py` 直接写 `.env`，且关闭面板或薄客户端不得停止后台运行的 Supervisor / MUAI。
 
 ## 3. 测试、安全与提交规范
 

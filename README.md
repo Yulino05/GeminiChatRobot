@@ -19,7 +19,9 @@ GeminiChatRobot/
 │   ├── AGENTS_PLAN_STANDARD.md # 版本计划书撰写与文档命名标准
 │   ├── future/            # 独立支线计划（<topic>_plan.md）
 │   └── archive/           # 已完成版本施工书、历史人设与 superseded/ 被替代草案
-├── start_all.bat          # 一键联合启动（自动检测/启动 NapCat + 机器人）
+├── start_all.bat          # 经典一键启动（终端黑框模式：NapCat + 机器人）
+├── start_alpha.bat        # Local Alpha 一键无黑框后台启动（静默 NapCat + Supervisor + 星光控制面板）
+├── stop_alpha.bat         # Local Alpha 一键按序安全关闭（控制面板 -> MUAI+Supervisor -> NapCat）
 ├── NapCat/                # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
 │   └── start_napcat.bat   # 单独启动 NapCat
 └── ChatRobot/             # 机器人本体（完全自包含，可独立打包迁移）
@@ -38,9 +40,11 @@ GeminiChatRobot/
      cd ChatRobot
      python tools/reseal_persona.py
      ```
-2. **一键启动**：双击根目录 `start_all.bat`：
-   - 若 NapCat（默认 WebUI 端口 `6099`）未运行，会自动在新窗口启动 `NapCat/start_napcat.bat` 并等待初始化；
-   - 随后自动启动 `ChatRobot/start.bat`。
+2. **一键启动**：
+   - **无黑框后台常驻（推荐）**：双击根目录 `start_alpha.bat`，自动静默启动 NapCat、无黑框常驻 Supervisor + MUAI，并打开「星光陪伴」本机控制面板（`http://127.0.0.1:8765`，关闭网页不影响后台运行）；如需彻底关机下线，双击 `stop_alpha.bat` 按序安全关闭全部服务。
+   - **经典终端模式**：双击根目录 `start_all.bat`：
+     - 若 NapCat（默认 WebUI 端口 `6099`）未运行，会自动在新窗口启动 `NapCat/start_napcat.bat` 并等待初始化；
+     - 随后自动启动 `ChatRobot/start.bat`。
 3. **单独重启机器人**：NapCat 保持运行无需重启，只需在机器人窗口按 `Ctrl+C` 安全退出后，再次双击 `ChatRobot/start.bat`。
 4. **版本管理**：版本号自动与 [docs/UPDATELOG.md](./docs/UPDATELOG.md) 同步；如需切换多套机器人本体目录，只需修改 `start_all.bat` 顶部的 `ROBOT_DIR` 路径即可。
 

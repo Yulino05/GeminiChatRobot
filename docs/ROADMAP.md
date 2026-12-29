@@ -1,13 +1,13 @@
-# MUAI 主路线图（v0.6.4 基线 → v1.0.0）
+# MUAI 主路线图（v0.6.5 基线 → v1.0.0）
 
 > **文档定位**：v0.7.0 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、冻结决策、修订依据与延后/砍掉清单只在本文定义；独立支线计划与历史草案均以本文为准。R1–R5、中文 Encoder/N-gram/GBDT 方案及两个版本接缝均已在本文记录。
-> **基线**：**v0.6.4（schema v8，含挂机前 P0-1 / P1-1 / P1-6 安全可靠性补丁）**，2026-12-29。
+> **基线**：**v0.6.5（schema v8，v0.6.4 核心 + 挂机前 P0-1 / P1-1 / P1-6 补丁 + Local Alpha 本地常驻与本机控制面板外围工具层）**，2026-12-29。
 > **执行规则**：每个版本施工前，按 `docs/AGENTS_PLAN_STANDARD.md` 另起 `docs/v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/`。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜🔭 当前实机观察门禁｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.6.4）
+## 一、已完成基线（✅ v0.6.1 – v0.6.5）
 
 实现细节以 `docs/UPDATELOG.md` 与归档施工书为准，本文不再复述。
 
@@ -17,6 +17,7 @@
 | v0.6.2 | 最小 Reducer、`scope_runtime_state`、`outbound_intents`、B 站切换 `thread` 会话、确定性 provocation 下限、数据轨 D1 | v6 | `docs/archive/v0.6.2_public_risk_kernel_plan.md` |
 | v0.6.3 | 快慢双尺度情绪、施密特迟滞驱动中文四档 `activity_mode`、内存 `GlobalAttentionTracker` | v7 | `docs/archive/v0.6.3_dual_scale_state_plan.md` |
 | v0.6.4 | `PrivacyMembrane`、活体记忆五表、`summaries` 覆盖区间、P1 分批巩固、默认关闭遥测与 D2 热评被动采集 | v8 | `docs/archive/v0.6.4_privacy_memory_plan.md` |
+| v0.6.5 | Local Alpha 独立 Supervisor、无黑框启动器与计划任务、可复用 IPC/CLI/MCP 薄客户端、「星光陪伴」本机控制面板与全链路演练（纯外围工具层，核心零侵入） | v8（不变） | `docs/archive/v0.6.5_local_alpha_supervisor_plan.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -71,7 +72,7 @@
 
 ```mermaid
 flowchart LR
-  B0["v0.6.4 基线 schema v8"] --> OBS["实机观察门禁"]
+  B0["v0.6.5 基线 schema v8"] --> OBS["实机观察门禁"]
   OBS --> E["v0.7.0 Soma 发布门禁"]
   E --> F["v0.7.1 长跑与预算 schema v9"]
   F --> G["v0.7.2 模型故障切换"]
@@ -89,7 +90,7 @@ flowchart LR
 
 | 版本 | 状态 | 主线 | schema |
 | :--- | :--- | :--- | :--- |
-| v0.6.4 → v0.7.0 | 🔭 | 受控真机观察：`RISK_KERNEL_MODE=active` 切换验证、`dual_scale` 完整昼夜与休眠巩固周期 | v8（不变） |
+| v0.6.5 → v0.7.0 | 🔭 | 受控真机观察：`RISK_KERNEL_MODE=active` 切换验证、`dual_scale` 完整昼夜与休眠巩固周期 | v8（不变） |
 | v0.7.0 | 📋 | Soma（灵枢）：清理 `shadow`/`legacy` 过渡分支、迁移恢复演练、补测与发布留证 | v8（不变） |
 | v0.7.1 | 📋 | 重启连续性收尾、独立 Token 预算、`doctor`、B 站 429 分类 | **v9** |
 | v0.7.2 | 📋 | Provider 组合层与能力矩阵 | 不变 |
@@ -104,7 +105,7 @@ flowchart LR
 
 ---
 
-## 四、🔭 当前实机观察门禁（v0.6.4 → v0.7.0）
+## 四、🔭 当前实机观察门禁（v0.6.5 → v0.7.0）
 
 v0.7.0 要删除过渡分支，必须先用真实运行证明新内核可以独立承担决策。本门禁**不以 MLP 遥测条数为门槛**。
 
@@ -218,9 +219,10 @@ D3–D5 **不阻塞 v0.7.0**，只是 v0.7.4 的开训前置。导出样本须�
 
 ## 八、📋 v0.8.0　主人治理与防注入（视需要 schema v10）
 
-### 8.1 主人看板
+### 8.1 主人看板与独立桌面控制台（`Desktop/`）
 - 先做主人私聊文本看板：情绪曲线摘要、活跃瞬态情绪味道（归因/阶段/TTL）、前瞻小纸条、巩固结果、风控状态。
 - Web 看板可选：默认只绑定 `127.0.0.1`，强制鉴权；写操作和导出二次确认并留审计；导出默认去除第三方 `user_id` 与昵称；看板故障不阻塞主对话。
+- **正式桌面控制台（`Desktop/` 独立子项目）**：承接 v0.6.5 Local Alpha 底座，于仓库根目录新建 `Desktop/`（与 `ChatRobot/`、`NapCat/` 并列，实现目录级物理隔离与多 Agent 并行开发写域解耦），仅经本机 IPC / 协议与 Supervisor 交互、绝不直连业务 SQLite；独立立项验收后再决定是否打包 `.exe`，届时 `ChatRobot/tools/alpha_panel/` 轻量 Alpha 面板按需退役。
 
 ### 8.1a `needs_approval` 主人审批
 - 提供主人私聊审批指令和候选审计，承接 v0.7.3–v0.7.5 期间产生的有界候选。
@@ -296,7 +298,7 @@ v0.6.4 的 `memory_tombstones(target_table, target_id, content_hash, ...)` 已�
 | — | v0.9.0 | 不新增 schema，冻结核心契约 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |
 
-v0.6.4 → v0.7.0 观察期、v0.7.0、v0.7.2 – v0.7.5 均不改 schema。
+v0.6.5（Local Alpha 纯外围工具层）、v0.6.5 → v0.7.0 观察期、v0.7.0、v0.7.2 – v0.7.5 均不改 schema。
 
 ---
 

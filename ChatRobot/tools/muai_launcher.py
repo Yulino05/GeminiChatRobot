@@ -453,7 +453,16 @@ def stop_supervisor(
             if not alive:
                 if exited_at is None:
                     exited_at = time.monotonic()
-                elif time.monotonic() - exited_at >= 1.0:
+                elif time.monotonic() - exited_at >= 0.3:
+                    if (
+                        stale_rec is not None
+                        and stale_rec["pid"] == record["pid"]
+                        and (stale_rec["token"] == record["token"])
+                    ):
+                        try:
+                            disc.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     return _res(
                         True,
                         False,

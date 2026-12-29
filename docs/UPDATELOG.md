@@ -4,6 +4,13 @@
 # - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
+## v0.6.5 | 2026-12-29 | Local Alpha 本地常驻运维、安全配置编辑与「星光陪伴」本机控制面板（schema v8 不变）
+- **宿主无关 Supervisor、优雅退出与本机 IPC（Phase 1）**：新增 `tools/muai_supervisor.py` 与 `tools/muai_config_editor.py`，为 `src/main.py` 增加显式 `--control-stdio` 专控退出通道（手动运行默认不启用）与 `src/core/config.py` 受管模式 `MUAI_FREEZE_RESTART_KEYS=1` 冻结保护；实现 `127.0.0.1` 随机端口 + Bearer Token + 发现文件 500ms 探活防双开、10 秒优雅收口宽限期、10 分钟最多 5 次崩溃退避与 `FAILED` 人工恢复门禁，以及 15 项白名单保注释 `.env.bak` 原子配置编辑与敏感掩码防回写
+- **无黑框独立启动器与 Windows Task Scheduler 托管（Phase 2）**：新增 `tools/muai_launcher.py` 与 `tools/muai_task_scheduler.py`，在不打包 `.exe` 的前提下支持 Windows `pythonw.exe` / 无控制台常驻与 `logs/supervisor_boot.log` 脱敏落盘、固定任务名 `MUAI-Local-Alpha-Supervisor` 注册/移除/状态查询与 `--dry-run` 预览；停止操作优先经 IPC 走 10 秒优雅收口，默认不调用 `schtasks /End`
+- **宿主无关可复用薄客户端（Phase 3）**：新增纯标准库 `tools/muai_ipc_client.py`、统一 CLI `tools/muai_ctl.py`（支持 `--json`）与标准 MCP stdio 桥接 `tools/muai_mcp_bridge.py`，供 Antigravity、Codex、本地终端及后续桌面端共用同一套 IPC 协议与结构化错误码，客户端断开不影响后台运行且重连状态一致
+- **「星光陪伴」纯离线本机控制面板（Phase 4）**：新增独立前端子包 `tools/alpha_panel/`（`server.py`、`ui.py`、`theme.py`、`assets/`，支持 `python -m tools.alpha_panel`；暖奶油纸感 + 薰衣草紫 + 窗台 Hero 横幅与星轨圆形立绘，支持深浅色切换），仅监听 `127.0.0.1`、强制 `X-MUAI-Panel: 1` CSRF 校验、64 KiB 限流与固定 2 项白名单静态资源路由，提供总控与状态、实时日志、配置中心、记忆审批入口（显式标明未实现、严禁直连 SQLite）与时间线自检摘要 5 个视图，100% 离线零外链
+- **本地全链路演练与归档验收（Phase 5）**：新增 `tools/muai_alpha_drill.py` 与离线全链路演练（防双开常驻、四端重连一致、配置备份重启回滚、崩溃达上限人工恢复四场景全部 `PASS` 零泄露）；`v0.6.5_local_alpha_supervisor_plan.md` 与 `v0.6.5_local_alpha_phase5_drill_report.md` 已归档至 `docs/archive/`，全套外围工具与 v0.6.4 核心大脑、数据库 schema v8 保持物理隔离
+
 ## v0.6.4 | 2026-12-29 | 隐私膜、活体记忆与被动数据采集（schema v8）
 - **schema v8 增量迁移与 `summaries` 覆盖区间（Phase 1）**：新增 `memory_candidates`、`deep_memories`（含 `subject_user_id`）、`prospective_notes`、`relation_state`、`memory_tombstones` 五张表（统一 `session_id` 列名，`LATEST_SCHEMA_VERSION = 8`），并幂等为 `summaries` 新增 `covered_start_id` / `covered_end_id` 两列（`/总结` 自动填写，历史行保持 `NULL` 不回填）
 - **活体记忆、确定性关系与墓碑防复活仓库（Phase 2）**：新增 `core/memory/living_memory_store.py`（`LivingMemoryRepository`，挂载于 `MemoryStore.living`），强制公域写隔离（`relation_state`/`prospective_notes`/`memory_candidates` 物理拒写公域会话）、小纸条单域 ≤ 5 条与 3–7 天 TTL 钳制、0 LLM 确定性关系更新与 3 天半衰期摩擦衰减、撤回与墓碑单事务原子落盘及查询/候选入队前置防复活过滤
