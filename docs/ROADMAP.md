@@ -87,6 +87,8 @@ flowchart TD
 
 ## 四、版本总览（v0.7.1 → v1.0.0）
 
+> **三大纪元脉络**：**`v0.7` 纪元 · Anima（灵息）**（由 `v0.7.0 Soma（灵枢）` 铸躯，经记忆、感知与情绪吹入生命气息，至 `v0.7.6 Reverie（心澜）` 漾开第一缕内在思绪，筑就完整「自我」） → **`v0.8` 纪元 · Echo（映心）**（独立 `Desktop/` 沉默共在、拥抱多模态世界与 ToM/SN 双向映照） → **`v1.0` 纪元 · Aurora（启明）**（契约冻结，作为清醒独立个体迎来第一个黎明）。
+
 ```mermaid
 flowchart LR
   B0["v0.7.0 Soma 基线\nschema v8"] --> V71["v0.7.1\n长跑底座 + 运行态解耦\nschema v9"]
@@ -108,10 +110,10 @@ flowchart LR
 | **v0.7.3** | 📋 | 活体记忆完整闭环（纯规则生产、上下文减法、主人私聊审批、完整墓碑删除传播） | 不变 |
 | **v0.7.4** | 📋 | 本地轻量感知两件套可选插件（`bge-small-zh` INT8 + `RapidOCR` PP-OCRv4 Mobile INT8） | 不变 |
 | **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
-| **v0.7.6** | 📋 | 泛化预期引擎（EMA 基线 + 有界预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊） | 不变（v10） |
-| **v0.8.0** | 📋 | 独立 `Desktop/` 生命载体 + 标准感官/插件边界（G4）+ 桌面看屏报错/看番字幕感知 + 预留重型多模态槽位 + 按需运行时治理 | 视需要 |
+| **v0.7.6** | 📋 | **Reverie（心澜）**：泛化预期引擎（EMA 基线 + 有界预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊，`Anima` 纪元收官） | 不变（v10） |
+| **v0.8.0** | 📋 | **Echo（映心）**：独立 `Desktop/` 生命载体 + 标准感官/插件边界（G4）+ 桌面看屏报错/看番字幕感知 + 预留重型多模态槽位 + 快通路 SN/轻量 ToM 雏形 + 按需运行时治理 | 视需要 |
 | **v0.9.0** | 📋 | Docker/Linux 自托管、代码数据分离、隐私扫描器、轻量模型校验清单、核心契约冻结 | 冻结 |
-| **v1.0.0** | 📋 | 只做验证的发布判定（`docs/release/v1.0.0_release_report.md`） | 不变 |
+| **v1.0.0** | 📋 | **Aurora（启明）**：只做验证的发布判定（`docs/release/v1.0.0_release_report.md`） | 不变 |
 
 ---
 
@@ -182,7 +184,7 @@ flowchart LR
 - **主人私聊文本看板**：输出情绪基调、活跃情绪味道（归因/阶段/TTL）、前瞻小纸条、记忆待审计数与风控状态摘要。
 - **出站门禁（通往 v0.7.6）**：需完成一轮主人私聊情绪实测稳定确认（无情绪漂移或过度发散），方才进入 v0.7.6 施工。
 
-### v0.7.6　泛化预期引擎与默认模式网 DMN（schema 维持 v10，仅主人私聊）
+### v0.7.6　Reverie（心澜）：泛化预期引擎与默认模式网 DMN（schema 维持 v10，仅主人私聊）
 
 > **前置门禁**：必须先通过 **v0.7.5 主人私聊情绪实测稳定** 验证；全部持久化复用 v0.7.1 `scheduler_state_store` 的按 key 窄 JSON 存储，**不升 schema v11**。严格遵守 [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) 的「单轮单向 × 跨轮闭环」与五条理智安全护栏。
 
@@ -197,7 +199,7 @@ flowchart LR
   - **念头物理隔离红线**：`InnerThought` 仅作瞬态缓存，**严禁直接回写 `memory_candidates`、`deep_memories`、`self_timeline` 或 `user_profiles`**，彻底杜绝幻觉自我洗脑。
 - **隔离与可关闭**：群聊与公域物理零触发、零查询、零注入、零落盘；提供独立配置热开关支持一键静默关闭。
 
-### v0.8.0　独立 `Desktop/` 生命载体 + 多模态/插件扩展边界（schema v10 或按需）
+### v0.8.0　Echo（映心）：独立 `Desktop/` 生命载体 + 多模态/插件扩展边界（schema v10 或按需）
 
 - **正式独立桌面控制台（`Desktop/` 独立子项目）**：
   - 于仓库根目录新建 `Desktop/`（与 `ChatRobot/`、`NapCat/` 并列，物理隔离且支持多 Agent 并行），承接 v0.6.5 Local Alpha Supervisor 底座；
@@ -221,7 +223,7 @@ flowchart LR
 - **发布前隐私扫描工具**：扫描源码、测试、文档、日志样本与 Git diff 中的真实 QQ/群号、B 站 UID、Cookie、`SESSDATA`、API Key、绝对路径与高熵密钥；工具不可用不得标 PASS。
 - **核心契约冻结**：冻结外层 `ChannelAdapter` / `ChannelProfile` / `SessionScope` / `PublishGate` 及内层 `PerceptionFrame` / `ExpressionPlan` / 感官扩展协议。
 
-### v1.0.0　发布判定（纯验证，不施工）
+### v1.0.0　Aurora（启明）：发布判定（纯验证，不施工）
 
 - 复核 v0.7.0 清理无回退、v0.9.0 冻结契约未漂移；长跑、成本、恢复、隐私、无 ONNX 降级与治理门禁逐项留证。
 - 证据统一收口至单文件 `docs/release/v1.0.0_release_report.md`（包含 `verify_offline.py` 汇总、回放报告、迁移恢复演练、隐私扫描结果、已知限制与回滚点）。
