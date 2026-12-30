@@ -78,7 +78,7 @@ from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
 from core.simulation import GlobalAttentionTracker
 from core.telemetry import BiliHotCommentCollector, TelemetryWriter
 from core.trigger_policy import TriggerPolicy
-from platform_constants import BILI_PLATFORM_NAME
+from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
 from skills.video_watcher.protocols import VideoSourceClient
 
@@ -360,7 +360,9 @@ class BotBrain:
 
     def register_adapter(self, adapter: ChannelAdapter) -> None:
         """注册平台外设实例（供后台异常告警等主动私聊通知路由使用）。"""
-        plat = (getattr(adapter, "platform_name", "") or "qq").strip().lower() or "qq"
+        plat = (
+            getattr(adapter, "platform_name", "") or DEFAULT_IM_PLATFORM
+        ).strip().lower() or DEFAULT_IM_PLATFORM
         self._adapters[plat] = adapter
 
     async def notify_owners_text(self, text: str) -> bool:
@@ -369,8 +371,8 @@ class BotBrain:
             return False
         any_sent = False
         for owner_uid in sorted(self.cfg.owner_users):
-            plat = extract_platform(owner_uid, default="qq")
-            adapter = self._adapters.get(plat) or self._adapters.get("qq")
+            plat = extract_platform(owner_uid, default=DEFAULT_IM_PLATFORM)
+            adapter = self._adapters.get(plat) or self._adapters.get(DEFAULT_IM_PLATFORM)
             if adapter is None:
                 continue
             raw_target = extract_raw_id(owner_uid)

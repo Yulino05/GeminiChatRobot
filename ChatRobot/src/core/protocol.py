@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from core.identifiers import (
+    DEFAULT_PLATFORM,
     ExternalMessageId,
     ExternalMessageIdInput,
     SessionId,
@@ -201,7 +202,7 @@ class IncomingMessage:
     created_at: int = field(default_factory=lambda: int(time.time()))
 
     def __post_init__(self) -> None:
-        plat = (self.platform or "qq").strip().lower() or "qq"
+        plat = (self.platform or DEFAULT_PLATFORM).strip().lower() or DEFAULT_PLATFORM
         self.platform = plat
         self.session_id = make_session_id(plat, self.session_id, is_private=self.is_private)
         self.target_id = (

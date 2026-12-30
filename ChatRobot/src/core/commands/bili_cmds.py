@@ -6,7 +6,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from platform_constants import BILI_SOURCE_PLATFORM
+from platform_constants import BILI_PLATFORM_NAME, BILI_SOURCE_PLATFORM
 from skills.video_watcher.protocols import SourceVideoRef
 
 if TYPE_CHECKING:
@@ -115,7 +115,7 @@ class BilibiliCommandsMixin:
         low_cmd = cmd.lower()
 
         if low_cmd == "/b站待审":
-            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            bili_adapter = self._get_adapter(BILI_PLATFORM_NAME) if self._get_adapter else None
             if bili_adapter is None or not hasattr(bili_adapter, "list_pending_approvals"):
                 await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
                 return True
@@ -146,7 +146,7 @@ class BilibiliCommandsMixin:
                     f"用法：{pfx}/b站通过 <审批ID>（发 {pfx}/b站待审 查看待审队列）",
                 )
                 return True
-            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            bili_adapter = self._get_adapter(BILI_PLATFORM_NAME) if self._get_adapter else None
             if bili_adapter is None or not hasattr(bili_adapter, "approve_pending_comment"):
                 await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
                 return True
@@ -198,7 +198,7 @@ class BilibiliCommandsMixin:
                     f"用法：{pfx}/b站拒绝 <审批ID>（发 {pfx}/b站待审 查看待审队列）",
                 )
                 return True
-            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            bili_adapter = self._get_adapter(BILI_PLATFORM_NAME) if self._get_adapter else None
             if bili_adapter is None or not hasattr(bili_adapter, "reject_pending_comment"):
                 await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
                 return True
@@ -219,7 +219,7 @@ class BilibiliCommandsMixin:
             return True
 
         if low_cmd == "/b站状态":
-            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            bili_adapter = self._get_adapter(BILI_PLATFORM_NAME) if self._get_adapter else None
             cred_status = "未登录/缺失"
             try:
                 auth = getattr(bili_adapter, "auth", None)
@@ -302,7 +302,7 @@ class BilibiliCommandsMixin:
             return True
 
         if low_cmd == "/b站只读":
-            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            bili_adapter = self._get_adapter(BILI_PLATFORM_NAME) if self._get_adapter else None
             if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
                 await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
                 return True
@@ -321,7 +321,7 @@ class BilibiliCommandsMixin:
             return True
 
         if low_cmd == "/b站恢复":
-            bili_adapter = self._get_adapter("bilibili") if self._get_adapter else None
+            bili_adapter = self._get_adapter(BILI_PLATFORM_NAME) if self._get_adapter else None
             if bili_adapter is None or getattr(bili_adapter, "circuit_breaker", None) is None:
                 await self._reply(ctx, "当前未挂载 B 站评论外设呢~")
                 return True

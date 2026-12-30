@@ -21,7 +21,9 @@ import re
 from collections.abc import Iterable
 from enum import StrEnum
 
-DEFAULT_PLATFORM: str = "qq"
+from platform_constants import DEFAULT_IM_PLATFORM
+
+DEFAULT_PLATFORM: str = DEFAULT_IM_PLATFORM
 
 SessionId = str
 UserId = str

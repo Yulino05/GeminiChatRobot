@@ -20,7 +20,7 @@ from core.identifiers import (
 from core.memory import StoredMessage
 from core.persona import ProactiveDecision, is_in_sleep_hours
 from core.simulation import ConsolidationReport, run_sleep_consolidation_batch
-from platform_constants import BILI_PLATFORM_NAME
+from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
 from skills.video_watcher.protocols import BrowseOutcome, BrowseStatus
 
 if TYPE_CHECKING:
@@ -112,8 +112,8 @@ class LearningScheduler:
         b = self._brain
         results: list[ProactiveDecision] = []
         for owner_uid in sorted(b.cfg.owner_users):
-            plat = extract_platform(owner_uid, default="qq")
-            adapter = b._adapters.get(plat) or b._adapters.get("qq")
+            plat = extract_platform(owner_uid, default=DEFAULT_IM_PLATFORM)
+            adapter = b._adapters.get(plat) or b._adapters.get(DEFAULT_IM_PLATFORM)
             if adapter is None:
                 continue
             dm_session_id = make_dm_session_id_for_user(owner_uid, default_platform=plat)

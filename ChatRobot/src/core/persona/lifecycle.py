@@ -32,6 +32,7 @@ from core.persona.instance_manager import PresetData
 from core.persona.state import StateEngine
 from core.persona.state_math import PhysicalSignal, is_in_sleep_hours
 from core.protocol import AdapterCapabilities, ChannelAdapter
+from platform_constants import QQ_PLATFORM_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -443,7 +444,9 @@ class LifecycleScheduler:
 
         # 视频分享硬约束（Section 4.4）：watched_video 仅允许推送到 QQ 主人私聊，且格式限定为「简短推荐语 + 视频直链」
         if chosen_event.event_type == "watched_video":
-            if adapter.platform_name != "qq" or not str(target_session_id).startswith("qq:dm:"):
+            if adapter.platform_name != QQ_PLATFORM_NAME or not str(target_session_id).startswith(
+                f"{QQ_PLATFORM_NAME}:dm:"
+            ):
                 return ProactiveDecision(
                     sent=False,
                     blocked_reason="watched_video_qq_owner_dm_only",

@@ -22,6 +22,7 @@ from core.listening_window import BufferedTextItem
 from core.pacing import should_trigger_reply
 from core.persona import PhysicalSignal
 from core.protocol import ChannelAdapter, IncomingMessage
+from platform_constants import QQ_PLATFORM_NAME
 
 if TYPE_CHECKING:
     from core.brain import BotBrain
@@ -457,7 +458,7 @@ class TriggerPolicy:
         if not allow_public_at and msg.session_id not in b.cfg.allowed_groups:
             if msg.session_id not in b._seen_unallowed_groups:
                 b._seen_unallowed_groups.add(msg.session_id)
-                hint_id = msg.target_id if msg.platform == "qq" else msg.session_id
+                hint_id = msg.target_id if msg.platform == QQ_PLATFORM_NAME else msg.session_id
                 logger.info(
                     "收到未在白名单中的群消息 session=%s (发送者: %s)，已默认拒绝；如需启用请将 %s 加入 .env 的 ALLOWED_GROUPS",
                     msg.session_id,

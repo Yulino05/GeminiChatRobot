@@ -18,6 +18,7 @@ from core.identifiers import (
     normalize_external_message_id,
 )
 from core.protocol import ChannelAdapter, IncomingMessage
+from platform_constants import QQ_PLATFORM_NAME
 
 if TYPE_CHECKING:
     from core.brain import BotBrain
@@ -34,7 +35,7 @@ async def dispatch_private_message(
     if msg.user_id not in brain.cfg.allowed_private_users:
         if msg.user_id not in brain._seen_unallowed_users:
             brain._seen_unallowed_users.add(msg.user_id)
-            hint_id = msg.target_id if msg.platform == "qq" else msg.user_id
+            hint_id = msg.target_id if msg.platform == QQ_PLATFORM_NAME else msg.user_id
             logger.info(
                 "收到未在私聊白名单中的消息 user_id=%s (%s)，已默认拒绝；如需允许私聊请将 %s 加入 .env 的 ALLOWED_PRIVATE_USERS",
                 msg.user_id,

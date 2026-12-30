@@ -13,6 +13,7 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
+from platform_constants import DEFAULT_IM_PLATFORM, QQ_PLATFORM_NAME
 
 if TYPE_CHECKING:
     from core.commands.handler import CommandContext
@@ -247,9 +248,9 @@ class AdminCommandsMixin:
     @staticmethod
     def _format_id_for_env(item: str) -> str:
         """QQ 命名空间存为紧凑纯数字，其余平台保留完整命名空间。"""
-        plat = extract_platform(item, default="qq")
+        plat = extract_platform(item, default=DEFAULT_IM_PLATFORM)
         raw = extract_raw_id(item)
-        if plat == "qq" and raw.isdigit():
+        if plat == QQ_PLATFORM_NAME and raw.isdigit():
             return raw
         return item
 
