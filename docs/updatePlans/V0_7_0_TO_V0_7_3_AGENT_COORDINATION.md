@@ -111,17 +111,21 @@
 
 ### 7.5 当前门禁
 
-v0.7.0 Phase 0 仍未通过。账号相关真实观察和自然运行窗口完成前，不开始 `shadow`、`legacy` 删除动作，也不进入 v0.7.1 Phase 1。
+v0.7.0 已于 2026-12-30 收口归档（见 `docs/archive/v0.7.0_soma_cleanup_plan.md` 与 `docs/release/v0.7.0_release_report.md`）。后续进入 v0.7.1–v0.7.3 前以最新 `docs/ROADMAP.md` 与维护者排期指令为准。
 
 ## 8. 目录结构
 
-本组材料只保留以下五个文件。
+本组待施工材料现统一位于 `docs/updatePlans/`（v0.7.0 已归档至 `docs/archive/`）：
 
 ```text
 docs/
-├── v0.7.0_soma_cleanup_plan.md
-├── v0.7.1_long_run_budget_plan.md
-├── v0.7.2_provider_failover_plan.md
-├── v0.7.3_context_reduction_memory_plan.md
-└── V0_7_0_TO_V0_7_3_AGENT_COORDINATION.md
+├── archive/
+│   └── v0.7.0_soma_cleanup_plan.md
+├── release/
+│   └── v0.7.0_release_report.md
+└── updatePlans/
+    ├── v0.7.1_long_run_budget_plan.md
+    ├── v0.7.2_provider_failover_plan.md
+    ├── v0.7.3_context_reduction_memory_plan.md
+    └── V0_7_0_TO_V0_7_3_AGENT_COORDINATION.md
 ```

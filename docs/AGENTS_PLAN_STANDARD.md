@@ -24,7 +24,7 @@
 
 - 计划书只锁定**目标、跨模块契约、配置键、持久化键、兼容边界、禁止触碰区与验收结果**；局部模块拆分、内部类名、算法细节与测试夹具留给执行 Agent 自主收敛，不为假想需求写空壳抽象。
 - 停顿审查点用于把控阶段边界；同阶段内的等价实现无需逐项审批。执行中凡遇分支决策（多方案权衡、需求歧义或硬契约变更），必须立即停下向上汇报各选项影响、替代方案与回滚路径，由维护者拍板。
-- **多 Agent 并行与跨模型编审分离**：涉及多 Agent 协同的计划书须为每个任务显式划清 `write_scopes`（`migrations.py`、`brain.py`、`config.py`、`.env.example`、`ROADMAP.md`、`UPDATELOG.md` 等共享枢纽文件串行收口），并安排 **Gemini 与 GPT 交叉承担「编写」与「独立只读审查」**，合入后统一跑 `verify_offline.py` 验收。
+- **多 Agent 并行与跨模型编审分离**：涉及多 Agent 协同的计划书须为每个任务显式划清 `write_scopes`（`migrations.py`、`brain.py`、`config.py`、`.env.example`、`ROADMAP.md`、`UPDATELOG.md` 等共享枢纽文件串行收口），并安排 **Gemini 与 GPT 交叉承担「编写」与「独立只读审查」**，合入后统一跑 `verify_offline.py` 验收；同工作区并行时，各 Agent 仅允许执行 `git commit --only <自己写域内的文件>`（禁止 `git add -A`），真正并行改大量代码时优先用独立分支 / `git worktree` 隔离再合并。
 
 ## 4. 必备章节结构（正式计划书）
 

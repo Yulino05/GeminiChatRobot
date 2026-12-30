@@ -2,7 +2,7 @@
 
 > **文档定位**：v0.7.0 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、冻结决策、修订依据与延后/砍掉清单只在本文定义；独立支线计划与历史草案均以本文为准。R1–R5、中文 Encoder/N-gram/GBDT 方案及两个版本接缝均已在本文记录。
 > **基线**：**v0.6.5（schema v8，v0.6.4 核心 + 挂机前 P0-1 / P1-1 / P1-6 补丁 + Local Alpha 本地常驻与本机控制面板外围工具层）**，2026-12-29。
-> **执行规则**：每个版本施工前，按 `docs/AGENTS_PLAN_STANDARD.md` 另起 `docs/v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/`。执行前必须先通读根目录 `AGENTS.md`。
+> **执行规则**：每个版本施工前，按 `docs/AGENTS_PLAN_STANDARD.md` 在 `docs/updatePlans/` 另起 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/`。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜🔭 当前实机观察门禁｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
@@ -225,7 +225,7 @@ D3–D5 **不阻塞 v0.7.0**，只是 v0.7.4 的开训前置。导出样本须�
 - 审批通过、拒绝、过期和重复操作均需幂等，未审批候选不得自动晋升。
 
 ### 8.1b 拟真人类情绪味道层（仅主人私聊，schema v10）
-- 详见独立支线设计 [docs/future/affect_flavors_plan.md](future/affect_flavors_plan.md)（设计理念：赋予丰富情绪，由机器演化为人）。
+- 详见独立支线设计 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)（设计理念：赋予丰富情绪，由机器演化为人）。
 - 依托 v0.7.3 `ExpressionPlanner` 与 v0.7.4 `PerceptionFrame`/中文 Encoder（无 ONNX 自动回退规则），仅在主人私聊落地 8 种人类标准正负双极情绪（含轻重两档原则生气、对外共情区分、不安/担心与 `18 h` 委屈链）、`tanh` 软饱和/指数衰减、≤70 字 Top-2 复合短句与 1–6 句弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`，群聊与公域物理隔离）；随 schema v10 在 `global_state` 新增窄字段 `affect_flavors_json`。
 
 ### 8.2 删除传播（补齐 v0.6.4 墓碑缺口）
@@ -273,11 +273,11 @@ v0.6.4 的 `memory_tombstones(target_table, target_id, content_hash, ...)` 已�
 
 | 支线 | 路径 | 范围 | 与主线的接口 |
 | :--- | :--- | :--- | :--- |
-| B 站视频能力 | `docs/future/bili_video_capabilities_plan.md` | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、Range Seek、按接口熔断、分级取材调度 | B 站相关 `doctor` 检查项归 v0.7.1；按接口熔断不得另建日配额或单楼轮次 |
-| 运行时治理 | `docs/future/runtime_architecture_governance_plan.md` | 同会话入站序号与顺序提交、阶段性能观测与等待预算、增量持久化、扩展边界 | `doctor` 归 v0.7.1；能力门禁与 SSRF 归 v0.8.0；代码与数据分离、隐私扫描归 v0.9.0 |
-| 拟真人类情绪味道层 | `docs/future/affect_flavors_plan.md` | 仅主人私聊的 8 维正负双极情绪（潮汐 + 18h 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | `ExpressionPlanner` 出口收口归 v0.7.3；语义感知复用 v0.7.4 `PerceptionFrame`/中文 Encoder；正式落地与 `global_state.affect_flavors_json` 归 v0.8.0（schema v10） |
+| B 站视频能力 | `docs/updatePlans/bili_video_capabilities_plan.md` | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、Range Seek、按接口熔断、分级取材调度 | B 站相关 `doctor` 检查项归 v0.7.1；按接口熔断不得另建日配额或单楼轮次 |
+| 运行时治理 | `docs/updatePlans/runtime_architecture_governance_plan.md` | 同会话入站序号与顺序提交、阶段性能观测与等待预算、增量持久化、扩展边界 | `doctor` 归 v0.7.1；能力门禁与 SSRF 归 v0.8.0；代码与数据分离、隐私扫描归 v0.9.0 |
+| 拟真人类情绪味道层 | `docs/updatePlans/affect_flavors_plan.md` | 仅主人私聊的 8 维正负双极情绪（潮汐 + 18h 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | `ExpressionPlanner` 出口收口归 v0.7.3；语义感知复用 v0.7.4 `PerceptionFrame`/中文 Encoder；正式落地与 `global_state.affect_flavors_json` 归 v0.8.0（schema v10） |
 
-支线施工时另起 `docs/v<版本>_<topic>_plan.md`。若支线需要新 schema，必须先在本文第十二章登记 schema 归属。
+支线施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`。若支线需要新 schema，必须先在本文第十二章登记 schema 归属。
 
 ---
 

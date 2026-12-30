@@ -1,7 +1,7 @@
 # 运行时架构治理支线计划（runtime_architecture_governance_plan）
 
 > **文档定位**：独立支线计划，不依赖主线 schema，可插在任意两个主线版本之间交付。排期、schema 归属与冻结决策以 [`docs/ROADMAP.md`](../ROADMAP.md) 为唯一真相源（见其第十一章索引）。
-> **基线**：v0.6.4（schema v8）。施工时另起 `docs/v<版本>_<topic>_plan.md`，一次只执行一个 Phase，执行前先通读根目录 `AGENTS.md`。
+> **基线**：v0.6.4（schema v8）。施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`，一次只执行一个 Phase，执行前先通读根目录 `AGENTS.md`。
 > **已移出本文的条目**：`doctor` 诊断 → ROADMAP v0.7.1；工具能力门禁、SSRF 与参数校验 → ROADMAP v0.8.0；代码与数据目录分离、发布前隐私扫描 → ROADMAP v0.9.0；有序增量迁移与 `backup()`（v0.6.1）、最小 Reducer 与出站幂等（v0.6.2）已完成；旧 Phase 0 – 9 排期、`scope_simulation_state`、`context_windows`、`public_experience_log` 已作废。
 
 ---
