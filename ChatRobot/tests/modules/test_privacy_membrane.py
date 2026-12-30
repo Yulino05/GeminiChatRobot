@@ -1,14 +1,15 @@
-"""v0.6.4 Phase 3 单向隐私膜（PrivacyMembrane）与 ReplyPipeline 裁剪接入离线单元测试。"""
+"""单向隐私膜（PrivacyMembrane）与 ReplyPipeline 裁剪接入离线单元测试。"""
 
 from __future__ import annotations
 
 import asyncio
 import random
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import tests  # noqa: F401
@@ -22,7 +23,6 @@ from core.content_assets import (
     StickerManager,
 )
 from core.context_attention import ContextAttentionEngine
-from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.llm import ChatReplyResult
 from core.memory import (
     MemoryStore,
@@ -37,12 +37,12 @@ from core.protocol import (
     AdapterCapabilities,
     IncomingMessage,
     MemoryReadScope,
-    PlatformAdapter,
     SessionScope,
     derive_channel_profile,
 )
 from core.reply_pipeline import ReplyPipeline
 from skills import SkillRegistry
+from tests.support import StubChannelAdapter, make_test_env
 
 PRIVATE_TABLES: tuple[str, ...] = (
     "user_profiles",
@@ -56,28 +56,16 @@ PRIVATE_TABLES: tuple[str, ...] = (
 )
 
 
-class _DummyAdapter(PlatformAdapter):
-    def __init__(self, platform_name: str, *, is_public: bool) -> None:
-        self.platform_name = platform_name
-        self.capabilities = AdapterCapabilities(
+def _make_stub_adapter(platform_name: str, *, is_public: bool) -> StubChannelAdapter:
+    return StubChannelAdapter(
+        AdapterCapabilities(
             supports_proactive=not is_public,
             proactive_window_hours=None if is_public else 24,
             supports_markdown=False,
             is_public_channel=is_public,
-        )
-        self.sent_texts: list[str] = []
-
-    async def send_text(
-        self,
-        *,
-        target_id: str,
-        text: str,
-        is_private: bool,
-        reply_message_id: ExternalMessageIdInput = None,
-    ) -> ExternalMessageId | None:
-        del target_id, is_private, reply_message_id
-        self.sent_texts.append(text)
-        return str(len(self.sent_texts))
+        ),
+        platform_name=platform_name,
+    )
 
 
 def _build_pipeline_stub(
@@ -131,7 +119,7 @@ def _build_pipeline_stub(
     owner_service = OwnerMemoryService(
         cfg=cfg,
         memory=store,
-        llm=SimpleNamespace(),
+        llm=cast(Any, SimpleNamespace()),
         spawn_task=lambda c: c.close(),
     )
     locks: dict[str, asyncio.Lock] = {}
@@ -255,7 +243,7 @@ def _build_pipeline_stub(
     )
     if attach_membrane:
         brain_stub.privacy_membrane = PrivacyMembrane(store)
-    pipeline = ReplyPipeline(brain_stub)  # type: ignore[arg-type]
+    pipeline = ReplyPipeline(cast(Any, brain_stub))
     return brain_stub, pipeline
 
 
@@ -280,17 +268,14 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         user_a = "qq:user:20001"
         user_b = "qq:user:20002"
 
-        # 成员档案与群友关系
         self.store.upsert_user_profile(grp_a, user_a, "卡丘", "熬夜打捞王", traits="热心")
         self.store.upsert_user_profile(grp_a, user_b, "小明", "机甲涂装师", traits="慢性子")
         self.store.upsert_relation(grp_a, user_a, user_b, "固定打捞双排搭档")
         self.store.upsert_user_profile(grp_b, user_a, "卡丘", "乙群潜水员", traits="安静")
         self.store.upsert_user_profile(owner_dm, owner_uid, "主公", "喜欢手冲咖啡", traits="温和")
 
-        # 会话热梗
         self.store.upsert_meme(grp_a, "甲群暗号", "只有甲群懂的内部梗")
 
-        # 主人深层记忆：1 条群聊可共享，1 条仅限私聊
         self.store.upsert_owner_memory(
             owner_id=owner_uid,
             category="偏好",
@@ -304,7 +289,6 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             share_in_group=False,
         )
 
-        # 活体记忆（群 A、群 B、主人私聊各自独立 + 1 条已撤回墓碑记忆）
         ca_1 = self.store.living.upsert_memory_candidate(
             grp_a, "甲群周五晚组队跑商", subject_user_id=user_a, now_ts=self.t0
         )
@@ -327,7 +311,6 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         self.store.living.promote_candidate_to_deep_memory(cb_1, now_ts=self.t0 + 1)
         self.store.living.promote_candidate_to_deep_memory(cdm_1, now_ts=self.t0 + 1)
 
-        # 前瞻小纸条与确定性关系状态
         self.store.living.add_prospective_note(
             grp_a, "问问卡丘打捞船修好没", topic_hint="跑商", now_ts=self.t0
         )
@@ -347,7 +330,6 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             owner_dm, owner_uid, affinity_delta=0.15, now_ts=self.t0
         )
 
-        # 自我时间线：1 条公域经历（public），1 条群聊私域经历（qq），1 条私密日记（internal）
         self.store.timeline.add_event(
             event_type="bili_comment",
             first_person_summary="在公开视频评论区聊了飞船引擎音效",
@@ -367,11 +349,42 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             timestamp=self.t0 + 30,
         )
 
-    def test_three_scopes_matrix_one_way_timeline_and_cross_session_isolation(self) -> None:
-        pub_caps = AdapterCapabilities(is_public_channel=True)
-        priv_caps = AdapterCapabilities(supports_proactive=True, is_public_channel=False)
+    def _make_qq_pending_item(
+        self,
+        pipeline: ReplyPipeline,
+        adapter: StubChannelAdapter,
+        *,
+        sid: str,
+        uid: str,
+        mid: str,
+        now_ts: int,
+    ) -> Any:
+        msg = IncomingMessage(
+            platform="qq",
+            session_id=sid,
+            target_id="888001",
+            user_id=uid,
+            self_id="qq:user:99999",
+            message_id=mid,
+            nickname="卡丘",
+            text="暮暮 今晚聊聊天",
+            display_content="暮暮 今晚聊聊天",
+            is_private=False,
+            is_at_bot=True,
+            created_at=now_ts,
+        )
+        return pipeline.make_pending_item(
+            adapter, msg, msg.display_content, row_id=9999, is_direct=True
+        )
 
-        # 1) PUBLIC_READONLY：一切私域字段恒空，仅保留 sanitized_source_platform == "public" 时间线
+    def _reset_deterministic_cue(self, store: MemoryStore, brain_stub: Any, sid: str) -> None:
+        store.clear_session_messages(sid)
+        brain_stub.state_engine._rng = random.Random(7)
+        with store.db.conn:
+            store.db.conn.execute("UPDATE global_state SET last_cue_id = '' WHERE id = 1")
+
+    def test_public_readonly_scope_strips_private_fields_and_keeps_public_timeline(self) -> None:
+        pub_caps = AdapterCapabilities(is_public_channel=True)
         pub_scope = SessionScope(
             platform="bilibili",
             session_id="bilibili:thread:t_pub_01",
@@ -402,7 +415,8 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("飞船引擎音效", pub_ctx.timeline_events[0].first_person_summary)
 
-        # 2) SCOPE_ONLY（QQ 群 A）：仅本群数据 + 可公开主人记忆 + 公域经历单向回流；零群 B/私聊串扰
+    def test_group_scope_only_isolates_sessions_and_flows_public_timeline_one_way(self) -> None:
+        priv_caps = AdapterCapabilities(supports_proactive=True, is_public_channel=False)
         grp_a_scope = SessionScope(
             platform="qq",
             session_id="qq:group:100001",
@@ -423,10 +437,7 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(grp_a_ctx.relations), 1)
         self.assertIn("桂花拿铁", grp_a_ctx.owner_memory_context)
         self.assertNotIn("私密体检安排", grp_a_ctx.owner_memory_context)
-        self.assertEqual(
-            [m.content for m in grp_a_ctx.deep_memories],
-            ["甲群周五晚组队跑商"],
-        )
+        self.assertEqual([m.content for m in grp_a_ctx.deep_memories], ["甲群周五晚组队跑商"])
         self.assertEqual(
             [n.content for n in grp_a_ctx.prospective_notes],
             ["问问卡丘打捞船修好没"],
@@ -434,13 +445,10 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.user_id for r in grp_a_ctx.relation_states], ["qq:user:20001"])
         self.assertTrue(grp_a_ctx.allow_lore)
         self.assertTrue(grp_a_ctx.allow_session_memes)
-        # 公域经历单向回流进私域时间线
-        self.assertIn(
-            "public",
-            {ev.sanitized_source_platform for ev in grp_a_ctx.timeline_events},
-        )
+        self.assertIn("public", {ev.sanitized_source_platform for ev in grp_a_ctx.timeline_events})
 
-        # 3) FULL_PRIVATE（主人私聊）：完整主人私密记忆 + 仅本私聊会话活体记忆，不混入甲/乙群记忆
+    def test_owner_dm_full_private_includes_private_owner_memory_without_group_leak(self) -> None:
+        priv_caps = AdapterCapabilities(supports_proactive=True, is_public_channel=False)
         dm_scope = SessionScope(
             platform="qq",
             session_id="qq:dm:10001",
@@ -461,22 +469,16 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dm_ctx.relations, ())
         self.assertIn("桂花拿铁", dm_ctx.owner_memory_context)
         self.assertIn("私密体检安排", dm_ctx.owner_memory_context)
-        self.assertEqual(
-            [m.content for m in dm_ctx.deep_memories],
-            ["主人书桌换了暖光台灯"],
-        )
+        self.assertEqual([m.content for m in dm_ctx.deep_memories], ["主人书桌换了暖光台灯"])
         self.assertEqual(
             [n.content for n in dm_ctx.prospective_notes],
             ["问主人新台灯护不护眼"],
         )
         self.assertEqual([r.user_id for r in dm_ctx.relation_states], ["qq:user:10001"])
-        self.assertIn(
-            "public",
-            {ev.sanitized_source_platform for ev in dm_ctx.timeline_events},
-        )
+        self.assertIn("public", {ev.sanitized_source_platform for ev in dm_ctx.timeline_events})
 
-    async def test_public_readonly_executes_zero_private_table_queries(self) -> None:
-        pub_adapter = _DummyAdapter("bilibili", is_public=True)
+    def test_public_readonly_assemble_executes_zero_private_table_queries(self) -> None:
+        pub_adapter = _make_stub_adapter("bilibili", is_public=True)
         pub_scope = SessionScope(
             platform="bilibili",
             session_id="bilibili:thread:t_zero_sql",
@@ -491,7 +493,6 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             owner_builder_calls += 1
             return "绝不应被调用"
 
-        # 1) 方法级 Mock 计数断言 + SQLite 底层 SQL trace 双重断言：0 次访问任何私域表
         sql_statements: list[str] = []
         self.store.db.conn.set_trace_callback(sql_statements.append)
         try:
@@ -550,7 +551,10 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         for priv_tbl in PRIVATE_TABLES:
             self.assertNotIn(priv_tbl, lowered_sql)
 
-        # 2) ReplyPipeline.flush_burst 全链路公域回放：同样 0 次访问任何私域表且零私密文本泄漏
+    async def test_reply_pipeline_public_flush_executes_zero_private_sql_and_leaks_no_secrets(
+        self,
+    ) -> None:
+        pub_adapter = _make_stub_adapter("bilibili", is_public=True)
         captured_calls: list[dict[str, Any]] = []
         _stub, pipeline = _build_pipeline_stub(self.root, self.store, captured_calls)
         msg = IncomingMessage(
@@ -608,62 +612,35 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             "夜间私密自省日记原文",
         ):
             self.assertNotIn(secret, blob)
-        # 公域自身经历允许出现在动态尾部
         self.assertIn("飞船引擎音效", pub_call["dynamic_tail_cue"])
 
-    async def test_conservative_prompt_injection_byte_identical_when_empty_and_bounded_tail_only(
+    async def test_empty_living_tables_keep_prompt_byte_identical_with_relation_scalars(
         self,
     ) -> None:
-        # 使用全新空活体记忆库测试「空表与现网字节级一致 -> 注入后仅追加尾部且不触碰固定前缀 -> 不泄露关系标量」
-        clean_store = MemoryStore(self.root / "clean_prompt_parity.db")
-        try:
-            qq_adapter = _DummyAdapter("qq", is_public=False)
+        with make_test_env() as env:
             sid = "qq:group:888001"
             uid = "qq:user:20001"
-            now_base = int(asyncio.get_running_loop().time() * 0) + int(__import__("time").time())
+            now_base = int(time.time())
             captured_calls: list[dict[str, Any]] = []
-            # 同时验证 attach_membrane=False 时的无损兜底初始化
             brain_stub, pipeline = _build_pipeline_stub(
-                self.root,
-                clean_store,
+                env.root,
+                env.store,
                 captured_calls,
                 attach_membrane=False,
             )
 
-            def _make_item(mid: str) -> Any:
-                msg = IncomingMessage(
-                    platform="qq",
-                    session_id=sid,
-                    target_id="888001",
-                    user_id=uid,
-                    self_id="qq:user:99999",
-                    message_id=mid,
-                    nickname="卡丘",
-                    text="暮暮 今晚聊聊天",
-                    display_content="暮暮 今晚聊聊天",
-                    is_private=False,
-                    is_at_bot=True,
-                    created_at=now_base,
-                )
-                return pipeline.make_pending_item(
-                    qq_adapter, msg, msg.display_content, row_id=9999, is_direct=True
-                )
-
-            def _reset_deterministic_cue() -> None:
-                clean_store.clear_session_messages(sid)
-                brain_stub.state_engine._rng = random.Random(7)
-                with clean_store.db.conn:
-                    clean_store.db.conn.execute(
-                        "UPDATE global_state SET last_cue_id = '' WHERE id = 1"
+            self._reset_deterministic_cue(env.store, brain_stub, sid)
+            await pipeline.flush_burst(
+                sid,
+                [
+                    self._make_qq_pending_item(
+                        pipeline, env.adapter, sid=sid, uid=uid, mid="m-empty-1", now_ts=now_base
                     )
-
-            # 固定 StateEngine 随机数与 last_cue_id 以对比字节级一致性
-            _reset_deterministic_cue()
-            await pipeline.flush_burst(sid, [_make_item("m-empty-1")])
+                ],
+            )
             baseline = captured_calls[-1]
 
-            # 写入 relation_state 标量（但 deep_memories 与 prospective_notes 仍为空）
-            rel_state = clean_store.living.record_relation_interaction(
+            rel_state = env.store.living.record_relation_interaction(
                 sid,
                 uid,
                 affinity_delta=0.13,
@@ -671,11 +648,17 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
                 now_ts=now_base,
             )
             assert rel_state is not None
-            _reset_deterministic_cue()
-            await pipeline.flush_burst(sid, [_make_item("m-empty-2")])
+            self._reset_deterministic_cue(env.store, brain_stub, sid)
+            await pipeline.flush_burst(
+                sid,
+                [
+                    self._make_qq_pending_item(
+                        pipeline, env.adapter, sid=sid, uid=uid, mid="m-empty-2", now_ts=now_base
+                    )
+                ],
+            )
             with_relation_only = captured_calls[-1]
 
-            # 1) 新表（deep_memories/prospective_notes）为空时，固定前缀与动态尾部均字节级一致，且无关系浮点数
             self.assertEqual(
                 with_relation_only["system_instruction_override"],
                 baseline["system_instruction_override"],
@@ -688,28 +671,71 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("0.27", repr(with_relation_only))
             self.assertNotIn("0.03", repr(with_relation_only))
 
-            # 2) 写入 4 条深层记忆与 3 条小纸条：仅按上限（<=3 条深层记忆、<=2 条小纸条）追加至动态尾部
+    async def test_populated_living_memory_appends_bounded_tail_without_mutating_prefix(
+        self,
+    ) -> None:
+        with make_test_env() as env:
+            sid = "qq:group:888001"
+            uid = "qq:user:20001"
+            now_base = int(time.time())
+            captured_calls: list[dict[str, Any]] = []
+            brain_stub, pipeline = _build_pipeline_stub(
+                env.root,
+                env.store,
+                captured_calls,
+                attach_membrane=False,
+            )
+
+            self._reset_deterministic_cue(env.store, brain_stub, sid)
+            await pipeline.flush_burst(
+                sid,
+                [
+                    self._make_qq_pending_item(
+                        pipeline, env.adapter, sid=sid, uid=uid, mid="m-base-1", now_ts=now_base
+                    )
+                ],
+            )
+            baseline = captured_calls[-1]
+
+            env.store.living.record_relation_interaction(
+                sid,
+                uid,
+                affinity_delta=0.13,
+                friction_delta=0.27,
+                now_ts=now_base,
+            )
             for idx in range(1, 5):
-                cid = clean_store.living.upsert_memory_candidate(
+                cid = env.store.living.upsert_memory_candidate(
                     sid,
                     f"深层记忆事实条目{idx}",
                     now_ts=now_base + idx,
                 )
                 assert cid is not None
-                clean_store.living.promote_candidate_to_deep_memory(cid, now_ts=now_base + 10 + idx)
+                env.store.living.promote_candidate_to_deep_memory(cid, now_ts=now_base + 10 + idx)
             for idx in range(1, 4):
-                clean_store.living.add_prospective_note(
+                env.store.living.add_prospective_note(
                     sid,
                     f"待跟进小纸条内容{idx}",
                     topic_hint=f"话题{idx}",
                     now_ts=now_base + 20 + idx,
                 )
 
-            _reset_deterministic_cue()
-            await pipeline.flush_burst(sid, [_make_item("m-populated-3")])
+            self._reset_deterministic_cue(env.store, brain_stub, sid)
+            await pipeline.flush_burst(
+                sid,
+                [
+                    self._make_qq_pending_item(
+                        pipeline,
+                        env.adapter,
+                        sid=sid,
+                        uid=uid,
+                        mid="m-populated-3",
+                        now_ts=now_base,
+                    )
+                ],
+            )
             populated = captured_calls[-1]
 
-            # 固定前缀严格保持字节级一致（零前缀缓存污染）
             self.assertEqual(
                 populated["system_instruction_override"],
                 baseline["system_instruction_override"],
@@ -718,27 +744,25 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(tail.startswith(baseline["dynamic_tail_cue"] + "\n"))
             self.assertEqual(tail.count("深层记忆事实条目"), 3)
             self.assertEqual(tail.count("待跟进小纸条内容"), 2)
-            # 确认无权重或关系标量数字混入尾部
             self.assertNotIn("1.0", tail)
             self.assertNotIn("0.13", tail)
             self.assertNotIn("0.27", tail)
 
-            # 公域上下文即使误传非空条目，render_living_memory_tail 也严格返回空串
-            pub_dummy = ScopedMemoryContext(
-                read_scope=MemoryReadScope.PUBLIC_READONLY,
-                profiles=(),
-                relations=(),
-                owner_memory_context="",
-                deep_memories=tuple(clean_store.living.get_active_deep_memories(sid)),
-                prospective_notes=tuple(clean_store.living.get_active_prospective_notes(sid)),
-                relation_states=(),
-                timeline_events=(),
-                allow_lore=False,
-                allow_session_memes=False,
-            )
-            self.assertEqual(render_living_memory_tail(pub_dummy), "")
-        finally:
-            clean_store.close()
+    def test_render_living_memory_tail_returns_empty_for_public_readonly_scope(self) -> None:
+        sid = "qq:group:100001"
+        pub_dummy = ScopedMemoryContext(
+            read_scope=MemoryReadScope.PUBLIC_READONLY,
+            profiles=(),
+            relations=(),
+            owner_memory_context="",
+            deep_memories=tuple(self.store.living.get_active_deep_memories(sid)),
+            prospective_notes=tuple(self.store.living.get_active_prospective_notes(sid)),
+            relation_states=(),
+            timeline_events=(),
+            allow_lore=False,
+            allow_session_memes=False,
+        )
+        self.assertEqual(render_living_memory_tail(pub_dummy), "")
 
 
 if __name__ == "__main__":
