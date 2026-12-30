@@ -10,12 +10,14 @@
 
 ## 2. 文档存放与命名规范
 
-- **文件名总则**：纯 ASCII，小写 `snake_case`，禁用中文与连字符；`docs/` 根目录稳定文档使用 `UPPER_SNAKE_CASE.md`。
+- **文件名总则**：纯 ASCII，禁用中文与连字符；`docs/` 根目录稳定文档与 `docs/guides/` 用户指南使用 `UPPER_SNAKE_CASE.md`，其余计划/归档/留证/愿景文件统一使用小写 `snake_case.md`。
 - **目录归属（防碎片化）**：
+  - **用户指南**：`docs/guides/<TOPIC>.md`（面向初次部署与自定义用户，如 `FIRST_TIME_DEPLOY.md`、`PERSONA_AND_PROMPTS_GUIDE.md`）
   - **待施工主线计划**：`docs/updatePlans/v<主>.<次>.<修订>_<topic>_plan.md`
   - **独立支线计划**：`docs/updatePlans/<topic>_plan.md`（不依赖主线 schema，需在 `docs/ROADMAP.md` 双向索引）
-  - **完工归档（一版本一文件）**：版本验收并更新 `docs/UPDATELOG.md` 后，将计划书合并/移动至 `docs/archive/v<主>.<次>.<修订>_<topic>_plan.md`
+  - **完工归档（一版本一文件）**：版本验收并更新 `docs/UPDATELOG.md` 后，将计划书合并/移动至 `docs/archive/v<主>.<次>.<修订>_<topic>_plan.md`（保留一级平铺）
   - **发布留证（一版本一文件）**：统一汇总至 `docs/release/v<主>.<次>.<修订>_release_report.md`（保留一级平铺），不建子目录、不散落过程碎文件
+  - **远期愿景**：`docs/futureVision/<topic>.md`（仅存远期构想，不纳入排期真相源）
 - **唯一真相源**：排期与 schema 归属唯一看 `docs/ROADMAP.md`；当前模块、主线程关系与功能全景看 `docs/ARCHITECTURE_AND_FEATURES.md`；重命名或移动文档前先全仓搜索并同步更新引用。
 
 ## 3. 自主实现与硬约束边界
@@ -46,7 +48,7 @@
      - `ChatRobot/.env.example`：新增/修改/删除配置键时同步（保持多级模块分类与安全默认值）；
      - `docs/DATABASE_SCHEMA.md`：发生 schema 迁移或表/列变更时同步；
      - `docs/ARCHITECTURE_AND_FEATURES.md`：模块增删、主线程/并发模型或主要功能变化时同步；
-     - `README.md` & `ChatRobot/README.md`：启动方式、目录骨架、核心特性、指令列表或基线指标变化时同步；
+     - `README.md`、`ChatRobot/README.md` & `docs/guides/`：启动方式、初次部署步骤、目录骨架、核心特性、指令列表或基线指标变化时同步；
      - `docs/ROADMAP.md`：版本收口后更新状态标记与后续排期衔接；
      - `AGENTS.md`：仅在硬红线、四层骨架或开发门禁变化时同步。
 
