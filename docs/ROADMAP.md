@@ -55,7 +55,8 @@ flowchart TD
 ```
 
 - `BotBrain` 瘦身成极薄的生命周期与阶段编排骨架，逐步清零协作者对 `self._brain` 私有属性的白盒直取。
-- 任何新器官（活体记忆、拟真情绪、本地感知插件、未来桌面/语音感官）均挂载到对应标准插槽，避免多 Agent 在 `brain.py` / `reply_pipeline.py` 中心枢纽频繁冲突。
+- 任何新器官（活体记忆、拟真情绪、本地感知插件、泛化预期与 DMN、未来桌面/语音感官）均挂载到对应标准插槽，避免多 Agent 在 `brain.py` / `reply_pipeline.py` 中心枢纽频繁冲突。
+- 严格遵守「**单轮单向 × 跨轮闭环**」原则（完整七大类人认知子系统与五条理智安全护栏详见远景文档 [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 
 ---
 
@@ -93,7 +94,8 @@ flowchart LR
   V72 --> V73["v0.7.3\n活体记忆完整闭环\n（纯规则生产/减法/审批/删除传播）"]
   V73 --> V74["v0.7.4\n本地轻量感知两件套\n（bge-small-zh + RapidOCR）"]
   V74 --> V75["v0.7.5\n8维拟真情绪味道 + 能力门禁\nschema v10"]
-  V75 --> V80["v0.8.0\n独立 Desktop/ 载体\n+ 感官插件边界与首期桌面感知"]
+  V75 -->|主人私聊情绪实测稳定| V76["v0.7.6\n泛化预期引擎 + 0-Token DMN\n（仅主人私聊，schema v10）"]
+  V76 --> V80["v0.8.0\n独立 Desktop/ 载体\n+ 感官插件边界与首期桌面感知"]
   V80 --> V90["v0.9.0\n自托管、隐私审计与契约冻结"]
   V90 --> V100["v1.0.0\n纯验证发布判定"]
 ```
@@ -106,6 +108,7 @@ flowchart LR
 | **v0.7.3** | 📋 | 活体记忆完整闭环（纯规则生产、上下文减法、主人私聊审批、完整墓碑删除传播） | 不变 |
 | **v0.7.4** | 📋 | 本地轻量感知两件套可选插件（`bge-small-zh` INT8 + `RapidOCR` PP-OCRv4 Mobile INT8） | 不变 |
 | **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
+| **v0.7.6** | 📋 | 泛化预期引擎（EMA 基线 + 有界预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊） | 不变（v10） |
 | **v0.8.0** | 📋 | 独立 `Desktop/` 生命载体 + 标准感官/插件边界（G4）+ 桌面看屏报错/看番字幕感知 + 预留重型多模态槽位 + 按需运行时治理 | 视需要 |
 | **v0.9.0** | 📋 | Docker/Linux 自托管、代码数据分离、隐私扫描器、轻量模型校验清单、核心契约冻结 | 冻结 |
 | **v1.0.0** | 📋 | 只做验证的发布判定（`docs/release/v1.0.0_release_report.md`） | 不变 |
@@ -117,10 +120,10 @@ flowchart LR
 ### v0.7.1　长跑底座 + `BotBrain` 运行态解耦（schema v9）
 
 - **独立 Token 预算计数器**（v9 新表）：不依赖 `TokenLedger`（默认关闭、只追加、不可作计费依据）；按本地日历日滚动；超预算按 `background → group → owner_dm` 优先级确定性降级；缺失仓储 fail-closed。验收：跨本地零点重置、`ENABLE_TOKEN_LEDGER=false` 时计数仍准确。
-- **重启连续性收尾**：持久化 `TaskSchedule` 墙钟恢复信息、主动陪伴退避、B 站自主浏览节奏等剩余内存态（注：QQ 主动分享防崩溃重发已于 v0.7.0 提前经 `outbound_intents` 收口）。
+- **重启连续性收尾**：持久化 `TaskSchedule` 墙钟恢复信息、主动陪伴退避、B 站自主浏览节奏等剩余内存态（注：QQ 主动分享防崩溃重发已于 v0.7.0 提前经 `outbound_intents` 收口）；`scheduler_state_store` 设计为按 key 存窄 JSON（带命名空间前缀、体积上界与单 key 原子写），供 `v0.7.6` 复用从而避免升 schema v11。
 - **`BotBrain` 4 协作者运行态收口**：借调度态持久化顺手抽出独立 `RuntimeContext`（或领域运行态对象），大幅消除 `learning_scheduler`、`reply_pipeline`、`trigger_policy`、`brain_dispatch` 对 `BotBrain` 私有属性的白盒直取。
 - **`tools/doctor.py` 只读自检**（全仓唯一定义）：覆盖配置与目录权限、schema 版本与 WAL、磁盘、熔断与发布门禁、QQ 连接与回执、B 站凭证/WBI/读取链路、FFmpeg 与可选依赖、缓存目录；默认只读离线，真实网络探测仅限显式 CLI 参数，严禁输出凭据或写业务库。
-- **B 站 429 分类**并入凭证与风控告警（不误报 Cookie 失效、不改写凭证文件）；收口 Windows/Linux 日志与备份路径策略。
+- **B 站 429 分类与稳定性加固**：B 站 429 并入凭证与风控告警（不误报 Cookie 失效、不改写凭证文件）；收口 Windows/Linux 日志与备份路径策略；顺手加固 Alpha Panel / Supervisor HTTP 测试服的确定性 `shutdown + server_close + join` teardown，消除 Windows 偶发连接重置。
 
 ### v0.7.2　内核四段认知管线定型 + 模型无关 Provider 组合层（schema v9）
 
@@ -128,10 +131,11 @@ flowchart LR
   - 彻底清除 `core/llm.py` 与 `core/llm_context.py` 残留的 `google.genai.types` 跨层导入，实现 100% 供应商隔离；
   - 落地稳定能力矩阵（`chat`、`background_structured`、`vision`、`web_search`、`embedding`、`thinking`、`prefix_cache`、`tools`）与显式 `LLM_FALLBACK_PROVIDER` 故障切换（冷却、半开探测、回切）；
   - 结构化能力缺失或失败一律返回结构化失败并静默跳过后台写入，绝不退回自由文本解析；`LLMErrorReporter` 去重不重复告警，`TokenLedger` 与 v0.7.1 预算按实际 provider 记账。
-- **内核四段认知插槽定型**：
-  - 提前确立不可变 **`PerceptionFrame`**（会话 scope、`ChannelProfile`、清洗文本、多模态附加信号槽、关系快照【公域强制空】、注意力负载、可选感知插件输出）；
-  - 正式抽出 **`ExpressionPlanner` / `ExpressionPlan`**（统一收口 `somatic_cue`、篇幅档位、动态尾部与避重出口，保持固定前缀字节不变）；
-  - 确立「① 感知 → ② 认知演化 → ③ 表达规划 → ④ 模型与执行」标准阶段接口，将 `BotBrain` 与 `reply_pipeline` 切换为可插拔骨架。
+- **内核四段认知插槽定型与边界收口**：
+  - 提前确立不可变 **`PerceptionFrame`**（会话 scope、`ChannelProfile`、清洗文本、多模态附加信号槽、关系快照【公域强制空】、注意力负载、可选感知插件输出，并极轻预留只读扩展信号槽供后续挂载，不写空壳逻辑）；
+  - 正式抽出 **`ExpressionPlanner` / `ExpressionPlan`**（统一收口 `somatic_cue`、篇幅档位、动态尾部与避重出口，保持固定前缀字节不变；极轻预留仅主人私聊的可选 `inner_thought_hint: str | None = None` 槽供 v0.7.6 顺嘴念头复用）；
+  - 确立「① 感知 → ② 认知演化 → ③ 表达规划 → ④ 模型与执行」标准阶段接口，将 `BotBrain` 与 `reply_pipeline` 切换为可插拔骨架；
+  - **解除核心与外设装配耦合**：将 `BotBrain.__init__` 中硬编码装配的具体 `Actions` / `Skills` 迁至启动组合根注入；QQ / B 站适配器改接收窄接口（`MessageIngress`、`AdapterRegistry`、`RuntimeStatePort`），不再直接持有完整 `BotBrain`。
 - **顺手清理废弃 D2**：移除 `ENABLE_BILI_HOT_COMMENT_COLLECTION` / `BILI_HOT_COMMENT_TTL_DAYS` 及对应被动采集代码与配置项，保持仓库整洁。
 - *(刻意减负：拆分 1,923 行 `adapters/bilibili/adapter.py` 不占本版预算，归属后续 B 站视频能力支线顺路完成。)*
 
@@ -157,7 +161,7 @@ flowchart LR
 - **插件 ①：轻量中文 Embedding（`bge-small-zh` INT8 ONNX，~30 MB）**：
   - 为 `deep_memories` / `persona_lore` / 知识库提供本地语义召回增强；
   - 升级 v0.7.3 跨来源上下文去重，补充语义近义去重；
-  - 支持表情包语义检索，并为 v0.7.5 拟真情绪原型归因与 v0.8.0 字幕/报错语义聚合提供共享向量输出。
+  - 支持表情包语义检索，并为 v0.7.5 拟真情绪原型归因、v0.7.6 DMN 0-Token 跨源碰撞与 v0.8.0 字幕/报错语义聚合提供共享向量输出与纯本地轻量相似度匹配 helper。
 - **插件 ②：微型本地 OCR（`RapidOCR` PP-OCRv4 Mobile INT8 ONNX，~15 MB）**：
   - 聊天截图 / 梗图本地文字截流：纯文字截图、报错图或高文字占比梗图优先本地读字，显著减少云端视觉 API 调用成本（可配置置信度与回退云端识图门槛）；
   - 表情包入库自动提取图内配文，与 `bge-small-zh` 联动提升表情包命中准确度；
@@ -168,7 +172,7 @@ flowchart LR
 - **8 维正负双极拟真人类情绪味道层**（详见 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)）：
   - 依托 v0.7.2 `PerceptionFrame` / `ExpressionPlanner` 与 v0.7.4 `bge-small-zh` 原型向量匹配（无 ONNX 自动回退规则），**仅面向主人私聊**叠加 8 种人类标准情绪（4 积极 + 4 消极，含轻重两档原则生气、对外共情气愤、不安/担心与 `18 h` 委屈链）；
   - `tanh` 软饱和、指数衰减、硬 TTL 兜底、≤70 字 Top-2 复合短句与 1–6 句私聊弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`；群聊与公域物理隔离）；
-  - **schema v10**：在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（窄字段原子更新，不覆写实时水位）。
+  - **schema v10**：在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（窄字段原子更新，不覆写实时水位），并暴露不可变只读情绪快照（含极性与中度负情绪判定）供 v0.7.6 负情绪期降权防振荡。
 - **工具能力门禁与防注入**：
   - 统一 capability 检查链：会话范围 → 平台范围 → 工具能力枚举 → 目标白名单 → 额度与熔断 → 参数清洗 → 执行；模型参数不可越权扩大目标，配置损坏 fail-closed；
   - 媒体与外链读取补齐 SSRF、私网地址与超范围重定向拦截；外部不可信文本一律作为引用块注入动态尾部，不污染固定前缀。
@@ -176,6 +180,22 @@ flowchart LR
   - 复用独立搜索调用，0-Token 规则触发、单会话冷却与预算限制，公域禁用；明确 `openai_compat` 降级行为；
   - 固化离线/本地回归指标（上下文冗余度、客服套话率、反问结尾率、情绪-篇幅贴合度），live 指标仅出本地报告、不进 CI。
 - **主人私聊文本看板**：输出情绪基调、活跃情绪味道（归因/阶段/TTL）、前瞻小纸条、记忆待审计数与风控状态摘要。
+- **出站门禁（通往 v0.7.6）**：需完成一轮主人私聊情绪实测稳定确认（无情绪漂移或过度发散），方才进入 v0.7.6 施工。
+
+### v0.7.6　泛化预期引擎与默认模式网 DMN（schema 维持 v10，仅主人私聊）
+
+> **前置门禁**：必须先通过 **v0.7.5 主人私聊情绪实测稳定** 验证；全部持久化复用 v0.7.1 `scheduler_state_store` 的按 key 窄 JSON 存储，**不升 schema v11**。严格遵守 [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) 的「单轮单向 × 跨轮闭环」与五条理智安全护栏。
+
+- **泛化预期引擎（仅主人私聊）**：
+  - 维护主人个性化 **EMA 常态基线**（常规活跃时段、互动间隔、回复密度等脱敏纯标量，冷启动期保守平滑）；
+  - 维护 **≤5 条带硬 TTL 的预期卡片**（如前瞻事件跟进或约定预期），到期自动清除不堆积执念；
+  - 计算有界预测误差信号（惊喜 / 牵挂 / 落空），读取 v0.7.5 情绪只读快照并在**负情绪期（或 `P1`/`P6`）自动降权防振荡**。
+- **默认模式网 DMN（仅主人私聊）**：
+  - 仅在非休眠、非高负荷的**生物节律空闲窗**运行（`P1` 休眠期与负情绪敏感期抑制）；
+  - **90% 0-Token 跨源碰撞**：复用 v0.7.4 `bge-small-zh` 纯本地相似度匹配（无 ONNX 时静默降级为确定性词面/标签碰撞），在深层记忆、前瞻小纸条、近期兴趣与预期卡片间生成 **≤3 条带硬 TTL 的瞬态 `InnerThought`**；
+  - **80/20 双出口**：约 **80%** 通过 v0.7.2 `ExpressionPlanner.inner_thought_hint`（≤30 字、不污染固定前缀）在下一次主人私聊时顺嘴带出；仅 **≤20%** 在跨过高冲动门槛且通过现有主动陪伴冷却、每日上限、独立 Token 预算（`background` 优先级）与 `outbound_intents` 防崩溃重发门禁时才允许主动开口；
+  - **念头物理隔离红线**：`InnerThought` 仅作瞬态缓存，**严禁直接回写 `memory_candidates`、`deep_memories`、`self_timeline` 或 `user_profiles`**，彻底杜绝幻觉自我洗脑。
+- **隔离与可关闭**：群聊与公域物理零触发、零查询、零注入、零落盘；提供独立配置热开关支持一键静默关闭。
 
 ### v0.8.0　独立 `Desktop/` 生命载体 + 多模态/插件扩展边界（schema v10 或按需）
 
@@ -215,6 +235,7 @@ flowchart LR
 | B 站视频能力 | [docs/updatePlans/bili_video_capabilities_plan.md](updatePlans/bili_video_capabilities_plan.md) | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、按接口熔断、稀疏关键帧看视频、**顺路拆分 `adapters/bilibili/adapter.py`** | B 站 `doctor` 检查归 v0.7.1；不卡主线版本，按需在 v0.7.2 后任意窗口立项施工 |
 | 运行时治理 | [docs/updatePlans/runtime_architecture_governance_plan.md](updatePlans/runtime_architecture_governance_plan.md) | G1 同会话入站序号顺序提交、G2 阶段性能观测与等待预算、G3 增量持久化、G4 扩展边界 | `doctor` 归 v0.7.1；能力门禁/SSRF 归 v0.7.5；G4 归 v0.8.0；G1/G2/G3 按实测瓶颈择机合入 |
 | 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（7 潮汐 + `18 h` 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 轻量中文 Embedding（无 ONNX 回退规则），**主线归属 v0.7.5（schema v10）** |
+| 人类认知回路远景 | [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) | 七大类人认知子系统、「单轮单向 × 跨轮闭环」原则与五条理智安全护栏 | 长期演化蓝图；泛化预期引擎与 DMN 默认模式网落地于 **v0.7.6**（前置门禁为 v0.7.5 情绪实测稳定） |
 
 支线施工前须按 `docs/AGENTS_PLAN_STANDARD.md` 另起 `docs/updatePlans/v<版本>_<topic>_plan.md`；如涉及新 schema，须先在本路线图第七章登记。
 
@@ -233,7 +254,7 @@ flowchart LR
 | — | v0.9.0 | 不新增 schema，冻结核心契约 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |
 
-v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4 均不改 schema。
+v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4、v0.7.6 均不改 schema（v0.7.6 复用 v0.7.1 `scheduler_state_store` 按 key 存窄 JSON）。
 
 ---
 
@@ -241,4 +262,5 @@ v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4 均不改 schema。
 
 1. **架构方向升级（航道 B）**：保持外层四层硬边界不变，将 `core/` 内部提前重构为「感知 `PerceptionFrame` → 认知演化 → 表达 `ExpressionPlanner` → 模型与执行」四段插槽，使数字生命新器官与未来多模态感官可插拔接入，同时降低多 Agent 在中心枢纽的修改冲突。
 2. **砍掉重型自训 MLP，转向本地轻量感知两件套**：正式砍掉 MLP-A、MLP-B 及 D3–D6 重型炼丹数据轨（D1 留作离线只读体检工具，D2 于 v0.7.2 清理）；改为 v0.7.4 引入可选插件 `bge-small-zh` INT8（~30 MB）+ `RapidOCR` PP-OCRv4 Mobile INT8（~15 MB），严格限定 1–2 CPU 线程、懒加载、空闲卸载与无 ONNX 静默回退；重型多模态（`SenseVoice-Small` / `CLIP` / `Reranker` / 本地 LLM）不常驻主核心，留作外部可插拔槽位。
-3. **体验闭环前置与版本减负**：将原 v0.8.0 的记忆审批与删除传播前移并入 v0.7.3（纯规则一次性闭环），将 8 维拟真情绪味道与能力门禁前移至 v0.7.5；拆分 1,923 行 `adapters/bilibili/adapter.py` 移出 v0.7.2 留给 B 站支线，避免单版本膨胀；原 `V0_7_0_TO_V0_7_3_AGENT_COORDINATION.md` 随重组作废移除。
+3. **体验闭环前置与版本减负**：将原 v0.8.0 的记忆审批与删除传播前移并入 v0.7.3（纯规则一次性闭环），将 8 维拟真情绪味道与能力门禁前移至 v0.7.5；在 v0.7.2 同步吸收解耦审计精华（`Actions`/`Skills` 组合根注入、适配器改用窄接口），拆分 1,923 行 `adapters/bilibili/adapter.py` 移出 v0.7.2 留给 B 站支线，避免单版本膨胀；原 `V0_7_0_TO_V0_7_3_AGENT_COORDINATION.md` 随重组作废移除。
+4. **完整认知回路远景与 v0.7.6 闭环**：在 `docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md` 落盘七大类人认知子系统与五条理智安全护栏，并新增 **v0.7.6**（严格以 v0.7.5 主人私聊情绪实测稳定为前置门禁、复用 v0.7.1 `scheduler_state_store` 窄 JSON 不升 schema），落地仅限主人私聊的泛化预期引擎与 0-Token DMN 默认模式网。

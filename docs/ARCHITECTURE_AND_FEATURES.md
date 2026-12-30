@@ -148,5 +148,5 @@ flowchart TB
 
 1. **底座已极度稳固**：主线程单事件循环 + `to_thread` 卸载重 I/O + 独立外围 Supervisor 的架构边界非常清晰，无历史过渡分支残留，schema 停在干净的 `v8`。
 2. **内核四段解耦与长跑底座（v0.7.1 – v0.7.2）**：补齐独立日历日 Token 预算、调度运行态持久化与只读 `doctor`，并将 `core/` 内部收口为「`PerceptionFrame` → 认知演化 → `ExpressionPlanner` → 模型无关 Provider 组合层」四段标准插槽。
-3. **活体记忆与本地轻量感知（v0.7.3 – v0.7.5）**：在 v0.7.3 一次性闭合私域活体记忆生产、审批与墓碑删除传播；v0.7.4 以可选插件接入 `bge-small-zh` + `RapidOCR` 本地轻量两件套；v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁。
+3. **活体记忆、轻量感知与认知闭环（v0.7.3 – v0.7.6）**：v0.7.3 一次性闭合私域活体记忆生产、审批与墓碑删除传播；v0.7.4 以可选插件接入 `bge-small-zh` + `RapidOCR` 本地轻量两件套；v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁；待情绪实测稳定后，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 4. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。
