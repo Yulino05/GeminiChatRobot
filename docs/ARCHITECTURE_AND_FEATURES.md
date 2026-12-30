@@ -1,6 +1,6 @@
 # MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.0 基线）
 
-> **统计基线**：`v0.7.0`（schema `v8`，475 项离线单测全通过，全仓 `mypy src` 112 源文件 0 错误）  
+> **统计基线**：`v0.7.0`（schema `v8`，497 项离线单测全通过，全仓 `mypy src` 113 源文件 0 错误）  
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
 ---
@@ -59,7 +59,7 @@ flowchart TB
 | **主入口与单实例锁** | `src/main.py` | 主线程 (`asyncio.run`) | 宿主入口；装配 `BotBrain` 与适配器并驱动 `asyncio.gather` | 文件锁 `SingleInstanceLock` (`bot.lock` / `bot.pid`) | 启动/退出协调核心 |
 | **Supervisor 停机通道** | `src/main.py` (`_start_control_stdio`) | **独立守护线程** `muai-control-stdio` | 仅 `--control-stdio` 时启动；阻塞读 `stdin`，经 `loop.call_soon_threadsafe` 触发主循环 `stop_event` | 线程安全回调 `call_soon_threadsafe` | 零业务访问，不碰状态与数据库 |
 | **QQ 协议与适配器** | `integrations/onebot_v11/*`, `integrations/napcat/*`, `adapters/qq/*` | 主线程协程 + `to_thread` | WS 读循环与事件派发在主循环协程运行；发送图片 Base64 编码切入 `to_thread` | `asyncio.Lock`（reader 启动锁） | 异步非阻塞；断线重连受控收口 |
-| **B 站协议与适配器** | `integrations/bilibili/*`, `adapters/bilibili/*`, `adapters/common/*` | 主线程协程 | `BilibiliAdapter.run_forever()` 在主循环轮询；`httpx.AsyncClient` 异步请求 | `asyncio.Lock`（`_send_lock`、只读轮询锁） | 默认关闭；审批与风控均异步非阻塞 |
+| **B 站协议与适配器** | `integrations/common/*`, `integrations/bilibili/*`, `adapters/bilibili/*`, `adapters/common/*` | 主线程协程 | `BilibiliAdapter.run_forever()` 在主循环轮询；`httpx.AsyncClient` 异步请求 | `asyncio.Lock`（`_send_lock`、只读轮询锁） | 默认关闭；协议与适配器严格单向依赖 |
 | **核心大脑与运行时** | `core/brain.py`, `core/brain_dispatch.py`, `core/brain_runtime.py` | 主线程协程 | 入站总调度；通过 `create_task` 派发后台异步任务并集中跟踪收口 | 按 `session_id` 维度的 `asyncio.Lock`（`session_locks`） | 同一会话严格串行，不同会话并发 |
 | **门控、节奏与防抖聚合** | `core/trigger_policy.py`, `core/pacing.py`, `core/listening_window.py`, `core/context_attention.py` | 主线程协程 / 同步纯计算 | 纯内存确定性计算；`MessageAggregator` 通过 `asyncio.create_task` 定时合并连发消息 | 无外部锁（单事件循环内原子） | 0 Token，微秒级无阻塞 |
 | **回复生成与多气泡管线** | `core/reply_pipeline.py`, `core/reply_context.py`, `core/llm_context.py` | 主线程协程 | 在会话锁内组装上下文、经 `PrivacyMembrane` 裁剪、异步调 LLM 并拆泡发送 | 依赖外层会话 `asyncio.Lock` | I/O 全部异步 `await` |
@@ -139,7 +139,7 @@ flowchart TB
 - **多端薄客户端与面板**：统一 IPC 客户端 `muai_ipc_client.py`、CLI `muai_ctl.py`、MCP stdio 桥接 `muai_mcp_bridge.py`、纯离线本机 Web 控制面板 `tools/alpha_panel/`（5 视图，仅绑 `127.0.0.1` + CSRF 校验）。
 
 ### 10. 离线工程护栏与开发工具链
-- **统一离线验收入口**：`tools/verify_offline.py` 串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（475 项）并输出机器可读 `[SUMMARY]`。
+- **统一离线验收入口**：`tools/verify_offline.py` 串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（497 项）并输出机器可读 `[SUMMARY]`。
 - **自助调试与仿真工具**：`tools/dev_cli.py inspect-prompt`（Prompt 透视）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（离线/受控回放评测）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（常驻运维全链路演练）。
 
 ---

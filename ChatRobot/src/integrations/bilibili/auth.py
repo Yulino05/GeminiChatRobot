@@ -14,16 +14,76 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
-from adapters.common.credentials import JsonCredentialStore
+from integrations.common.credentials import JsonCredentialStore
 
 logger = logging.getLogger("muai.bili.auth")
 
 # B 站 WBI 签名官方重排映射表（64 位）
 MIXIN_KEY_ENC_TAB: tuple[int, ...] = (
-    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
-    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
-    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
-    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+    46,
+    47,
+    18,
+    2,
+    53,
+    8,
+    23,
+    32,
+    15,
+    50,
+    10,
+    31,
+    58,
+    3,
+    45,
+    35,
+    27,
+    43,
+    5,
+    49,
+    33,
+    9,
+    42,
+    19,
+    29,
+    28,
+    14,
+    39,
+    12,
+    38,
+    41,
+    13,
+    37,
+    48,
+    7,
+    16,
+    24,
+    55,
+    40,
+    61,
+    26,
+    17,
+    0,
+    1,
+    60,
+    51,
+    30,
+    4,
+    22,
+    25,
+    54,
+    21,
+    56,
+    59,
+    6,
+    63,
+    57,
+    62,
+    11,
+    36,
+    20,
+    34,
+    44,
+    52,
 )
 WBI_KEY_TTL_SECONDS: float = 12 * 3600.0
 _WBI_FILTER_CHARS: str = "!'()*"
@@ -181,7 +241,9 @@ class BiliAuthManager:
         payload = source.read_bytes()
         parent = self.store.path.parent
         parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=f".{self.store.path.name}.", suffix=".restore", dir=str(parent))
+        fd, temporary = tempfile.mkstemp(
+            prefix=f".{self.store.path.name}.", suffix=".restore", dir=str(parent)
+        )
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
@@ -319,9 +381,15 @@ class BiliAuthManager:
             data = payload.get("data") or {}
             cookies = dict(resp.cookies)
             new_creds = BiliCredentials(
-                sessdata=str(cookies.get("SESSDATA") or data.get("SESSDATA") or creds.sessdata).strip(),
-                bili_jct=str(cookies.get("bili_jct") or data.get("bili_jct") or creds.bili_jct).strip(),
-                dede_user_id=str(cookies.get("DedeUserID") or data.get("DedeUserID") or creds.dede_user_id).strip(),
+                sessdata=str(
+                    cookies.get("SESSDATA") or data.get("SESSDATA") or creds.sessdata
+                ).strip(),
+                bili_jct=str(
+                    cookies.get("bili_jct") or data.get("bili_jct") or creds.bili_jct
+                ).strip(),
+                dede_user_id=str(
+                    cookies.get("DedeUserID") or data.get("DedeUserID") or creds.dede_user_id
+                ).strip(),
                 refresh_token=str(data.get("refresh_token") or creds.refresh_token).strip(),
                 buvid3=str(cookies.get("buvid3") or data.get("buvid3") or creds.buvid3).strip(),
                 updated_at=int(time.time()),
@@ -332,7 +400,9 @@ class BiliAuthManager:
             self.save_credentials(new_creds)
             return CredentialRefreshResult(True, "refreshed", int(time.time()))
         except httpx.HTTPStatusError as exc:
-            return CredentialRefreshResult(False, f"api_rejected:http_status:{exc.response.status_code}")
+            return CredentialRefreshResult(
+                False, f"api_rejected:http_status:{exc.response.status_code}"
+            )
         except (httpx.HTTPError, TimeoutError):
             return CredentialRefreshResult(False, "network_error")
         except (ValueError, TypeError, KeyError):
@@ -391,7 +461,9 @@ def restore_credentials(snapshot_path: Path | str, target_path: Path | str | Non
         raise FileNotFoundError(source)
     payload = source.read_bytes()
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".restore", dir=str(target.parent))
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".restore", dir=str(target.parent)
+    )
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)

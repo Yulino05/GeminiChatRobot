@@ -213,7 +213,10 @@ class ReadOnlyRequestExecutor:
 
                 decision = self.limiter.check(now_ts=self._clock())
                 if not decision.allowed:
-                    if decision.reason == "min_interval" and decision.retry_after_seconds <= self.config.max_backoff_seconds:
+                    if (
+                        decision.reason == "min_interval"
+                        and decision.retry_after_seconds <= self.config.max_backoff_seconds
+                    ):
                         await self._sleep(decision.retry_after_seconds)
                         continue
                     raise ReadOnlyAccessError(

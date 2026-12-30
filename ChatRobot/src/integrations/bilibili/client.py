@@ -11,13 +11,13 @@ from typing import Any
 
 import httpx
 
-from adapters.common import ReadOnlyAccessError, ReadOnlyRequestExecutor
 from integrations.bilibili.auth import DEFAULT_BILI_HEADERS, BiliAuthManager, wbi_sign
 from integrations.bilibili.url_parser import (
     extract_bvid,
     normalize_bili_video_url,
     resolve_bvids_in_text,
 )
+from integrations.common import ReadOnlyAccessError, ReadOnlyRequestExecutor
 from platform_constants import BILI_SOURCE_PLATFORM
 from skills.video_watcher.protocols import (
     SourceComment,
@@ -259,7 +259,9 @@ class BilibiliClient:
         )
         payload = resp.json()
         if int(payload.get("code", -1)) != 0:
-            raise RuntimeError(f"获取视频信息失败 ({clean_bvid}): {payload.get('message') or payload}")
+            raise RuntimeError(
+                f"获取视频信息失败 ({clean_bvid}): {payload.get('message') or payload}"
+            )
         data = payload.get("data") or {}
         owner = data.get("owner") or {}
         stat = data.get("stat") or {}
@@ -305,12 +307,17 @@ class BilibiliClient:
 
     async def get_subtitles(self, ref: SourceVideoRef, *, max_chars: int = 4000) -> list[str]:
         info = await self.get_video_info(ref.source_id)
-        return await self.get_video_subtitles(info.bvid, info.cid, aid=info.aid, max_chars=max_chars)
+        return await self.get_video_subtitles(
+            info.bvid, info.cid, aid=info.aid, max_chars=max_chars
+        )
 
     async def get_comments(self, ref: SourceVideoRef, *, limit: int = 20) -> list[SourceComment]:
         info = await self.get_video_info(ref.source_id)
         comments = await self.get_hot_comments(info.aid, limit=limit)
-        return [SourceComment(author=item.author, content=item.content, likes=item.likes) for item in comments]
+        return [
+            SourceComment(author=item.author, content=item.content, likes=item.likes)
+            for item in comments
+        ]
 
     async def get_video_subtitles(
         self,
@@ -466,9 +473,7 @@ class BilibiliClient:
             )
         return results
 
-    async def search(
-        self, query: str, *, limit: int = 5, page: int = 1
-    ) -> list[SourceSearchItem]:
+    async def search(self, query: str, *, limit: int = 5, page: int = 1) -> list[SourceSearchItem]:
         items = await self.search_videos(query, limit=limit, page=page)
         return [
             SourceSearchItem(
@@ -497,7 +502,9 @@ class BilibiliClient:
         payload = resp.json()
         code = int(payload.get("code", -1))
         if code != 0:
-            raise RuntimeError(f"拉取 B 站 @ 通知失败 (code={code}): {payload.get('message') or payload}")
+            raise RuntimeError(
+                f"拉取 B 站 @ 通知失败 (code={code}): {payload.get('message') or payload}"
+            )
 
         raw_items = ((payload.get("data") or {}).get("items")) or []
         notifications: list[BiliAtNotification] = []
@@ -544,7 +551,9 @@ class BilibiliClient:
         return notifications
 
     @staticmethod
-    def _parse_reply_notification(entry: Any) -> tuple[int, int, int, int, int, str, str, str, str, int, str, str, str] | None:
+    def _parse_reply_notification(
+        entry: Any,
+    ) -> tuple[int, int, int, int, int, str, str, str, str, int, str, str, str] | None:
         item = entry.get("item") or {} if isinstance(entry, dict) else {}
         item_type = str(item.get("type") or "").strip().lower()
         business_id = int(item.get("business_id") or 0)

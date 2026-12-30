@@ -51,12 +51,12 @@ ChatRobot/
 ├── runtime/                    # 运行锁、凭证、共享向量库、遥测/数据集（默认关闭）
 ├── logs/                       # 三分流按天轮转日志（bot.log / error.log / http.log / llm_errors.log）
 ├── tools/                      # 常驻运维（muai_supervisor / alpha_panel / muai_ctl / muai_mcp_bridge）与开发工具
-├── tests/                      # 模块化离线测试套件（475 项，100% 离线，支持 unittest / pytest）
+├── tests/                      # 模块化离线测试套件（497 项，100% 离线，支持 unittest / pytest）
 └── src/                        # 四层单向解耦源码
     ├── main.py                 # 入口：三分流日志 + 单实例锁 + --control-stdio + 装配启动
     ├── core/                   # 【大脑】brain / pipeline / persona / memory(v8) / simulation / llm_providers / commands / knowledge
-    ├── integrations/           # 【协议层】onebot_v11 / napcat / bilibili（零 core 依赖）
-    ├── adapters/               # 【外设层】common 通用基础设施 / qq / bilibili
+    ├── integrations/           # 【协议层】common 凭证与只读执行器 / onebot_v11 / napcat / bilibili（零 core/adapters 依赖）
+    ├── adapters/               # 【外设层】common 通用护栏 / qq / bilibili
     ├── skills/                 # 【技能层】star_citizen_guide / video_watcher
     └── actions/                # 【动作层】feed_bot / keyword_sticker / memory_recall / repeat_plus_one / bili_search
 ```
@@ -147,7 +147,7 @@ python tools/reseal_persona.py
 在 `ChatRobot/` 目录下运行（全部 100% 离线，不访问真实网络/LLM/生产库）：
 
 ```bash
-# 1. 统一离线验收门禁（增量 ruff + ruff format + mypy + 全量 475 项单测）
+# 1. 统一离线验收门禁（增量 ruff + ruff format + mypy + 全量 497 项单测）
 python tools/verify_offline.py
 
 # 2. 全量或定向单元测试

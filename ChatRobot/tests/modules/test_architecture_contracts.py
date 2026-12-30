@@ -95,6 +95,16 @@ def _architecture_import_violations(source_root: Path) -> list[tuple[str, str, i
         for target, line in _import_targets(path, source_root):
             if target == "core" or target.startswith("core."):
                 violations.append(("integrations_to_core", str(path), line, target))
+            elif target == "adapters" or target.startswith("adapters."):
+                violations.append(("integrations_to_adapters", str(path), line, target))
+
+    integrations_common_root = integrations_root / "common"
+    for path in _python_files(integrations_common_root):
+        for target, line in _import_targets(path, source_root):
+            if target.startswith("integrations."):
+                parts = target.split(".")
+                if len(parts) > 1 and parts[1] != "common":
+                    violations.append(("integrations_common_to_platform", str(path), line, target))
     return violations
 
 
@@ -179,7 +189,13 @@ class TestArchitectureContracts(unittest.TestCase):
     def test_relative_imports_and_forbidden_layers_are_detected(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for package in ("core", "adapters/common", "adapters", "integrations"):
+            for package in (
+                "core",
+                "adapters/common",
+                "adapters",
+                "integrations",
+                "integrations/common",
+            ):
                 (root / "src" / package).mkdir(parents=True, exist_ok=True)
                 (root / "src" / package / "__init__.py").write_text("", encoding="utf-8")
             (root / "src" / "core" / "bad.py").write_text(
@@ -189,7 +205,11 @@ class TestArchitectureContracts(unittest.TestCase):
                 "from ..napcat import Adapter\nfrom core.brain import BotBrain\n", encoding="utf-8"
             )
             (root / "src" / "integrations" / "bad.py").write_text(
-                "from core.config import Settings\n", encoding="utf-8"
+                "from core.config import Settings\nfrom adapters.common import PollingRunner\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "integrations" / "common" / "bad.py").write_text(
+                "from ..bilibili import client\n", encoding="utf-8"
             )
 
             violations = _architecture_import_violations(root / "src")
@@ -200,6 +220,8 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertIn("common_to_platform_adapter", kinds)
         self.assertIn("common_to_core_brain", kinds)
         self.assertIn("integrations_to_core", kinds)
+        self.assertIn("integrations_to_adapters", kinds)
+        self.assertIn("integrations_common_to_platform", kinds)
 
     def test_model_version_scan_has_config_exception_and_rejects_business_literals(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

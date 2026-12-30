@@ -12,23 +12,26 @@ import httpx
 import tests  # noqa: F401
 from adapters.common import (
     CircuitBreaker,
-    JsonCredentialStore,
     PollingRunner,
     ProcessedEventStore,
     RateLimitConfig,
+    SlidingWindowRateLimiter,
+    sanitize_reply_text,
+)
+from integrations.common import (
+    JsonCredentialStore,
     ReadOnlyAccessError,
     ReadOnlyRateLimitConfig,
     ReadOnlyRequestExecutor,
-    SlidingWindowRateLimiter,
-    sanitize_reply_text,
 )
 
 
 class TestAdapterCommon(unittest.IsolatedAsyncioTestCase):
     def test_adapters_common_is_100_percent_platform_agnostic(self) -> None:
-        common_dir = Path(__file__).resolve().parents[2] / "src" / "adapters" / "common"
+        src_root = Path(__file__).resolve().parents[2] / "src"
+        common_dirs = (src_root / "adapters" / "common", src_root / "integrations" / "common")
         forbidden_tokens = ("bilibili", "bili_", "SESSDATA", "bili_jct", "napcat", "rpid")
-        py_files = list(common_dir.glob("*.py"))
+        py_files = [p for d in common_dirs for p in d.glob("*.py")]
         self.assertGreaterEqual(len(py_files), 6)
         for py_file in py_files:
             content = py_file.read_text(encoding="utf-8")
@@ -36,7 +39,7 @@ class TestAdapterCommon(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(
                     tok,
                     content,
-                    f"adapters/common/{py_file.name} 严禁包含平台专属字段/标识: {tok}",
+                    f"{py_file.relative_to(src_root)} 严禁包含平台专属字段/标识: {tok}",
                 )
 
     def test_json_credential_store_atomic_rw_and_expiry(self) -> None:

@@ -8,7 +8,7 @@
 - **首轮检索跳过**：`logs/`、`instances/`、`knowledge/`、`runtime/`、`stickers/`、`personas/`（运行数据与静态资源，非代码入口）。
 - **四层架构骨架**：
   - `src/core/`：核心大脑、状态机、记忆与隐私膜、风控仿真内核、模型网关、公共协议（`core/protocol.py`）。
-  - `src/integrations/`：第三方平台纯协议层（OneBot v11 / NapCat / B 站）。
+  - `src/integrations/`：第三方平台纯协议层（`common/` 通用凭证与只读执行器、OneBot v11 / NapCat / B 站）。
   - `src/adapters/`：平台适配胶水层（`common/` 通用外设、`qq/`、`bilibili/`）。
   - `src/skills/` & `src/actions/`：跨平台技能与 Function Calling 动作。
   - `tools/`：独立常驻运维（Supervisor / IPC / CLI / MCP / `alpha_panel`）与离线开发工具。

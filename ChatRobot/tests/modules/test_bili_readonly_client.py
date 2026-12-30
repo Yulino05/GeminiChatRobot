@@ -7,12 +7,12 @@ import unittest
 import httpx
 
 import tests  # noqa: F401
-from adapters.common import (
+from integrations.bilibili.client import BilibiliClient
+from integrations.common import (
     ReadOnlyAccessError,
     ReadOnlyRateLimitConfig,
     ReadOnlyRequestExecutor,
 )
-from integrations.bilibili.client import BilibiliClient
 
 
 async def _no_sleep(_: float) -> None:

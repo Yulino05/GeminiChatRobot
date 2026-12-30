@@ -16,7 +16,6 @@ from google.genai import types
 from PIL import Image
 
 import tests  # noqa: F401
-from adapters.common import ReadOnlyAccessError
 from core.media import PreparedImage
 from core.memory import MemoryStore
 from integrations.bilibili import (
@@ -28,6 +27,7 @@ from integrations.bilibili import (
     resolve_bvids_in_text,
     wbi_sign,
 )
+from integrations.common import ReadOnlyAccessError
 from skills.video_watcher import (
     VIDEO_REPORT_SUMMARY_SCHEMA,
     VideoWatcherReader,
