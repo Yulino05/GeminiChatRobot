@@ -56,6 +56,7 @@ from tests.support import (
     FIXTURE_INSTANCE_ID,
     FIXTURE_PERSONAS_DIR,
     clear_readonly_tree,
+    make_test_env,
     preview_fixture_persona,
     seal_fixture_instance,
 )
@@ -737,6 +738,190 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(llm_calls, 1)
             finally:
                 store.close()
+
+    async def test_hunger_nudge_non_meal_hard_gates_block_without_writing_timeline(self) -> None:
+        with make_test_env(enable_satiety=True) as env:
+            captured_prompts: list[str] = []
+
+            async def _llm_caller(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                del schema
+                captured_prompts.append(prompt)
+                return {
+                    "hook_quality": "strong",
+                    "should_send": True,
+                    "message": "下午突然有点饿了，你手边有零食吗？",
+                    "material_id": None,
+                    "timeline_note": "饿了找主人讨零食",
+                }
+
+            scheduler = LifecycleScheduler(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                preset=env.preset,
+                prompt_path=PROACTIVE_PROMPT_PATH,
+                llm_caller=_llm_caller,
+                error_cooldown_seconds=60,
+                enable_satiety=True,
+            )
+            non_meal_ts = int(datetime(2026, 12, 26, 15, 30, 0).timestamp())
+            env.set_active_state(non_meal_ts, satiety=10.0)
+
+            d_sleep = await scheduler.evaluate_and_maybe_send(
+                adapter=env.adapter,
+                target_session_id="qq:dm:10001",
+                last_chat_ts=non_meal_ts - 1800,
+                now_ts=non_meal_ts,
+                local_hour=3,
+            )
+            self.assertFalse(d_sleep.sent)
+            self.assertEqual(d_sleep.blocked_reason, "sleep_hours_blocked")
+            self.assertEqual(env.store.timeline.count_events(event_types=("hunger_nudge",)), 0)
+
+            d_muted = await scheduler.evaluate_and_maybe_send(
+                adapter=env.adapter,
+                target_session_id="qq:dm:10001",
+                last_chat_ts=non_meal_ts - 1800,
+                now_ts=non_meal_ts,
+                local_hour=15,
+                is_muted=True,
+            )
+            self.assertFalse(d_muted.sent)
+            self.assertEqual(d_muted.blocked_reason, "session_muted_blocked")
+            self.assertEqual(env.store.timeline.count_events(event_types=("hunger_nudge",)), 0)
+
+            st = env.engine.get_state()
+            st.energy = 25.0
+            st.activity_mode = "犯困"
+            env.engine.save_state(st)
+            d_low_e = await scheduler.evaluate_and_maybe_send(
+                adapter=env.adapter,
+                target_session_id="qq:dm:10001",
+                last_chat_ts=non_meal_ts - 1800,
+                now_ts=non_meal_ts,
+                local_hour=15,
+            )
+            self.assertFalse(d_low_e.sent)
+            self.assertEqual(d_low_e.blocked_reason, "low_energy_blocked")
+            self.assertEqual(env.store.timeline.count_events(event_types=("hunger_nudge",)), 0)
+
+            st = env.engine.get_state()
+            st.energy = 85.0
+            st.consecutive_ignored = 3
+            st.last_proactive_ts = non_meal_ts - 1800
+            env.engine.save_state(st)
+            d_backoff = await scheduler.evaluate_and_maybe_send(
+                adapter=env.adapter,
+                target_session_id="qq:dm:10001",
+                last_chat_ts=non_meal_ts - 1800,
+                now_ts=non_meal_ts,
+                local_hour=15,
+            )
+            self.assertFalse(d_backoff.sent)
+            self.assertEqual(d_backoff.blocked_reason, "cooldown_or_backoff")
+            self.assertEqual(env.store.timeline.count_events(event_types=("hunger_nudge",)), 0)
+            self.assertEqual(env.adapter.sent_messages, [])
+            self.assertEqual(captured_prompts, [])
+
+    async def test_hunger_nudge_solo_priority_llm_failure_retry_and_daily_cap(self) -> None:
+        with make_test_env(enable_satiety=True) as env:
+            captured_prompts: list[str] = []
+            should_fail_llm = True
+
+            async def _llm_caller(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                del schema
+                captured_prompts.append(prompt)
+                if should_fail_llm:
+                    raise RuntimeError("503 synthetic proactive llm failure")
+                return {
+                    "hook_quality": "strong",
+                    "should_send": True,
+                    "message": "下午突然有点饿了，你手边有零食吗？",
+                    "material_id": None,
+                    "timeline_note": "饿了找主人讨零食",
+                }
+
+            scheduler = LifecycleScheduler(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                preset=env.preset,
+                prompt_path=PROACTIVE_PROMPT_PATH,
+                llm_caller=_llm_caller,
+                error_cooldown_seconds=60,
+                enable_satiety=True,
+            )
+            non_meal_ts = int(datetime(2026, 12, 26, 15, 30, 0).timestamp())
+            video_id = env.store.timeline.add_event(
+                event_type="watched_video",
+                first_person_summary="刚看完一期机械键盘轴体横评视频",
+                sanitized_source_platform="bili",
+                source_ref_id="video:bili:BV1COMPETE01",
+                timestamp=non_meal_ts - 600,
+            )
+            env.store.timeline.add_event(
+                event_type="chat_highlight",
+                first_person_summary="群里大家在讨论周末露营",
+                sanitized_source_platform="qq",
+                timestamp=non_meal_ts - 300,
+            )
+            env.set_active_state(non_meal_ts, satiety=18.0)
+
+            d_err = await scheduler.evaluate_and_maybe_send(
+                adapter=env.adapter,
+                target_session_id="qq:dm:10001",
+                last_chat_ts=non_meal_ts - 1800,
+                now_ts=non_meal_ts,
+                local_hour=15,
+            )
+            self.assertFalse(d_err.sent)
+            self.assertEqual(d_err.blocked_reason, "llm_error")
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertIn("type=hunger_nudge]", captured_prompts[0])
+            self.assertNotIn("机械键盘轴体横评视频", captured_prompts[0])
+            self.assertNotIn("周末露营", captured_prompts[0])
+
+            hunger_events = env.store.timeline.get_recent_events(
+                limit=5, event_types=("hunger_nudge",)
+            )
+            self.assertEqual(len(hunger_events), 1)
+            self.assertEqual(hunger_events[0].shared_at, 0)
+            self.assertEqual(env.adapter.sent_messages, [])
+
+            should_fail_llm = False
+            retry_ts = non_meal_ts + 120
+            d_ok = await scheduler.evaluate_and_maybe_send(
+                adapter=env.adapter,
+                target_session_id="qq:dm:10001",
+                last_chat_ts=non_meal_ts - 1800,
+                now_ts=retry_ts,
+                local_hour=15,
+            )
+            self.assertTrue(d_ok.sent)
+            self.assertEqual(d_ok.material_id, str(hunger_events[0].id))
+            self.assertEqual(len(captured_prompts), 2)
+            self.assertIn("type=hunger_nudge]", captured_prompts[1])
+            self.assertNotIn("机械键盘轴体横评视频", captured_prompts[1])
+            self.assertEqual(env.store.timeline.count_events(event_types=("hunger_nudge",)), 1)
+            self.assertEqual(len(env.adapter.sent_messages), 1)
+
+            unshared_videos = env.store.timeline.get_unshared_events(event_types=("watched_video",))
+            self.assertEqual([ev.id for ev in unshared_videos], [video_id])
+
+            st = env.engine.get_state()
+            st.satiety = 5.0
+            st.satiety_updated_at = retry_ts + 300
+            st.consecutive_ignored = 0
+            st.last_proactive_ts = 0
+            env.engine.save_state(st)
+            await scheduler.evaluate_and_maybe_send(
+                adapter=env.adapter,
+                target_session_id="qq:dm:10001",
+                last_chat_ts=non_meal_ts - 1800,
+                now_ts=retry_ts + 300,
+                local_hour=16,
+            )
+            self.assertEqual(env.store.timeline.count_events(event_types=("hunger_nudge",)), 1)
+            self.assertNotIn("type=hunger_nudge]", captured_prompts[2])
+            self.assertIn("机械键盘轴体横评视频", captured_prompts[2])
 
 
 if __name__ == "__main__":

@@ -147,6 +147,10 @@ def _repository_convention_violations(
     for path in _python_files(chatrobot_root / "tests"):
         if path.name in {"__init__.py", "conftest.py"}:
             continue
+        if path.parent.name == "support":
+            if path.name.startswith("test_"):
+                violations.append(("test_location", str(path)))
+            continue
         if path.parent.name not in {"modules", "main_process"}:
             violations.append(("test_location", str(path)))
         elif not path.name.startswith("test_"):
@@ -246,13 +250,16 @@ class TestArchitectureContracts(unittest.TestCase):
             root = Path(temp_dir)
             (root / "src").mkdir()
             (root / "tests" / "modules").mkdir(parents=True)
+            (root / "tests" / "support").mkdir(parents=True)
             (root / "tests" / "eval").mkdir(parents=True)
             (root / "src" / "good_name.py").write_text("", encoding="utf-8")
             (root / "tests" / "modules" / "__init__.py").write_text("", encoding="utf-8")
             (root / "tests" / "modules" / "conftest.py").write_text("", encoding="utf-8")
+            (root / "tests" / "support" / "env_factory.py").write_text("", encoding="utf-8")
             (root / "tests" / "eval" / "cases.json").write_text("{}", encoding="utf-8")
             (root / "src" / "BadName.py").write_text("", encoding="utf-8")
             (root / "tests" / "modules" / "helper.py").write_text("", encoding="utf-8")
+            (root / "tests" / "support" / "test_wrong_place.py").write_text("", encoding="utf-8")
             (root / "tests" / "other_test.py").write_text("", encoding="utf-8")
             (root / "tests" / "eval" / "test_data.py").write_text("", encoding="utf-8")
             (root / "docs").mkdir()
@@ -265,6 +272,9 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertIn("test_name", kinds)
         self.assertIn("test_location", kinds)
         self.assertIn("plan_name", kinds)
+        flagged_paths = {Path(item[1]).name for item in violations}
+        self.assertNotIn("env_factory.py", flagged_paths)
+        self.assertIn("test_wrong_place.py", flagged_paths)
 
 
 if __name__ == "__main__":

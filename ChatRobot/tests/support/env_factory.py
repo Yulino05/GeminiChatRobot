@@ -98,6 +98,7 @@ def make_test_env(
     capabilities: AdapterCapabilities | None = None,
     platform_name: str = "qq",
     send_outcomes: Sequence[Any] | None = None,
+    enable_satiety: bool = False,
 ) -> Iterator[TestEnv]:
     """创建自动清理的离线测试环境（临时目录 + MemoryStore + StateEngine + StubChannelAdapter）。"""
     with tempfile.TemporaryDirectory() as tmp:
@@ -110,6 +111,7 @@ def make_test_env(
                 knobs=preset.knobs,
                 cue_overrides=preset.cue_overrides,
                 rng=random.Random(seed),
+                enable_satiety=enable_satiety,
             )
             adapter = StubChannelAdapter(
                 capabilities,

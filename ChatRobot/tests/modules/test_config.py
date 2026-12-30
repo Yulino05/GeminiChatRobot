@@ -323,6 +323,33 @@ class TestConfigHotReload(unittest.TestCase):
                     asyncio.run(brain.shutdown())
                 clear_readonly_tree(root)
 
+    def test_startup_grace_config_defaults_clamping_and_hot_reload(self) -> None:
+        env_example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS=1800", env_example)
+
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("", encoding="utf-8")
+            cfg = Settings(env_path=env_path)
+            self.assertEqual(cfg.bili_auto_browse_startup_grace_seconds, 1800)
+
+            time.sleep(0.02)
+            env_path.write_text("BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS=0\n", encoding="utf-8")
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.bili_auto_browse_startup_grace_seconds, 0)
+
+            time.sleep(0.02)
+            env_path.write_text("BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS=999999\n", encoding="utf-8")
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.bili_auto_browse_startup_grace_seconds, 86400)
+
+            time.sleep(0.02)
+            env_path.write_text("BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS=-50\n", encoding="utf-8")
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.bili_auto_browse_startup_grace_seconds, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
