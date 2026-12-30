@@ -60,3 +60,22 @@ def seal_fixture_instance(
 ) -> SealedSnapshot:
     """将合成测试人设封存到指定的临时 `instances_dir`。"""
     return InstanceManager(personas_dir, instances_dir).seal(persona_id, instance_id)
+
+
+from tests.support.env_factory import StubChannelAdapter, TestEnv, make_test_env  # noqa: E402
+
+__all__ = [
+    "FIXTURES_DIR",
+    "FIXTURE_INSTANCE_ID",
+    "FIXTURE_PERSONAS_DIR",
+    "FIXTURE_PERSONA_ID",
+    "FIXTURE_PERSONA_PATH",
+    "TESTS_ROOT",
+    "StubChannelAdapter",
+    "TestEnv",
+    "clear_readonly_tree",
+    "close_brain_databases",
+    "make_test_env",
+    "preview_fixture_persona",
+    "seal_fixture_instance",
+]
