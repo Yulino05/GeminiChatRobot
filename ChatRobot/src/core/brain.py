@@ -129,7 +129,6 @@ class BotBrain:
             cue_overrides=self.sealed_snapshot.preset.cue_overrides,
             enable_satiety=cfg.enable_satiety,
             satiety_decay_per_hour=cfg.satiety_decay_per_hour,
-            state_kernel_mode=cfg.state_kernel_mode,
         )
         self.interest_service = InterestService(
             self.memory.interests,
@@ -156,6 +155,7 @@ class BotBrain:
             prompt_path=cfg.proactive_prompt_path,
             llm_caller=self._make_bg_structured_caller("主动分享评估", thinking_level="low"),
             enable_satiety=cfg.enable_satiety,
+            runtime_state_repo=self.memory.runtime_state,
         )
         self.knowledge_maintainer = KnowledgeMaintainer(
             self.instance_dir,
@@ -513,7 +513,6 @@ class BotBrain:
         self.cooldown.per_group_seconds = dict(self.cfg.group_cooldowns)
         self.state_engine.enable_satiety = self.cfg.enable_satiety
         self.state_engine.satiety_decay_per_hour = self.cfg.satiety_decay_per_hour
-        self.state_engine.state_kernel_mode = self.cfg.state_kernel_mode
         self.lifecycle_scheduler.enable_satiety = self.cfg.enable_satiety
         self.listening_window.update_config(
             direct_window_seconds=self.cfg.direct_listen_window_seconds,

@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import logging
 import math
 import random
 import time
@@ -22,10 +21,6 @@ import core.persona.state_math as _state_math
 from core.identifiers import SessionId, is_private_session_id
 from core.memory.database import SQLiteDatabase
 from core.persona.instance_manager import PresetKnobs
-
-logger = logging.getLogger(__name__)
-
-_VALID_STATE_KERNEL_MODES: frozenset[str] = frozenset({"dual_scale", "legacy"})
 
 
 @dataclass
@@ -94,7 +89,6 @@ class StateEngine:
         clock: Callable[[], float] | None = None,
         enable_satiety: bool = True,
         satiety_decay_per_hour: float = _state_math.DEFAULT_SATIETY_DECAY_PER_HOUR,
-        state_kernel_mode: str = "dual_scale",
     ) -> None:
         self._db = db
         self.knobs = knobs or PresetKnobs()
@@ -103,8 +97,6 @@ class StateEngine:
         self._clock = clock or time.time
         self.enable_satiety: bool = bool(enable_satiety)
         self.satiety_decay_per_hour: float = max(0.0, float(satiety_decay_per_hour))
-        self._state_kernel_mode: str = "dual_scale"
-        self.state_kernel_mode = state_kernel_mode
         # 全局跨会话 5 分钟快情绪突发窗：deque[(ts, mood_delta)]
         self._fast_mood_window: deque[tuple[int, float]] = deque()
         # 单群时间窗累计器：session_id -> deque[(ts, mood_delta, social_delta, energy_delta)]
@@ -114,23 +106,6 @@ class StateEngine:
         # 低电量概率静默休整期截止时间戳（0 表示未处于休整期）
         self._low_battery_rest_until_ts: int = 0
         self._ensure_row()
-
-    @property
-    def state_kernel_mode(self) -> str:
-        """当前状态内核模式（`dual_scale` 或 `legacy`）。"""
-        return self._state_kernel_mode
-
-    @state_kernel_mode.setter
-    def state_kernel_mode(self, value: str) -> None:
-        cleaned = (value or "").strip().lower()
-        if cleaned in _VALID_STATE_KERNEL_MODES:
-            self._state_kernel_mode = cleaned
-            return
-        logger.warning(
-            "StateEngine.state_kernel_mode=%r 无效（可选 dual_scale/legacy），保留 %s",
-            value,
-            self._state_kernel_mode,
-        )
 
     def _now(self) -> float:
         """返回生产实时时钟，仿真器可通过构造参数注入虚拟时钟。"""
@@ -328,43 +303,27 @@ class StateEngine:
         raw_mood = float(mood_delta)
         sid = str(session_id or "").strip()
         state.satiety = _state_math._clamp(state.satiety + max(0.0, float(satiety_delta)), 0.0, 100.0)
-        if self._state_kernel_mode == "dual_scale":
-            rem_fast = self._remaining_fast_window_mood_budget(ts)
-            eff_mood = _state_math._clamp(raw_mood, -rem_fast, rem_fast)
-            if sid:
-                eff_mood, _, _ = self._clamp_group_window_deltas(sid, ts, eff_mood, 0.0, 0.0)
-                if not is_private_session_id(sid):
-                    eff_mood, _, _ = self._clamp_global_window_deltas(ts, eff_mood, 0.0, 0.0)
-            else:
-                eff_mood = _state_math._clamp(
-                    eff_mood,
-                    -_state_math.MAX_GROUP_WINDOW_MOOD_DELTA,
-                    _state_math.MAX_GROUP_WINDOW_MOOD_DELTA,
-                )
-            self._record_fast_window_mood_delta(ts, eff_mood)
-            prev_fast = state.mood_fast
-            state.mood_fast = _state_math._clamp(
-                state.mood_fast + eff_mood,
-                _state_math.MOOD_FAST_MIN,
-                _state_math.MOOD_FAST_MAX,
-            )
-            state.mood = _state_math.derive_effective_mood(state.mood_slow, state.mood_fast)
-            applied_delta = state.mood_fast - prev_fast
+        rem_fast = self._remaining_fast_window_mood_budget(ts)
+        eff_mood = _state_math._clamp(raw_mood, -rem_fast, rem_fast)
+        if sid:
+            eff_mood, _, _ = self._clamp_group_window_deltas(sid, ts, eff_mood, 0.0, 0.0)
+            if not is_private_session_id(sid):
+                eff_mood, _, _ = self._clamp_global_window_deltas(ts, eff_mood, 0.0, 0.0)
         else:
-            if sid:
-                eff_mood, _, _ = self._clamp_group_window_deltas(sid, ts, raw_mood, 0.0, 0.0)
-                if not is_private_session_id(sid):
-                    eff_mood, _, _ = self._clamp_global_window_deltas(ts, eff_mood, 0.0, 0.0)
-            else:
-                eff_mood = _state_math._clamp(
-                    raw_mood,
-                    -_state_math.MAX_GROUP_WINDOW_MOOD_DELTA,
-                    _state_math.MAX_GROUP_WINDOW_MOOD_DELTA,
-                )
-            state.mood = _state_math._clamp(state.mood + eff_mood, 0.0, 100.0)
-            state.mood_slow = state.mood
-            state.mood_fast = 0.0
-            applied_delta = eff_mood
+            eff_mood = _state_math._clamp(
+                eff_mood,
+                -_state_math.MAX_GROUP_WINDOW_MOOD_DELTA,
+                _state_math.MAX_GROUP_WINDOW_MOOD_DELTA,
+            )
+        self._record_fast_window_mood_delta(ts, eff_mood)
+        prev_fast = state.mood_fast
+        state.mood_fast = _state_math._clamp(
+            state.mood_fast + eff_mood,
+            _state_math.MOOD_FAST_MIN,
+            _state_math.MOOD_FAST_MAX,
+        )
+        state.mood = _state_math.derive_effective_mood(state.mood_slow, state.mood_fast)
+        applied_delta = state.mood_fast - prev_fast
         state.last_fed_at = ts
         state.last_food = clean_food
         state.satiety_updated_at = ts
@@ -390,17 +349,12 @@ class StateEngine:
         state = self.advance_time(ts, local_hour=hour, persist=False, update_last_active=False)
         state.energy = 100.0
         state.social_battery = 100.0
-        if self._state_kernel_mode == "dual_scale":
-            state.mood_fast = _state_math._clamp(
-                state.mood_fast + 10.0,
-                _state_math.MOOD_FAST_MIN,
-                _state_math.MOOD_FAST_MAX,
-            )
-            state.mood = _state_math.derive_effective_mood(state.mood_slow, state.mood_fast)
-        else:
-            state.mood = _state_math._clamp(state.mood + 10.0, 0.0, 100.0)
-            state.mood_slow = state.mood
-            state.mood_fast = 0.0
+        state.mood_fast = _state_math._clamp(
+            state.mood_fast + 10.0,
+            _state_math.MOOD_FAST_MIN,
+            _state_math.MOOD_FAST_MAX,
+        )
+        state.mood = _state_math.derive_effective_mood(state.mood_slow, state.mood_fast)
         state.activity_mode = "活跃"
         state.activity_mode_since = ts
         state.last_active_ts = ts
@@ -410,18 +364,13 @@ class StateEngine:
         return state
 
     def save_state(self, state: GlobalStateSnapshot) -> None:
-        if self._state_kernel_mode == "dual_scale":
-            clamped_fast = _state_math._clamp(
-                state.mood_fast,
-                _state_math.MOOD_FAST_MIN,
-                _state_math.MOOD_FAST_MAX,
-            )
-            clamped_slow = _state_math._clamp(state.mood_slow, 0.0, 100.0)
-            clamped_mood = _state_math.derive_effective_mood(clamped_slow, clamped_fast)
-        else:
-            clamped_mood = _state_math._clamp(state.mood, 0.0, 100.0)
-            clamped_slow = clamped_mood
-            clamped_fast = 0.0
+        clamped_fast = _state_math._clamp(
+            state.mood_fast,
+            _state_math.MOOD_FAST_MIN,
+            _state_math.MOOD_FAST_MAX,
+        )
+        clamped_slow = _state_math._clamp(state.mood_slow, 0.0, 100.0)
+        clamped_mood = _state_math.derive_effective_mood(clamped_slow, clamped_fast)
         state.mood = clamped_mood
         state.mood_slow = clamped_slow
         state.mood_fast = clamped_fast
@@ -528,29 +477,17 @@ class StateEngine:
         now_ts: int,
     ) -> None:
         ts = int(now_ts)
-        if self._state_kernel_mode == "dual_scale":
-            next_mode, changed = _state_math.derive_activity_mode_hysteresis(
-                state.activity_mode,
-                energy=state.energy,
-                social_battery=state.social_battery,
-                local_hour=local_hour,
-                sleep_hours=self.knobs.sleep_hours,
-                mode_since_ts=state.activity_mode_since,
-                now_ts=ts,
-            )
-            state.activity_mode = next_mode
-            if changed or state.activity_mode_since <= 0:
-                state.activity_mode_since = ts
-            return
-
-        prev_mode = state.activity_mode
-        state.activity_mode = _state_math._derive_activity_mode(
-            state.energy,
-            state.social_battery,
-            local_hour,
-            self.knobs.sleep_hours,
+        next_mode, changed = _state_math.derive_activity_mode_hysteresis(
+            state.activity_mode,
+            energy=state.energy,
+            social_battery=state.social_battery,
+            local_hour=local_hour,
+            sleep_hours=self.knobs.sleep_hours,
+            mode_since_ts=state.activity_mode_since,
+            now_ts=ts,
         )
-        if state.activity_mode != prev_mode or state.activity_mode_since <= 0:
+        state.activity_mode = next_mode
+        if changed or state.activity_mode_since <= 0:
             state.activity_mode_since = ts
 
     def advance_time(
@@ -587,19 +524,12 @@ class StateEngine:
             idle_sec = float(now_ts - state.last_active_ts) if state.last_active_ts > 0 else step_sec
 
             target_mood = _state_math._clamp(self.knobs.mood_baseline + state.tomorrow_mood_bias, 0.0, 100.0)
-            if self._state_kernel_mode == "dual_scale":
-                state.mood_fast, state.mood_slow, state.mood = _state_math.advance_dual_scale_mood(
-                    state.mood_fast,
-                    state.mood_slow,
-                    target_mood=target_mood,
-                    dt_sec=step_sec,
-                )
-            else:
-                # legacy：情绪向 (mood_baseline + tomorrow_mood_bias) 指数回弹，半衰期 ~2h
-                mood_decay = math.pow(0.5, step_sec / _state_math.MOOD_REBOUND_HALF_LIFE_SECONDS)
-                state.mood = _state_math._clamp(target_mood + (state.mood - target_mood) * mood_decay, 0.0, 100.0)
-                state.mood_slow = state.mood
-                state.mood_fast = 0.0
+            state.mood_fast, state.mood_slow, state.mood = _state_math.advance_dual_scale_mood(
+                state.mood_fast,
+                state.mood_slow,
+                target_mood=target_mood,
+                dt_sec=step_sec,
+            )
 
             # 社交电量指数回弹（目标 85，半衰期 ~2h）
             social_decay = math.pow(0.5, step_sec / _state_math.SOCIAL_REBOUND_HALF_LIFE_SECONDS)
@@ -625,7 +555,7 @@ class StateEngine:
                         0.0,
                         100.0,
                     )
-        elif self._state_kernel_mode == "dual_scale":
+        else:
             state.mood_fast = _state_math._clamp(
                 state.mood_fast,
                 _state_math.MOOD_FAST_MIN,
@@ -754,60 +684,41 @@ class StateEngine:
 
         # 3. 护栏 1：双尺度先过全局 5m 快窗，群聊再过 20m 单群/全局窗，公域额外叠加阻尼
         is_group = (not signal.is_owner_dm) and (not is_private_session_id(signal.session_id))
-        if self._state_kernel_mode == "dual_scale":
-            if signal.is_public_channel:
-                mood_delta = _state_math._clamp(
-                    mood_delta,
-                    -_state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
-                    _state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
-                )
-            rem_fast = self._remaining_fast_window_mood_budget(signal.now_ts)
-            mood_delta = _state_math._clamp(mood_delta, -rem_fast, rem_fast)
-            if is_group:
-                mood_delta, social_delta, energy_delta = self._clamp_group_window_deltas(
-                    signal.session_id,
-                    signal.now_ts,
-                    mood_delta,
-                    social_delta,
-                    energy_delta,
-                )
-                mood_delta, social_delta, energy_delta = self._clamp_global_window_deltas(
-                    signal.now_ts,
-                    mood_delta,
-                    social_delta,
-                    energy_delta,
-                )
-            if signal.is_public_channel:
-                mood_delta = _state_math._clamp(
-                    mood_delta,
-                    -_state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
-                    _state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
-                )
-            self._record_fast_window_mood_delta(signal.now_ts, mood_delta)
-            state.mood_fast = _state_math._clamp(
-                state.mood_fast + mood_delta,
-                _state_math.MOOD_FAST_MIN,
-                _state_math.MOOD_FAST_MAX,
+        if signal.is_public_channel:
+            mood_delta = _state_math._clamp(
+                mood_delta,
+                -_state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
+                _state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
             )
-            state.mood = _state_math.derive_effective_mood(state.mood_slow, state.mood_fast)
-        else:
-            if is_group:
-                mood_delta, social_delta, energy_delta = self._clamp_group_window_deltas(
-                    signal.session_id,
-                    signal.now_ts,
-                    mood_delta,
-                    social_delta,
-                    energy_delta,
-                )
-                mood_delta, social_delta, energy_delta = self._clamp_global_window_deltas(
-                    signal.now_ts,
-                    mood_delta,
-                    social_delta,
-                    energy_delta,
-                )
-            state.mood = _state_math._clamp(state.mood + mood_delta, 0.0, 100.0)
-            state.mood_slow = state.mood
-            state.mood_fast = 0.0
+        rem_fast = self._remaining_fast_window_mood_budget(signal.now_ts)
+        mood_delta = _state_math._clamp(mood_delta, -rem_fast, rem_fast)
+        if is_group:
+            mood_delta, social_delta, energy_delta = self._clamp_group_window_deltas(
+                signal.session_id,
+                signal.now_ts,
+                mood_delta,
+                social_delta,
+                energy_delta,
+            )
+            mood_delta, social_delta, energy_delta = self._clamp_global_window_deltas(
+                signal.now_ts,
+                mood_delta,
+                social_delta,
+                energy_delta,
+            )
+        if signal.is_public_channel:
+            mood_delta = _state_math._clamp(
+                mood_delta,
+                -_state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
+                _state_math.PUBLIC_CHANNEL_MOOD_DELTA_CAP,
+            )
+        self._record_fast_window_mood_delta(signal.now_ts, mood_delta)
+        state.mood_fast = _state_math._clamp(
+            state.mood_fast + mood_delta,
+            _state_math.MOOD_FAST_MIN,
+            _state_math.MOOD_FAST_MAX,
+        )
+        state.mood = _state_math.derive_effective_mood(state.mood_slow, state.mood_fast)
 
         state.social_battery = _state_math._clamp(state.social_battery + social_delta, 0.0, 100.0)
         state.energy = _state_math._clamp(state.energy + energy_delta, 0.0, 100.0)

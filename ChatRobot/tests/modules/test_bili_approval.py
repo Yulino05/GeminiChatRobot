@@ -150,16 +150,16 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
     def test_approval_config_defaults_clamping_hot_reload_and_platform_snapshot(self) -> None:
         env_example = (CHATROBOT_ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertIn("BILI_APPROVAL_TTL_SECONDS=21600", env_example)
-        self.assertIn("RISK_KERNEL_MODE=shadow", env_example)
+        self.assertNotIn("RISK_KERNEL_MODE", env_example)
 
         with tempfile.TemporaryDirectory() as td:
             env_path = Path(td) / ".env"
-            env_path.write_text("", encoding="utf-8")
+            env_path.write_text("RISK_KERNEL_MODE=shadow\n", encoding="utf-8")
             cfg = Settings(env_path=env_path, runtime_dir=Path(td) / "runtime")
+            self.assertFalse(hasattr(cfg, "risk_kernel_mode"))
+            self.assertFalse(hasattr(cfg.platform_config, "risk_kernel_mode"))
             self.assertEqual(cfg.bili_approval_ttl_seconds, DEFAULT_APPROVAL_TTL_SECONDS)
-            self.assertEqual(cfg.risk_kernel_mode, "shadow")
             self.assertEqual(cfg.platform_config.bili_approval_ttl_seconds, 21600)
-            self.assertEqual(cfg.platform_config.risk_kernel_mode, "shadow")
             self.assertEqual(
                 cfg.platform_config.bili_auto_browse_startup_grace_seconds,
                 1800,
@@ -167,21 +167,12 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
 
             cfg.update_env_key("BILI_APPROVAL_TTL_SECONDS", "120")
             cfg.update_env_key("BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS", "900")
-            cfg.update_env_key("RISK_KERNEL_MODE", "active")
             self.assertEqual(cfg.bili_approval_ttl_seconds, 600)
             self.assertEqual(cfg.platform_config.bili_approval_ttl_seconds, 600)
-            self.assertEqual(cfg.risk_kernel_mode, "active")
-            self.assertEqual(cfg.platform_config.risk_kernel_mode, "active")
             self.assertEqual(
                 cfg.platform_config.bili_auto_browse_startup_grace_seconds,
                 900,
             )
-
-            # 非法 RISK_KERNEL_MODE 保留上一个有效值
-            cfg.update_env_key("RISK_KERNEL_MODE", "invalid_mode")
-            self.assertEqual(cfg.risk_kernel_mode, "active")
-            cfg.update_env_key("RISK_KERNEL_MODE", "shadow")
-            self.assertEqual(cfg.risk_kernel_mode, "shadow")
 
             cfg.update_env_key("BILI_APPROVAL_TTL_SECONDS", "999999")
             self.assertEqual(cfg.bili_approval_ttl_seconds, 172800)
@@ -220,6 +211,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     refresh_token="SECRET_REFRESH_TOKEN_789",
                 )
             )
+            memory = MemoryStore(root / "memory.db")
             limiter = SlidingWindowRateLimiter(
                 RateLimitConfig(
                     min_global_interval_seconds=0,
@@ -243,6 +235,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     _StubBrain(),
                     client=bili_client,
                     auth=auth,
+                    runtime_state_repo=memory.runtime_state,
                     rate_limiter=limiter,
                     on_risk_alert=lambda msg: owner_notifications.append(msg),
                     send_delay_range=(0.0, 0.0),
@@ -302,6 +295,8 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                         "765432109",
                     ):
                         self.assertNotIn(forbidden, notif_text)
+
+            memory.close()
 
     async def test_dry_run_true_bypasses_approval_queue_unchanged(self) -> None:
         post_requests: list[dict[str, str]] = []
@@ -445,6 +440,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                         _StubBrain(),
                         client=bili_client,
                         auth=auth,
+                        runtime_state_repo=memory.runtime_state,
                         rate_limiter=limiter,
                         send_delay_range=(0.0, 0.0),
                     )
@@ -575,6 +571,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
             auth.save_credentials(
                 BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
             )
+            memory = MemoryStore(root / "approval_memory.db")
             limiter = SlidingWindowRateLimiter(
                 RateLimitConfig(
                     min_global_interval_seconds=0,
@@ -597,6 +594,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     _StubBrain(),
                     client=bili_client,
                     auth=auth,
+                    runtime_state_repo=memory.runtime_state,
                     rate_limiter=limiter,
                     send_delay_range=(0.0, 0.0),
                 )
@@ -617,7 +615,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 id_a, id_b = [item.approval_id for item in adapter.list_pending_approvals()]
 
                 # 审批前手动熔断：不调用 post_comment，条目保持 pending
-                adapter.circuit_breaker.trip("manual_test_trip")
+                adapter.trip_breaker("manual_test_trip")
                 blocked_cb = await adapter.approve_pending_comment(id_a)
                 self.assertFalse(blocked_cb.ok)
                 self.assertEqual(blocked_cb.status, "breaker_open")
@@ -625,7 +623,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(post_requests), 0)
 
                 # 解除熔断后审批 id_a 成功并消耗唯一小时配额
-                adapter.circuit_breaker.reset()
+                adapter.reset_breaker()
                 sent_a = await adapter.approve_pending_comment(id_a)
                 self.assertTrue(sent_a.ok)
                 self.assertEqual(sent_a.status, "sent")
@@ -641,6 +639,8 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     [item.approval_id for item in adapter.list_pending_approvals()],
                     [id_b],
                 )
+
+            memory.close()
 
     async def test_expiration_and_adapter_restart_recovery(self) -> None:
         post_requests: list[dict[str, str]] = []
@@ -658,6 +658,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
             auth.save_credentials(
                 BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
             )
+            memory = MemoryStore(root / "recovery_memory.db")
             queue_path = root / "runtime" / "bili_approval_queue.json"
             store1 = BiliApprovalStore(queue_path, clock=lambda: float(now))
             expired_item = store1.enqueue(
@@ -699,6 +700,8 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     client=bili_client,
                     auth=auth,
                     approval_store=store_restarted,
+                    runtime_state_repo=memory.runtime_state,
+                    wall_clock=lambda: float(now),
                     send_delay_range=(0.0, 0.0),
                 )
 
@@ -738,6 +741,8 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(post_requests[0]["root"], "902")
                 self.assertEqual(post_requests[0]["message"], "重启后仍有效的草稿")
 
+            memory.close()
+
     async def test_pending_queue_capacity_limit_20_rejects_21st_draft(self) -> None:
         self.assertEqual(MAX_PENDING_APPROVALS, 20)
         post_requests: list[dict[str, str]] = []
@@ -747,6 +752,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
             env_path = root / ".env"
             env_path.write_text("BILI_DRY_RUN=false\n", encoding="utf-8")
             cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            memory = MemoryStore(root / "capacity_memory.db")
             auth = BiliAuthManager(cfg.bili_credentials_path)
             auth.save_credentials(
                 BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
@@ -773,6 +779,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     _StubBrain(),
                     client=bili_client,
                     auth=auth,
+                    runtime_state_repo=memory.runtime_state,
                     rate_limiter=limiter,
                     send_delay_range=(0.0, 0.0),
                 )
@@ -809,6 +816,8 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(adapter.list_pending_approvals()), 20)
                 self.assertEqual(len(post_requests), 0)
 
+            memory.close()
+
     async def test_legacy_approval_queue_without_public_token_restores_and_approves_cleanly(
         self,
     ) -> None:
@@ -820,6 +829,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
             env_path = root / ".env"
             env_path.write_text("BILI_DRY_RUN=false\n", encoding="utf-8")
             cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            memory = MemoryStore(root / "legacy_memory.db")
             auth = BiliAuthManager(cfg.bili_credentials_path)
             auth.save_credentials(
                 BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
@@ -901,11 +911,13 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     client=bili_client,
                     auth=auth,
                     approval_store=legacy_store,
+                    runtime_state_repo=memory.runtime_state,
+                    wall_clock=lambda: float(now + 10),
                     rate_limiter=limiter,
                     send_delay_range=(0.0, 0.0),
                 )
                 r1 = await adapter.approve_pending_comment("LEG001", now_ts=now + 20)
-                r2 = await adapter.approve_pending_comment("LEG002", now_ts=now + 25)
+                r2 = await adapter.approve_pending_comment("LEG002", now_ts=now + 100)
                 self.assertTrue(r1.ok)
                 self.assertTrue(r2.ok)
                 self.assertEqual(len(post_requests), 2)
@@ -914,6 +926,8 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                 for th in threads:
                     self.assertTrue(str(th["public_token"]).startswith("bili-thread-"))
                     self.assertNotIn("654321", str(th["public_token"]))
+
+            memory.close()
 
     def test_layer_isolation_and_no_bilibili_fields_in_core_sqlite(self) -> None:
         approval_store_path = CHATROBOT_ROOT / "src" / "adapters" / "bilibili" / "approval_store.py"

@@ -517,7 +517,6 @@ class TestStateEngineDualScaleIntegration(unittest.TestCase):
         self,
         tmp_dir: str,
         *,
-        mode: str = "dual_scale",
         seed: int = 42,
     ) -> tuple[MemoryStore, StateEngine]:
         store = MemoryStore(Path(tmp_dir) / "memory.db")
@@ -534,7 +533,6 @@ class TestStateEngineDualScaleIntegration(unittest.TestCase):
                 store.db,
                 knobs=knobs,
                 rng=random.Random(seed),
-                state_kernel_mode=mode,
             )
             return store, engine
         except Exception:
@@ -856,16 +854,11 @@ class TestStateEngineDualScaleIntegration(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_kernel_mode_hot_switch_and_sleep_gate_preservation(self) -> None:
+    def test_dual_scale_sleep_gate_and_hysteresis_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store, engine = self._make_engine(td)
             try:
                 t0 = 1_700_500_000
-                # 非法模式赋值告警并保留当前模式
-                with self.assertLogs("core.persona.state", level="WARNING"):
-                    engine.state_kernel_mode = "unsupported_mode"
-                self.assertEqual(engine.state_kernel_mode, "dual_scale")
-
                 st = engine.get_state()
                 st.mood_slow = 62.0
                 st.mood_fast = -12.0
@@ -928,19 +921,6 @@ class TestStateEngineDualScaleIntegration(unittest.TestCase):
                 engine.save_state(st_recover)
                 still_resting = engine.advance_time(t0 + 600, local_hour=14)
                 self.assertEqual(still_resting.activity_mode, "休眠")
-
-                # 切到 legacy 模式：单阈值立即退出休眠至 犯困，且 save_state 同步 mood_slow=mood, mood_fast=0
-                engine.state_kernel_mode = "legacy"
-                legacy_state = engine.advance_time(t0 + 600, local_hour=14)
-                self.assertEqual(legacy_state.activity_mode, "犯困")
-                self.assertAlmostEqual(legacy_state.mood_slow, legacy_state.mood, places=9)
-                self.assertAlmostEqual(legacy_state.mood_fast, 0.0, places=9)
-
-                # 再切回 dual_scale：有效心境零跳变
-                mood_before_switch_back = legacy_state.mood
-                engine.state_kernel_mode = "dual_scale"
-                switched_back = engine.advance_time(t0 + 600, local_hour=14)
-                self.assertAlmostEqual(switched_back.mood, mood_before_switch_back, places=9)
             finally:
                 store.close()
 

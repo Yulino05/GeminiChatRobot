@@ -37,7 +37,7 @@
 | :--- | :--- | :--- |
 | P0-1 | 主动分享只有在 `adapter.send_text()` 成功返回非空外部消息 ID 后，才推进 `mark_shared`、写入 `proactive_share`、递增 `consecutive_ignored`；发送失败或异常时素材保持可重试 | `tests/main_process/test_reflection_and_lifecycle.py` |
 | P1-1 | `MemoryRecallAction` 在入口按 `ActionContext.is_public_channel` 与 `derive_channel_profile()` / `PUBLIC_READONLY` 口径 fail-closed，`recall_member` / `search_memory` / `search_knowledge` 在公域零私域查询 | `tests/modules/test_memory_recall.py` |
-| P1-6 | B 站 `RISK_KERNEL_MODE=active` 且 `BILI_DRY_RUN=false` 时，若缺失 `runtime_state_repo`，发布门禁与审批发评路径强制拒绝调用 `post_comment`（不回退临时内存状态、不跳过 `outbound_intents` 预占） | `tests/modules/test_bili_risk_kernel.py` |
+| P1-6 | B 站所有 `BILI_DRY_RUN=false` 实弹发评路径中，若缺失 `runtime_state_repo`，发布门禁与审批发评路径统一 fail-closed 强制拒绝调用 `post_comment`（不回退临时内存状态、不跳过 `outbound_intents` 预占） | `tests/modules/test_bili_risk_kernel.py` |
 
 ---
 
@@ -90,8 +90,8 @@ flowchart LR
 
 | 版本 | 状态 | 主线 | schema |
 | :--- | :--- | :--- | :--- |
-| v0.6.5 → v0.7.0 | 🔭 | 受控真机观察：`RISK_KERNEL_MODE=active` 切换验证、`dual_scale` 完整昼夜与休眠巩固周期 | v8（不变） |
-| v0.7.0 | 📋 | Soma（灵枢）：清理 `shadow`/`legacy` 过渡分支、迁移恢复演练、补测与发布留证 | v8（不变） |
+| v0.6.5 → v0.7.0 | ✅ | 受控真机观察与留证（`docs/release/v0.7.0/observation_gate.md`；B 站实弹观察例外项登记于 `bili_observation_exception.md`） | v8（不变） |
+| v0.7.0 | ✅ | Soma（灵枢）：已退役 `shadow`/`legacy` 过渡分支与对应配置键，完成并发补测、迁移演练、回归门禁与离线留证（归档施工书 `docs/archive/v0.7.0_soma_cleanup_plan.md`） | v8（不变） |
 | v0.7.1 | 📋 | 重启连续性收尾、独立 Token 预算、`doctor`、B 站 429 分类 | **v9** |
 | v0.7.2 | 📋 | Provider 组合层与能力矩阵 | 不变 |
 | v0.7.3 | 📋 | 活体记忆生产闭环、needs_approval 有界候选、跨来源上下文去重、情绪与篇幅联动 | 不变 |
@@ -105,43 +105,39 @@ flowchart LR
 
 ---
 
-## 四、🔭 当前实机观察门禁（v0.6.5 → v0.7.0）
+## 四、✅ 实机观察门禁（v0.6.5 → v0.7.0，已留证）
 
-v0.7.0 要删除过渡分支，必须先用真实运行证明新内核可以独立承担决策。本门禁**不以 MLP 遥测条数为门槛**。
+v0.7.0 删除过渡分支前的观察门禁记录已归档至 `docs/release/v0.7.0/observation_gate.md`（B 站实弹观察例外项见 `docs/release/v0.7.0/bili_observation_exception.md`）。本门禁**不以 MLP 遥测条数为门槛**。
 
-| 观察项 | 配置与做法 | 通过标准 |
+| 观察项 | 最终核验与处置 | 结果 |
 | :--- | :--- | :--- |
-| 风控内核切换 | 先在 `RISK_KERNEL_MODE=shadow`（`.env.example` 当前默认）下核对 Reducer 与旧 `CircuitBreaker`/`RateLimiter` 判定一致；再在 `BILI_DRY_RUN=true`，或白名单 + 人工审批（`/b站待审`、`/b站通过`、`/b站拒绝`）下切到 `RISK_KERNEL_MODE=active` | 观察期内无判定偏差、无重复发评、412 熔断跨重启生效；`/b站状态` 快照与日志可复核 |
-| 双尺度状态内核 | 保持 `STATE_KERNEL_MODE=dual_scale` | 至少跑过一个完整昼夜，包括 P1 休眠窗口和至少一次 `sleep_consolidation` 巩固；`activity_mode` 无临界抖动，主人私聊放宽语义与 `evaluate_response_gate` 一致 |
-| 挂机前补丁 | 自然运行 | P0-1 / P1-1 / P1-6 无回退（见 1.2） |
-
-观察时长由维护者按部署节奏决定并记录（建议 ≥3 天）。任一项不通过，停在 v0.6.4 修复，不进入 v0.7.0 清理。
+| 风控内核单轨化 | 核心 `reduce_risk_state` + `scope_runtime_state` 成为唯一共享风控决策源；离线闭环与 412 跨重启熔断全部通过，真实 B 站账号实弹观察受条件限制以书面例外登记于 `bili_observation_exception.md` | ✅（含书面例外） |
+| 双尺度状态内核 | 完整昼夜、`sleep_consolidation` 巩固与 `activity_mode` 迟滞零抖动验证通过，`dual_scale` 成为唯一状态内核 | ✅ |
+| 挂机前补丁 | P0-1 / P1-1 / P1-6（含非 dry-run 缺仓库统一 fail-closed）无回退（见 1.2） | ✅ |
 
 ---
 
-## 五、📋 v0.7.0　Soma（灵枢）发布门禁
+## 五、✅ v0.7.0　Soma（灵枢）发布门禁（已完成清理与留证）
 
-**只清理和验证，不加新功能。** 删除前必须完成「`src/`、`tests/`、`tools/`、文档全文引用搜索 + 离线回放」。
+**只清理和验证，不加新功能。** 归档施工书见 `docs/archive/v0.7.0_soma_cleanup_plan.md`，发布证据见 `docs/release/v0.7.0/`。
 
-### 5.1 精准清理目标
+### 5.1 精准清理结果
 
-| 文件 | 清理内容 | 保留 |
+| 文件 | 已清理内容 | 保留与最终语义 |
 | :--- | :--- | :--- |
-| `ChatRobot/src/adapters/bilibili/adapter.py` | `RISK_KERNEL_MODE=shadow` 分支，以及旧 `CircuitBreaker`/`RateLimiter` 与 Reducer 的共享判定路径 | 传输层快速熔断等必要细粒度附加护栏；P1-6 fail-closed 语义 |
-| `ChatRobot/src/core/persona/state.py` | `STATE_KERNEL_MODE=legacy` 兼容分支与旧状态方程路径 | `mood` 派生缓存列由 `StateEngine` 唯一写入 |
-| `ChatRobot/src/core/config_values.py`、`ChatRobot/src/core/config.py` | `_VALID_RISK_KERNEL_MODES` / `_VALID_STATE_KERNEL_MODES` 中的退役枚举、解析函数与默认值 | 配置键是否整体删除在 v0.7.0 施工书中决定，删除时同步 `.env.example` |
-| `ChatRobot/.env.example` | `shadow` / `legacy` 兼容枚举与配置说明 | — |
-| 连带引用方 | `core/commands/bili_cmds.py` 的模式展示、`core/brain.py` 的 `state_kernel_mode` 注入、相关测试 | — |
-| `docs/DATABASE_SCHEMA.md` | 复核与 schema v8 一致（当前已为 v8），删除与过渡开关相关的描述 | — |
-| `AGENTS.md` | 契约 7 中「保留 `legacy` 热回退开关至 v0.7.0 清理」等过渡表述，以及契约 3、6、12、14 复核 | — |
+| `ChatRobot/src/adapters/bilibili/adapter.py` | 退役 `shadow` 平行比对、影子计数及旧 `CircuitBreaker`/`RateLimiter` 共享维度判定路径 | 核心 Reducer 唯一决策 + 细粒度附加护栏 + 传输层快速熔断；所有非 dry-run 缺 `runtime_state_repo` 路径统一 fail-closed |
+| `ChatRobot/src/core/persona/state.py`、`state_math.py` | 退役 `legacy` 单变量方程、`state_kernel_mode` 切换接口与 `MOOD_REBOUND_HALF_LIFE_SECONDS` | `dual_scale` 唯一方程与施密特迟滞；`mood` 派生缓存列由 `StateEngine` 唯一写入 |
+| `ChatRobot/src/core/config_values.py`、`ChatRobot/src/core/config.py`、`ChatRobot/.env.example` | 整体删除 `RISK_KERNEL_MODE` 与 `STATE_KERNEL_MODE` 读取、校验、热重载及示例条目 | 用户本地 `.env` 残留键按现有加载机制静默忽略，不告警、不自动改写 `.env` |
+| 连带引用方 | `core/commands/bili_cmds.py` 模式枚举展示、`core/brain.py` 注入/热同步、`core/trigger_policy.py` 门控、`tools/simulate_state.py` 双核对比参数与 `schema_version: 2` 输出 | `simulate_state.py` 常规 `schema_version: 1` 输出结构不变 |
+| `docs/DATABASE_SCHEMA.md`、`AGENTS.md` | 同步 `AGENTS.md` 契约 6/7 与目录导航，复核契约 3/12/14 与 `docs/DATABASE_SCHEMA.md` schema v8 一致 | 无过渡开关表述残留 |
 
-### 5.2 补测与验收
+### 5.2 补测与验收（✅ 已留证于 `docs/release/v0.7.0/`）
 
-1. **P1 巩固并发测试（体检 P1-5）**：用真实 `tempfile.TemporaryDirectory` SQLite，锁定 `sleep_consolidation` 分批事务与主链路写入（含主人深夜私聊）并发时：主链路写入延迟有明确上界；巩固在任意批次中断后续跑幂等，无半条脏数据、无重复晋升。
-2. **离线门禁留证**：`tools/verify_offline.py` 已按检查项输出 `[PASS]/[FAIL]/[SKIPPED]/[NOT INSTALLED]` 并以非零退出码表示失败；v0.7.0 补一行最终汇总（各状态计数 + 总体结论），`NOT INSTALLED` 不得计为通过，汇总与退出码作为发布证据存档。
-3. **迁移演练**：v5→v8 全链路升级、从 `backups/` 恢复、库版本高于代码版本拒绝启动。
-4. **回归门禁**：主动分享发送失败零脏写（P0-1）及「发送后、标记前崩溃」不重发；审批重复点击同一 ID 最多发送一次；412 熔断重启后仍拦截；`active` 缺仓库 fail-closed（P1-6）；公域 `MemoryRecallAction` 零私域查询（P1-1）。
-5. `python -m unittest discover -s tests -v` 与 `python tools/eval_replay.py --dry-run` 通过。
+1. **P1 巩固并发测试（体检 P1-5）**：已落地 `tests/main_process/test_sleep_consolidation_concurrency.py`，覆盖单条提交后主链路并发写入、单批阻塞上界、首条/中段/末条中断续跑幂等与墓碑候选不复活。
+2. **离线门禁留证**：`tools/verify_offline.py` 已补齐机器可读 `[SUMMARY]` 最终汇总行（`NOT INSTALLED` 返回 `INCOMPLETE` 且退出码 `2`），留证于 `docs/release/v0.7.0/verify_offline_summary.txt`。
+3. **迁移演练**：v5→v8 升级、`backups/` 恢复、二次迁移幂等与高版本拒启已核验，留证于 `docs/release/v0.7.0/migration_drill.md`。
+4. **回归门禁**：P0-1 主动分享失败零脏写、B 站审批「发送后、标记前崩溃」不重发（QQ 主动分享边界记录于 `known_limitations.md`）、审批重复点击幂等、412 熔断跨重启拦截、非 dry-run 缺仓库统一 fail-closed（P1-6）、公域 `MemoryRecallAction` 零私域查询（P1-1）已登记于 `docs/release/v0.7.0/regression_matrix.md`。
+5. `python -m unittest discover -s tests -v`、`python tools/eval_replay.py --dry-run`（留证于 `docs/release/v0.7.0/eval_replay_dry_run.txt`）与 `python tools/verify_offline.py` 全部通过。
 
 ---
 

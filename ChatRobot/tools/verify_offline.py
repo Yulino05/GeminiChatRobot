@@ -12,6 +12,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -144,6 +145,25 @@ def _format_command_result(result: CheckResult) -> str:
     return summary
 
 
+def _format_summary(results: Sequence[CheckResult]) -> str:
+    """Return the stable machine-readable final summary required by v0.7.0."""
+    counts = Counter(result.status for result in results)
+    passed = counts.get("PASS", 0)
+    failed = counts.get("FAIL", 0)
+    skipped = counts.get("SKIPPED", 0)
+    unavailable = counts.get("NOT INSTALLED", 0)
+    if failed:
+        outcome = "FAILED"
+    elif unavailable:
+        outcome = "INCOMPLETE"
+    else:
+        outcome = "PASSED"
+    return (
+        f"[SUMMARY] PASS={passed} FAIL={failed} SKIPPED={skipped} "
+        f"NOT_INSTALLED={unavailable} RESULT={outcome}"
+    )
+
+
 def run_validation(explicit_files: Sequence[str] | None = None) -> int:
     changed_files = _changed_python_files(explicit_files)
     results: list[CheckResult] = []
@@ -213,6 +233,7 @@ def run_validation(explicit_files: Sequence[str] | None = None) -> int:
 
     for result in results:
         print(_format_command_result(result))
+    print(_format_summary(results))
 
     failed = [result for result in results if result.status == "FAIL"]
     unavailable = [result for result in results if result.status == "NOT INSTALLED"]

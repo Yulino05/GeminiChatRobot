@@ -99,7 +99,6 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
                         "ENABLE_BILIBILI_ADAPTER=true",
                         "BILI_COMMENT_MODE=reply_and_at",
                         "BILI_DRY_RUN=false",
-                        "RISK_KERNEL_MODE=active",
                         "BILI_THREAD_MAX_REPLIES=2",
                         "BILI_ALLOWED_VIDEO_OIDS=BV1xx411c7mD,654321",
                     ]
@@ -148,7 +147,6 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
                     transport=httpx.MockTransport(_mock_bili_transport)
                 ) as http_client:
                     adapter1 = _make_adapter(http_client)
-                    self.assertEqual(adapter1.risk_kernel_mode, "active")
 
                     # 1) 首次友善 @ 入站 -> bilibili:thread:<token> -> provocation 放行 -> 入审批队列（0 发评、0 意图）
                     at_feed_items.append(
@@ -401,7 +399,7 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
             root = Path(td)
             env_path = root / ".env"
             env_path.write_text(
-                "BILI_DRY_RUN=false\nRISK_KERNEL_MODE=active\n",
+                "BILI_DRY_RUN=false\n",
                 encoding="utf-8",
             )
             cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
@@ -516,7 +514,7 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
             root = Path(td)
             env_path = root / ".env"
             env_path.write_text(
-                "BILI_DRY_RUN=false\nRISK_KERNEL_MODE=active\n",
+                "BILI_DRY_RUN=false\n",
                 encoding="utf-8",
             )
             cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
@@ -671,156 +669,6 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
             finally:
                 memory.close()
 
-    async def test_shadow_mode_100_percent_parity_on_shared_dimensions(self) -> None:
-        """验证 shadow 模式在共有维度（全局冷却/日封顶/单楼轮次/熔断）上平行比对一致率 100%，
-        且单用户冷却等仅内存细粒度维度拦截时不产生误报差异计数。
-        """
-        now_ts = 1_768_000_000
-        http_status = 200
-        rpid_seq = 9700
-
-        def _transport(request: httpx.Request) -> httpx.Response:
-            nonlocal rpid_seq
-            if "/x/v2/reply/add" in str(request.url):
-                if http_status != 200:
-                    return httpx.Response(http_status, text="Blocked")
-                rpid_seq += 1
-                return httpx.Response(
-                    200,
-                    json={"code": 0, "message": "0", "data": {"rpid": rpid_seq}},
-                )
-            return httpx.Response(200, json={"code": 0, "data": {}})
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            env_path = root / ".env"
-            env_path.write_text(
-                "BILI_DRY_RUN=false\nRISK_KERNEL_MODE=shadow\nBILI_THREAD_MAX_REPLIES=1\n",
-                encoding="utf-8",
-            )
-            cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
-            auth = BiliAuthManager(cfg.bili_credentials_path)
-            auth.save_credentials(
-                BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
-            )
-            memory = MemoryStore(root / "memory.db")
-            try:
-                async with httpx.AsyncClient(
-                    transport=httpx.MockTransport(_transport)
-                ) as http_client:
-                    adapter = BilibiliAdapter(
-                        cfg,
-                        object(),
-                        client=BilibiliClient(auth=auth, http_client=http_client),
-                        auth=auth,
-                        runtime_state_repo=memory.runtime_state,
-                        approval_store=BiliApprovalStore(
-                            cfg.runtime_dir / "bili_approval_queue.json",
-                            clock=lambda: float(now_ts),
-                        ),
-                        send_delay_range=(0.0, 0.0),
-                        wall_clock=lambda: float(now_ts),
-                        local_date_fn=lambda _ts: "2026-12-28",
-                    )
-                    self.assertEqual(adapter.risk_kernel_mode, "shadow")
-
-                    it1 = adapter.approval_store.enqueue(
-                        kind="reply",
-                        oid=654321,
-                        root=5101,
-                        parent=5101,
-                        sender_mid="u_shadow_1",
-                        text="影子测试第一条",
-                        cache_key="video:bili:BV1xx411c7mD",
-                        public_token="bili-thread-shadow-1",
-                        now_ts=now_ts,
-                    )
-                    it2_same_thread = adapter.approval_store.enqueue(
-                        kind="reply",
-                        oid=654321,
-                        root=5101,
-                        parent=5101,
-                        sender_mid="u_shadow_2",
-                        text="同楼超轮次测试",
-                        cache_key="video:bili:BV1xx411c7mD",
-                        public_token="bili-thread-shadow-1",
-                        now_ts=now_ts,
-                    )
-                    it3_same_user = adapter.approval_store.enqueue(
-                        kind="reply",
-                        oid=654322,
-                        root=5102,
-                        parent=5102,
-                        sender_mid="u_shadow_1",
-                        text="同用户细粒度冷却测试",
-                        cache_key="video:bili:BV1xx411c7mD",
-                        public_token="bili-thread-shadow-2",
-                        now_ts=now_ts,
-                    )
-                    it4_412 = adapter.approval_store.enqueue(
-                        kind="reply",
-                        oid=654323,
-                        root=5103,
-                        parent=5103,
-                        sender_mid="u_shadow_3",
-                        text="412熔断一致性测试",
-                        cache_key="video:bili:BV1xx411c7mD",
-                        public_token="bili-thread-shadow-3",
-                        now_ts=now_ts,
-                    )
-                    assert (
-                        it1 is not None
-                        and it2_same_thread is not None
-                        and it3_same_user is not None
-                        and it4_412 is not None
-                    )
-
-                    # 1) 首条通过（共有维度：True == True）
-                    self.assertTrue(
-                        (await adapter.approve_pending_comment(it1.approval_id, now_ts=now_ts)).ok
-                    )
-
-                    # 2) +10s 内触发 45s 全局最小间隔（共有维度：False == False）
-                    now_ts += 10
-                    r_cool = await adapter.approve_pending_comment(
-                        it4_412.approval_id, now_ts=now_ts
-                    )
-                    self.assertEqual(r_cool.status, "rate_limited")
-
-                    # 3) +50s 后同楼第 2 条触发单楼轮次上限 max_thread_turns=1（共有维度：False == False）
-                    now_ts += 50
-                    r_thread = await adapter.approve_pending_comment(
-                        it2_same_thread.approval_id,
-                        now_ts=now_ts,
-                    )
-                    self.assertEqual(r_thread.status, "rate_limited")
-
-                    # 4) 同用户 u_shadow_1 仅因内存 per_user_cooldown(600s) 被拦（共有维度均为 True == True，0 误报）
-                    r_user = await adapter.approve_pending_comment(
-                        it3_same_user.approval_id,
-                        now_ts=now_ts,
-                    )
-                    self.assertEqual(r_user.status, "rate_limited")
-
-                    # 5) 触发 HTTP 412 熔断后，两者均进入 breaker_open（共有维度：False == False）
-                    http_status = 412
-                    r_412 = await adapter.approve_pending_comment(
-                        it4_412.approval_id, now_ts=now_ts
-                    )
-                    self.assertEqual(r_412.status, "http_412")
-
-                    now_ts += 60
-                    r_after_412 = await adapter.approve_pending_comment(
-                        it3_same_user.approval_id,
-                        now_ts=now_ts,
-                    )
-                    self.assertEqual(r_after_412.status, "breaker_open")
-
-                    self.assertEqual(adapter.shadow_compare_count, 6)
-                    self.assertEqual(adapter.shadow_diff_count, 0)
-            finally:
-                memory.close()
-
     async def test_active_mode_live_without_runtime_state_repo_fails_closed(self) -> None:
         """active 实弹模式缺失 runtime_state_repo 时严格 fail-closed：拒绝入队与发评，post_comment 调用 0 次。"""
         now_ts = 1_768_000_000
@@ -840,7 +688,7 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
             root = Path(td)
             env_path = root / ".env"
             env_path.write_text(
-                "BILI_DRY_RUN=false\nRISK_KERNEL_MODE=active\n",
+                "BILI_DRY_RUN=false\n",
                 encoding="utf-8",
             )
             cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
@@ -863,7 +711,6 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
                     send_delay_range=(0.0, 0.0),
                     wall_clock=lambda: float(now_ts),
                 )
-                self.assertEqual(adapter.risk_kernel_mode, "active")
                 self.assertIsNone(adapter.runtime_state_repo)
 
                 # 1) 实弹入队前门禁直接拒绝，返回结构化 BiliSendResult(False, "rejected")
@@ -905,7 +752,7 @@ class TestBiliPublicRiskKernelPhase5(unittest.IsolatedAsyncioTestCase):
 
                 # 3) 切换为演练模式（dry_run=True）时，不依赖持久化仓库的既有演练契约保持不变
                 env_path.write_text(
-                    "BILI_DRY_RUN=true\nRISK_KERNEL_MODE=active\n",
+                    "BILI_DRY_RUN=true\n",
                     encoding="utf-8",
                 )
                 adapter.cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")

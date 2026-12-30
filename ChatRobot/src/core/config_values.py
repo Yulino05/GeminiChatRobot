@@ -183,8 +183,6 @@ def _parse_qq_adapter_impl(raw: str, fallback: str = "modular") -> str:
 
 
 _VALID_LLM_PROVIDERS: frozenset[str] = frozenset({"gemini", "openai_compat"})
-_VALID_RISK_KERNEL_MODES: frozenset[str] = frozenset({"shadow", "active"})
-_VALID_STATE_KERNEL_MODES: frozenset[str] = frozenset({"dual_scale", "legacy"})
 
 
 def _parse_llm_provider(raw: str, fallback: str) -> str:
@@ -197,38 +195,6 @@ def _parse_llm_provider(raw: str, fallback: str) -> str:
         return value
     logger.warning(
         ".env 中 LLM_PROVIDER=%r 无效（可选 gemini/openai_compat），回退 %s",
-        raw,
-        fallback,
-    )
-    return fallback
-
-
-def _parse_risk_kernel_mode(raw: str, fallback: str = "shadow") -> str:
-    """解析公域风控内核运行模式（shadow / active，支持热重载）。"""
-
-    value = (raw or "").strip().lower()
-    if not value:
-        return fallback
-    if value in _VALID_RISK_KERNEL_MODES:
-        return value
-    logger.warning(
-        ".env 中 RISK_KERNEL_MODE=%r 无效（可选 shadow/active），保留旧值 %s",
-        raw,
-        fallback,
-    )
-    return fallback
-
-
-def _parse_state_kernel_mode(raw: str, fallback: str = "dual_scale") -> str:
-    """解析状态内核运行模式（dual_scale / legacy，支持热重载）。"""
-
-    value = (raw or "").strip().lower()
-    if not value:
-        return fallback
-    if value in _VALID_STATE_KERNEL_MODES:
-        return value
-    logger.warning(
-        ".env 中 STATE_KERNEL_MODE=%r 无效（可选 dual_scale/legacy），保留旧值 %s",
         raw,
         fallback,
     )
@@ -362,7 +328,6 @@ class PlatformConfig:
     bili_auto_browse_startup_grace_seconds: int = 1800
     bili_approval_ttl_seconds: int = 21600
     bili_provocation_threshold: float = 0.6
-    risk_kernel_mode: str = "shadow"
     enable_bili_hot_comment_collection: bool = False
     bili_hot_comment_ttl_days: int = 30
 

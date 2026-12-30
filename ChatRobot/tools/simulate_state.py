@@ -1,11 +1,10 @@
-"""离线仿真 MUAI 状态机在多日剧本中的水位、档位切换与 P1–P7 分布（支持新旧内核对比）。
+"""离线仿真 MUAI 状态机在多日剧本中的水位、档位切换与 P1–P7 分布。
 
 职责与边界：
 - 仅调用生产 `StateEngine`、`state_math` 和人设旋钮驱动多日剧本仿真，严禁复制状态公式；
-- 支持 `--kernel-mode {dual_scale,legacy}` 单核运行与 `--compare-kernels` 双核同种子对比门禁；
+- 唯一使用双尺度情绪与施密特迟滞内核（`dual_scale`）运行标准剧本仿真；
 - 所有 SQLite 数据仅写入临时目录，100% 离线，不访问网络、LLM、生产实例或生产数据库；
-- 对外入口：`CANONICAL_SCENARIOS`、`DEFAULT_COMPARE_THRESHOLDS`、`SCENARIOS`、
-  `compare_scenario_kernels`、`main`、`run_scenario`。
+- 对外入口：`CANONICAL_SCENARIOS`、`SCENARIOS`、`main`、`run_scenario`。
 """
 
 from __future__ import annotations
@@ -17,7 +16,6 @@ import random
 import sys
 import time
 from collections import Counter, defaultdict
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -39,7 +37,6 @@ from core.persona.state_math import MOOD_FAST_MAX, MOOD_FAST_MIN, PhysicalSignal
 DEFAULT_FIXTURE_PERSONAS_DIR = ROOT / "tests" / "fixtures" / "personas"
 DEFAULT_FIXTURE_PERSONA_ID = "synthetic_companion"
 
-VALID_KERNEL_MODES: tuple[str, ...] = ("dual_scale", "legacy")
 ACTIVITY_MODES: tuple[str, ...] = ("活跃", "摸鱼", "犯困", "休眠")
 P_LEVEL_KEYS: tuple[str, ...] = tuple(f"P{index}" for index in range(1, 8))
 MOOD_FAST_BUCKET_LABELS: tuple[str, ...] = (
@@ -49,11 +46,6 @@ MOOD_FAST_BUCKET_LABELS: tuple[str, ...] = (
     "4-12",
     "12-20",
 )
-DEFAULT_COMPARE_THRESHOLDS: dict[str, Any] = {
-    "max_p_level_l1_shift": 0.45,
-    "max_single_p_level_delta": 0.25,
-    "require_no_new_dead_zone": True,
-}
 
 
 @dataclass(frozen=True)
@@ -195,13 +187,6 @@ def _positive_int(raw: str) -> int:
     if value <= 0:
         raise argparse.ArgumentTypeError("必须是正整数")
     return value
-
-
-def _resolve_kernel_mode(raw: str | None) -> str:
-    cleaned = (raw or "dual_scale").strip().lower()
-    if cleaned not in VALID_KERNEL_MODES:
-        raise ValueError(f"非法 --kernel-mode {raw!r}，可选: {', '.join(VALID_KERNEL_MODES)}")
-    return cleaned
 
 
 def _resolve_timezone(name: str) -> tzinfo:
@@ -393,9 +378,7 @@ def run_scenario(
     step_minutes: int,
     seed: int,
     timezone: tzinfo,
-    kernel_mode: str = "dual_scale",
 ) -> dict[str, Any]:
-    resolved_mode = _resolve_kernel_mode(kernel_mode)
     end_ts = int((datetime.fromtimestamp(start_ts, timezone) + timedelta(days=days)).timestamp())
     step_seconds = step_minutes * 60
     event_by_ts: dict[int, list[ScenarioEvent]] = defaultdict(list)
@@ -422,7 +405,6 @@ def run_scenario(
                 cue_overrides=cue_overrides,
                 rng=random.Random(seed),
                 clock=lambda: float(start_ts),
-                state_kernel_mode=resolved_mode,
             )
             _initial_state(engine, start_ts)
             states: list[GlobalStateSnapshot] = []
@@ -457,12 +439,9 @@ def run_scenario(
 
     state_summary: dict[str, Any] = {
         "mood": _summarize_values([float(state.mood) for state in states]),
+        "mood_fast": _summarize_mood_fast_values([float(state.mood_fast) for state in states]),
+        "mood_slow": _summarize_values([float(state.mood_slow) for state in states]),
     }
-    if resolved_mode == "dual_scale":
-        state_summary["mood_fast"] = _summarize_mood_fast_values(
-            [float(state.mood_fast) for state in states]
-        )
-        state_summary["mood_slow"] = _summarize_values([float(state.mood_slow) for state in states])
     for name in ("energy", "social_battery", "satiety"):
         state_summary[name] = _summarize_values([float(getattr(state, name)) for state in states])
 
@@ -474,7 +453,7 @@ def run_scenario(
         "scenario": scenario.name,
         "description": scenario.description,
         "persona": persona,
-        "kernel_mode": resolved_mode,
+        "kernel_mode": "dual_scale",
         "start_ts": start_ts,
         "end_ts": end_ts,
         "days": days,
@@ -487,61 +466,6 @@ def run_scenario(
         "p_level_counts": {key: level_counts.get(key, 0) for key in P_LEVEL_KEYS},
         "p_level_ratio": level_ratio,
         "diagnostics": _diagnose(states, levels),
-    }
-
-
-def compare_scenario_kernels(
-    legacy_result: Mapping[str, Any],
-    dual_scale_result: Mapping[str, Any],
-    *,
-    thresholds: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """对比同一剧本在 legacy 与 dual_scale 下的 P1–P7 分布偏移、死区与档位切换差值。"""
-    active_thresholds = dict(DEFAULT_COMPARE_THRESHOLDS)
-    if thresholds is not None:
-        active_thresholds.update(thresholds)
-
-    max_l1 = float(active_thresholds["max_p_level_l1_shift"])
-    max_single = float(active_thresholds["max_single_p_level_delta"])
-    require_no_new_dead_zone = bool(active_thresholds["require_no_new_dead_zone"])
-
-    legacy_ratios = legacy_result.get("p_level_ratio", {})
-    dual_ratios = dual_scale_result.get("p_level_ratio", {})
-    p_level_ratio_delta = {
-        key: round(float(dual_ratios.get(key, 0.0)) - float(legacy_ratios.get(key, 0.0)), 4)
-        for key in P_LEVEL_KEYS
-    }
-    p_level_l1_shift = round(sum(abs(delta) for delta in p_level_ratio_delta.values()), 4)
-    transition_delta = int(dual_scale_result.get("activity_mode_transitions", 0)) - int(
-        legacy_result.get("activity_mode_transitions", 0)
-    )
-
-    failures: list[str] = []
-    dual_diags = set(dual_scale_result.get("diagnostics", ()))
-    legacy_diags = set(legacy_result.get("diagnostics", ()))
-
-    if "state_out_of_bounds_or_nan" in dual_diags:
-        failures.append("state_out_of_bounds_or_nan")
-    if p_level_l1_shift > max_l1:
-        failures.append(f"p_level_l1_shift_exceeded:{p_level_l1_shift:.4f}>{max_l1:.4f}")
-    for key, delta in p_level_ratio_delta.items():
-        if abs(delta) > max_single:
-            failures.append(f"single_p_level_delta_exceeded:{key}:{delta:+.4f}")
-    if require_no_new_dead_zone:
-        legacy_dead_zones = {d for d in legacy_diags if d.startswith("p_level_dead_zone:")}
-        dual_dead_zones = {d for d in dual_diags if d.startswith("p_level_dead_zone:")}
-        for dz in sorted(dual_dead_zones - legacy_dead_zones):
-            failures.append(f"new_dead_zone:{dz}")
-
-    return {
-        "scenario": str(dual_scale_result.get("scenario") or legacy_result.get("scenario") or ""),
-        "legacy": dict(legacy_result),
-        "dual_scale": dict(dual_scale_result),
-        "p_level_ratio_delta": p_level_ratio_delta,
-        "p_level_l1_shift": p_level_l1_shift,
-        "transition_delta": transition_delta,
-        "failures": failures,
-        "passed": len(failures) == 0,
     }
 
 
@@ -617,17 +541,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start-ts", help="起始 Unix 时间戳或 ISO-8601 时间")
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
     parser.add_argument("--timezone", default="UTC", help="IANA 时区名，例如 UTC 或 Asia/Shanghai")
-    parser.add_argument(
-        "--kernel-mode",
-        choices=VALID_KERNEL_MODES,
-        default="dual_scale",
-        help="状态内核模式：dual_scale（默认）或 legacy",
-    )
-    parser.add_argument(
-        "--compare-kernels",
-        action="store_true",
-        help="以相同剧本、天数、步长与种子对比 legacy 与 dual_scale 并执行容差门禁验收",
-    )
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     parser.add_argument(
         "--dry-run",
@@ -663,73 +576,7 @@ def main(argv: list[str] | None = None) -> int:
         tz = _resolve_timezone(args.timezone)
         start_ts = _parse_start_ts(args.start_ts, tz)
         scenario_names = _resolve_scenario_names(args.scenario or args.scenario_positional)
-        kernel_mode = _resolve_kernel_mode(args.kernel_mode)
         preset = _resolve_persona_preset(args.persona)
-
-        if args.compare_kernels:
-            thresholds = dict(DEFAULT_COMPARE_THRESHOLDS)
-            comparisons: list[dict[str, Any]] = []
-            for index, name in enumerate(scenario_names):
-                scenario_seed = args.seed + index
-                legacy_res = run_scenario(
-                    SCENARIOS[name],
-                    persona=preset.preset_id,
-                    knobs=preset.knobs,
-                    cue_overrides=preset.cue_overrides,
-                    start_ts=start_ts,
-                    days=args.days,
-                    step_minutes=args.step_minutes,
-                    seed=scenario_seed,
-                    timezone=tz,
-                    kernel_mode="legacy",
-                )
-                dual_res = run_scenario(
-                    SCENARIOS[name],
-                    persona=preset.preset_id,
-                    knobs=preset.knobs,
-                    cue_overrides=preset.cue_overrides,
-                    start_ts=start_ts,
-                    days=args.days,
-                    step_minutes=args.step_minutes,
-                    seed=scenario_seed,
-                    timezone=tz,
-                    kernel_mode="dual_scale",
-                )
-                comparisons.append(
-                    compare_scenario_kernels(legacy_res, dual_res, thresholds=thresholds)
-                )
-
-            all_passed = all(bool(item["passed"]) for item in comparisons)
-            compare_payload = {
-                "schema_version": 2,
-                "mode": "compare_kernels",
-                "persona": preset.preset_id,
-                "timezone": args.timezone,
-                "seed": args.seed,
-                "days": args.days,
-                "step_minutes": args.step_minutes,
-                "thresholds": thresholds,
-                "comparisons": comparisons,
-                "passed": all_passed,
-            }
-            if args.json:
-                json.dump(compare_payload, sys.stdout, ensure_ascii=False, indent=2)
-                sys.stdout.write("\n")
-            else:
-                print(
-                    f"mode=compare_kernels persona={preset.preset_id} timezone={args.timezone} "
-                    f"seed={args.seed} days={args.days} step_minutes={args.step_minutes} "
-                    f"passed={all_passed}"
-                )
-                for item in comparisons:
-                    failures_str = ",".join(item["failures"]) if item["failures"] else "none"
-                    print(
-                        f"[{item['scenario']}] passed={item['passed']} "
-                        f"l1_shift={item['p_level_l1_shift']:.4f} "
-                        f"transition_delta={item['transition_delta']:+d} "
-                        f"failures={failures_str}"
-                    )
-            return 0 if all_passed else 2
 
         results = [
             run_scenario(
@@ -742,7 +589,6 @@ def main(argv: list[str] | None = None) -> int:
                 step_minutes=args.step_minutes,
                 seed=args.seed + index,
                 timezone=tz,
-                kernel_mode=kernel_mode,
             )
             for index, name in enumerate(scenario_names)
         ]
@@ -762,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write("\n")
         return 0
     print(
-        f"persona={preset.preset_id} kernel_mode={kernel_mode} "
+        f"persona={preset.preset_id} kernel_mode=dual_scale "
         f"timezone={args.timezone} seed={args.seed}"
     )
     for result in results:

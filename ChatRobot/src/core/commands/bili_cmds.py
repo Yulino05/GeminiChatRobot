@@ -233,8 +233,7 @@ class BilibiliCommandsMixin:
             except Exception:
                 cred_status = "读取异常"
 
-            cfg_risk_mode = str(getattr(self.cfg, "risk_kernel_mode", "shadow") or "shadow")
-            risk_line = f"{cfg_risk_mode}（未挂载外设）"
+            risk_line = "核心（未挂载外设）"
             quota_line = "未挂载外设"
             cb_line = "未挂载外设"
             if bili_adapter is not None:
@@ -242,22 +241,13 @@ class BilibiliCommandsMixin:
                 if callable(get_snap):
                     snap = get_snap()
                     risk_line = (
-                        f"{snap.risk_kernel_mode}（今日核心配额 已用 "
+                        f"核心（今日核心配额 已用 "
                         f"{snap.daily_quota_used}/{snap.daily_quota_limit}，余 {snap.daily_quota_remaining}）"
                     )
-                    if snap.risk_kernel_mode == "active":
-                        quota_line = (
-                            f"小时余 {snap.hour_remaining}/{snap.hour_limit} | "
-                            f"日余 {snap.daily_quota_remaining}/{snap.daily_quota_limit}"
-                        )
-                    else:
-                        rl = getattr(bili_adapter, "rate_limiter", None)
-                        if rl is not None and hasattr(rl, "quota_summary"):
-                            q = rl.quota_summary()
-                            quota_line = (
-                                f"小时余 {q['remaining_hour']}/{q['max_hour']} | "
-                                f"日余 {q['remaining_day']}/{q['max_day']}"
-                            )
+                    quota_line = (
+                        f"小时余 {snap.hour_remaining}/{snap.hour_limit} | "
+                        f"日余 {snap.daily_quota_remaining}/{snap.daily_quota_limit}"
+                    )
                     if snap.breaker_open:
                         cb_line = f"熔断只读中（剩余 {snap.breaker_remaining_seconds}s）"
                     else:

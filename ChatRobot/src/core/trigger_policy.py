@@ -302,12 +302,7 @@ class TriggerPolicy:
                 attn_score = act.score
 
             global_attention = getattr(b, "global_attention", None)
-            if (
-                global_attention is not None
-                and getattr(b.cfg, "state_kernel_mode", "dual_scale") == "dual_scale"
-                and not is_direct_signal
-                and not meme_auto_trigger
-            ):
+            if global_attention is not None and not is_direct_signal and not meme_auto_trigger:
                 mod = global_attention.compute_modulation(msg.session_id)
                 eff_prob = max(0.0, min(1.0, eff_prob * mod.prob_multiplier))
                 delay_multiplier = mod.delay_multiplier

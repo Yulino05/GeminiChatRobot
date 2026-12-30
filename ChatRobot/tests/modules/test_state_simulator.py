@@ -1,4 +1,4 @@
-"""离线状态仿真器与 v0.6.3 双尺度内核对比验收单元测试。"""
+"""离线状态仿真器单元测试。"""
 
 from __future__ import annotations
 
@@ -13,9 +13,7 @@ from unittest.mock import patch
 import tools.simulate_state as simulate_state
 from tools.simulate_state import (
     ACTIVITY_MODES,
-    DEFAULT_COMPARE_THRESHOLDS,
     _resolve_persona_preset,
-    compare_scenario_kernels,
     main,
 )
 
@@ -97,6 +95,10 @@ class TestStateSimulator(unittest.TestCase):
                 },
             )
             self.assertEqual(set(item["p_level_ratio"]), {f"P{i}" for i in range(1, 8)})
+            fast_stats = item["state_distribution"]["mood_fast"]
+            self.assertGreaterEqual(fast_stats["min"], -20.0)
+            self.assertLessEqual(fast_stats["max"], 20.0)
+            self.assertEqual(sum(fast_stats["distribution"].values()), item["sample_count"])
         self.assertLess(
             by_name["group_spam"]["state_distribution"]["energy"]["min"],
             by_name["balanced_chat"]["state_distribution"]["energy"]["min"],
@@ -107,154 +109,11 @@ class TestStateSimulator(unittest.TestCase):
         )
         self.assertFalse(simulator_runtime.exists())
 
-    def test_kernel_mode_legacy_vs_dual_scale_fields_and_compat(self) -> None:
-        base_args = [
-            "--persona",
-            str(FIXTURE_PERSONA_PATH),
-            "--scenario",
-            "group_spam",
-            "--days",
-            "2",
-            "--step-minutes",
-            "30",
-            "--start-ts",
-            "2026-01-01T00:00:00Z",
-            "--seed",
-            "42",
-            "--timezone",
-            "Asia/Shanghai",
-            "--json",
-        ]
-        legacy_stream = io.StringIO()
-        with redirect_stdout(legacy_stream):
-            self.assertEqual(main([*base_args, "--kernel-mode", "legacy"]), 0)
-        legacy_payload = json.loads(legacy_stream.getvalue())
-        self.assertEqual(legacy_payload["schema_version"], 1)
-        legacy_item = legacy_payload["results"][0]
-        self.assertEqual(legacy_item["kernel_mode"], "legacy")
-        self.assertEqual(
-            set(legacy_item["state_distribution"]),
-            {"mood", "energy", "social_battery", "satiety"},
-        )
-        self.assertEqual(set(legacy_item["activity_mode_counts"]), set(ACTIVITY_MODES))
-        self.assertIsInstance(legacy_item["activity_mode_transitions"], int)
-
-        dual_stream = io.StringIO()
-        with redirect_stdout(dual_stream):
-            self.assertEqual(main([*base_args, "--kernel-mode", "dual_scale"]), 0)
-        dual_payload = json.loads(dual_stream.getvalue())
-        self.assertEqual(dual_payload["schema_version"], 1)
-        dual_item = dual_payload["results"][0]
-        self.assertEqual(dual_item["kernel_mode"], "dual_scale")
-        self.assertEqual(
-            set(dual_item["state_distribution"]),
-            {"mood", "mood_fast", "mood_slow", "energy", "social_battery", "satiety"},
-        )
-        fast_stats = dual_item["state_distribution"]["mood_fast"]
-        self.assertGreaterEqual(fast_stats["min"], -20.0)
-        self.assertLessEqual(fast_stats["max"], 20.0)
-        self.assertEqual(sum(fast_stats["distribution"].values()), dual_item["sample_count"])
-
-    def test_compare_kernels_7_days_schema_v2_passes_and_reduces_or_matches_transitions(
-        self,
-    ) -> None:
-        stream = io.StringIO()
-        with redirect_stdout(stream):
-            rc = main(
-                [
-                    "--persona",
-                    str(FIXTURE_PERSONA_PATH),
-                    "--compare-kernels",
-                    "--days",
-                    "7",
-                    "--step-minutes",
-                    "30",
-                    "--start-ts",
-                    "2026-01-01T00:00:00Z",
-                    "--seed",
-                    "42",
-                    "--timezone",
-                    "Asia/Shanghai",
-                    "--dry-run",
-                    "--json",
-                ]
-            )
-        self.assertEqual(rc, 0)
-        payload = json.loads(stream.getvalue())
-        self.assertEqual(payload["schema_version"], 2)
-        self.assertEqual(payload["mode"], "compare_kernels")
-        self.assertEqual(payload["persona"], FIXTURE_PERSONA_ID)
-        self.assertEqual(payload["days"], 7)
-        self.assertEqual(payload["step_minutes"], 30)
-        self.assertEqual(payload["thresholds"], DEFAULT_COMPARE_THRESHOLDS)
-        self.assertTrue(payload["passed"])
-        comparisons = payload["comparisons"]
-        self.assertEqual(len(comparisons), 4)
-        for comp in comparisons:
-            self.assertTrue(comp["passed"], f"{comp['scenario']} 失败: {comp['failures']}")
-            self.assertEqual(comp["failures"], [])
-            self.assertLessEqual(
-                comp["p_level_l1_shift"], DEFAULT_COMPARE_THRESHOLDS["max_p_level_l1_shift"]
-            )
-            for delta in comp["p_level_ratio_delta"].values():
-                self.assertLessEqual(
-                    abs(delta), DEFAULT_COMPARE_THRESHOLDS["max_single_p_level_delta"]
-                )
-            # 施密特迟滞切换次数不劣于旧单阈值内核（transition_delta <= 0）
-            self.assertLessEqual(comp["transition_delta"], 0)
-            self.assertNotIn("state_out_of_bounds_or_nan", comp["dual_scale"]["diagnostics"])
-
-    def test_compare_kernels_failure_paths_return_exit_code_2(self) -> None:
-        # 1) 容差超限 -> 退出码 2 且 passed == False
-        out_stream = io.StringIO()
-        with (
-            patch.dict(
-                simulate_state.DEFAULT_COMPARE_THRESHOLDS,
-                {"max_p_level_l1_shift": 0.0, "max_single_p_level_delta": 0.0},
-            ),
-            redirect_stdout(out_stream),
-        ):
-            rc = main(
-                [
-                    "--persona",
-                    str(FIXTURE_PERSONA_PATH),
-                    "--compare-kernels",
-                    "--scenario",
-                    "group_spam",
-                    "--days",
-                    "2",
-                    "--start-ts",
-                    "2026-01-01T00:00:00Z",
-                    "--json",
-                ]
-            )
-        self.assertEqual(rc, 2)
-        failed_payload = json.loads(out_stream.getvalue())
-        self.assertFalse(failed_payload["passed"])
-        self.assertGreater(len(failed_payload["comparisons"][0]["failures"]), 0)
-
-        # 2) 新增死区 -> passed == False
-        synthetic_comp = compare_scenario_kernels(
-            {
-                "scenario": "balanced_chat",
-                "p_level_ratio": {f"P{i}": (1.0 if i == 7 else 0.0) for i in range(1, 8)},
-                "activity_mode_transitions": 4,
-                "diagnostics": ["none"],
-            },
-            {
-                "scenario": "balanced_chat",
-                "p_level_ratio": {f"P{i}": (1.0 if i == 7 else 0.0) for i in range(1, 8)},
-                "activity_mode_transitions": 2,
-                "diagnostics": ["p_level_dead_zone:P7"],
-            },
-        )
-        self.assertFalse(synthetic_comp["passed"])
-        self.assertIn("new_dead_zone:p_level_dead_zone:P7", synthetic_comp["failures"])
-
-        # 3) 非法参数或缺失人设 -> 退出码 2
+    def test_retired_kernel_flags_and_missing_persona_return_exit_code_2(self) -> None:
         err_stream = io.StringIO()
         with redirect_stderr(err_stream):
-            self.assertEqual(main(["--kernel-mode", "invalid_kernel"]), 2)
+            self.assertEqual(main(["--kernel-mode", "dual_scale"]), 2)
+            self.assertEqual(main(["--compare-kernels"]), 2)
             self.assertEqual(main(["--persona", "non_existent_persona_xyz", "--json"]), 2)
 
     def test_persona_preview_is_read_only(self) -> None:

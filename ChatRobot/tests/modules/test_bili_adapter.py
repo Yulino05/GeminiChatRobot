@@ -333,61 +333,65 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
             auth.save_credentials(
                 BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="888999")
             )
+            memory = MemoryStore(root / "memory.db")
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_http_handler)
+                ) as http_client:
+                    bili_client = BilibiliClient(auth=auth, http_client=http_client)
+                    adapter = BilibiliAdapter(
+                        cfg,
+                        brain=object(),
+                        client=bili_client,
+                        auth=auth,
+                        runtime_state_repo=memory.runtime_state,
+                        on_risk_alert=lambda msg: alerts.append(msg),
+                        send_delay_range=(0.0, 0.0),
+                    )
+                    adapter._pending_reply_meta["777001"] = {
+                        "oid": 987654,
+                        "root": 777001,
+                        "parent": 777001,
+                        "sender_mid": "555001",
+                    }
 
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(_http_handler)
-            ) as http_client:
-                bili_client = BilibiliClient(auth=auth, http_client=http_client)
-                adapter = BilibiliAdapter(
-                    cfg,
-                    brain=object(),
-                    client=bili_client,
-                    auth=auth,
-                    on_risk_alert=lambda msg: alerts.append(msg),
-                    send_delay_range=(0.0, 0.0),
-                )
-                adapter._pending_reply_meta["777001"] = {
-                    "oid": 987654,
-                    "root": 777001,
-                    "parent": 777001,
-                    "sender_mid": "555001",
-                }
+                    # BILI_DRY_RUN=false 下首次 send_text 先入队待审并发送脱敏审批通知，不直接请求发评 API
+                    r1 = await adapter.send_text(
+                        target_id="987654",
+                        text="测试回复",
+                        is_private=False,
+                        reply_message_id=777001,
+                    )
+                    self.assertIsNone(r1)
+                    self.assertEqual(post_attempts, 0)
+                    self.assertFalse(adapter.circuit_breaker.is_open())
+                    pending = adapter.list_pending_approvals()
+                    self.assertEqual(len(pending), 1)
+                    self.assertEqual(len(alerts), 1)
+                    self.assertIn(pending[0].approval_id, alerts[0])
+                    self.assertNotIn("555001", alerts[0])
 
-                # BILI_DRY_RUN=false 下首次 send_text 先入队待审并发送脱敏审批通知，不直接请求发评 API
-                r1 = await adapter.send_text(
-                    target_id="987654",
-                    text="测试回复",
-                    is_private=False,
-                    reply_message_id=777001,
-                )
-                self.assertIsNone(r1)
-                self.assertEqual(post_attempts, 0)
-                self.assertFalse(adapter.circuit_breaker.is_open())
-                pending = adapter.list_pending_approvals()
-                self.assertEqual(len(pending), 1)
-                self.assertEqual(len(alerts), 1)
-                self.assertIn(pending[0].approval_id, alerts[0])
-                self.assertNotIn("555001", alerts[0])
+                    # 主人审批通过后真实调用发评 API，遭遇 HTTP 412 -> 立即熔断 6 小时并触发主人告警
+                    approve_res = await adapter.approve_pending_comment(pending[0].approval_id)
+                    self.assertFalse(approve_res.ok)
+                    self.assertEqual(approve_res.status, "http_412")
+                    self.assertEqual(post_attempts, 1)
+                    self.assertTrue(adapter.circuit_breaker.is_open())
+                    self.assertEqual(len(alerts), 2)
+                    self.assertIn("412", alerts[1])
 
-                # 主人审批通过后真实调用发评 API，遭遇 HTTP 412 -> 立即熔断 6 小时并触发主人告警
-                approve_res = await adapter.approve_pending_comment(pending[0].approval_id)
-                self.assertFalse(approve_res.ok)
-                self.assertEqual(approve_res.status, "http_412")
-                self.assertEqual(post_attempts, 1)
-                self.assertTrue(adapter.circuit_breaker.is_open())
-                self.assertEqual(len(alerts), 2)
-                self.assertIn("412", alerts[1])
-
-                # 熔断期间再次调用 send_text 直接在入队前拦截，绝不再入队或发起 HTTP 请求
-                r2 = await adapter.send_text(
-                    target_id="987654",
-                    text="熔断期间不应发出",
-                    is_private=False,
-                    reply_message_id=777001,
-                )
-                self.assertIsNone(r2)
-                self.assertEqual(post_attempts, 1)
-                self.assertEqual(adapter.list_pending_approvals(), [])
+                    # 熔断期间再次调用 send_text 直接在入队前拦截，绝不再入队或发起 HTTP 请求
+                    r2 = await adapter.send_text(
+                        target_id="987654",
+                        text="熔断期间不应发出",
+                        is_private=False,
+                        reply_message_id=777001,
+                    )
+                    self.assertIsNone(r2)
+                    self.assertEqual(post_attempts, 1)
+                    self.assertEqual(adapter.list_pending_approvals(), [])
+            finally:
+                memory.close()
 
     async def test_tier2_images_passthrough_in_video_watcher_skill(self) -> None:
         captured: dict[str, Any] = {}
@@ -501,59 +505,64 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                 def register_adapter(self, adapter: Any) -> None:
                     return None
 
-            adapter = BilibiliAdapter(
-                cfg,
-                _Brain(),
-                client=_Client(),
-                auth=auth,
-                rate_limiter=SlidingWindowRateLimiter(
-                    RateLimitConfig(
-                        min_global_interval_seconds=0,
-                        max_per_hour=1,
-                        max_per_day=1,
-                        per_user_cooldown_seconds=0,
-                        per_user_max_per_day=0,
-                        per_target_max_per_day=0,
-                        per_thread_max_total=0,
-                    )
-                ),
-                send_delay_range=(0.0, 0.0),
-            )
-            adapter._pending_reply_meta["1"] = {
-                "oid": 123,
-                "root": 1,
-                "parent": 1,
-                "sender_mid": "1",
-            }
-            adapter._pending_reply_meta["2"] = {
-                "oid": 123,
-                "root": 2,
-                "parent": 2,
-                "sender_mid": "2",
-            }
-            enqueue_results = await asyncio.gather(
-                adapter.send_text(
-                    target_id="123", text="one", is_private=False, reply_message_id=1
-                ),
-                adapter.send_text(
-                    target_id="123", text="two", is_private=False, reply_message_id=2
-                ),
-            )
-            self.assertEqual(enqueue_results, [None, None])
-            self.assertEqual(calls, 0)
-            pending = adapter.list_pending_approvals()
-            self.assertEqual(len(pending), 2)
+            memory = MemoryStore(root / "memory.db")
+            try:
+                adapter = BilibiliAdapter(
+                    cfg,
+                    _Brain(),
+                    client=_Client(),
+                    auth=auth,
+                    runtime_state_repo=memory.runtime_state,
+                    rate_limiter=SlidingWindowRateLimiter(
+                        RateLimitConfig(
+                            min_global_interval_seconds=0,
+                            max_per_hour=1,
+                            max_per_day=1,
+                            per_user_cooldown_seconds=0,
+                            per_user_max_per_day=0,
+                            per_target_max_per_day=0,
+                            per_thread_max_total=0,
+                        )
+                    ),
+                    send_delay_range=(0.0, 0.0),
+                )
+                adapter._pending_reply_meta["1"] = {
+                    "oid": 123,
+                    "root": 1,
+                    "parent": 1,
+                    "sender_mid": "1",
+                }
+                adapter._pending_reply_meta["2"] = {
+                    "oid": 123,
+                    "root": 2,
+                    "parent": 2,
+                    "sender_mid": "2",
+                }
+                enqueue_results = await asyncio.gather(
+                    adapter.send_text(
+                        target_id="123", text="one", is_private=False, reply_message_id=1
+                    ),
+                    adapter.send_text(
+                        target_id="123", text="two", is_private=False, reply_message_id=2
+                    ),
+                )
+                self.assertEqual(enqueue_results, [None, None])
+                self.assertEqual(calls, 0)
+                pending = adapter.list_pending_approvals()
+                self.assertEqual(len(pending), 2)
 
-            approve_results = await asyncio.gather(
-                adapter.approve_pending_comment(pending[0].approval_id),
-                adapter.approve_pending_comment(pending[1].approval_id),
-            )
-            self.assertEqual(calls, 1)
-            self.assertEqual(sum(result.ok for result in approve_results), 1)
-            self.assertEqual(
-                sum(result.status == "rate_limited" for result in approve_results),
-                1,
-            )
+                approve_results = await asyncio.gather(
+                    adapter.approve_pending_comment(pending[0].approval_id),
+                    adapter.approve_pending_comment(pending[1].approval_id),
+                )
+                self.assertEqual(calls, 1)
+                self.assertEqual(sum(result.ok for result in approve_results), 1)
+                self.assertEqual(
+                    sum(result.status == "rate_limited" for result in approve_results),
+                    1,
+                )
+            finally:
+                memory.close()
 
     async def test_watched_video_proactive_share_locked_to_qq_owner_dm_with_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:

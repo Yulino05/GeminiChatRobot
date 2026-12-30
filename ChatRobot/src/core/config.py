@@ -23,8 +23,6 @@ from core.config_values import (
     _parse_llm_provider,
     _parse_qq_adapter_impl,
     _parse_reply_verbosity,
-    _parse_risk_kernel_mode,
-    _parse_state_kernel_mode,
     _parse_str_list,
     _parse_thinking_level,
     _parse_user_id_set,
@@ -257,7 +255,6 @@ class Settings:
     persona_lore_time_cooldown_sec: float = 1800.0
     enable_satiety: bool = True
     satiety_decay_per_hour: float = 4.0
-    state_kernel_mode: str = "dual_scale"
     enable_video_watcher: bool = True
     enable_bilibili_adapter: bool = False
     bili_comment_mode: str = "at_only"
@@ -280,7 +277,6 @@ class Settings:
     bili_auto_browse_startup_grace_seconds: int = 1800
     bili_approval_ttl_seconds: int = 21600
     bili_provocation_threshold: float = 0.6
-    risk_kernel_mode: str = "shadow"
     sticker_reply_probability: float = 0.35
     catchphrase_probability: float = 0.06
     kb_auto_search: bool = True
@@ -376,7 +372,6 @@ class Settings:
             bili_auto_browse_startup_grace_seconds=self.bili_auto_browse_startup_grace_seconds,
             bili_approval_ttl_seconds=self.bili_approval_ttl_seconds,
             bili_provocation_threshold=self.bili_provocation_threshold,
-            risk_kernel_mode=self.risk_kernel_mode,
             enable_bili_hot_comment_collection=self.enable_bili_hot_comment_collection,
             bili_hot_comment_ttl_days=self.bili_hot_comment_ttl_days,
         )
@@ -818,10 +813,6 @@ class Settings:
             min_val=0.0,
             max_val=50.0,
         )
-        self.state_kernel_mode = _parse_state_kernel_mode(
-            env.get("STATE_KERNEL_MODE", ""),
-            fallback=self.state_kernel_mode,
-        )
         self.enable_video_watcher = _parse_bool(env.get("ENABLE_VIDEO_WATCHER", ""), default=True)
         raw_bili_mode = env.get("BILI_COMMENT_MODE", "at_only").strip().lower()
         self.bili_comment_mode = (
@@ -923,10 +914,6 @@ class Settings:
             field_name="BILI_PROVOCATION_THRESHOLD",
             min_val=0.1,
             max_val=1.0,
-        )
-        self.risk_kernel_mode = _parse_risk_kernel_mode(
-            env.get("RISK_KERNEL_MODE", ""),
-            fallback=self.risk_kernel_mode,
         )
         self.sticker_reply_probability = _safe_float(
             env.get("STICKER_REPLY_PROBABILITY", ""),

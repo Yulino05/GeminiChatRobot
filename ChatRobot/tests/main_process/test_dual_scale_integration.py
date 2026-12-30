@@ -80,7 +80,6 @@ class TestDualScaleIntegration(unittest.TestCase):
             personas_dir=FIXTURE_PERSONAS_DIR,
         )
         cfg.active_instance_id = FIXTURE_INSTANCE_ID
-        cfg.state_kernel_mode = "dual_scale"
         cfg.allowed_groups = {"qq:group:100001", "qq:group:200002"}
         cfg.allowed_private_users = {"qq:user:10001"}
         cfg.owner_users = {"qq:user:10001"}
@@ -104,8 +103,8 @@ class TestDualScaleIntegration(unittest.TestCase):
         brain = BotBrain(cfg)
         return brain, cfg
 
-    def test_cross_session_attention_modulation_legacy_switch_and_privacy(self) -> None:
-        """串联验证：A 群热聊提高全局注意力 -> B 群非直呼降频增延且零泄露 -> 直呼/命令/主人私聊不阻断 -> legacy 跳过调制。"""
+    def test_cross_session_attention_modulation_and_privacy(self) -> None:
+        """串联验证：A 群热聊提高全局注意力 -> B 群非直呼降频增延且零泄露 -> 直呼/命令/主人私聊不阻断。"""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             brain: BotBrain | None = None
@@ -212,28 +211,7 @@ class TestDualScaleIntegration(unittest.TestCase):
                         self.assertLess(mod_decision.eff_prob, base_decision.eff_prob)
                         self.assertGreater(mod_decision.debounce_delay, 1.0)
 
-                        # 4. STATE_KERNEL_MODE=legacy 时跳过全局注意力调制
-                        cfg.state_kernel_mode = "legacy"
-                        brain._sync_reloaded_config()
-                        legacy_decision = brain._trigger_policy.decide_group_trigger(
-                            msg=group_b_ambient,
-                            adapter=adapter,
-                            meme_hits=[],
-                            meme_auto_trigger=False,
-                            is_direct_signal=False,
-                            is_reply_to_bot=False,
-                            debounce_delay=1.0,
-                        )
-                        self.assertAlmostEqual(
-                            legacy_decision.eff_prob, base_decision.eff_prob, places=6
-                        )
-                        self.assertAlmostEqual(legacy_decision.debounce_delay, 1.0, places=6)
-
-                        # 切回 dual_scale
-                        cfg.state_kernel_mode = "dual_scale"
-                        brain._sync_reloaded_config()
-
-                        # 5. B 群直呼绝不被阻断或拉长延迟，且 Prompt 零跨群泄露、固定前缀字节一致
+                        # 4. B 群直呼绝不被阻断或拉长延迟，且 Prompt 零跨群泄露、固定前缀字节一致
                         direct_decision = brain._trigger_policy.decide_group_trigger(
                             msg=IncomingMessage(
                                 platform="qq",

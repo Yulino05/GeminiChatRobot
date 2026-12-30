@@ -508,7 +508,7 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                         await brain.commands.handle(_ctx("暮暮 /B站状态", uid="qq:user:10001"))
                     )
                     self.assertIn("UID=888999", replies[-1])
-                    self.assertIn("风控内核：shadow", replies[-1])
+                    self.assertIn("风控内核：核心", replies[-1])
                     self.assertIn("今日核心配额 已用 0/15", replies[-1])
                     self.assertNotIn("SECRET_SESS", replies[-1])
 
@@ -525,9 +525,7 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertTrue(cfg.bili_dry_run)
 
-                    # 热切 RISK_KERNEL_MODE=active 后，/B站只读 与 /B站恢复 同步读写持久化运行态并镜像 circuit_breaker
-                    cfg.update_env_key("RISK_KERNEL_MODE", "active")
-                    self.assertEqual(cfg.risk_kernel_mode, "active")
+                    # /B站只读 与 /B站恢复 同步读写持久化运行态并镜像 circuit_breaker
                     self.assertTrue(
                         await brain.commands.handle(_ctx("暮暮 /B站只读", uid="qq:user:10001"))
                     )
@@ -543,7 +541,7 @@ class TestPhase4AutoBrowseAndPhase5Commands(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(
                         await brain.commands.handle(_ctx("暮暮 /B站状态", uid="qq:user:10001"))
                     )
-                    self.assertIn("风控内核：active", replies[-1])
+                    self.assertIn("风控内核：核心", replies[-1])
                     self.assertIn("熔断只读中（剩余", replies[-1])
 
                     self.assertTrue(

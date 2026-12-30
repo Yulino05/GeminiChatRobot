@@ -22,11 +22,16 @@ from typing import Any
 
 from core.identifiers import SessionId, extract_raw_id, normalize_external_message_id
 from core.memory.models import TimelineEvent
+from core.memory.runtime_state_store import (
+    OutboundIntent,
+    OutboundIntentStatus,
+    RuntimeStateRepository,
+)
 from core.memory.timeline_store import TimelineRepository
 from core.persona.instance_manager import PresetData
 from core.persona.state import StateEngine
 from core.persona.state_math import PhysicalSignal, is_in_sleep_hours
-from core.protocol import AdapterCapabilities, PlatformAdapter
+from core.protocol import AdapterCapabilities, ChannelAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +88,7 @@ class LifecycleScheduler:
         "hunger_nudge",
     )
     HUNGER_PROACTIVE_THRESHOLD: float = 25.0
+    PROACTIVE_INTENT_PREFIX: str = "proactive:mat:"
 
     def __init__(
         self,
@@ -95,6 +101,7 @@ class LifecycleScheduler:
         rng: random.Random | None = None,
         error_cooldown_seconds: int = 300,
         enable_satiety: bool = True,
+        runtime_state_repo: RuntimeStateRepository | None = None,
     ) -> None:
         self.state_engine = state_engine
         self.timeline = timeline
@@ -105,6 +112,65 @@ class LifecycleScheduler:
         self._error_cooldown_seconds = max(0, int(error_cooldown_seconds))
         self._last_error_ts: int = 0
         self.enable_satiety: bool = bool(enable_satiety)
+        self._runtime_state_repo = runtime_state_repo
+        if self._runtime_state_repo is not None:
+            self.recover_pending_intents()
+
+    @classmethod
+    def _material_intent_prefix(cls, material_id: int) -> str:
+        return f"{cls.PROACTIVE_INTENT_PREFIX}{material_id}:try:"
+
+    @classmethod
+    def _material_intent_key(cls, material_id: int, attempt: int) -> str:
+        return f"{cls.PROACTIVE_INTENT_PREFIX}{material_id}:try:{attempt}"
+
+    def recover_pending_intents(self, now_ts: int | None = None) -> list[OutboundIntent]:
+        """重启恢复：仅将本调度器遗留的 `proactive:mat:*` pending 意图转为 aborted，不触碰其他平台记录。"""
+        repo = self._runtime_state_repo
+        if repo is None:
+            return []
+        pending = repo.list_outbound_intents(
+            status=OutboundIntentStatus.PENDING,
+            limit=500,
+        )
+        aborted: list[OutboundIntent] = []
+        for item in pending:
+            if not item.intent_key.startswith(self.PROACTIVE_INTENT_PREFIX):
+                continue
+            aborted.append(
+                repo.mark_outbound_aborted(
+                    item.intent_key,
+                    error_category="crash_uncertain",
+                    now_ts=now_ts,
+                )
+            )
+        if aborted:
+            logger.warning(
+                "主动分享重启恢复：已将 %d 条未收尾的 pending 出站意图标记为 aborted 以防重发",
+                len(aborted),
+            )
+        return aborted
+
+    def _blocked_material_ids(self, target_session_id: SessionId | None) -> set[int]:
+        repo = self._runtime_state_repo
+        if repo is None or not target_session_id:
+            return set()
+        blocked_statuses = {
+            OutboundIntentStatus.PENDING,
+            OutboundIntentStatus.SENT,
+            OutboundIntentStatus.ABORTED,
+        }
+        blocked: set[int] = set()
+        for item in repo.list_outbound_intents(session_id=target_session_id, limit=500):
+            if item.status not in blocked_statuses:
+                continue
+            if not item.intent_key.startswith(self.PROACTIVE_INTENT_PREFIX):
+                continue
+            rest = item.intent_key[len(self.PROACTIVE_INTENT_PREFIX) :]
+            mat_part = rest.split(":", 1)[0]
+            if mat_part.isdigit():
+                blocked.add(int(mat_part))
+        return blocked
 
     def on_user_reply(self, now_ts: int | None = None) -> None:
         """收到用户回复时清零连续被忽略计数。"""
@@ -119,6 +185,7 @@ class LifecycleScheduler:
         last_chat_ts: int,
         local_hour: int | None = None,
         is_muted: bool = False,
+        target_session_id: SessionId | None = None,
     ) -> tuple[bool, str, list[TimelineEvent]]:
         """执行主动分享前的全部 7 项本地 0 Token 硬门禁（对 owner_dm 一律不放宽）。"""
         if not capabilities.supports_proactive:
@@ -154,6 +221,8 @@ class LifecycleScheduler:
             local_hour=local_hour,
         )
 
+        blocked_ids = self._blocked_material_ids(target_session_id)
+
         # 当天存在未分享的 hunger_nudge 时，本轮评估仅将其单独交给 LLM（不与其他素材竞争）
         dt_day = datetime.fromtimestamp(now_ts)
         day_start = int(dt_day.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
@@ -165,17 +234,21 @@ class LifecycleScheduler:
                 event_types=("hunger_nudge",),
                 since_ts=day_start,
             )
-            if ev.timestamp <= day_end
+            if ev.timestamp <= day_end and ev.id not in blocked_ids
         ]
         if today_unshared_hunger:
             return True, "", [today_unshared_hunger[0]]
 
         # 抽取近期（72 小时内）未分享素材；池空直接 0 Token 退出
-        materials = self.timeline.get_unshared_events(
-            limit=5,
-            event_types=self.SHAREABLE_EVENT_TYPES,
-            since_ts=now_ts - 72 * 3600,
-        )
+        materials = [
+            ev
+            for ev in self.timeline.get_unshared_events(
+                limit=5,
+                event_types=self.SHAREABLE_EVENT_TYPES,
+                since_ts=now_ts - 72 * 3600,
+            )
+            if ev.id not in blocked_ids
+        ]
         if not materials:
             return False, "empty_material_pool", []
 
@@ -253,7 +326,7 @@ class LifecycleScheduler:
     async def evaluate_and_maybe_send(
         self,
         *,
-        adapter: PlatformAdapter,
+        adapter: ChannelAdapter,
         target_session_id: SessionId,
         last_chat_ts: int,
         now_ts: int | None = None,
@@ -285,6 +358,7 @@ class LifecycleScheduler:
             last_chat_ts=last_chat_ts,
             local_hour=hour,
             is_muted=is_muted,
+            target_session_id=target_session_id,
         )
         if not ok:
             return ProactiveDecision(sent=False, blocked_reason=reason)
@@ -392,6 +466,53 @@ class LifecycleScheduler:
             else:
                 final_text = short_rec[:120]
 
+        claimed_intent_key: str | None = None
+        repo = self._runtime_state_repo
+        if repo is not None:
+            mat_prefix = self._material_intent_prefix(chosen_event.id)
+            existing_intents = [
+                it
+                for it in repo.list_outbound_intents(
+                    platform=adapter.platform_name,
+                    session_id=target_session_id,
+                    limit=500,
+                )
+                if it.intent_key.startswith(mat_prefix)
+            ]
+            if any(
+                it.status
+                in {
+                    OutboundIntentStatus.PENDING,
+                    OutboundIntentStatus.SENT,
+                    OutboundIntentStatus.ABORTED,
+                }
+                for it in existing_intents
+            ):
+                return ProactiveDecision(
+                    sent=False,
+                    blocked_reason="outbound_intent_blocked",
+                    hook_quality=hook_quality,
+                    material_id=str(chosen_event.id),
+                    llm_called=True,
+                )
+            attempt_num = len(existing_intents) + 1
+            candidate_key = self._material_intent_key(chosen_event.id, attempt_num)
+            claim = repo.claim_outbound_intent(
+                intent_key=candidate_key,
+                platform=adapter.platform_name,
+                session_id=target_session_id,
+                now_ts=ts,
+            )
+            if not claim.claimed:
+                return ProactiveDecision(
+                    sent=False,
+                    blocked_reason="outbound_intent_conflict",
+                    hook_quality=hook_quality,
+                    material_id=str(chosen_event.id),
+                    llm_called=True,
+                )
+            claimed_intent_key = candidate_key
+
         try:
             sent_message_id = await adapter.send_text(
                 target_id=extract_raw_id(target_session_id),
@@ -399,6 +520,12 @@ class LifecycleScheduler:
                 is_private=True,
             )
         except Exception as exc:
+            if repo is not None and claimed_intent_key is not None:
+                repo.mark_outbound_failed(
+                    claimed_intent_key,
+                    error_category="send_error",
+                    now_ts=ts,
+                )
             logger.warning(
                 "主动分享发送异常，保持素材未分享且不推进状态 (session=%s, material_id=%s): %s",
                 target_session_id,
@@ -419,6 +546,12 @@ class LifecycleScheduler:
             normalized_sent_id = None
 
         if not normalized_sent_id:
+            if repo is not None and claimed_intent_key is not None:
+                repo.mark_outbound_failed(
+                    claimed_intent_key,
+                    error_category="send_failed",
+                    now_ts=ts,
+                )
             logger.warning(
                 "主动分享发送未返回有效消息 ID，保持素材未分享且不推进状态 (session=%s, material_id=%s, result=%r)",
                 target_session_id,
@@ -431,6 +564,13 @@ class LifecycleScheduler:
                 hook_quality=hook_quality,
                 material_id=str(chosen_event.id),
                 llm_called=True,
+            )
+
+        if repo is not None and claimed_intent_key is not None:
+            repo.mark_outbound_sent(
+                claimed_intent_key,
+                external_ref=normalized_sent_id,
+                now_ts=ts,
             )
 
         # 持久化防重 + 写入 proactive_share 时间线 + 递增连续未回复计数

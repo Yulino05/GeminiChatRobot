@@ -18,7 +18,7 @@ ChatRobot/
 ├── instances/<id>/        # 运行期实例数据（只读 id_snapshot.md + memory.db + knowledge/auto_learned/）
 ├── prompts/               # 通用提示词与词典模板（热加载；严禁硬编码心理学术语、// 注释与手写 JSON 样例）
 ├── stickers/              # 表情包情绪分桶图库（14 日常桶 + `_` 前缀 0 Token 规则触发桶，支持 `low_` 0.25x 降权）
-├── tools/                 # 离线/运维 CLI（bili_login.py / reseal_persona.py / dev_cli.py / ml_data_audit.py / muai_supervisor.py / alpha_panel/）
+├── tools/                 # 离线/运维 CLI（bili_login.py / reseal_persona.py / dev_cli.py / ml_data_audit.py / simulate_state.py / eval_replay.py / verify_offline.py / muai_supervisor.py / alpha_panel/）
 ├── logs/                  # 三分流日志（bot.log 7天主业务 / error.log 14天告警 / http.log 3天网络；单测隔离不落盘）
 └── src/
     ├── core/              # 核心大脑与领域层（严禁直接 import integrations/* 或具体平台适配器）
@@ -34,6 +34,7 @@ ChatRobot/
     │   ├── config_values.py   # 纯配置值对象与环境变量解析
     │   ├── commands/          # 斜杠指令路由包（handler / memory_cmds / admin_cmds / bili_cmds，公开渠道一律跳过）
     │   ├── config.py          # 热重载配置 + update_env_key() 原子写回
+    │   ├── pacing.py          # 纯确定性群聊/私聊插话节奏与延迟计算（0 Token）
     │   ├── listening_window.py# 群聊动态监听窗口（0 Token，仅作用于非公开群聊）
     │   ├── persona/           # MUAI 单一生命体：state.py / state_math.py / cue_renderer.py / interests.py / reflection.py / lifecycle.py
     │   ├── simulation/        # 纯确定性公域风控与仿真内核（reducer.py / provocation.py / attention.py / sleep_consolidation.py，严禁导入 adapters/* 或 integrations/*）
@@ -66,10 +67,10 @@ ChatRobot/
 6. **公开渠道物理隔离与单向隐私膜（`AdapterCapabilities.is_public_channel=True`）**：
    - `BotBrain` 必须跳过斜杠指令、群聊动作（复读/表情包）、AI 工具与拆气泡；
    - 上下文读取统一经 `core/memory/privacy_membrane.py`（`PrivacyMembrane`）按 `ChannelProfile.memory_read_scope` 裁剪：`PUBLIC_READONLY` 路径对所有私域表（`user_profiles`、`user_relations`、`owner_memories`、`deep_memories`、`prospective_notes`、`relation_state`）执行零查询、零注入，态势短句仅限 `P3 / P5 / P7` 中性池；公域经历回流复用 `self_timeline`（`sanitized_source_platform="public"`）；`relation_state` 仅由纯本地确定性规则更新且物理禁止公域写入；已入 `memory_tombstones` 的内容在查询、候选入队与 P1 休眠巩固中均禁止复活。
-   - 通用公开渠道路径始终禁止主动发评。v0.5.7 的 B 站公开互动若启用，只能由 B 站专用适配器触发，并同时满足显式互动模式、视频或用户白名单、线程归属、`BILI_DRY_RUN=false` 的人工审批、限流和 412 熔断。该路径不得调用通用公开渠道的主动发评能力。
+   - 通用公开渠道路径始终禁止主动发评。v0.5.7 的 B 站公开互动若启用，只能由 B 站专用适配器触发，并同时满足显式互动模式、视频或用户白名单、线程归属、`BILI_DRY_RUN=false` 的人工审批、核心 `reduce_risk_state` + `scope_runtime_state` 唯一风控决策、细粒度附加护栏和 412 熔断；所有非 dry-run 且缺少 `runtime_state_repo` 的实弹路径统一 fail-closed 拒绝发送。该路径不得调用通用公开渠道的主动发评能力。
    - 运行遥测与数据轨 D2 B 站热评被动采集（`core/telemetry.py`）均默认关闭（0 目录/0 文件创建），开启后仅落盘脱敏特征/加盐哈希或脱敏热评并按 TTL 自动清理，写入失败静默降级且 D2 严禁发起额外网络请求。
 7. **全局单一状态机与边界不对称**：
-   - `mood`、`mood_fast`、`mood_slow`、`energy`、`social_battery`、`satiety` 与中文四档 `activity_mode`（`activity_mode_since`）统一由 `core/persona/state.py` 的 `StateEngine` 管理（`global_state id=1`，schema v7）；默认 `STATE_KERNEL_MODE=dual_scale` 使用快慢双尺度情绪稳态方程与施密特迟滞双阈值，`mood` 作为只由 `StateEngine` 写入的派生缓存列（保留 `legacy` 热回退开关至 v0.7.0 清理）。后台元数据更新必须使用窄字段原子更新方法，严禁整行读改写覆盖实时水位或推进 `updated_at`；后台判断精力/休眠前，必须先调用 `state_engine.advance_time(..., update_last_active=False)` 结算自然恢复。
+   - `mood`、`mood_fast`、`mood_slow`、`energy`、`social_battery`、`satiety` 与中文四档 `activity_mode`（`activity_mode_since`）统一由 `core/persona/state.py` 的 `StateEngine` 管理（`global_state id=1`，v7 引入、当前 schema v8）；`StateEngine` 唯一使用快慢双尺度情绪稳态方程与施密特迟滞双阈值，`mood` 作为只由 `StateEngine` 写入的派生缓存列。后台元数据更新必须使用窄字段原子更新方法，严禁整行读改写覆盖实时水位或推进 `updated_at`；后台判断精力/休眠前，必须先调用 `state_engine.advance_time(..., update_last_active=False)` 结算自然恢复。
    - 纯内存全局注意力 `core/simulation/attention.py`（`GlobalAttentionTracker`）由单锁保护且临界区内严禁 I/O 或 `await`，仅对非直呼群聊施加标量概率/延迟调制，绝不落盘、不泄露其他会话内容、不拦截指令/直呼/主人私聊。
    - 低 `social_battery` 仅对主人私聊被动回复放宽（P2）；低 `energy`/休眠期（P1）及主动分享路径一律不放宽；显式斜杠指令走确定性路由不受休眠拦截，但群聊 `/状态` 须隐藏 `owner_signal_note` 等私密字段。
    - `owner_signal_note` 仅在主人私聊触发 P6，原文不得注入动态尾部，过期后惰性清除。

@@ -98,7 +98,7 @@ class GeminiProvider:
                         types.FunctionDeclaration(
                             name=tool.name,
                             description=tool.description,
-                            parameters=_schema_to_mapping(tool.parameters),
+                            parameters=_schema_to_gemini_schema(tool.parameters),
                         )
                         for tool in request.tools
                     ]
@@ -196,6 +196,12 @@ def _schema_to_mapping(value: Any) -> dict[str, Any]:
         if isinstance(converted, Mapping):
             return dict(converted)
     return {}
+
+
+def _schema_to_gemini_schema(value: Any) -> types.Schema:
+    if isinstance(value, types.Schema):
+        return value
+    return types.Schema.model_validate(_schema_to_mapping(value))
 
 
 def _extract_text(response: Any) -> str:

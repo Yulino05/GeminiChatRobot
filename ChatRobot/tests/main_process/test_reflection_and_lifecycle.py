@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from core.config import (
     DRIFT_CHECK_PROMPT_PATH,
@@ -758,6 +759,227 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                     event_types=("proactive_share",),
                 )
                 self.assertEqual(len(proactive_events), 1)
+            finally:
+                store.close()
+
+    def test_proactive_share_outbound_intent_prevents_crash_duplicate_while_preserving_retry(
+        self,
+    ) -> None:
+        """QQ 主动分享接入 outbound_intents：明确失败可重试，发送后崩溃重启转 aborted 绝不重发，且不误伤 B 站意图。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            preset = preview_fixture_persona(root / "instances")
+            store = MemoryStore(root / "memory.db")
+            try:
+                from core.memory.runtime_state_store import OutboundIntentStatus
+
+                engine = StateEngine(
+                    store.db,
+                    knobs=preset.knobs,
+                    cue_overrides=preset.cue_overrides,
+                    rng=random.Random(17),
+                )
+                base_ts = int(datetime(2026, 12, 30, 15, 0).timestamp())
+                mat_retry = store.timeline.add_event(
+                    event_type="chat_highlight",
+                    first_person_summary="群友刚分享了超帅的机械键盘轴体测评",
+                    sanitized_source_platform="qq",
+                    timestamp=base_ts - 600,
+                )
+
+                async def fake_llm(_prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
+                    return {
+                        "hook_quality": "strong",
+                        "should_send": True,
+                        "message": "刚才看到一个超有意思的键盘测评",
+                        "material_id": str(mat_retry),
+                        "timeline_note": "主动分享了键盘测评",
+                    }
+
+                class _FlakyAdapter(_StubAdapter):
+                    def __init__(self, caps: AdapterCapabilities) -> None:
+                        super().__init__(caps)
+                        self.outcomes: list[Any] = []
+                        self.attempts: list[str] = []
+
+                    async def send_text(
+                        self,
+                        *,
+                        target_id: str,
+                        text: str,
+                        is_private: bool,
+                        reply_message_id: Any = None,
+                    ) -> str | None:
+                        self.attempts.append(text)
+                        outcome = self.outcomes.pop(0)
+                        if isinstance(outcome, Exception):
+                            raise outcome
+                        return outcome
+
+                caps = AdapterCapabilities(
+                    supports_proactive=True,
+                    proactive_window_hours=24,
+                    supports_markdown=False,
+                    is_public_channel=False,
+                )
+                adapter = _FlakyAdapter(caps)
+                adapter.outcomes = [RuntimeError("gateway_down"), None, "qq-msg-777"]
+
+                scheduler = LifecycleScheduler(
+                    state_engine=engine,
+                    timeline=store.timeline,
+                    preset=preset,
+                    prompt_path=PROACTIVE_PROMPT_PATH,
+                    llm_caller=fake_llm,
+                    rng=random.Random(17),
+                    runtime_state_repo=store.runtime_state,
+                )
+
+                # 1. 前两次明确失败 -> 记录 failed，素材保持未分享且允许重试
+                for idx, (attempt_ts, expected_reason) in enumerate(
+                    [(base_ts, "send_error"), (base_ts + 3700, "send_failed")],
+                    start=1,
+                ):
+                    st = engine.get_state()
+                    st.energy = 85.0
+                    st.social_battery = 85.0
+                    st.satiety = 80.0
+                    st.satiety_updated_at = attempt_ts
+                    st.activity_mode = "活跃"
+                    st.last_active_ts = attempt_ts
+                    engine.save_state(st)
+
+                    dec = asyncio.run(
+                        scheduler.evaluate_and_maybe_send(
+                            adapter=adapter,
+                            target_session_id="qq:dm:10001",
+                            last_chat_ts=attempt_ts - 600,
+                            now_ts=attempt_ts,
+                            local_hour=15,
+                        )
+                    )
+                    self.assertFalse(dec.sent)
+                    self.assertEqual(dec.blocked_reason, expected_reason)
+                    intent = store.runtime_state.get_outbound_intent(
+                        f"proactive:mat:{mat_retry}:try:{idx}"
+                    )
+                    self.assertIsNotNone(intent)
+                    assert intent is not None
+                    self.assertEqual(intent.status, OutboundIntentStatus.FAILED)
+
+                # 第 3 次成功 -> try:3 标记 sent 且写入 external_ref
+                ok_ts = base_ts + 7400
+                st = engine.get_state()
+                st.energy = 85.0
+                st.social_battery = 85.0
+                st.satiety = 80.0
+                st.satiety_updated_at = ok_ts
+                st.activity_mode = "活跃"
+                st.last_active_ts = ok_ts
+                engine.save_state(st)
+
+                dec_ok = asyncio.run(
+                    scheduler.evaluate_and_maybe_send(
+                        adapter=adapter,
+                        target_session_id="qq:dm:10001",
+                        last_chat_ts=ok_ts - 600,
+                        now_ts=ok_ts,
+                        local_hour=16,
+                    )
+                )
+                self.assertTrue(dec_ok.sent)
+                sent_intent = store.runtime_state.get_outbound_intent(
+                    f"proactive:mat:{mat_retry}:try:3"
+                )
+                self.assertIsNotNone(sent_intent)
+                assert sent_intent is not None
+                self.assertEqual(sent_intent.status, OutboundIntentStatus.SENT)
+                self.assertEqual(sent_intent.external_ref, "qq-msg-777")
+
+                # 2. 模拟新素材在发送后、mark_outbound_sent/mark_shared 前崩溃（遗留 pending）
+                mat_crash = store.timeline.add_event(
+                    event_type="chat_highlight",
+                    first_person_summary="刚看到一场很精彩的游戏比赛",
+                    sanitized_source_platform="qq",
+                    timestamp=ok_ts + 100,
+                )
+                crash_key = f"proactive:mat:{mat_crash}:try:1"
+                claim = store.runtime_state.claim_outbound_intent(
+                    intent_key=crash_key,
+                    platform="qq",
+                    session_id="qq:dm:10001",
+                    now_ts=ok_ts + 200,
+                )
+                self.assertTrue(claim.claimed)
+                # 同时写入一条 B 站 pending 意图，验证不会被主动分享重启恢复误伤
+                bili_claim = store.runtime_state.claim_outbound_intent(
+                    intent_key="bili:approval:99",
+                    platform="bilibili",
+                    session_id="bilibili:thread:opaque_99",
+                    now_ts=ok_ts + 200,
+                )
+                self.assertTrue(bili_claim.claimed)
+
+                # 重启：重建 LifecycleScheduler，自动将遗留 proactive pending 转为 aborted
+                llm_calls = 0
+
+                async def counting_llm(_prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
+                    nonlocal llm_calls
+                    llm_calls += 1
+                    return {
+                        "hook_quality": "strong",
+                        "should_send": True,
+                        "message": "不应被重发",
+                        "material_id": str(mat_crash),
+                    }
+
+                restarted = LifecycleScheduler(
+                    state_engine=engine,
+                    timeline=store.timeline,
+                    preset=preset,
+                    prompt_path=PROACTIVE_PROMPT_PATH,
+                    llm_caller=counting_llm,
+                    rng=random.Random(19),
+                    runtime_state_repo=store.runtime_state,
+                )
+
+                aborted_intent = store.runtime_state.get_outbound_intent(crash_key)
+                self.assertIsNotNone(aborted_intent)
+                assert aborted_intent is not None
+                self.assertEqual(aborted_intent.status, OutboundIntentStatus.ABORTED)
+                self.assertEqual(aborted_intent.error_category, "crash_uncertain")
+
+                bili_still_pending = store.runtime_state.get_outbound_intent("bili:approval:99")
+                self.assertIsNotNone(bili_still_pending)
+                assert bili_still_pending is not None
+                self.assertEqual(bili_still_pending.status, OutboundIntentStatus.PENDING)
+
+                # 重启后评估：崩溃素材被 0 Token 过滤，绝不调用 LLM 也绝不重发
+                after_restart_ts = ok_ts + 4000
+                st = engine.get_state()
+                st.energy = 85.0
+                st.social_battery = 85.0
+                st.satiety = 80.0
+                st.satiety_updated_at = after_restart_ts
+                st.activity_mode = "活跃"
+                st.last_active_ts = after_restart_ts
+                engine.save_state(st)
+
+                attempts_before = len(adapter.attempts)
+                dec_after = asyncio.run(
+                    restarted.evaluate_and_maybe_send(
+                        adapter=adapter,
+                        target_session_id="qq:dm:10001",
+                        last_chat_ts=after_restart_ts - 600,
+                        now_ts=after_restart_ts,
+                        local_hour=17,
+                    )
+                )
+                self.assertFalse(dec_after.sent)
+                self.assertEqual(dec_after.blocked_reason, "empty_material_pool")
+                self.assertFalse(dec_after.llm_called)
+                self.assertEqual(llm_calls, 0)
+                self.assertEqual(len(adapter.attempts), attempts_before)
             finally:
                 store.close()
 

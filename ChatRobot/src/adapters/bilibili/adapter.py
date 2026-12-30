@@ -3,7 +3,7 @@
 职责与边界：
 - 负责公开通知轮询、入站/出站确定性 `provocation` 引战下限拦截（严格 fail-closed）、
   `bilibili:thread:{public_token}` 会话键贯通、人工审批队列编排与实弹出站 `outbound_intents` 幂等保护；
-- 通过 `RISK_KERNEL_MODE=shadow|active` 衔接核心 `reduce_risk_state` 与 `RuntimeStateRepository`，
+- 以核心 `reduce_risk_state` 与 `RuntimeStateRepository` 作为唯一风控决策源，
   镜像同步内存 `CircuitBreaker` 并保留 `SlidingWindowRateLimiter` 进程内细粒度护栏；
 - 不负责对话认知与人格决策（统一委托 `BotBrain`），核心 SQLite 中绝不写入 B 站原生线程字段；
 - 对外入口：`DryRunCommentRecord`、`BiliSendResult`、`BiliApprovalActionResult`、
@@ -158,9 +158,8 @@ class BiliApprovalActionResult:
 
 @dataclass(frozen=True)
 class BiliRiskStatusSnapshot:
-    """B 站风控内核与细粒度配额只读状态快照（供 `/b站状态` 与诊断读取）。"""
+    """B 站核心风控与细粒度配额只读状态快照（供 `/b站状态` 与诊断读取）。"""
 
-    risk_kernel_mode: Literal["shadow", "active"]
     breaker_open: bool
     breaker_remaining_seconds: int
     daily_quota_used: int
@@ -170,8 +169,6 @@ class BiliRiskStatusSnapshot:
     hour_used: int
     hour_limit: int
     hour_remaining: int
-    shadow_compare_count: int
-    shadow_diff_count: int
 
 
 class BilibiliAdapter(PlatformAdapter):
@@ -264,8 +261,6 @@ class BilibiliAdapter(PlatformAdapter):
         )
         self._ephemeral_runtime_states: dict[SessionId, ScopeRuntimeState] = {}
         self._dry_run_runtime_states: dict[SessionId, ScopeRuntimeState] = {}
-        self._shadow_compare_count: int = 0
-        self._shadow_diff_count: int = 0
         self._on_risk_alert = on_risk_alert
         self._send_delay_range = send_delay_range
         self.max_reply_chars = max(20, int(max_reply_chars))
@@ -303,19 +298,6 @@ class BilibiliAdapter(PlatformAdapter):
     @property
     def comment_mode(self) -> str:
         return str(getattr(self.cfg, "bili_comment_mode", "at_only") or "at_only").strip().lower()
-
-    @property
-    def risk_kernel_mode(self) -> Literal["shadow", "active"]:
-        raw = str(getattr(self.cfg, "risk_kernel_mode", "shadow") or "shadow").strip().lower()
-        return "active" if raw == "active" else "shadow"
-
-    @property
-    def shadow_compare_count(self) -> int:
-        return self._shadow_compare_count
-
-    @property
-    def shadow_diff_count(self) -> int:
-        return self._shadow_diff_count
 
     def _now_wall_ts(self) -> int:
         return max(0, int(self._wall_clock()))
@@ -521,28 +503,6 @@ class BilibiliAdapter(PlatformAdapter):
         if next_thread is not None:
             self._dry_run_runtime_states[next_thread.session_id] = next_thread
 
-    def _evaluate_legacy_shared_dimensions(
-        self,
-        *,
-        cb_open: bool,
-        legacy_thread_id: str,
-        now_ts: float,
-    ) -> tuple[bool, str]:
-        """仅在核心与旧限流器共有的四个维度（熔断/全局间隔/日封顶/单楼轮次）上计算旧体系结论。"""
-        if cb_open:
-            return False, "breaker_open"
-        cfg_rl = self.rate_limiter.config
-        if cfg_rl.min_global_interval_seconds > 0 and self.rate_limiter._global_ts:
-            if (now_ts - self.rate_limiter._global_ts[-1]) < cfg_rl.min_global_interval_seconds:
-                return False, "global_cooldown"
-        if cfg_rl.max_per_day > 0 and len(self.rate_limiter._global_ts) >= cfg_rl.max_per_day:
-            return False, "daily_quota_cap"
-        thid = (legacy_thread_id or "").strip()
-        if thid and cfg_rl.per_thread_max_total > 0:
-            if self.rate_limiter._thread_counts.get(thid, 0) >= cfg_rl.per_thread_max_total:
-                return False, "thread_turn_cap"
-        return True, ""
-
     def _check_fine_grained_rate_limits(
         self,
         *,
@@ -550,7 +510,7 @@ class BilibiliAdapter(PlatformAdapter):
         target_id: str,
         now_ts: float,
     ) -> RateLimitDecision:
-        """在 active 模式下保留进程内细粒度附加护栏（小时封顶、单用户冷却/日封顶、单目标日封顶）。"""
+        """在核心风控判定后保留进程内细粒度附加护栏。"""
         summary = self.rate_limiter.quota_summary(now_ts)
         cfg_rl = self.rate_limiter.config
         if summary["max_hour"] > 0 and summary["used_hour"] >= summary["max_hour"]:
@@ -597,24 +557,15 @@ class BilibiliAdapter(PlatformAdapter):
         return RateLimitDecision(allowed=True)
 
     def _is_breaker_currently_open(self, now_ts: int) -> tuple[bool, float]:
-        if self.risk_kernel_mode == "active":
-            global_state = self._load_global_risk_state()
-            self._mirror_circuit_breaker_from_state(global_state, now_wall_ts=now_ts)
-            if global_state.breaker_open_until_ts > now_ts:
-                return True, float(global_state.breaker_open_until_ts - now_ts)
-            return False, 0.0
-        if self.circuit_breaker.is_open(float(now_ts)):
-            return True, self.circuit_breaker.remaining_seconds(float(now_ts))
+        global_state = self._load_global_risk_state()
+        self._mirror_circuit_breaker_from_state(global_state, now_wall_ts=now_ts)
+        if global_state.breaker_open_until_ts > now_ts:
+            return True, float(global_state.breaker_open_until_ts - now_ts)
         return False, 0.0
 
     def _is_missing_required_runtime_state(self, *, use_dry_run_state: bool = False) -> bool:
-        """`active` 实弹路径下缺少持久化 `runtime_state_repo` 时严格 fail-closed。"""
-        return bool(
-            self.risk_kernel_mode == "active"
-            and not self.dry_run
-            and not use_dry_run_state
-            and self.runtime_state_repo is None
-        )
+        """非 dry-run 路径缺少持久化 `runtime_state_repo` 时严格 fail-closed。"""
+        return bool(not self.dry_run and not use_dry_run_state and self.runtime_state_repo is None)
 
     def _evaluate_publish_gate(
         self,
@@ -635,7 +586,7 @@ class BilibiliAdapter(PlatformAdapter):
     ]:
         if self._is_missing_required_runtime_state(use_dry_run_state=use_dry_run_state):
             logger.warning(
-                "B 站风控 active 实弹模式缺少持久化 runtime_state_repo，按 fail-closed 拦截发布门禁 "
+                "B 站实弹模式缺少持久化 runtime_state_repo，按 fail-closed 拦截发布门禁 "
                 "(stage=%s, session=%s)",
                 stage,
                 thread_session_id,
@@ -664,41 +615,6 @@ class BilibiliAdapter(PlatformAdapter):
             now_wall_ts=now_ts,
             local_date=local_date,
         )
-
-        cb_open = self.circuit_breaker.is_open(float(now_ts))
-        rl_dec = self.rate_limiter.check(
-            user_id=user_id,
-            target_id=target_id,
-            thread_id=legacy_thread_id,
-            now_ts=float(now_ts),
-        )
-        legacy_allowed = (not cb_open) and rl_dec.allowed
-        legacy_status: Literal["", "breaker_open", "rate_limited"] = (
-            "breaker_open" if cb_open else ("" if rl_dec.allowed else "rate_limited")
-        )
-        legacy_reason = "breaker_open" if cb_open else rl_dec.reason
-
-        if self.risk_kernel_mode == "shadow":
-            legacy_shared_allowed, legacy_shared_reason = self._evaluate_legacy_shared_dimensions(
-                cb_open=cb_open,
-                legacy_thread_id=legacy_thread_id,
-                now_ts=float(now_ts),
-            )
-            self._shadow_compare_count += 1
-            if legacy_shared_allowed != core_dec.allowed:
-                self._shadow_diff_count += 1
-                logger.warning(
-                    "B 站风控影子比对差异 (stage=%s, session=%s, legacy=%s/%s, core=%s/%s, diffs=%d/%d)",
-                    stage,
-                    thread_session_id,
-                    legacy_shared_allowed,
-                    legacy_shared_reason or "ok",
-                    core_dec.allowed,
-                    core_dec.reason or "ok",
-                    self._shadow_diff_count,
-                    self._shadow_compare_count,
-                )
-            return legacy_allowed, legacy_status, legacy_reason, core_dec
 
         if not use_dry_run_state:
             self._mirror_circuit_breaker_from_state(settled_global, now_wall_ts=now_ts)
@@ -786,7 +702,7 @@ class BilibiliAdapter(PlatformAdapter):
         return decision
 
     def get_risk_status_snapshot(self, *, now_ts: int | None = None) -> BiliRiskStatusSnapshot:
-        """获取当前风控内核模式、核心持久化配额/熔断与进程内小时余量的只读汇总快照。"""
+        """获取当前核心持久化配额/熔断与进程内小时余量的只读汇总快照。"""
         ts = int(now_ts if now_ts is not None else self._now_wall_ts())
         local_date = self._local_date_for(ts)
         global_state = self._load_global_risk_state()
@@ -805,18 +721,12 @@ class BilibiliAdapter(PlatformAdapter):
             now_wall_ts=ts,
             local_date=local_date,
         )
-        mode = self.risk_kernel_mode
-        if mode == "active":
-            self._mirror_circuit_breaker_from_state(settled_global, now_wall_ts=ts)
-            breaker_open = core_dec.breaker_open
-            breaker_rem = core_dec.breaker_remaining_seconds
-        else:
-            breaker_open = self.circuit_breaker.is_open(float(ts))
-            breaker_rem = int(round(self.circuit_breaker.remaining_seconds(float(ts))))
+        self._mirror_circuit_breaker_from_state(settled_global, now_wall_ts=ts)
+        breaker_open = core_dec.breaker_open
+        breaker_rem = core_dec.breaker_remaining_seconds
 
         q = self.rate_limiter.quota_summary(float(ts))
         return BiliRiskStatusSnapshot(
-            risk_kernel_mode=mode,
             breaker_open=breaker_open,
             breaker_remaining_seconds=breaker_rem,
             daily_quota_used=core_dec.daily_quota_used,
@@ -826,8 +736,6 @@ class BilibiliAdapter(PlatformAdapter):
             hour_used=q["used_hour"],
             hour_limit=q["max_hour"],
             hour_remaining=q["remaining_hour"],
-            shadow_compare_count=self._shadow_compare_count,
-            shadow_diff_count=self._shadow_diff_count,
         )
 
     @property
@@ -1717,17 +1625,16 @@ class BilibiliAdapter(PlatformAdapter):
             intent_claimed = False
             if not self.dry_run:
                 if self.runtime_state_repo is None:
-                    if self.risk_kernel_mode == "active":
-                        logger.warning(
-                            "B 站风控 active 实弹模式缺少持久化 runtime_state_repo，跳过发评 (id=%s)",
-                            item.approval_id,
-                        )
-                        return BiliApprovalActionResult(
-                            ok=False,
-                            status="failed",
-                            approval_id=item.approval_id,
-                            item_status="pending",
-                        )
+                    logger.warning(
+                        "B 站实弹模式缺少持久化 runtime_state_repo，跳过发评 (id=%s)",
+                        item.approval_id,
+                    )
+                    return BiliApprovalActionResult(
+                        ok=False,
+                        status="failed",
+                        approval_id=item.approval_id,
+                        item_status="pending",
+                    )
                 else:
                     claim = self.runtime_state_repo.claim_outbound_intent(
                         intent_key=intent_key,
@@ -1790,14 +1697,8 @@ class BilibiliAdapter(PlatformAdapter):
                         error_category="network_error",
                         now_ts=ts,
                     )
-                if self.risk_kernel_mode == "active":
-                    self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
-                    exc_tripped = bool(exc_dec.breaker_open and not was_breaker_open)
-                else:
-                    exc_tripped = self.circuit_breaker.record_failure(
-                        reason=type(exc).__name__,
-                        now_ts=float(ts),
-                    )
+                self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+                exc_tripped = bool(exc_dec.breaker_open and not was_breaker_open)
                 if exc_tripped:
                     self._risk_alert_message = (
                         f"【B 站外设风控熔断告警】发评接口连续网络异常（{type(exc).__name__}），"
@@ -1842,10 +1743,7 @@ class BilibiliAdapter(PlatformAdapter):
                         external_ref=external_ref,
                         now_ts=ts,
                     )
-                if self.risk_kernel_mode == "active":
-                    self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
-                else:
-                    self.circuit_breaker.record_success()
+                self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
                 self.rate_limiter.record(
                     user_id=item.sender_mid,
                     target_id=str(item.oid),
@@ -1929,18 +1827,11 @@ class BilibiliAdapter(PlatformAdapter):
                     error_category=error_category,
                     now_ts=ts,
                 )
-            if self.risk_kernel_mode == "active":
-                self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
-                tripped = bool(
-                    fail_dec.breaker_open
-                    and (not was_breaker_open or ev_kind is RuntimeEventKind.RISK_BLOCKED)
-                )
-            else:
-                tripped = self.circuit_breaker.record_failure(
-                    error_code=err_code,
-                    reason=fail_reason_str,
-                    now_ts=float(ts),
-                )
+            self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+            tripped = bool(
+                fail_dec.breaker_open
+                and (not was_breaker_open or ev_kind is RuntimeEventKind.RISK_BLOCKED)
+            )
             logger.warning(
                 "B 站发评失败 (oid=%d, http=%d, code=%d, msg=%s, tripped=%s)",
                 item.oid,

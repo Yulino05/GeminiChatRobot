@@ -13,8 +13,7 @@ from datetime import datetime
 from core.identifiers import SessionId, UserId
 
 # === 状态机与护栏常数 ===
-# 情绪与社交电量向基线回弹的半衰期（秒，约 2 小时，落于 1–3 小时区间）
-MOOD_REBOUND_HALF_LIFE_SECONDS: float = 7200.0
+# 社交电量向基线回弹的半衰期（秒，约 2 小时，落于 1–3 小时区间）
 SOCIAL_REBOUND_HALF_LIFE_SECONDS: float = 7200.0
 # 单群时间窗限幅窗口长度（秒，20 分钟，落于 15–30 分钟区间）
 GROUP_WINDOW_SECONDS: int = 1200
