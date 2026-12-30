@@ -1,360 +1,244 @@
-# MUAI 主路线图（v0.6.5 基线 → v1.0.0）
+# MUAI 主路线图（v0.7.0 基线 → v1.0.0）
 
-> **文档定位**：v0.7.0 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、冻结决策、修订依据与延后/砍掉清单只在本文定义；独立支线计划与历史草案均以本文为准。R1–R5、中文 Encoder/N-gram/GBDT 方案及两个版本接缝均已在本文记录。
-> **基线**：**v0.6.5（schema v8，v0.6.4 核心 + 挂机前 P0-1 / P1-1 / P1-6 补丁 + Local Alpha 本地常驻与本机控制面板外围工具层）**，2026-12-29。
-> **执行规则**：每个版本施工前，按 `docs/AGENTS_PLAN_STANDARD.md` 在 `docs/updatePlans/` 另起 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/`。执行前必须先通读根目录 `AGENTS.md`。
-> **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜🔭 当前实机观察门禁｜📋 规划中（未施工，任何描述都不代表现状）。
+> **文档定位**：v0.7.0 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
+> **当前基线**：**v0.7.0（Soma / 灵枢，schema v8）**，2026-12-31 按「航道 B（数字生命底座 + 本地轻量感知两件套 + 可插拔多模态感官）」完成路线图重组。
+> **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
+> **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.6.5）
+## 一、已完成基线（✅ v0.6.1 – v0.7.0）
 
-实现细节以 `docs/UPDATELOG.md` 与归档施工书为准，本文不再复述。
+实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
-| 版本 | 主线 | schema | 归档施工书 |
-| :--- | :--- | :--- | :--- |
-| v0.6.1 | v0.6.0 遗留问题、有序增量迁移框架、`feed`/`thread` 会话类型、`ChannelProfile`、B 站实弹人工审批 | v5 | `docs/archive/v0.6.1_foundation_plan.md` |
-| v0.6.2 | 最小 Reducer、`scope_runtime_state`、`outbound_intents`、B 站切换 `thread` 会话、确定性 provocation 下限、数据轨 D1 | v6 | `docs/archive/v0.6.2_public_risk_kernel_plan.md` |
+| 版本 | 主线 | schema | 归档施工书 / 留证 |
+| :--- | :--- | :---: | :--- |
+| v0.6.1 | v0.6.0 遗留清理、有序增量迁移框架、`feed`/`thread` 会话类型、`ChannelProfile`、B 站实弹人工审批 | v5 | `docs/archive/v0.6.1_foundation_plan.md` |
+| v0.6.2 | 最小 Reducer、`scope_runtime_state`、`outbound_intents`、B 站 `thread` 会话、确定性 `provocation` 下限、D1 只读数据盘点 | v6 | `docs/archive/v0.6.2_public_risk_kernel_plan.md` |
 | v0.6.3 | 快慢双尺度情绪、施密特迟滞驱动中文四档 `activity_mode`、内存 `GlobalAttentionTracker` | v7 | `docs/archive/v0.6.3_dual_scale_state_plan.md` |
-| v0.6.4 | `PrivacyMembrane`、活体记忆五表、`summaries` 覆盖区间、P1 分批巩固、默认关闭遥测与 D2 热评被动采集 | v8 | `docs/archive/v0.6.4_privacy_memory_plan.md` |
-| v0.6.5 | Local Alpha 独立 Supervisor、无黑框启动器与计划任务、可复用 IPC/CLI/MCP 薄客户端、「星光陪伴」本机控制面板与全链路演练（纯外围工具层，核心零侵入） | v8（不变） | `docs/archive/v0.6.5_local_alpha_supervisor_plan.md` |
+| v0.6.4 | `PrivacyMembrane`、活体记忆五表、`summaries` 覆盖区间、P1 分批巩固、默认关闭遥测与 D2 热评采集（后续已废弃） | v8 | `docs/archive/v0.6.4_privacy_memory_plan.md` |
+| v0.6.5 | Local Alpha 独立 Supervisor、无黑框启动器与计划任务、IPC/CLI/MCP 薄客户端、「星光陪伴」本机控制面板（核心零侵入） | v8（不变） | `docs/archive/v0.6.5_local_alpha_supervisor_plan.md` |
+| v0.7.0 | Soma（灵枢）收口：退役 `shadow`/`legacy` 过渡分支与开关、补齐 P1 巩固并发/迁移演练/回归门禁、补齐 QQ 主动分享 `outbound_intents` 防崩溃重发、清零全仓 `mypy` 与 Layer 0/平台常量耦合 | v8（不变） | `docs/archive/v0.7.0_soma_cleanup_plan.md` / `docs/release/v0.7.0_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
-旧草案中的以下写法与实际实现不符，全仓以本节为准：
-
-| 主题 | 旧草案写法 | 真实实现（v0.6.4） | 依据 |
-| :--- | :--- | :--- | :--- |
-| `global_state` v7 新增列 | `mood_fast`、`mood_slow`、`resource_mode`、`resource_mode_since` | 仅 `mood_fast`、`mood_slow`、`activity_mode_since`；迟滞直接驱动中文四档 `activity_mode`，不存在第二套资源枚举 | `migrations.py` v7 步骤；`persona/state.py` |
-| `summaries` v8 变更 | 水位、模型、提示词、内容哈希、状态等审计列 | 仅新增 `covered_start_id` / `covered_end_id`（可空，历史行不回填），**无内容哈希列** | `migrations.py` v8 步骤 |
-| 候选记忆审批状态 | `pending_review` | `needs_approval`（`memory_candidates.status ∈ {pending, needs_approval, promoted, rejected, expired}`） | `migrations.py`；`living_memory_store.py`；`sleep_consolidation.py` |
-| 公域会话 ID | `bili:feed` / `bili:comment` | `{platform}:feed:{name}` / `{platform}:thread:{opaque_key}`，平台前缀 `bilibili` | `core/identifiers.py` |
-| 数据轨排期 | D3–D5 排在 v0.6.3 – v0.7.0 之前 | D3–D5 不阻塞 v0.7.0，作为 v0.7.4 开训前的独立离线数据轨（见第七章） | 本文 |
-
-### 1.2 挂机前安全/可靠性补丁护栏（✅ 已封口，后续版本不得回退）
-
-| 编号 | 底线 | 回归测试 |
+| 主题 | 真实实现（v0.7.0） | 依据 |
 | :--- | :--- | :--- |
-| P0-1 | 主动分享只有在 `adapter.send_text()` 成功返回非空外部消息 ID 后，才推进 `mark_shared`、写入 `proactive_share`、递增 `consecutive_ignored`；发送失败或异常时素材保持可重试 | `tests/main_process/test_reflection_and_lifecycle.py` |
-| P1-1 | `MemoryRecallAction` 在入口按 `ActionContext.is_public_channel` 与 `derive_channel_profile()` / `PUBLIC_READONLY` 口径 fail-closed，`recall_member` / `search_memory` / `search_knowledge` 在公域零私域查询 | `tests/modules/test_memory_recall.py` |
-| P1-6 | B 站所有 `BILI_DRY_RUN=false` 实弹发评路径中，若缺失 `runtime_state_repo`，发布门禁与审批发评路径统一 fail-closed 强制拒绝调用 `post_comment`（不回退临时内存状态、不跳过 `outbound_intents` 预占） | `tests/modules/test_bili_risk_kernel.py` |
+| `global_state` 情绪与模式列 | `mood_fast`、`mood_slow`、`activity_mode_since`；迟滞直接驱动中文四档 `activity_mode`，无第二套资源枚举 | `migrations.py` v7；`persona/state.py` |
+| `summaries` 覆盖列 | `covered_start_id` / `covered_end_id`（可空，历史行不回填），无内容哈希列 | `migrations.py` v8 |
+| 候选记忆审批状态 | `memory_candidates.status ∈ {pending, needs_approval, promoted, rejected, expired}` | `living_memory_store.py` |
+| 公域会话 ID | `{platform}:feed:{name}` / `{platform}:thread:{opaque_key}`，平台前缀 `bilibili` | `core/identifiers.py` |
+| Layer 0 通用协议设施 | 凭证/只读执行器位于 `src/integrations/common/`，与 `adapters/common/` 物理分离 | `tests/modules/test_architecture_contracts.py` |
+
+### 1.2 安全与可靠性底线护栏（✅ 已封口，后续版本不得回退）
+
+| 编号 | 底线 | 回归守卫 |
+| :--- | :--- | :--- |
+| P0-1 | 主动分享只有在 `adapter.send_text()` 返回非空外部消息 ID 后才推进 `mark_shared` 与 `consecutive_ignored`，且经 `outbound_intents` 预占防止发送后崩溃重发；显式发送失败释放重试 | `tests/main_process/test_reflection_and_lifecycle.py` |
+| P1-1 | `MemoryRecallAction` 在公域按 `ActionContext.is_public_channel` 与 `PUBLIC_READONLY` fail-closed，零私域查询 | `tests/modules/test_memory_recall.py` |
+| P1-5 | `sleep_consolidation` 按单条事务提交，不长期阻塞主链路并发写入，中断续跑幂等且墓碑永不复活 | `tests/main_process/test_sleep_consolidation_concurrency.py` |
+| P1-6 | B 站非 dry-run 实弹路径缺失 `runtime_state_repo` 统一 fail-closed 拒发 | `tests/modules/test_bili_risk_kernel.py` |
 
 ---
 
-## 二、冻结决策与延后/砍掉清单
+## 二、目标架构蓝图（航道 B：四层外边界 + `core/` 内部四段认知插槽）
 
-### 2.1 冻结决策（沿用，不再重新讨论）
+外层四层单向依赖（`core` / `integrations` / `adapters` / `tools`）保持不变并由自动化守卫锁死；面向「数字生命底座、多模态感官与多 Agent 长期并行」，`v0.7.1 – v0.7.2` 将 `core/` 内部从“大总管硬编码串行”演进为**单向四段认知插槽**：
 
-1. **公域会话 ID**：`{platform}:feed:{name}`、`{platform}:thread:{opaque_key}`；`opaque_key` 由适配器随机分配，不得是 `oid`/`rpid`，不含冒号；`bilibili:group:<oid>` 为只读历史格式。
-2. **B 站风控退避**：保留「连续 2 次失败熔断 6 小时」，截止时间持久化于 `scope_runtime_state`。
-3. **`relation_state` 边界**：只存「机器人 ↔ 某用户」确定性数值关系，本地规则更新、不调用 LLM、公域物理禁写；与 `user_profiles`（LLM 文本档案）、`user_relations`（群友间文本关系）分开。
-4. **MLP 不是 Soma 的前置条件**：先用规则跑通内核，模型等数据与评测就绪再上；MLP-A 开训不以「线上遥测攒够条数」为门槛。
-5. **新实现先转发、观察一个版本后再删旧实现**；安全闸门一律 fail-closed。
-6. **schema 规则**：每个 schema 版本只属于一个发布版本；升级前自动 `backup()`；库版本高于代码版本拒绝启动；回滚只走「备份恢复 + 回退代码」，不提供降级脚本。
+```mermaid
+flowchart TD
+  S["外设与多端感官层\nQQ · B站 · Desktop 桌面端 · 未来语音/屏幕/新 IM"] -->|统一 InboundEvent| P1
+  P1["① 感知层 Perception Pipeline\n生成不可变 PerceptionFrame\n（清洗文本/多模态信号 + 隐私膜 + 关系快照）\n插槽：规则特征 / bge-small-zh / RapidOCR / 未来外置感官"] --> P2
+  P2["② 认知演化层 Cognition Kernel\n纯领域器官订阅 PerceptionFrame，零依赖 BotBrain 私有属性\n插槽：双尺度状态 / 活体记忆生产 / 8维情绪味道 / 公域风控 Reducer"] --> P3
+  P3["③ 表达规划层 Expression Layer\n跨来源上下文去重 + ExpressionPlanner 唯一出口\n生成不可变 ExpressionPlan（篇幅/体感/情绪味道/动态尾部）"] --> P4
+  P4["④ 模型与执行层 Execution Layer\n100% 供应商无关 Provider 组合层 + 能力门禁 Actions + outbound_intents 出站"]
+```
 
-### 2.2 延后与砍掉清单（不得借合并或施工加回）
-
-| 项目 | 处理 | 理由 |
-| :--- | :--- | :--- |
-| MLP-B（本地节奏调制头） | v0.7.5 受控试验，默认关闭 | 标签噪声较高，必须有界调制、规则回退和 shadow 观察 |
-| `MemoryScorer`、在线有界残差 | 延后到 v1.0 之后 | 依赖 MLP 体系与长期反馈数据 |
-| `context_windows` 表 | 砍掉（改 debug 日志或采样） | 写放大、无消费方 |
-| `public_experience_log` | 砍掉 | 与 `self_timeline` 及 B 站线程存储重复 |
-| 监听窗口与社交瞬态落盘（含 `scope_simulation_state`） | 砍掉 | 现有契约规定监听状态不落盘 |
-| `summaries` 模型/提示词/状态审计列 | 砍掉（只保留覆盖区间两列；内容哈希仅在 v0.8.0 评估） | 自动滚动摘要不存在 |
-| 正交四区域、15 个事件枚举 | 收缩为 Reducer 最小集合 | 监听与安全区域已有实现 |
-| 微信/抖音空壳适配器、`semi_open_*`、Adapter 模板预留 | 等对应平台单独立项 | 不为假想平台写空壳 |
-| Web 看板 | 改为可选（只绑回环地址并强制鉴权） | 避免公网暴露 |
+- `BotBrain` 瘦身成极薄的生命周期与阶段编排骨架，逐步清零协作者对 `self._brain` 私有属性的白盒直取。
+- 任何新器官（活体记忆、拟真情绪、本地感知插件、未来桌面/语音感官）均挂载到对应标准插槽，避免多 Agent 在 `brain.py` / `reply_pipeline.py` 中心枢纽频繁冲突。
 
 ---
 
-## 三、版本总览
+## 三、冻结决策与明确砍掉/延后清单
+
+### 3.1 冻结决策（沿用，不再重新讨论）
+
+1. **公域会话 ID**：`{platform}:feed:{name}`、`{platform}:thread:{opaque_key}`；`opaque_key` 由适配器随机分配，不得是 `oid`/`rpid`，不含冒号；`bilibili:group:<oid>` 仅作只读历史格式。
+2. **B 站风控退避**：保留「连续 2 次失败熔断 6 小时」，截止时间持久化于 `scope_runtime_state`；公域引战拦截继续由已落地的 `provocation.py` 确定性词表 + 核心 Reducer 兜底。
+3. **`relation_state` 边界**：仅存「机器人 ↔ 某用户」确定性数值关系，本地规则更新、零 LLM、公域物理禁写；与 `user_profiles`、`user_relations` 分离。
+4. **本地轻量模型资源硬红线**：所有本地 ONNX 感知插件必须属于**可选依赖组**，默认运行不强制下载模型或安装 ONNX Runtime；运行时强制 **1–2 CPU 线程上限 + 懒加载 + 空闲卸载 + 超时熔断**，缺失、损坏或超时必须静默回退纯规则路径，不阻塞主对话。
+5. **安全闸门一律 fail-closed**；`tools/muai_*`、`alpha_panel` 与 `Desktop/` 仅限 `127.0.0.1` 回环鉴权通信，绝不直连业务 SQLite。
+6. **Schema 规则**：每个 schema 版本只归属一个发布版本；升级前自动 `sqlite3.Connection.backup()`；库版本高于代码版本拒绝启动；回滚只走「备份恢复 + 回退代码」，不提供降级脚本。
+
+### 3.2 明确砍掉与外置延后清单（不得借施工私自加回）
+
+| 项目 | 处置 | 理由 |
+| :--- | :--- | :--- |
+| **MLP-A（自训语境分类头）与 MLP-B（自训节奏调制头）** | **正式砍掉** | 公域引战已由 `provocation.py` 确定性词表与核心风控兜底，节奏由 `pacing.py` 控制；不再为低频引战与高噪标签维护自训炼丹链 |
+| **重型训练数据轨 D3–D6**（脱敏导出、教师标注、人工金标、插话反馈训练） | **正式砍掉** | 随 MLP-A/B 一并取消；**D1**（`tools/ml_data_audit.py`）保留作离线只读数据库体检工具；**D2**（`ENABLE_BILI_HOT_COMMENT_COLLECTION`）标记废弃并在 `v0.7.2` 顺手清理 |
+| **重型多模态常驻化**（`SenseVoice-Small`、`CLIP`、`Reranker`、本地 LLM） | **不常驻主核心，留作外部可插拔槽位** | 避免主进程内存/CPU 膨胀：本地 LLM 直接复用 `openai_compat` Provider 槽位外接；语音/无字幕内录、纯无文字打游戏伴玩、记忆破千条后重排等均按需通过外置服务或可选扩展接入；视频高能画面按需走「稀疏关键帧 → 云端视觉」 |
+| `MemoryScorer`、在线有界残差 | 延后到 v1.0 之后 | 优先把确定性记忆闭环与轻量语义召回做扎实 |
+| `context_windows`、`public_experience_log`、`scope_simulation_state` | 砍掉 | 写放大、语义重复或违反监听瞬态不落盘契约 |
+| `summaries` 模型/提示词/状态审计列 | 砍掉 | 仅保留 `covered_start_id` / `covered_end_id` 覆盖区间 |
+| 微信/抖音空壳适配器、`semi_open_*` | 砍掉 | 不为假想平台写空壳，待真实接入时独立按适配器契约立项 |
+
+---
+
+## 四、版本总览（v0.7.1 → v1.0.0）
 
 ```mermaid
 flowchart LR
-  B0["v0.6.5 基线 schema v8"] --> OBS["实机观察门禁"]
-  OBS --> E["v0.7.0 Soma 发布门禁"]
-  E --> F["v0.7.1 长跑与预算 schema v9"]
-  F --> G["v0.7.2 模型故障切换"]
-  F --> H["v0.7.3 活体记忆闭环 + 上下文减法"]
-  H --> I["v0.7.4 MLP-A + 中文 Encoder"]
-  I --> M["v0.7.5 MLP-B 节奏试验"]
-  DT["数据轨 D3-D5 离线并行"] -.开训前置.-> I
-  D6["数据轨 D6"] -.训练前置.-> M
-  G --> J["v0.8.0 主人治理与防注入"]
-  H --> J
-  M --> J
-  J --> K["v0.9.0 自托管与契约冻结"]
-  K --> L["v1.0.0 发布判定"]
+  B0["v0.7.0 Soma 基线\nschema v8"] --> V71["v0.7.1\n长跑底座 + 运行态解耦\nschema v9"]
+  V71 --> V72["v0.7.2\n四段认知管线 + Provider 组合层\n+ 清理 D2"]
+  V72 --> V73["v0.7.3\n活体记忆完整闭环\n（纯规则生产/减法/审批/删除传播）"]
+  V73 --> V74["v0.7.4\n本地轻量感知两件套\n（bge-small-zh + RapidOCR）"]
+  V74 --> V75["v0.7.5\n8维拟真情绪味道 + 能力门禁\nschema v10"]
+  V75 --> V80["v0.8.0\n独立 Desktop/ 载体\n+ 感官插件边界与首期桌面感知"]
+  V80 --> V90["v0.9.0\n自托管、隐私审计与契约冻结"]
+  V90 --> V100["v1.0.0\n纯验证发布判定"]
 ```
 
-| 版本 | 状态 | 主线 | schema |
-| :--- | :--- | :--- | :--- |
-| v0.6.5 → v0.7.0 | ✅ | 受控真机观察与留证（合并归档于 `docs/release/v0.7.0_release_report.md`，含 B 站实弹观察例外与维护者特批） | v8（不变） |
-| v0.7.0 | ✅ | Soma（灵枢）：已退役 `shadow`/`legacy` 过渡分支与对应配置键，完成并发补测、迁移演练、回归门禁与离线留证（归档施工书 `docs/archive/v0.7.0_soma_cleanup_plan.md`） | v8（不变） |
-| v0.7.1 | 📋 | 重启连续性收尾、独立 Token 预算、`doctor`、B 站 429 分类 | **v9** |
-| v0.7.2 | 📋 | Provider 组合层与能力矩阵 | 不变 |
-| v0.7.3 | 📋 | 活体记忆生产闭环、needs_approval 有界候选、跨来源上下文去重、情绪与篇幅联动 | 不变 |
-| v0.7.4 | 📋 | MLP-A 训练、影子运行与转正、可选中文 Encoder、Linear + 字符 N-gram 降级层 | 不变 |
-| v0.7.5 | 📋 | 本地 MLP-B 节奏调制试验、D6 反馈评测、LightGBM 离线对照 | 不变 |
-| v0.8.0 | 📋 | 主人看板、删除传播、防注入与能力门禁、自动联网搜索、回归指标 | 视需要 **v10** |
-| v0.9.0 | 📋 | Docker/Linux 部署、代码与数据分离、备份恢复回滚、核心契约冻结 | 不变（冻结） |
-| v1.0.0 | 📋 | 只做验证的发布判定 | 不变 |
-
-数据轨 D3–D5 与 v0.7.1 – v0.7.3 并行，D6 与 v0.7.1–v0.7.5 并行，只新增离线工具和脱敏遥测字段，不改既有 schema。独立支线（第十一章）不依赖新 schema，但必须遵守本文登记的依赖窗口。
+| 版本 | 状态 | 定位与主线 | schema |
+| :--- | :---: | :--- | :---: |
+| **v0.7.0** | ✅ | Soma（灵枢）收口与发布留证 | v8（当前） |
+| **v0.7.1** | 📋 | 长跑底座（独立 Token 预算、重启连续性、`doctor`、B 站 429）+ `BotBrain` 4 协作者运行态收口 | **v9** |
+| **v0.7.2** | 📋 | 内核四段认知管线定型（`PerceptionFrame` / `ExpressionPlanner` / 4 阶段插槽）+ 模型无关 Provider 组合层 + 清理废弃 D2 | 不变 |
+| **v0.7.3** | 📋 | 活体记忆完整闭环（纯规则生产、上下文减法、主人私聊审批、完整墓碑删除传播） | 不变 |
+| **v0.7.4** | 📋 | 本地轻量感知两件套可选插件（`bge-small-zh` INT8 + `RapidOCR` PP-OCRv4 Mobile INT8） | 不变 |
+| **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
+| **v0.8.0** | 📋 | 独立 `Desktop/` 生命载体 + 标准感官/插件边界（G4）+ 桌面看屏报错/看番字幕感知 + 预留重型多模态槽位 + 按需运行时治理 | 视需要 |
+| **v0.9.0** | 📋 | Docker/Linux 自托管、代码数据分离、隐私扫描器、轻量模型校验清单、核心契约冻结 | 冻结 |
+| **v1.0.0** | 📋 | 只做验证的发布判定（`docs/release/v1.0.0_release_report.md`） | 不变 |
 
 ---
 
-## 四、✅ 实机观察门禁（v0.6.5 → v0.7.0，已留证）
+## 五、各版本详细规划
 
-v0.7.0 删除过渡分支前的观察门禁、B 站实弹观察例外、迁移演练与回归门禁已统一合并归档至 `docs/release/v0.7.0_release_report.md`。本门禁**不以 MLP 遥测条数为门槛**。
+### v0.7.1　长跑底座 + `BotBrain` 运行态解耦（schema v9）
 
-| 观察项 | 最终核验与处置 | 结果 |
-| :--- | :--- | :--- |
-| 风控内核单轨化 | 核心 `reduce_risk_state` + `scope_runtime_state` 成为唯一共享风控决策源；离线闭环与 412 跨重启熔断全部通过，真实 B 站账号实弹观察受条件限制以书面例外登记于 `v0.7.0_release_report.md` | ✅（含书面例外） |
-| 双尺度状态内核 | 完整昼夜、`sleep_consolidation` 巩固与 `activity_mode` 迟滞零抖动验证通过，`dual_scale` 成为唯一状态内核 | ✅ |
-| 挂机前补丁 | P0-1 / P1-1 / P1-6（含非 dry-run 缺仓库统一 fail-closed）无回退（见 1.2） | ✅ |
+- **独立 Token 预算计数器**（v9 新表）：不依赖 `TokenLedger`（默认关闭、只追加、不可作计费依据）；按本地日历日滚动；超预算按 `background → group → owner_dm` 优先级确定性降级；缺失仓储 fail-closed。验收：跨本地零点重置、`ENABLE_TOKEN_LEDGER=false` 时计数仍准确。
+- **重启连续性收尾**：持久化 `TaskSchedule` 墙钟恢复信息、主动陪伴退避、B 站自主浏览节奏等剩余内存态（注：QQ 主动分享防崩溃重发已于 v0.7.0 提前经 `outbound_intents` 收口）。
+- **`BotBrain` 4 协作者运行态收口**：借调度态持久化顺手抽出独立 `RuntimeContext`（或领域运行态对象），大幅消除 `learning_scheduler`、`reply_pipeline`、`trigger_policy`、`brain_dispatch` 对 `BotBrain` 私有属性的白盒直取。
+- **`tools/doctor.py` 只读自检**（全仓唯一定义）：覆盖配置与目录权限、schema 版本与 WAL、磁盘、熔断与发布门禁、QQ 连接与回执、B 站凭证/WBI/读取链路、FFmpeg 与可选依赖、缓存目录；默认只读离线，真实网络探测仅限显式 CLI 参数，严禁输出凭据或写业务库。
+- **B 站 429 分类**并入凭证与风控告警（不误报 Cookie 失效、不改写凭证文件）；收口 Windows/Linux 日志与备份路径策略。
 
----
+### v0.7.2　内核四段认知管线定型 + 模型无关 Provider 组合层（schema v9）
 
-## 五、✅ v0.7.0　Soma（灵枢）发布门禁（已完成清理与留证）
+- **模型无关与 Provider 组合层**：
+  - 彻底清除 `core/llm.py` 与 `core/llm_context.py` 残留的 `google.genai.types` 跨层导入，实现 100% 供应商隔离；
+  - 落地稳定能力矩阵（`chat`、`background_structured`、`vision`、`web_search`、`embedding`、`thinking`、`prefix_cache`、`tools`）与显式 `LLM_FALLBACK_PROVIDER` 故障切换（冷却、半开探测、回切）；
+  - 结构化能力缺失或失败一律返回结构化失败并静默跳过后台写入，绝不退回自由文本解析；`LLMErrorReporter` 去重不重复告警，`TokenLedger` 与 v0.7.1 预算按实际 provider 记账。
+- **内核四段认知插槽定型**：
+  - 提前确立不可变 **`PerceptionFrame`**（会话 scope、`ChannelProfile`、清洗文本、多模态附加信号槽、关系快照【公域强制空】、注意力负载、可选感知插件输出）；
+  - 正式抽出 **`ExpressionPlanner` / `ExpressionPlan`**（统一收口 `somatic_cue`、篇幅档位、动态尾部与避重出口，保持固定前缀字节不变）；
+  - 确立「① 感知 → ② 认知演化 → ③ 表达规划 → ④ 模型与执行」标准阶段接口，将 `BotBrain` 与 `reply_pipeline` 切换为可插拔骨架。
+- **顺手清理废弃 D2**：移除 `ENABLE_BILI_HOT_COMMENT_COLLECTION` / `BILI_HOT_COMMENT_TTL_DAYS` 及对应被动采集代码与配置项，保持仓库整洁。
+- *(刻意减负：拆分 1,923 行 `adapters/bilibili/adapter.py` 不占本版预算，归属后续 B 站视频能力支线顺路完成。)*
 
-**只清理和验证，不加新功能。** 归档施工书见 `docs/archive/v0.7.0_soma_cleanup_plan.md`，发布证据见 `docs/release/v0.7.0_release_report.md`。
+### v0.7.3　活体记忆完整闭环（纯规则基线，schema v9）
 
-### 5.1 精准清理结果
+> 目标：在**零 ONNX、纯规则**前提下一次性跑通「生产 → 有界待审 → 主人审批 → 召回强化 → 完整删除传播」，不再让 `needs_approval` 跨版本悬置。
 
-| 文件 | 已清理内容 | 保留与最终语义 |
-| :--- | :--- | :--- |
-| `ChatRobot/src/adapters/bilibili/adapter.py` | 退役 `shadow` 平行比对、影子计数及旧 `CircuitBreaker`/`RateLimiter` 共享维度判定路径 | 核心 Reducer 唯一决策 + 细粒度附加护栏 + 传输层快速熔断；所有非 dry-run 缺 `runtime_state_repo` 路径统一 fail-closed |
-| `ChatRobot/src/core/persona/state.py`、`state_math.py` | 退役 `legacy` 单变量方程、`state_kernel_mode` 切换接口与 `MOOD_REBOUND_HALF_LIFE_SECONDS` | `dual_scale` 唯一方程与施密特迟滞；`mood` 派生缓存列由 `StateEngine` 唯一写入 |
-| `ChatRobot/src/core/config_values.py`、`ChatRobot/src/core/config.py`、`ChatRobot/.env.example` | 整体删除 `RISK_KERNEL_MODE` 与 `STATE_KERNEL_MODE` 读取、校验、热重载及示例条目 | 用户本地 `.env` 残留键按现有加载机制静默忽略，不告警、不自动改写 `.env` |
-| 连带引用方 | `core/commands/bili_cmds.py` 模式枚举展示、`core/brain.py` 注入/热同步、`core/trigger_policy.py` 门控、`tools/simulate_state.py` 双核对比参数与 `schema_version: 2` 输出 | `simulate_state.py` 常规 `schema_version: 1` 输出结构不变 |
-| `docs/DATABASE_SCHEMA.md`、`AGENTS.md` | 同步 `AGENTS.md` 契约 6/7 与目录导航，复核契约 3/12/14 与 `docs/DATABASE_SCHEMA.md` schema v8 一致 | 无过渡开关表述残留 |
+- **确定性生产与反馈**：私域对话和夜间反思按确定性门槛写入 `memory_candidates` 与 `prospective_notes`，公域物理禁写；深层记忆实际进入私域上下文后递增 `recall_count`；前瞻小纸条命中明确完成信号置为 `done`、到期置为 `expired`。
+- **有界候选队列与主人私聊审批**：`needs_approval` 维护实例级数量上限与 TTL，不自动晋升；同步落地主人私聊审批指令（如 `/记忆待审`、`/记忆通过 <ID>`、`/记忆拒绝 <ID>`）与幂等审计。
+- **跨来源上下文减法**：基于 `summaries.covered_start_id` / `covered_end_id` 与确定性词面规则削减近期消息、摘要、时间线与自我知识库的重复注入；用 `tools/dev_cli.py inspect-prompt` 做减法审计与固定前缀哈希守卫。
+- **完整墓碑删除传播（补齐 v0.6.4 缺口）**：
+  1. `self_timeline` 统一墓碑过滤（`PrivacyMembrane` 与 `MemoryRecallAction._search_self()` 含 `knowledge/auto_learned` 零回流）；
+  2. `summaries` 按覆盖区间整段失效（被删消息落入 `[covered_start_id, covered_end_id]` 即以 `target_table='summaries'` 写入墓碑，无区间历史行按时间窗保守失效，可由 `/总结` 重建）；
+  3. 撤回正式记忆级联失效依赖深层记忆，并验收「删除 → 摘要失效 → 备份恢复 → 依旧零召回」全链路离线用例。
 
-### 5.2 补测与验收（✅ 已留证于 `docs/release/v0.7.0_release_report.md`）
+### v0.7.4　本地轻量感知两件套（可选插件，schema v9）
 
-1. **P1 巩固并发测试（体检 P1-5）**：已落地 `tests/main_process/test_sleep_consolidation_concurrency.py`，覆盖单条提交后主链路并发写入、单批阻塞上界、首条/中段/末条中断续跑幂等与墓碑候选不复活。
-2. **离线门禁留证**：`tools/verify_offline.py` 已补齐机器可读 `[SUMMARY]` 最终汇总行（`NOT INSTALLED` 返回 `INCOMPLETE` 且退出码 `2`），留证于 `docs/release/v0.7.0_release_report.md`。
-3. **迁移演练**：v5→v8 升级、`backups/` 恢复、二次迁移幂等与高版本拒启已核验，留证于 `docs/release/v0.7.0_release_report.md`。
-4. **回归门禁**：P0-1 主动分享失败零脏写、QQ 主动分享与 B 站审批「发送后、标记前崩溃」不重发、审批重复点击幂等、412 熔断跨重启拦截、非 dry-run 缺仓库统一 fail-closed（P1-6）、公域 `MemoryRecallAction` 零私域查询（P1-1）已登记于 `docs/release/v0.7.0_release_report.md`。
-5. `python -m unittest discover -s tests -v`、`python tools/eval_replay.py --dry-run` 与 `python tools/verify_offline.py` 全部通过（合并留证于 `docs/release/v0.7.0_release_report.md`）。
+> 目标：挂载到 v0.7.2 定型的 `PerceptionFrame` 感知插槽上，以极低硬件开销大幅提升语义记忆、表情包理解与图片省费能力；无 ONNX / 禁用时 100% 静默回退 v0.7.3 纯规则基线。
 
----
+- **统一本地 ONNX 轻量运行时**：
+  - 归入独立可选依赖组，权重放 `runtime/models/`（不入 Git）并配 `meta.json`（版本、维度、SHA-256 校验）；
+  - 专用受控执行器：**1–2 CPU 线程硬限** + **在途请求上限** + **懒加载** + **空闲自动卸载释放内存** + **连续超时熔断**（严禁无界 `to_thread` 堆积）。
+- **插件 ①：轻量中文 Embedding（`bge-small-zh` INT8 ONNX，~30 MB）**：
+  - 为 `deep_memories` / `persona_lore` / 知识库提供本地语义召回增强；
+  - 升级 v0.7.3 跨来源上下文去重，补充语义近义去重；
+  - 支持表情包语义检索，并为 v0.7.5 拟真情绪原型归因与 v0.8.0 字幕/报错语义聚合提供共享向量输出。
+- **插件 ②：微型本地 OCR（`RapidOCR` PP-OCRv4 Mobile INT8 ONNX，~15 MB）**：
+  - 聊天截图 / 梗图本地文字截流：纯文字截图、报错图或高文字占比梗图优先本地读字，显著减少云端视觉 API 调用成本（可配置置信度与回退云端识图门槛）；
+  - 表情包入库自动提取图内配文，与 `bge-small-zh` 联动提升表情包命中准确度；
+  - 提供独立、可复用的局部裁剪/区域 OCR 接口，为 v0.8.0 桌面看屏报错与看番字幕条复用。
 
-## 六、📋 v0.7.1 – v0.7.3
+### v0.7.5　拟真人类情绪味道层 + 安全治理（schema v10）
 
-### v0.7.1　长跑与预算（schema v9）
-- **独立 Token 预算计数器**（v9 新表，表名由施工书确定）：不依赖 `TokenLedger`（默认关闭、只追加、不可作计费依据）；按本地日历日滚动；超预算按任务优先级确定性降级（后台任务先停，主人私聊最后停）。验收：跨本地零点重置；`ENABLE_TOKEN_LEDGER=false` 时计数依旧正确。
-- **重启连续性收尾**：`TaskSchedule` 上次运行时间、主动陪伴退避等剩余内存状态持久化。
-- **`doctor` 只读自检**（全仓唯一定义，吸收原两份支线计划中的 doctor 设计）：配置与运行目录权限、schema 版本与 WAL、磁盘、熔断状态与 capability/发布门禁状态；QQ 连接与发送回执；B 站 Cookie/refresh token 有效期、WBI 密钥、视频详情/字幕/评论读取、FFmpeg 与可选依赖、缓存目录。每项返回状态、脱敏错误类别与建议动作；默认只读，真实网络探测只能由显式 CLI 参数触发；不写业务状态、不输出凭据。
-- **B 站 429 分类**并入现有凭证与风控告警。
-- Windows 与 Linux 的日志、备份路径差异收口。
+- **8 维正负双极拟真人类情绪味道层**（详见 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)）：
+  - 依托 v0.7.2 `PerceptionFrame` / `ExpressionPlanner` 与 v0.7.4 `bge-small-zh` 原型向量匹配（无 ONNX 自动回退规则），**仅面向主人私聊**叠加 8 种人类标准情绪（4 积极 + 4 消极，含轻重两档原则生气、对外共情气愤、不安/担心与 `18 h` 委屈链）；
+  - `tanh` 软饱和、指数衰减、硬 TTL 兜底、≤70 字 Top-2 复合短句与 1–6 句私聊弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`；群聊与公域物理隔离）；
+  - **schema v10**：在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（窄字段原子更新，不覆写实时水位）。
+- **工具能力门禁与防注入**：
+  - 统一 capability 检查链：会话范围 → 平台范围 → 工具能力枚举 → 目标白名单 → 额度与熔断 → 参数清洗 → 执行；模型参数不可越权扩大目标，配置损坏 fail-closed；
+  - 媒体与外链读取补齐 SSRF、私网地址与超范围重定向拦截；外部不可信文本一律作为引用块注入动态尾部，不污染固定前缀。
+- **自动联网搜索与回归指标**：
+  - 复用独立搜索调用，0-Token 规则触发、单会话冷却与预算限制，公域禁用；明确 `openai_compat` 降级行为；
+  - 固化离线/本地回归指标（上下文冗余度、客服套话率、反问结尾率、情绪-篇幅贴合度），live 指标仅出本地报告、不进 CI。
+- **主人私聊文本看板**：输出情绪基调、活跃情绪味道（归因/阶段/TTL）、前瞻小纸条、记忆待审计数与风控状态摘要。
 
-### v0.7.2　模型故障切换
-- **能力矩阵**：主对话、后台结构化输出、识图、搜索（`google_search`）、embedding、thinking、前缀缓存在 `gemini` 与 `openai_compat` 上的支持与降级方式。
-- **Provider 组合层**：定义触发切换的错误类别、冷却、半开探测与回切条件；结构化能力缺失时后台任务静默跳过，不退回自由文本解析。
-- 明确 `LLMErrorReporter` 不重复告警，`TokenLedger` 与 v0.7.1 预算计数按实际使用的 provider 记账。
-- 验收：切换不改变隐私膜与发布门禁；切换后后台任务零脏写。
+### v0.8.0　独立 `Desktop/` 生命载体 + 多模态/插件扩展边界（schema v10 或按需）
 
-### v0.7.3　上下文减法
-- 私域对话和夜间反思按确定性门槛接入 `memory_candidates` 与 `prospective_notes`，公域物理禁止写入；深层记忆命中时更新召回次数，小纸条兑现或明确完成后置为 `done`。
-- `needs_approval` 仅作为有界候选队列保留，必须有数量上限和 TTL，超过上限时停止新增或降级为 `pending`。v0.7.3–v0.7.5 期间不得自动晋升，不得绕过主人审批。
-- 近期记录、摘要（利用 `covered_start_id` / `covered_end_id` 判断已覆盖消息）、时间线、自我知识库之间的重复注入去重；用 `tools/dev_cli.py inspect-prompt` 做减法审计。此阶段只使用关键词和确定性规则，不依赖 Encoder、ONNX 或 MLP。
-- 在 `resolve_reply_length_profile` 上叠加情绪与篇幅联动，抽出 `ExpressionPlanner` / `ExpressionPlan` 将 `somatic_cue`、动态尾部与篇幅档位收口为单一出口，不破坏固定前缀与必保上下文项。
+- **正式独立桌面控制台（`Desktop/` 独立子项目）**：
+  - 于仓库根目录新建 `Desktop/`（与 `ChatRobot/`、`NapCat/` 并列，物理隔离且支持多 Agent 并行），承接 v0.6.5 Local Alpha Supervisor 底座；
+  - 仅经 `127.0.0.1` 鉴权 IPC 通信，绝不直连业务 SQLite；提供主人可视化看板、记忆审批流、情绪/状态透视与安全配置编辑，验收后按需退役轻量 `tools/alpha_panel/`。
+- **标准感官与插件扩展边界（整合治理支线 G4）**：
+  - 确立外设感官与扩展的校验、故障隔离、权限白名单与无损卸载规范；单个扩展崩溃不阻塞主循环，禁止扩展绕过隐私膜或 `PublishGate`。
+- **首期桌面陪伴感官（复用 v0.7.4 `RapidOCR` + `bge-small-zh`）**：
+  - **写代码看屏报错伴学**：按需截取编程/终端错误区域本地 OCR + 语义聚合，**硬性前置窗口黑名单（密码管理器、银行/支付、隐私聊天等）与 API Key/Token/路径脱敏**；
+  - **看番伴看字幕读取**：局部截取底部约 15% 字幕条实时本地读字，按需结合稀疏关键帧送云端视觉理解高能画面。
+- **预留重型多模态外置插槽（不常驻主核心）**：
+  - 明确外置感官协议接口，支持未来按需挂载 `SenseVoice-Small`（语音 / 无字幕直播内录）、`CLIP`（纯无文字打游戏伴玩）、`Reranker`（记忆破千条后重排）；本地 LLM 直接经 v0.7.2 `openai_compat` 槽位接入。
+- **按需运行时治理**：视并发与延迟实测需要，择机合入治理支线 G1（同会话入站序号与顺序提交）与 G2（阶段 P50/P95 延迟观测与等待预算）。
 
-### v0.7.3 → v0.8.0 工程接缝
-- v0.7.3 负责生产候选和维护有界 `needs_approval` 队列。
-- v0.8.0 负责主人私聊审批指令（如 `/记忆待审`、`/记忆通过 <ID>`、`/记忆拒绝 <ID>`）、审批审计和删除传播。
-- 期间不自动晋升候选，不因跨版本积累而改变审批语义。
+### v0.9.0　个人自托管、隐私审计与契约冻结（schema 冻结）
 
----
+- Dockerfile 与 compose（NapCat 断线重连、`runtime/` 与 `instances/` 数据卷、凭证卷、健康检查）及 Linux 启动脚本。
+- 代码目录与运行数据目录分离：更新仅替换代码，保留实例、记忆、角色卡、缓存与凭据；更新前自动生成版本与 schema 快照，绝不改写只读 `id_snapshot.md`。
+- Windows 与 Linux/Docker 双形态跑通新装、升级、备份恢复与回滚演练。
+- 低内存预设、无 ONNX 纯规则预设、轻量两件套模型许可证/SHA-256 校验清单与最小 `.env` + 角色封存向导。
+- **发布前隐私扫描工具**：扫描源码、测试、文档、日志样本与 Git diff 中的真实 QQ/群号、B 站 UID、Cookie、`SESSDATA`、API Key、绝对路径与高熵密钥；工具不可用不得标 PASS。
+- **核心契约冻结**：冻结外层 `ChannelAdapter` / `ChannelProfile` / `SessionScope` / `PublishGate` 及内层 `PerceptionFrame` / `ExpressionPlan` / 感官扩展协议。
 
-## 七、📋 v0.7.4　MLP-A 训练与转正 + 数据轨 D1–D6
+### v1.0.0　发布判定（纯验证，不施工）
 
-### 7.1 数据轨（只新增 `tools/` 离线工具，不改运行时）
-
-| 步骤 | 内容 | 状态 | 时机 |
-| :--- | :--- | :--- | :--- |
-| D1 | 只读盘点：`tools/ml_data_audit.py`（`mode=ro` + `backup()`，零正文/昵称/ID） | ✅ 已落地（v0.6.2） | — |
-| D2 | B 站热评被动采集：`skills/video_watcher/reader.py` 复用已拉取的最多 8 条热评，经 `core/telemetry.py` 脱敏落盘 `runtime/datasets/`；`ENABLE_BILI_HOT_COMMENT_COLLECTION=false`、`BILI_HOT_COMMENT_TTL_DAYS=30`，零额外请求 | ✅ 已落地（v0.6.4，默认关闭） | 观察期起按需开启积累 |
-| D3 | 脱敏导出与划分：只取 `group` 会话中用户发送的消息，排除 `dm`、机器人发言与主人记忆；替换昵称、QQ 号、@、链接；按会话和时间段划分 train/val/test；开源语料导入与格式统一 | 📋 未开始 | 与 v0.7.1 – v0.7.3 并行 |
-| D4 | 教师标注：维护者本地 `--live`，原生 Structured Outputs 输出三个语境分；断点续跑与 Token 预算上限；被安全过滤拦截的样本标记「待人工标注」，**不得丢弃** | 📋 未开始 | 同上 |
-| D5 | 人工金标集：建议约 600 条（QQ 与 B 站各约一半），对 B 站与教师高 provocation 样本过采样，provocation 正样本 ≥60 条；**只用于评测** | 📋 未开始 | 同上（B 站部分依赖 D2 积累） |
-| D6 | MLP-B 插话后窗口反馈：仅保存后续回复、@、话题延续等脱敏标量和分桶特征，不保存正文或原始身份 | 📋 未开始 | 与 v0.7.1–v0.7.5 并行 |
-
-D3–D5 **不阻塞 v0.7.0**，只是 v0.7.4 的开训前置。导出样本须定义字段白名单、TTL 与「禁止原文进入仓库」守卫；一切取数经 `backup()` 只读副本。
-
-### 7.2 开源语料冷启动边界
-- 允许引入开源中文冒犯/毒性数据集（如 COLD、ToxiCN）作为 `provocation` 训练集冷启动补充，导入前核实上游版本与许可证，并在模型 `meta.json` 中注明来源。
-- 开源样本必须经 D4 教师模型**重新标注**，与本地口径对齐后才能入训；混训比例设上限（施工书确定，按来源分层报告指标），避免外域分布主导。
-- **开源样本严禁进入 D5 人工金标集**，金标集保持 100% QQ + B 站域内样本。
-- 许可证：带 NC/ND 限制的数据集（如 ToxiCN 的 CC BY-NC-ND 4.0）只用于维护者本地训练与评测；用其训练的权重不得公开发布。若未来公开发布模型权重，只能使用许可证允许演绎与再分发的数据（如 COLD，Apache-2.0）重训。
-
-### 7.3 工程约束
-- **`PerceptionFrame`**：每个事件只构建一次的不可变感知帧（会话 scope、`ChannelProfile`、清洗文本、可选 embedding、词法特征、关系快照（公域强制为空）、注意力负载、encoder 版本），广播给各 Scorer。
-- **唯一特征来源**：线上与训练共用同一个特征模块，训练工具直接 import，不复制逻辑；`feature_version` 开训前冻结。
-- **中文语义底座**：提供可选的轻量级中文 Encoder INT8 ONNX 接口，供 MLP-A 文本特征、`deep_memories` / `persona_lore` 语义召回和跨来源语义去重使用。普通安装不强制下载模型或安装 ONNX Runtime。
-- **无 ONNX 降级层**：使用纯 NumPy 的 Linear + 字符 N-gram Scorer，和 ONNX 路径共享 `PerceptionFrame`、标签定义、裁剪边界与 `meta.json`。无 ONNX、无权重或推理失败时回退该层和确定性规则。
-- **模型产物**：放 `runtime/models/`（不入 Git），权重与 `meta.json`（schema_version、feature_version、有序特征名、标签名、裁剪边界、验证指标）成对导出；加载时强校验维度、顺序、版本与 `isfinite`，失败打一条脱敏 WARNING 并回退规则。
-- **推理执行**：纯 NumPy 前向；encoder（ONNX）归入可选依赖组，缺失即降级规则；**专用 Executor + 在途上限**（超上限直接走规则）、冷启动预热、连续超时熔断一段时间，不使用会堆积线程的 `to_thread` + 超时。
-- **运行模式**：`off | shadow | active`（默认 `off`，配置键由施工书写入 `.env.example` 与 `config.py`）；影子结果零业务写入。
-- **训练范围**：首版只训练 `provocation`、`friendliness`、`heat` 三个语境头；情绪增量继续用确定性规则；表情包选择延后。
-
-### 7.4 门槛
-- **开训**：D3、D4 完成；D5 达到规模；教师标注与金标一致率达标；encoder 与 `feature_version` 冻结。
-- **转正**：在金标集上，固定精确率下的 provocation 召回率显著高于规则基线（QQ 与 B 站分别出指标）；影子运行满一个观察窗口无异常。公域判定始终是「规则下限 ∨ 模型」，任一方判为引战即拦截；模型缺失、损坏、超时或版本错配时公域发评为 0；转正前人工审批不放宽。
-- **上线后**：用 v0.6.4 遥测（`ENABLE_INTERACTION_TELEMETRY`）监测线上与训练分布漂移，超阈值自动回退规则并提醒主人。
-
-### 7.5 v0.7.5 本地 MLP-B 节奏调制试验
-- 输出限制为 `interject_propensity ∈ [0, 1]` 与 `tempo_multiplier ∈ [0.6, 1.6]`，只能有界调制 `pacing.py`，不得输出绝对等待时间。
-- 不得突破冷却、P1 休眠、监听窗口、`BotPeerBreaker` 或公域风控门禁。推理不可用、超时、损坏或版本不匹配时回退 `pacing.py`。
-- 使用 D6 特征和同一份金标集进行 NumPy MLP-B 与 LightGBM 的离线对照。LightGBM 只用于训练和评测，不进入运行时依赖，不维护双线上引擎。
-- MLP-B 默认 `off`。只有在分层金标评测和至少一个 shadow 周期中稳定优于 `pacing.py` 基线时，才允许评估 `active`；否则保持 `off` 或 `shadow`。
-
----
-
-## 八、📋 v0.8.0　主人治理与防注入（视需要 schema v10）
-
-### 8.1 主人看板与独立桌面控制台（`Desktop/`）
-- 先做主人私聊文本看板：情绪曲线摘要、活跃瞬态情绪味道（归因/阶段/TTL）、前瞻小纸条、巩固结果、风控状态。
-- Web 看板可选：默认只绑定 `127.0.0.1`，强制鉴权；写操作和导出二次确认并留审计；导出默认去除第三方 `user_id` 与昵称；看板故障不阻塞主对话。
-- **正式桌面控制台（`Desktop/` 独立子项目）**：承接 v0.6.5 Local Alpha 底座，于仓库根目录新建 `Desktop/`（与 `ChatRobot/`、`NapCat/` 并列，实现目录级物理隔离与多 Agent 并行开发写域解耦），仅经本机 IPC / 协议与 Supervisor 交互、绝不直连业务 SQLite；独立立项验收后再决定是否打包 `.exe`，届时 `ChatRobot/tools/alpha_panel/` 轻量 Alpha 面板按需退役。
-
-### 8.1a `needs_approval` 主人审批
-- 提供主人私聊审批指令和候选审计，承接 v0.7.3–v0.7.5 期间产生的有界候选。
-- 审批通过、拒绝、过期和重复操作均需幂等，未审批候选不得自动晋升。
-
-### 8.1b 拟真人类情绪味道层（仅主人私聊，schema v10）
-- 详见独立支线设计 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)（设计理念：赋予丰富情绪，由机器演化为人）。
-- 依托 v0.7.3 `ExpressionPlanner` 与 v0.7.4 `PerceptionFrame`/中文 Encoder（无 ONNX 自动回退规则），仅在主人私聊落地 8 种人类标准正负双极情绪（含轻重两档原则生气、对外共情区分、不安/担心与 `18 h` 委屈链）、`tanh` 软饱和/指数衰减、≤70 字 Top-2 复合短句与 1–6 句弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`，群聊与公域物理隔离）；随 schema v10 在 `global_state` 新增窄字段 `affect_flavors_json`。
-
-### 8.2 删除传播（补齐 v0.6.4 墓碑缺口）
-v0.6.4 的 `memory_tombstones(target_table, target_id, content_hash, ...)` 已接入活体记忆查询、候选入队与 P1 巩固，以下派生路径仍未覆盖：
-
-1. **`self_timeline` 墓碑过滤（体检 P1-2）**：在 `TimelineRepository` 提供统一的墓碑过滤查询，`PrivacyMembrane` 的时间线读取与 `MemoryRecallAction._search_self()` 必须改走该查询，防止已删经历经上下文或召回工具回流；`_search_self()` 同时读取的 `knowledge/auto_learned` 一并纳入。
-2. **`summaries` 删除传播（体检 P1-3）**：基于 v0.6.4 只有覆盖区间、无内容哈希的现状，采用「按覆盖区间整段失效」：被墓碑标记的消息落在某行 `[covered_start_id, covered_end_id]`（同 `session_id`）内时，该摘要整行失效（以 `target_table='summaries'` 写入墓碑，夜间反思等读取方过滤），需要时经 `/总结` 重建；覆盖区间为空的历史行按 `session_id` + `start_time`/`end_time` 时间窗保守失效。内容哈希列只在区间策略被证明不够用时才评估，并归入 v10。
-3. 墓碑同时传播到遥测、D2 数据集、D3 导出样本与训练产物登记；撤回正式记忆时级联失效依赖它的深层记忆（级联源表在施工书中定义）。
-4. **验收**：「删除消息 → 摘要失效 → 从备份恢复 → 依旧不召回」全链路离线用例；时间线与召回工具零回流。
-
-### 8.3 防注入与能力门禁
-- 工具调用先经 capability 检查：会话范围 → 平台范围 → 工具能力 → 目标白名单 → 额度与熔断 → 参数清洗 → 执行。能力名为稳定枚举（如 `read_message`、`read_bili_video`、`read_bili_comments`、`send_private`、`send_group`、`send_public`、`publish_bili_comment`）；模型参数不能扩大目标范围；能力配置损坏时默认拒绝高风险动作。
-- 媒体与外链读取补 SSRF、私网地址与超范围重定向拦截。
-- 外部内容一律作为不可信引用块注入动态尾部，不进入固定前缀。
-
-### 8.4 自动联网搜索与回归指标
-- 复用现有独立搜索调用，先用 0-Token 规则判定触发，单会话冷却、单轮上限与任务预算，公域禁用；实测对前缀缓存的影响并定义 `openai_compat` 下的行为。
-- 回归指标（上下文冗余度、AI 客服套话率、反问结尾率、情绪-篇幅贴合度）逐项写清公式、数据来源（dry-run / live）、词表位置与阈值；live 指标只出本地报告，不进 CI。
-
----
-
-## 九、📋 v0.9.0　个人自托管与契约冻结
-
-- Dockerfile 与 compose（NapCat 容器联网与断线重连、`runtime/` 与 `instances/` 数据卷、凭证卷、健康检查）以及 Linux 启动脚本。
-- 代码目录与运行数据目录分离：更新只替换代码，保留实例、记忆、角色卡、缓存与凭据；更新前生成版本与 schema 快照；不得改写只读 `id_snapshot.md`。
-- Windows 与 Linux/Docker 两种形态都跑通新装、升级、备份恢复、回滚演练。
-- 低内存预设与无 ONNX 预设（无 ONNX 时相关 Scorer 降级规则；零 API Token 不等于零资源消耗）。
-- 开源权重只允许使用可再分发数据训练；随 Release 提供许可证清单、`meta.json`、SHA-256 校验和 `feature_version` 说明。MLP-A 与 MLP-B 均保留无权重纯规则运行路径。
-- 提供最小 `.env` 配置清单、角色创建与封存向导，以及无 ONNX、无权重、无外网时的离线启动说明。
-- 发布前隐私扫描工具：源码、测试、文档、日志样本与 Git 差异中的 QQ 号、群号、B 站 UID、Cookie、`SESSDATA`、API Key、绝对路径与高熵字符串；扫描工具不可用时不得标记通过。
-- **在此冻结一次**核心契约：`ChannelAdapter`、`ChannelProfile`、`SessionScope`、Reducer、`PublishGate`。
-
----
-
-## 十、📋 v1.0.0　发布判定
-
-- 只验证，不施工：复核 v0.7.0 清理无回退、v0.9.0 冻结契约未漂移；长跑、成本、恢复、隐私、治理门禁逐项给出证据。
-- 验证 MLP-A 与 MLP-B 的 `feature_version`、权重元数据、规则回退、shadow 记录和开源权重许可证证据。MLP-B 未达到门槛时保持 `off` 或 `shadow`，不阻塞无模型规则路径的可用性。
-- 证据统一存放于 `docs/release/v1.0.0/`：`verify_offline.py` 汇总与退出码、回放报告、迁移恢复日志、隐私扫描结果、已知限制与回滚点。
+- 复核 v0.7.0 清理无回退、v0.9.0 冻结契约未漂移；长跑、成本、恢复、隐私、无 ONNX 降级与治理门禁逐项留证。
+- 证据统一收口至单文件 `docs/release/v1.0.0_release_report.md`（包含 `verify_offline.py` 汇总、回放报告、迁移恢复演练、隐私扫描结果、已知限制与回滚点）。
 - 任一门禁缺少可审计证据时，版本保持候选状态。
 
 ---
 
-## 十一、独立支线计划（双向索引）
+## 六、独立按需支线索引
 
-| 支线 | 路径 | 范围 | 与主线的接口 |
+| 支线 | 路径 | 范围 | 与主线的协同 |
 | :--- | :--- | :--- | :--- |
-| B 站视频能力 | `docs/updatePlans/bili_video_capabilities_plan.md` | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、Range Seek、按接口熔断、分级取材调度 | B 站相关 `doctor` 检查项归 v0.7.1；按接口熔断不得另建日配额或单楼轮次 |
-| 运行时治理 | `docs/updatePlans/runtime_architecture_governance_plan.md` | 同会话入站序号与顺序提交、阶段性能观测与等待预算、增量持久化、扩展边界 | `doctor` 归 v0.7.1；能力门禁与 SSRF 归 v0.8.0；代码与数据分离、隐私扫描归 v0.9.0 |
-| 拟真人类情绪味道层 | `docs/updatePlans/affect_flavors_plan.md` | 仅主人私聊的 8 维正负双极情绪（潮汐 + 18h 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | `ExpressionPlanner` 出口收口归 v0.7.3；语义感知复用 v0.7.4 `PerceptionFrame`/中文 Encoder；正式落地与 `global_state.affect_flavors_json` 归 v0.8.0（schema v10） |
+| B 站视频能力 | [docs/updatePlans/bili_video_capabilities_plan.md](updatePlans/bili_video_capabilities_plan.md) | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、按接口熔断、稀疏关键帧看视频、**顺路拆分 `adapters/bilibili/adapter.py`** | B 站 `doctor` 检查归 v0.7.1；不卡主线版本，按需在 v0.7.2 后任意窗口立项施工 |
+| 运行时治理 | [docs/updatePlans/runtime_architecture_governance_plan.md](updatePlans/runtime_architecture_governance_plan.md) | G1 同会话入站序号顺序提交、G2 阶段性能观测与等待预算、G3 增量持久化、G4 扩展边界 | `doctor` 归 v0.7.1；能力门禁/SSRF 归 v0.7.5；G4 归 v0.8.0；G1/G2/G3 按实测瓶颈择机合入 |
+| 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（7 潮汐 + `18 h` 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 轻量中文 Embedding（无 ONNX 回退规则），**主线归属 v0.7.5（schema v10）** |
 
-支线施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`。若支线需要新 schema，必须先在本文第十二章登记 schema 归属。
+支线施工前须按 `docs/AGENTS_PLAN_STANDARD.md` 另起 `docs/updatePlans/v<版本>_<topic>_plan.md`；如涉及新 schema，须先在本路线图第七章登记。
 
 ---
 
-## 十二、Schema 版本链
+## 七、Schema 版本链
 
-| schema | 版本 | 内容 | 状态 |
-| :--- | :--- | :--- | :--- |
-| v5 | v0.6.0 / v0.6.1 | 基础表；v0.6.1 只替换迁移机制 | ✅ |
+| schema | 归属版本 | 变更内容 | 状态 |
+| :---: | :---: | :--- | :---: |
+| v5 | v0.6.0 / v0.6.1 | 基础表与有序增量迁移框架 | ✅ |
 | v6 | v0.6.2 | `scope_runtime_state`、`outbound_intents` | ✅ |
 | v7 | v0.6.3 | `global_state` 新增 `mood_fast`、`mood_slow`、`activity_mode_since` | ✅ |
-| v8 | v0.6.4 | `memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`、`memory_tombstones`；`summaries` 新增 `covered_start_id`、`covered_end_id` | ✅ 当前 |
-| v9 | v0.7.1 | 独立 Token 预算计数 | 📋 |
-| v10 | v0.8.0 | 治理与拟真情绪相关（`global_state.affect_flavors_json`；导出审计；`summaries` 内容哈希仅在区间策略不足时） | 📋 |
+| v8 | v0.6.4 | 活体记忆五表（`memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`、`memory_tombstones`）；`summaries` 覆盖区间列 | ✅ 当前 |
+| **v9** | **v0.7.1** | 独立 Token 预算计数表与调度运行态持久化表 | 📋 |
+| **v10** | **v0.7.5** | `global_state.affect_flavors_json`（窄字段原子更新）；按需包含治理/审计列 | 📋 |
 | — | v0.9.0 | 不新增 schema，冻结核心契约 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |
 
-v0.6.5（Local Alpha 纯外围工具层）、v0.6.5 → v0.7.0 观察期、v0.7.0、v0.7.2 – v0.7.5 均不改 schema。
+v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4 均不改 schema。
 
 ---
 
-## 附录：文档收口映射（2026-12-29）
+## 附录：2026-12-31 路线图重组摘要（航道 B 拍板记录）
 
-| 旧路径 | 新路径 / 处理 |
-| :--- | :--- |
-| `docs/version_roadmap_v2.md` | 合并入本文；原文移至 `docs/archive/superseded/version_roadmap_v2_v0.6.0.md` |
-| `docs/future/muai_version_roadmap_v0.6.1_to_v1.0.md` | 合并入本文；原文移至 `docs/archive/superseded/muai_version_roadmap_final_v0.6.0.md` |
-| `docs/future/muai-跨平台单一生命体神经仿真与记忆架构设计书.md` | 移至 `docs/archive/superseded/neural_simulation_memory_architecture_design_v0.6.0.md` |
-| `docs/future/v0.7.0后/long_term_roadmap_draft_v0.7_to_v1.0.md` | 移至 `docs/archive/superseded/long_term_roadmap_draft_v0.6.0.md`；空目录已删除 |
-| `docs/future/mlp_simulation_memory_plan.md` | MLP-A 有效约束并入第七章；原文移至 `docs/archive/superseded/mlp_simulation_memory_plan_v0.6.0.md` |
-| `docs/design_review.md`、`docs/roadmap_review.md` | 未关闭评审项并入本文；原文移至 `docs/archive/superseded/design_review_v0.6.0.md`、`roadmap_review_v0.6.0.md` |
-| `docs/future/畅想与假设(…)/muai-数字生命演化架构愿景.md` | 移至 `docs/archive/superseded/digital_life_evolution_vision_v0.6.0.md`（远期愿景，不纳入排期）；空目录已删除 |
-| `docs/archive/v0.6.0问题收集.md` | 移至 `docs/archive/superseded/issue_collection_v0.6.0.md`（已在 v0.6.1 收口） |
-| `docs/future/bili_video_capabilities_plan.md`、`docs/future/runtime_architecture_governance_plan.md` | 保留，精简到 v0.6.4 基线并去除与本文重复的条目 |
-
----
-
-## 附录 B：路线图修订依据与已确认决策（2026-12-29）
-
-本附录记录路线图修订依据，不另行形成排期真相源。项目定位为开源陪伴机器人，远期目标为数字生命；发布节奏不以尽快达到 `v1.0.0` 为首要约束，双 MLP 的交付以可验证、可回退和可再分发为前提。
-
-### B.1 R1–R5 决策总览
-
-| 序号 | 修订项 | 涉及版本 | 已确认决策 |
-| :--- | :--- | :--- | :--- |
-| R1 | 活体记忆生产与审批闭环 | `v0.7.3` / `v0.8.0` | `v0.7.3` 接入候选入队、小纸条写入/核销和召回强化，维护有界、带 TTL 的 `needs_approval` 候选；`v0.8.0` 接入主人审批、审计和删除传播。 |
-| R2 | `MLP-B` 节奏直觉头 | `v0.7.5` | 收敛为对 `pacing.py` 的有界调制，使用 D6 隐式反馈和金标评测；LightGBM 仅作离线对照，运行时默认 `off`。 |
-| R3 | 双 MLP 数据积累 | 观察期 / `v0.7.1` | 仓库默认保持遥测关闭；维护者自用实例在观察门禁通过后显式开启，补齐插话后窗口的脱敏标量反馈。 |
-| R4 | 开源权重与新人上手 | `v0.7.4` / `v0.7.5` / `v0.9.0` | 权重必须满足许可证、`feature_version`、`meta.json` 和 SHA-256 可审计要求；无 ONNX、无权重时仍可纯规则运行；`v0.9.0` 补齐最小配置清单和角色创建向导。 |
-| R5 | 独立支线插入窗口 | 第十一章 | B 站视频支线与运行时治理支线按前置依赖拆段插入，观察期冻结变量，高风险并发重构按需延后。 |
-
-### B.2 R1 活体记忆闭环的修订依据
-
-v0.6.4 已具备活体记忆表和仓储基础，但候选入队、前瞻小纸条、召回强化等写入/反馈路径需要在后续版本接通。为避免表结构空转，`v0.7.3` 负责生产和维护有界候选，`v0.8.0` 负责主人审批。跨越 `v0.7.4` 和 `v0.7.5` 时不得自动晋升候选，也不得改变审批语义。
-
-### B.3 R2–R3 MLP 方案的修订依据
-
-将 `MLP-B` 从“直接替代节奏规则”改为“有界调制 + 隐式反馈监督”后，具备受控试验条件，但标签噪声和数据周期仍然较高。因此：
-
-- `interject_propensity` 限于 `[0, 1]`，`tempo_multiplier` 限于 `[0.6, 1.6]`，不得输出绝对等待时间；
-- 不得突破冷却、休眠、监听窗口、`BotPeerBreaker` 和公域风控门禁；
-- NumPy MLP-B 与 LightGBM 使用同一 D6 特征和金标集离线对照，LightGBM 不进入运行时依赖；
-- 金标和 shadow 观察未稳定优于 `pacing.py` 时，保持 `off` 或 `shadow`；
-- D6 仅保存后续回复、@、话题延续等脱敏标量或分桶特征，不保存正文、昵称或原始身份。
-
-### B.4 R4 开源发布边界
-
-公开权重只能使用允许再分发的训练数据。带 `NC` / `ND` 限制的数据集不得用于公开权重训练。权重与 `meta.json` 不入 Git，随 Release 提供许可证清单、下载地址和 SHA-256 校验，并始终保留无模型纯规则回退路径。
-
-### B.5 R5 独立支线窗口
-
-- B 站视频能力支线前段可放在 `v0.7.1` 之后、`v0.7.4` 之前。涉及 Range Seek、远程媒体分片和外链安全的后段放在 `v0.8.0` 之后，或按需延后到 `v1.0.0` 之后。
-- 运行时治理支线 G2 可放在 `v0.7.3` 之后观测推理延迟，G1 放在 `v0.7.5` 之后再处理会话顺序提交，G4 在 `v0.8.0` 之后、`v0.9.0` 契约冻结之前完成。G3 增量持久化只有在实测出现瓶颈后再立项。
-- 两条支线均不得插入 `v0.6.4 → v0.7.0` 实机观察期。
-
-### B.6 已确认实施门槛
-
-1. `needs_approval` 必须有界、带 TTL、不可自动晋升。
-2. MLP-B 未在分层金标和至少一个 shadow 周期中稳定优于 `pacing.py` 时，保持 `off` 或 `shadow`。
-3. 中文 Encoder、ONNX 权重和 LightGBM 不得成为默认安装或运行时必需依赖。
-4. 开源权重必须具备许可证、`feature_version`、`meta.json` 和 SHA-256 可审计信息。
+1. **架构方向升级（航道 B）**：保持外层四层硬边界不变，将 `core/` 内部提前重构为「感知 `PerceptionFrame` → 认知演化 → 表达 `ExpressionPlanner` → 模型与执行」四段插槽，使数字生命新器官与未来多模态感官可插拔接入，同时降低多 Agent 在中心枢纽的修改冲突。
+2. **砍掉重型自训 MLP，转向本地轻量感知两件套**：正式砍掉 MLP-A、MLP-B 及 D3–D6 重型炼丹数据轨（D1 留作离线只读体检工具，D2 于 v0.7.2 清理）；改为 v0.7.4 引入可选插件 `bge-small-zh` INT8（~30 MB）+ `RapidOCR` PP-OCRv4 Mobile INT8（~15 MB），严格限定 1–2 CPU 线程、懒加载、空闲卸载与无 ONNX 静默回退；重型多模态（`SenseVoice-Small` / `CLIP` / `Reranker` / 本地 LLM）不常驻主核心，留作外部可插拔槽位。
+3. **体验闭环前置与版本减负**：将原 v0.8.0 的记忆审批与删除传播前移并入 v0.7.3（纯规则一次性闭环），将 8 维拟真情绪味道与能力门禁前移至 v0.7.5；拆分 1,923 行 `adapters/bilibili/adapter.py` 移出 v0.7.2 留给 B 站支线，避免单版本膨胀；原 `V0_7_0_TO_V0_7_3_AGENT_COORDINATION.md` 随重组作废移除。

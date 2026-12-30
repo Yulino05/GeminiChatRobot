@@ -4,8 +4,8 @@
 > **设计理念：赋予丰富情绪，由机器演化为人**
 > **执行前置要求**：执行本计划前，必须先通读仓库根目录 `AGENTS.md`，严格遵守四层解耦边界与全部跨模块硬契约。
 
-> **文档归属**：独立规划支线，主线排期与 schema 归属以 `docs/ROADMAP.md` 为唯一真相源（归入 **v0.8.0 / schema v10**，不插队 v0.7.0 清理；按 v0.7.3 → v0.7.4 → v0.8.0 渐进演进）  
-> **前置依赖**：v0.6.3 双尺度状态内核（`mood_fast` / `mood_slow`）、v0.7.3 `ExpressionPlanner` 与情绪-篇幅联动（`resolve_reply_length_profile`）、v0.7.4 `PerceptionFrame` + 可选中文 Encoder（INT8 ONNX，无 ONNX 自动回退规则）  
+> **文档归属**：独立规划支线，主线排期与 schema 归属以 `docs/ROADMAP.md` 为唯一真相源（主线归属 **v0.7.5 / schema v10**；按 v0.7.2 四段插槽 → v0.7.4 轻量中文 Embedding → v0.7.5 正式上线渐进演进）  
+> **前置依赖**：v0.6.3 双尺度状态内核（`mood_fast` / `mood_slow`）、v0.7.2 `PerceptionFrame` 与 `ExpressionPlanner` 四段认知插槽、v0.7.4 可选轻量中文 Embedding（`bge-small-zh` INT8 ONNX，无 ONNX 自动回退规则）  
 > **核心定位**：在第一层连续温度轴（`mood_slow + mood_fast` × `energy`）之上，仅面向**主人私聊**叠加第二层**人类标准 8 维正负双极情绪**（含轻重两档原则生气、对外共情气愤、不安/担心与 `18 h` 委屈链），通过轻量非线性数学、Top-2 复合短句渲染与 1–6 句弹性私聊篇幅，在严格守住固定前缀缓存与隐私隔离的前提下，让角色拥有完整、连贯、可长期挂机的情感生命。
 
 ---
@@ -24,7 +24,7 @@
    - 触发增量用 `tanh` 软饱和，潮汐衰减用指数衰减，正负双极轻量对冲；
    - 所有情绪均带确定性**硬 TTL 兜底**（链条硬封顶 `18 h`），绝不永久锁死或自激振荡。
 4. **语义归因与规则回退**：
-   - 依托 v0.7.4 `PerceptionFrame` + 中文 Encoder 做 Few-shot 原型向量匹配，并区分 **`target_scope="external"`（对外共情气愤）** 与 **`target_scope="owner"`（对人原则生气）**；无 ONNX、无权重或超时时无缝回退纯本地规则信号。
+   - 依托 v0.7.2 `PerceptionFrame` 与 v0.7.4 `bge-small-zh` 做 Few-shot 原型向量匹配，并区分 **`target_scope="external"`（对外共情气愤）** 与 **`target_scope="owner"`（对人原则生气）**；无 ONNX、无权重或超时时无缝回退纯本地规则信号。
 
 ### 1.2 绝不放宽的底线
 - **群聊与公域物理隔离**：`group_normal` 与 `public_readonly` 路径对本层执行**零查询、零触发、零注入、零展示**，群聊仍保持 ≤ 45 字动态尾部与 1–2 句短话。
@@ -60,7 +60,7 @@ flowchart TD
   GATE -- "是" --> S2["2. 时间推进 advance_flavors(now_ts)：潮汐指数衰减与 hurt_chain 阶段跃迁"]
   S2 --> S3["3. 感知与归因：PerceptionFrame + 中文 Encoder 原型匹配（无 ONNX 回退规则）"]
   S3 --> S4["4. 状态机更新：休眠防误触 + tanh 软饱和 + 双极对冲 + 中度 angry 压制积极 + Top-2 截断"]
-  S4 --> S5["5. 窄字段原子落盘（v0.8.0 schema v10）：UPDATE global_state SET affect_flavors_json=?"]
+  S4 --> S5["5. 窄字段原子落盘（v0.7.5 schema v10）：UPDATE global_state SET affect_flavors_json=?"]
   S5 --> ARB{"6. ExpressionPlanner 仲裁：P1 休眠或 P6 主人低谷"}
   ARB -- "是" --> YIELD["味道层让位，执行原有 P1/P6 硬规则"]
   ARB -- "否" --> EMPTY{"active 是否为空"}
@@ -161,22 +161,22 @@ class FlavorStateSnapshot:
 
 ```mermaid
 flowchart LR
-  P1["1. PerceptionFrame（v0.7.4）"] --> P2["2. SomaReducer 纯函数内核（v0.8.0）"]
-  P2 --> P3["3. ExpressionPlanner 唯一仲裁器（v0.7.3 起）"]
+  P1["1. PerceptionFrame（v0.7.2）+ bge-small-zh（v0.7.4）"] --> P2["2. SomaReducer 纯函数内核（v0.7.5）"]
+  P2 --> P3["3. ExpressionPlanner 唯一仲裁器（v0.7.2 起）"]
   P3 --> P4["4. 只读消费者：ReplyPipeline / 拆泡 / 主人看板"]
 ```
 
-- **v0.7.3（先收口出口）**：抽出 `ExpressionPlanner` / `ExpressionPlan`，将现有 `somatic_cue`、`DialogueCueRenderer` 与 `resolve_reply_length_profile` 收口为单一事实来源。
-- **v0.7.4（落感知底座）**：落地不可变 `PerceptionFrame` + 可选中文 Encoder（INT8 ONNX）+ 无 ONNX 纯 NumPy 降级层。
-- **v0.8.0（正式上线与 schema v10 落盘）**：
+- **v0.7.2（定型四段插槽）**：落地不可变 `PerceptionFrame` 与 `ExpressionPlanner` / `ExpressionPlan`，将现有 `somatic_cue`、`DialogueCueRenderer` 与 `resolve_reply_length_profile` 收口为单一事实来源。
+- **v0.7.4（落本地轻量感知两件套）**：以可选插件方式接入 `bge-small-zh` INT8 ONNX（1–2 CPU 线程、懒加载、空闲卸载），无 ONNX 时自动回退规则。
+- **v0.7.5（正式上线与 schema v10 落盘）**：
   - 将 `core/persona/affect_flavors.py` 作为纯函数子内核接入 `StateEngine`；
   - 随 **schema v10** 在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（仅窄字段原子 `UPDATE`，绝不覆盖实时水位或 `updated_at`）；
-  - 接入 v0.8.0 主人私聊文本看板（展示当前活跃味道、归因、阶段与剩余 TTL；群聊与公域严格零展示）；
+  - 接入 v0.7.5 主人私聊文本看板（展示当前活跃味道、归因、阶段与剩余 TTL；群聊与公域严格零展示）；
   - 新增热重载配置键：**`ENABLE_AFFECT_FLAVORS=true`**（默认开启，可随时热关闭；仅作用于主人私聊）。
 
 ---
 
-## 七、验收标准（v0.8.0 落地时使用）
+## 七、验收标准（v0.7.5 落地时使用）
 
 1. **隔离红线**：群聊、非主人私聊、B 站公域渠道零查询、零写入、零提示词变化；`PrivacyMembrane` 公域测试全绿。
 2. **前缀缓存零回归**：`eval_replay.py --dry-run` 固定前缀哈希字节级不变；无活跃味道时动态尾部 0 额外字符。
