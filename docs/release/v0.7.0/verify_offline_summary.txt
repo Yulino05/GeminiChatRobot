@@ -1,4 +1,0 @@
-command: python tools/verify_offline.py
-exit_code: 0
-
-[SUMMARY] PASS=4 FAIL=0 SKIPPED=0 NOT_INSTALLED=0 RESULT=PASSED

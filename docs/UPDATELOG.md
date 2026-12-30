@@ -8,7 +8,7 @@
 - **风控与双尺度状态单轨化清理（Phase 1–2）**：退役 B 站风控 `shadow` 过渡分支、`RISK_KERNEL_MODE` 配置键与旧共享维度判定路径，收口为核心 `reduce_risk_state` + `scope_runtime_state` 唯一决策、细粒度附加护栏与非 dry-run 缺仓库统一 fail-closed；退役状态机 `legacy` 单变量方程、`STATE_KERNEL_MODE` 配置键与 `simulate_state.py` 双核对比参数，`dual_scale` 快慢双尺度方程与施密特迟滞成为唯一状态内核；同步更新 `AGENTS.md` 硬契约与 `docs/ROADMAP.md`
 - **P1 休眠巩固并发补测与离线验收汇总（Phase 3–4）**：新增 `tests/main_process/test_sleep_consolidation_concurrency.py`（验证单条提交后主链路并发写入、中断续跑幂等与并发墓碑不复活）；`tools/verify_offline.py` 补齐机器可读 `[SUMMARY]` 汇总行（`NOT INSTALLED` 返回 `INCOMPLETE` 且退出码 `2`），配套 `tests/modules/test_verify_offline_summary.py`
 - **发布前可靠性与静态检查收口**：为 QQ 主动分享接入 `outbound_intents`（`proactive:mat:<id>:try:<n>`）发送前原子预占与启动 `pending -> aborted` 崩溃恢复（明确失败记 `failed` 保留 P0-1 重试能力，绝不误伤 B 站记录，零 schema 变更）；修复 `src/core/llm_providers/gemini.py` 与 `src/core/persona/lifecycle.py` 2 处全仓 Mypy 既存类型不匹配，实现全仓 `mypy src` 112 个源文件 0 错误通过
-- **归档、留证与观察例外口径**：`v0.7.0_soma_cleanup_plan.md` 已归档至 `docs/archive/`，全套留证文件归档于 `docs/release/v0.7.0/`（含迁移演练 6/6、回归门禁 11/11 与 `eval_replay.py --dry-run` 报告）；后台观察门禁由维护者确认 1h33m 空档为手动停止并特批通过；**B 站真实账号观察（真实发评回执、真实 412 跨重启熔断与真实发送去重）因账号受限保持未验证**，已按维护者书面例外登记于 `docs/release/v0.7.0/bili_observation_exception.md`
+- **归档、留证与观察例外口径**：`v0.7.0_soma_cleanup_plan.md` 已归档至 `docs/archive/`，全部发布证据合并归档于 `docs/release/v0.7.0/release_report.md`（含迁移演练 6/6、回归门禁 12/12 与 `eval_replay.py --dry-run` 报告）；后台观察门禁由维护者确认 1h33m 空档为手动停止并特批通过；**B 站真实账号观察（真实发评回执、真实 412 跨重启熔断与真实发送去重）因账号受限保持未验证**，已按维护者书面例外登记于该报告
 - **统一离线验收**：`python tools/verify_offline.py` 全部通过（`[SUMMARY] PASS=4 FAIL=0 SKIPPED=0 NOT_INSTALLED=0 RESULT=PASSED`，离线单测 **475 项**通过，全仓 `mypy src` 与增量 `ruff`/`ruff format` 全绿）
 
 ## v0.6.5 | 2026-12-29 | Local Alpha 本地常驻运维、安全配置编辑与「星光陪伴」本机控制面板（schema v8 不变）
