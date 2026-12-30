@@ -17,25 +17,26 @@ from core.config import (
     REFLECTION_PROMPT_PATH,
     VIDEO_WATCHER_PROMPT_PATH,
 )
-from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.memory import MemoryStore
+from core.memory.runtime_state_store import OutboundIntentStatus
 from core.persona import (
     DRIFT_CHECK_SCHEMA,
     PROACTIVE_SCHEMA,
     REFLECTION_SCHEMA,
     InstanceManager,
     LifecycleScheduler,
+    PhysicalSignal,
     ReflectionService,
     StateEngine,
     should_run_reflection,
     strip_markdown,
 )
-from core.protocol import AdapterCapabilities, PlatformAdapter
+from core.protocol import AdapterCapabilities
 from tests.support import (
     FIXTURE_PERSONA_ID,
     FIXTURE_PERSONAS_DIR,
     clear_readonly_tree,
-    preview_fixture_persona,
+    make_test_env,
 )
 
 _FORBIDDEN_PSYCH_RE = re.compile(r"本我|自我|超我|\b(?:Id|Ego|Superego)\b")
@@ -44,27 +45,8 @@ _FORBIDDEN_JSON_BLOCK_RE = re.compile(r"```\s*json\b", re.IGNORECASE)
 _FORBIDDEN_HARDCODED_NAMES_RE = re.compile(r"极其猫|及其猫|暮暮|糖猫")
 
 
-class _StubAdapter(PlatformAdapter):
-    platform_name = "qq"
-
-    def __init__(self, caps: AdapterCapabilities) -> None:
-        self.capabilities = caps
-        self.sent_messages: list[tuple[str, str, bool]] = []
-
-    async def send_text(
-        self,
-        *,
-        target_id: str,
-        text: str,
-        is_private: bool,
-        reply_message_id: ExternalMessageIdInput = None,
-    ) -> ExternalMessageId | None:
-        self.sent_messages.append((target_id, text, is_private))
-        return str(len(self.sent_messages))
-
-
 class TestReflectionAndLifecycle(unittest.TestCase):
-    def test_phase3_4_6_prompt_lint_rules(self) -> None:
+    def test_prompt_lint_rules(self) -> None:
         for path in (
             REFLECTION_PROMPT_PATH,
             DRIFT_CHECK_PROMPT_PATH,
@@ -79,7 +61,12 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 _FORBIDDEN_HARDCODED_NAMES_RE.search(raw), f"命中硬编码角色名: {path}"
             )
 
-    def test_phase3_reflection_zero_token_skip_catchup_and_drift_check(self) -> None:
+    def test_strip_markdown_helper(self) -> None:
+        self.assertEqual(
+            strip_markdown("## 标题 **加粗** [链接](https://a.b) `code`"), "标题 加粗 链接 code"
+        )
+
+    def test_reflection_zero_token_skip_catchup_and_drift_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             store: MemoryStore | None = None
@@ -93,9 +80,10 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                     cue_overrides=sealed.preset.cue_overrides,
                     rng=random.Random(7),
                 )
-                calls: list[dict] = []
+                calls: list[dict[str, Any]] = []
 
-                async def _mock_llm(prompt: str, schema: dict) -> dict:
+                async def _mock_llm(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                    del prompt
                     calls.append(schema)
                     if schema == REFLECTION_SCHEMA:
                         return {
@@ -123,12 +111,10 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 )
 
                 day1_03 = int(datetime(2026, 12, 20, 3, 15).timestamp())
-                # 1. 零事件零摘要当日 -> 0 次 LLM 调用
                 res_empty = asyncio.run(svc.run_daily_reflection(now_ts=day1_03))
                 self.assertIsNone(res_empty)
                 self.assertEqual(len(calls), 0)
 
-                # 2. 离线 30 小时后有新事件 -> 仅补跑一次，同日不重复
                 day2_09 = day1_03 + 30 * 3600
                 store.timeline.add_event(
                     event_type="chat_highlight",
@@ -139,22 +125,21 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 self.assertTrue(should_run_reflection(day1_03, day2_09))
                 res_run = asyncio.run(svc.run_daily_reflection(now_ts=day2_09))
                 self.assertIsNotNone(res_run)
+                assert res_run is not None
                 self.assertEqual(res_run.tomorrow_mood_shift, -2)
                 self.assertEqual(len(calls), 1)
 
-                # 同一自然日再次调用不重复写日记
                 res_dup = asyncio.run(svc.run_daily_reflection(now_ts=day2_09 + 7200))
                 self.assertIsNone(res_dup)
                 self.assertEqual(len(calls), 1)
 
-                # 验证次日水位限幅校准与 P6 低落线索写入
                 st = engine.get_state()
                 self.assertAlmostEqual(st.tomorrow_mood_bias, -10.0)
                 self.assertEqual(st.owner_signal_note, "语气偏短，可能有点压着事")
 
-                # 3. 独立周度漂移检查写入 drift_note，且 id_snapshot.md 指纹毫发无损
                 drift = asyncio.run(svc.run_weekly_drift_check(now_ts=day2_09 + 100))
                 self.assertIsNotNone(drift)
+                assert drift is not None
                 self.assertTrue(drift.has_drift)
                 self.assertEqual(drift.drift_tag, "too_formal")
                 self.assertEqual(mgr.verify_snapshot("synthetic_p3").sha256, sealed.sha256)
@@ -163,612 +148,477 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                     store.close()
                 clear_readonly_tree(root)
 
-    def test_phase0a_drift_missing_fields_do_not_advance_waterline(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            store: MemoryStore | None = None
-            try:
-                mgr = InstanceManager(FIXTURE_PERSONAS_DIR, root / "instances")
-                sealed = mgr.seal(FIXTURE_PERSONA_ID, "synthetic_p0a")
-                store = MemoryStore(sealed.instance_dir / "memory.db")
-                engine = StateEngine(
-                    store.db,
-                    knobs=sealed.preset.knobs,
-                    cue_overrides=sealed.preset.cue_overrides,
-                    rng=random.Random(7),
+    def test_drift_missing_fields_do_not_advance_waterline(self) -> None:
+        with make_test_env(seed=7) as env:
+
+            async def _missing_fields(_prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
+                return {"has_drift": True}
+
+            svc = ReflectionService(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                interests=env.store.interests,
+                preset=env.preset,
+                reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                llm_caller=_missing_fields,
+            )
+            ts = int(datetime(2026, 12, 27, 12, 0).timestamp())
+            env.store.timeline.add_event(
+                event_type="daily_diary",
+                first_person_summary="今天完成了一个小目标",
+                sanitized_source_platform="internal",
+                timestamp=ts - 3600,
+            )
+            before = env.engine.get_state().last_drift_check_ts
+            self.assertIsNone(asyncio.run(svc.run_weekly_drift_check(now_ts=ts, force=True)))
+            self.assertEqual(env.engine.get_state().last_drift_check_ts, before)
+
+    def test_proactive_empty_pool_and_all_hard_gates_block(self) -> None:
+        with make_test_env(seed=11) as env:
+
+            async def _unused_llm(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                del prompt, schema
+                raise AssertionError("hard gate should block before calling LLM")
+
+            scheduler = LifecycleScheduler(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                preset=env.preset,
+                prompt_path=PROACTIVE_PROMPT_PATH,
+                llm_caller=_unused_llm,
+                rng=random.Random(11),
+            )
+            now_day = int(datetime(2026, 12, 24, 15, 0).timestamp())
+            good_caps = env.adapter.capabilities
+
+            d_empty = asyncio.run(
+                scheduler.evaluate_and_maybe_send(
+                    adapter=env.adapter,
+                    target_session_id="qq:dm:10001",
+                    last_chat_ts=now_day - 3600,
+                    now_ts=now_day,
+                    local_hour=15,
                 )
+            )
+            self.assertFalse(d_empty.sent)
+            self.assertEqual(d_empty.blocked_reason, "empty_material_pool")
+            self.assertFalse(d_empty.llm_called)
 
-                async def _missing_fields(_prompt: str, _schema: dict) -> dict:
-                    return {"has_drift": True}
-
-                svc = ReflectionService(
-                    state_engine=engine,
-                    timeline=store.timeline,
-                    interests=store.interests,
-                    preset=sealed.preset,
-                    reflection_prompt_path=REFLECTION_PROMPT_PATH,
-                    drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
-                    llm_caller=_missing_fields,
+            for label, caps, last_chat, hour, energy, social, is_muted, expected_reason in [
+                (
+                    "no_proactive",
+                    AdapterCapabilities(supports_proactive=False),
+                    now_day - 600,
+                    15,
+                    80.0,
+                    80.0,
+                    False,
+                    "adapter_no_proactive",
+                ),
+                (
+                    "public",
+                    AdapterCapabilities(supports_proactive=True, is_public_channel=True),
+                    now_day - 600,
+                    15,
+                    80.0,
+                    80.0,
+                    False,
+                    "public_channel_blocked",
+                ),
+                (
+                    "window_expired",
+                    good_caps,
+                    now_day - 30 * 3600,
+                    15,
+                    80.0,
+                    80.0,
+                    False,
+                    "proactive_window_expired",
+                ),
+                (
+                    "session_muted",
+                    good_caps,
+                    now_day - 600,
+                    15,
+                    80.0,
+                    80.0,
+                    True,
+                    "session_muted_blocked",
+                ),
+                (
+                    "sleep_hour",
+                    good_caps,
+                    now_day - 600,
+                    3,
+                    80.0,
+                    80.0,
+                    False,
+                    "sleep_hours_blocked",
+                ),
+                (
+                    "low_energy",
+                    good_caps,
+                    now_day - 600,
+                    15,
+                    20.0,
+                    80.0,
+                    False,
+                    "low_energy_blocked",
+                ),
+                (
+                    "low_social",
+                    good_caps,
+                    now_day - 600,
+                    15,
+                    80.0,
+                    20.0,
+                    False,
+                    "low_social_battery_blocked",
+                ),
+            ]:
+                env.set_active_state(now_day, energy=energy, social_battery=social)
+                ok, reason, _ = scheduler.check_hard_gates(
+                    capabilities=caps,
+                    now_ts=now_day,
+                    last_chat_ts=last_chat,
+                    local_hour=hour,
+                    is_muted=is_muted,
                 )
-                ts = int(datetime(2026, 12, 27, 12, 0).timestamp())
-                store.timeline.add_event(
-                    event_type="daily_diary",
-                    first_person_summary="今天完成了一个小目标",
-                    sanitized_source_platform="internal",
-                    timestamp=ts - 3600,
+                self.assertFalse(ok, f"{label} 应被拦截")
+                self.assertEqual(reason, expected_reason)
+
+    def test_proactive_weak_hook_rejected_strong_strips_markdown_and_dedups(self) -> None:
+        with make_test_env(seed=11) as env:
+            llm_replies: list[dict[str, Any]] = []
+
+            async def _mock_proactive_llm(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                del prompt
+                self.assertEqual(schema, PROACTIVE_SCHEMA)
+                return llm_replies.pop(0)
+
+            scheduler = LifecycleScheduler(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                preset=env.preset,
+                prompt_path=PROACTIVE_PROMPT_PATH,
+                llm_caller=_mock_proactive_llm,
+                rng=random.Random(11),
+            )
+            now_day = int(datetime(2026, 12, 24, 15, 0).timestamp())
+            mat_id = env.store.timeline.add_event(
+                event_type="watched_video",
+                first_person_summary="看到个把星际公民飞船做成乐高的神人视频",
+                sanitized_source_platform="bili",
+                timestamp=now_day - 1800,
+            )
+            env.set_active_state(now_day)
+
+            llm_replies.append(
+                {
+                    "hook_quality": "weak",
+                    "should_send": True,
+                    "message": "随便聊聊",
+                    "material_id": str(mat_id),
+                    "timeline_note": None,
+                }
+            )
+            d_weak = asyncio.run(
+                scheduler.evaluate_and_maybe_send(
+                    adapter=env.adapter,
+                    target_session_id="qq:dm:10001",
+                    last_chat_ts=now_day - 3600,
+                    now_ts=now_day,
+                    local_hour=15,
                 )
-                before = engine.get_state().last_drift_check_ts
-                self.assertIsNone(asyncio.run(svc.run_weekly_drift_check(now_ts=ts, force=True)))
-                self.assertEqual(engine.get_state().last_drift_check_ts, before)
-            finally:
-                if store is not None:
-                    store.close()
-                clear_readonly_tree(root)
+            )
+            self.assertFalse(d_weak.sent)
+            self.assertEqual(d_weak.blocked_reason, "hook_quality_not_strong")
+            self.assertEqual(len(env.adapter.sent_messages), 0)
 
-    def test_phase4_proactive_hard_gates_double_check_and_dedup(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            preset = preview_fixture_persona(Path(td) / "instances")
-            store = MemoryStore(Path(td) / "memory.db")
-            try:
-                engine = StateEngine(
-                    store.db,
-                    knobs=preset.knobs,
-                    cue_overrides=preset.cue_overrides,
-                    rng=random.Random(11),
+            later_ts = now_day + 12 * 3600
+            env.set_active_state(later_ts)
+            llm_replies.append(
+                {
+                    "hook_quality": "strong",
+                    "should_send": True,
+                    "message": "刚刷到个**乐高星际公民**太绝了，你要不要瞄一眼？",
+                    "material_id": str(mat_id),
+                    "timeline_note": "顺手分享了乐高飞船视频",
+                }
+            )
+            d_sent = asyncio.run(
+                scheduler.evaluate_and_maybe_send(
+                    adapter=env.adapter,
+                    target_session_id="qq:dm:10001",
+                    last_chat_ts=later_ts - 3600,
+                    now_ts=later_ts,
+                    local_hour=16,
                 )
-                llm_replies: list[dict] = []
+            )
+            self.assertTrue(d_sent.sent)
+            self.assertEqual(d_sent.material_id, str(mat_id))
+            self.assertEqual(len(env.adapter.sent_messages), 1)
+            self.assertEqual(
+                env.adapter.sent_messages[0][1], "刚刷到个乐高星际公民太绝了，你要不要瞄一眼？"
+            )
 
-                async def _mock_proactive_llm(prompt: str, schema: dict) -> dict:
-                    self.assertEqual(schema, PROACTIVE_SCHEMA)
-                    return llm_replies.pop(0)
-
-                scheduler = LifecycleScheduler(
-                    state_engine=engine,
-                    timeline=store.timeline,
-                    preset=preset,
-                    prompt_path=PROACTIVE_PROMPT_PATH,
-                    llm_caller=_mock_proactive_llm,
-                    rng=random.Random(11),
+            d_again = asyncio.run(
+                scheduler.evaluate_and_maybe_send(
+                    adapter=env.adapter,
+                    target_session_id="qq:dm:10001",
+                    last_chat_ts=later_ts - 3600,
+                    now_ts=later_ts + 60,
+                    local_hour=16,
                 )
+            )
+            self.assertFalse(d_again.sent)
+            self.assertEqual(d_again.blocked_reason, "cooldown_or_backoff")
+            self.assertEqual(
+                env.store.timeline.get_unshared_events(event_types=("watched_video",)), []
+            )
+            self.assertEqual(env.engine.get_state().consecutive_ignored, 1)
+            scheduler.on_user_reply(later_ts + 120)
+            self.assertEqual(env.engine.get_state().consecutive_ignored, 0)
 
-                now_day = int(datetime(2026, 12, 24, 15, 0).timestamp())
-                good_caps = AdapterCapabilities(
-                    supports_proactive=True,
-                    proactive_window_hours=24,
-                    supports_markdown=False,
-                    is_public_channel=False,
-                )
-                adapter = _StubAdapter(good_caps)
+    def test_interleaved_proactive_share_preserves_foreground_waterlines(self) -> None:
+        with make_test_env(seed=19) as env:
+            base_ts = int(datetime(2026, 12, 26, 15, 0).timestamp())
+            st = env.engine.get_state()
+            st.mood_slow = 65.0
+            st.mood_fast = 0.0
+            st.energy = 85.0
+            st.social_battery = 85.0
+            st.satiety = 80.0
+            st.satiety_updated_at = base_ts
+            st.last_active_ts = base_ts
+            st.updated_at = base_ts
+            env.engine.save_state(st)
 
-                # 1. 空素材池 -> 0 Token 拦截
-                d_empty = asyncio.run(
-                    scheduler.evaluate_and_maybe_send(
-                        adapter=adapter,
-                        target_session_id="qq:dm:10001",
-                        last_chat_ts=now_day - 3600,
-                        now_ts=now_day,
+            mat_id = env.store.timeline.add_event(
+                event_type="chat_highlight",
+                first_person_summary="下午聊到了新相机镜头",
+                sanitized_source_platform="qq",
+                timestamp=base_ts - 600,
+            )
+            fg_after_proactive: list[float] = []
+
+            async def _interleaved_proactive_llm(
+                prompt: str, schema: dict[str, Any]
+            ) -> dict[str, Any]:
+                del prompt
+                self.assertEqual(schema, PROACTIVE_SCHEMA)
+                fg = env.engine.observe_signal(
+                    PhysicalSignal(
+                        session_id="qq:group:100001",
+                        user_id="qq:user:20001",
+                        text="哈哈太棒了好耶！！！",
+                        now_ts=base_ts + 30,
                         local_hour=15,
-                    )
+                        interest_hit_score=80.0,
+                        is_reply_or_followup=True,
+                        is_direct_call=True,
+                    ),
+                    engaged=True,
                 )
-                self.assertFalse(d_empty.sent)
-                self.assertEqual(d_empty.blocked_reason, "empty_material_pool")
-                self.assertFalse(d_empty.llm_called)
+                fg_after_proactive.extend([fg.mood_fast, fg.energy, float(fg.updated_at)])
+                return {
+                    "hook_quality": "strong",
+                    "should_send": True,
+                    "message": "刚才想到那个镜头评测挺有意思的",
+                    "material_id": str(mat_id),
+                    "timeline_note": "主动聊了镜头评测",
+                }
 
-                # 添加一条未分享素材
-                mat_id = store.timeline.add_event(
-                    event_type="watched_video",
-                    first_person_summary="看到个把星际公民飞船做成乐高的神人视频",
-                    sanitized_source_platform="bili",
-                    timestamp=now_day - 1800,
+            scheduler = LifecycleScheduler(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                preset=env.preset,
+                prompt_path=PROACTIVE_PROMPT_PATH,
+                llm_caller=_interleaved_proactive_llm,
+                rng=random.Random(19),
+            )
+            dec = asyncio.run(
+                scheduler.evaluate_and_maybe_send(
+                    adapter=env.adapter,
+                    target_session_id="qq:dm:10001",
+                    last_chat_ts=base_ts - 1800,
+                    now_ts=base_ts,
+                    local_hour=15,
                 )
+            )
+            self.assertTrue(dec.sent)
+            after_proactive = env.engine.get_state()
+            self.assertAlmostEqual(after_proactive.mood_fast, fg_after_proactive[0], places=9)
+            self.assertAlmostEqual(after_proactive.energy, fg_after_proactive[1], places=9)
+            self.assertEqual(after_proactive.updated_at, int(fg_after_proactive[2]))
+            self.assertEqual(after_proactive.consecutive_ignored, 1)
+            self.assertEqual(after_proactive.last_proactive_ts, base_ts)
 
-                # 2. 禁推通道 / 公开渠道 / 超时窗口 / 静音与休眠时段 / 低社交电量 / 低精力 均拦截
-                for label, caps, last_chat, hour, energy, social, is_muted, expected_reason in [
-                    (
-                        "no_proactive",
-                        AdapterCapabilities(supports_proactive=False),
-                        now_day - 600,
-                        15,
-                        80.0,
-                        80.0,
-                        False,
-                        "adapter_no_proactive",
-                    ),
-                    (
-                        "public",
-                        AdapterCapabilities(supports_proactive=True, is_public_channel=True),
-                        now_day - 600,
-                        15,
-                        80.0,
-                        80.0,
-                        False,
-                        "public_channel_blocked",
-                    ),
-                    (
-                        "window_expired",
-                        good_caps,
-                        now_day - 30 * 3600,
-                        15,
-                        80.0,
-                        80.0,
-                        False,
-                        "proactive_window_expired",
-                    ),
-                    (
-                        "session_muted",
-                        good_caps,
-                        now_day - 600,
-                        15,
-                        80.0,
-                        80.0,
-                        True,
-                        "session_muted_blocked",
-                    ),
-                    (
-                        "sleep_hour",
-                        good_caps,
-                        now_day - 600,
-                        3,
-                        80.0,
-                        80.0,
-                        False,
-                        "sleep_hours_blocked",
-                    ),
-                    (
-                        "low_energy",
-                        good_caps,
-                        now_day - 600,
-                        15,
-                        20.0,
-                        80.0,
-                        False,
-                        "low_energy_blocked",
-                    ),
-                    (
-                        "low_social",
-                        good_caps,
-                        now_day - 600,
-                        15,
-                        80.0,
-                        20.0,
-                        False,
-                        "low_social_battery_blocked",
-                    ),
-                ]:
-                    st = engine.get_state()
-                    st.energy = energy
-                    st.social_battery = social
-                    st.activity_mode = "活跃"
-                    st.last_active_ts = now_day
-                    engine.save_state(st)
-                    ok, reason, _ = scheduler.check_hard_gates(
-                        capabilities=caps,
-                        now_ts=now_day,
-                        last_chat_ts=last_chat,
-                        local_hour=hour,
-                        is_muted=is_muted,
-                    )
-                    self.assertFalse(ok, f"{label} 应被拦截")
-                    self.assertEqual(reason, expected_reason)
+            scheduler.on_user_reply(base_ts + 90)
+            after_reply = env.engine.get_state()
+            self.assertEqual(after_reply.consecutive_ignored, 0)
+            self.assertAlmostEqual(after_reply.mood_fast, fg_after_proactive[0], places=9)
+            self.assertEqual(after_reply.updated_at, int(fg_after_proactive[2]))
 
-                # 恢复健康水位
-                st = engine.get_state()
-                st.energy = 85.0
-                st.social_battery = 85.0
-                st.activity_mode = "活跃"
-                st.last_active_ts = now_day
-                engine.save_state(st)
+    def test_interleaved_reflection_and_drift_preserve_foreground_waterlines(self) -> None:
+        with make_test_env(seed=19) as env:
+            base_ts = int(datetime(2026, 12, 26, 15, 0).timestamp())
+            env.set_active_state(base_ts)
+            env.store.timeline.add_event(
+                event_type="chat_highlight",
+                first_person_summary="下午聊到了新相机镜头",
+                sanitized_source_platform="qq",
+                timestamp=base_ts - 600,
+            )
+            fg_after_reflection: list[float] = []
 
-                # 3. hook_quality="weak" 但 should_send=True -> 代码层强拦
-                llm_replies.append(
-                    {
-                        "hook_quality": "weak",
-                        "should_send": True,
-                        "message": "随便聊聊",
-                        "material_id": str(mat_id),
-                        "timeline_note": None,
-                    }
-                )
-                d_weak = asyncio.run(
-                    scheduler.evaluate_and_maybe_send(
-                        adapter=adapter,
-                        target_session_id="qq:dm:10001",
-                        last_chat_ts=now_day - 3600,
-                        now_ts=now_day,
+            async def _interleaved_reflection_llm(
+                prompt: str, schema: dict[str, Any]
+            ) -> dict[str, Any]:
+                del prompt
+                fg2 = env.engine.observe_signal(
+                    PhysicalSignal(
+                        session_id="qq:group:100001",
+                        user_id="qq:user:20002",
+                        text="难受破防好累",
+                        now_ts=base_ts + 120,
                         local_hour=15,
-                    )
+                        burst_count=2,
+                        is_direct_call=True,
+                    ),
+                    engaged=True,
                 )
-                self.assertFalse(d_weak.sent)
-                self.assertEqual(d_weak.blocked_reason, "hook_quality_not_strong")
-                self.assertEqual(len(adapter.sent_messages), 0)
-
-                # 4. 12 小时后恢复 -> strong 且剥离 Markdown 发送成功，且同素材不再重发
-                later_ts = now_day + 12 * 3600
-                st = engine.get_state()
-                st.satiety = 80.0
-                st.satiety_updated_at = later_ts
-                engine.save_state(st)
-                llm_replies.append(
-                    {
-                        "hook_quality": "strong",
-                        "should_send": True,
-                        "message": "刚刷到个**乐高星际公民**太绝了，你要不要瞄一眼？",
-                        "material_id": str(mat_id),
-                        "timeline_note": "顺手分享了乐高飞船视频",
-                    }
-                )
-                d_sent = asyncio.run(
-                    scheduler.evaluate_and_maybe_send(
-                        adapter=adapter,
-                        target_session_id="qq:dm:10001",
-                        last_chat_ts=later_ts - 3600,
-                        now_ts=later_ts,
-                        local_hour=16,
-                    )
-                )
-                self.assertTrue(d_sent.sent)
-                self.assertEqual(d_sent.material_id, str(mat_id))
-                self.assertEqual(len(adapter.sent_messages), 1)
-                self.assertEqual(
-                    adapter.sent_messages[0][1], "刚刷到个乐高星际公民太绝了，你要不要瞄一眼？"
-                )
-
-                # 离线恢复单次评估后，立刻再评估被冷却拦截
-                d_again = asyncio.run(
-                    scheduler.evaluate_and_maybe_send(
-                        adapter=adapter,
-                        target_session_id="qq:dm:10001",
-                        last_chat_ts=later_ts - 3600,
-                        now_ts=later_ts + 60,
-                        local_hour=16,
-                    )
-                )
-                self.assertFalse(d_again.sent)
-                self.assertEqual(d_again.blocked_reason, "cooldown_or_backoff")
-
-                # 素材已被标记分享，即使冷却过后池子也已空不会重发同一素材
-                self.assertEqual(
-                    store.timeline.get_unshared_events(event_types=("watched_video",)), []
-                )
-                self.assertEqual(engine.get_state().consecutive_ignored, 1)
-                scheduler.on_user_reply(later_ts + 120)
-                self.assertEqual(engine.get_state().consecutive_ignored, 0)
-            finally:
-                store.close()
-
-    def test_strip_markdown_helper(self) -> None:
-        self.assertEqual(
-            strip_markdown("## 标题 **加粗** [链接](https://a.b) `code`"), "标题 加粗 链接 code"
-        )
-
-    def test_interleaved_lifecycle_and_reflection_preserve_foreground_waterlines(self) -> None:
-        from core.persona.state_math import PhysicalSignal
-
-        with tempfile.TemporaryDirectory() as td:
-            preset = preview_fixture_persona(Path(td) / "instances")
-            store = MemoryStore(Path(td) / "memory.db")
-            try:
-                engine = StateEngine(
-                    store.db,
-                    knobs=preset.knobs,
-                    cue_overrides=preset.cue_overrides,
-                    rng=random.Random(19),
-                )
-                base_ts = int(datetime(2026, 12, 26, 15, 0).timestamp())
-                st = engine.get_state()
-                st.mood_slow = 65.0
-                st.mood_fast = 0.0
-                st.energy = 85.0
-                st.social_battery = 85.0
-                st.satiety = 80.0
-                st.satiety_updated_at = base_ts
-                st.last_active_ts = base_ts
-                st.updated_at = base_ts
-                engine.save_state(st)
-
-                mat_id = store.timeline.add_event(
-                    event_type="chat_highlight",
-                    first_person_summary="下午聊到了新相机镜头",
-                    sanitized_source_platform="qq",
-                    timestamp=base_ts - 600,
-                )
-
-                fg_after_proactive: list[float] = []
-
-                async def _interleaved_proactive_llm(prompt: str, schema: dict) -> dict:
-                    del prompt
-                    self.assertEqual(schema, PROACTIVE_SCHEMA)
-                    # 在后台 LLM 等待返回期间，前台收到消息并写入快情绪与能耗
-                    fg = engine.observe_signal(
-                        PhysicalSignal(
-                            session_id="qq:group:100001",
-                            user_id="qq:user:20001",
-                            text="哈哈太棒了好耶！！！",
-                            now_ts=base_ts + 30,
-                            local_hour=15,
-                            interest_hit_score=80.0,
-                            is_reply_or_followup=True,
-                            is_direct_call=True,
-                        ),
-                        engaged=True,
-                    )
-                    fg_after_proactive.extend([fg.mood_fast, fg.energy, float(fg.updated_at)])
+                fg_after_reflection[:] = [fg2.mood_fast, fg2.energy, float(fg2.updated_at)]
+                if schema == REFLECTION_SCHEMA:
                     return {
-                        "hook_quality": "strong",
-                        "should_send": True,
-                        "message": "刚才想到那个镜头评测挺有意思的",
-                        "material_id": str(mat_id),
-                        "timeline_note": "主动聊了镜头评测",
+                        "owner_signal": None,
+                        "tomorrow_mood_shift": 1,
+                        "diary": "今天聊了镜头评测，挺充实的。",
+                        "tomorrow_hook": None,
                     }
+                return {
+                    "has_drift": False,
+                    "drift_tag": "none",
+                    "drift_note": None,
+                }
 
-                scheduler = LifecycleScheduler(
-                    state_engine=engine,
-                    timeline=store.timeline,
-                    preset=preset,
-                    prompt_path=PROACTIVE_PROMPT_PATH,
-                    llm_caller=_interleaved_proactive_llm,
-                    rng=random.Random(19),
-                )
-                adapter = _StubAdapter(
-                    AdapterCapabilities(
-                        supports_proactive=True,
-                        proactive_window_hours=24,
-                        supports_markdown=False,
-                        is_public_channel=False,
-                    )
-                )
+            svc = ReflectionService(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                interests=env.store.interests,
+                preset=env.preset,
+                reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                llm_caller=_interleaved_reflection_llm,
+            )
+            ref_ts = base_ts + 10 * 3600
+            ref_res = asyncio.run(svc.run_daily_reflection(now_ts=ref_ts, force=True))
+            self.assertIsNotNone(ref_res)
+            after_ref = env.engine.get_state()
+            self.assertAlmostEqual(after_ref.mood_fast, fg_after_reflection[0], places=9)
+            self.assertAlmostEqual(after_ref.energy, fg_after_reflection[1], places=9)
+            self.assertEqual(after_ref.updated_at, int(fg_after_reflection[2]))
+            self.assertEqual(after_ref.last_reflection_ts, ref_ts)
+            self.assertAlmostEqual(after_ref.tomorrow_mood_bias, 5.0, places=6)
 
-                dec = asyncio.run(
-                    scheduler.evaluate_and_maybe_send(
-                        adapter=adapter,
-                        target_session_id="qq:dm:10001",
-                        last_chat_ts=base_ts - 1800,
-                        now_ts=base_ts,
-                        local_hour=15,
-                    )
-                )
-                self.assertTrue(dec.sent)
-                after_proactive = engine.get_state()
-                self.assertAlmostEqual(after_proactive.mood_fast, fg_after_proactive[0], places=9)
-                self.assertAlmostEqual(after_proactive.energy, fg_after_proactive[1], places=9)
-                self.assertEqual(after_proactive.updated_at, int(fg_after_proactive[2]))
-                self.assertEqual(after_proactive.consecutive_ignored, 1)
-                self.assertEqual(after_proactive.last_proactive_ts, base_ts)
-
-                # 用户回复触发 on_user_reply 清零 consecutive_ignored，仍不改动数值水位与 updated_at
-                scheduler.on_user_reply(base_ts + 90)
-                after_reply = engine.get_state()
-                self.assertEqual(after_reply.consecutive_ignored, 0)
-                self.assertAlmostEqual(after_reply.mood_fast, fg_after_proactive[0], places=9)
-                self.assertEqual(after_reply.updated_at, int(fg_after_proactive[2]))
-
-                # 夜间反思与周度漂移在 LLM 挂起期间同样与前台 observe_signal 交错，验证零覆盖
-                fg_after_reflection: list[float] = []
-
-                async def _interleaved_reflection_llm(prompt: str, schema: dict) -> dict:
-                    del prompt
-                    fg2 = engine.observe_signal(
-                        PhysicalSignal(
-                            session_id="qq:group:100001",
-                            user_id="qq:user:20002",
-                            text="难受破防好累",
-                            now_ts=base_ts + 120,
-                            local_hour=15,
-                            burst_count=2,
-                            is_direct_call=True,
-                        ),
-                        engaged=True,
-                    )
-                    fg_after_reflection[:] = [fg2.mood_fast, fg2.energy, float(fg2.updated_at)]
-                    if schema == REFLECTION_SCHEMA:
-                        return {
-                            "owner_signal": None,
-                            "tomorrow_mood_shift": 1,
-                            "diary": "今天聊了镜头评测，挺充实的。",
-                            "tomorrow_hook": None,
-                        }
-                    return {
-                        "has_drift": False,
-                        "drift_tag": "none",
-                        "drift_note": None,
-                    }
-
-                svc = ReflectionService(
-                    state_engine=engine,
-                    timeline=store.timeline,
-                    interests=store.interests,
-                    preset=preset,
-                    reflection_prompt_path=REFLECTION_PROMPT_PATH,
-                    drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
-                    llm_caller=_interleaved_reflection_llm,
-                )
-                ref_ts = base_ts + 10 * 3600
-                ref_res = asyncio.run(svc.run_daily_reflection(now_ts=ref_ts, force=True))
-                self.assertIsNotNone(ref_res)
-                after_ref = engine.get_state()
-                self.assertAlmostEqual(after_ref.mood_fast, fg_after_reflection[0], places=9)
-                self.assertAlmostEqual(after_ref.energy, fg_after_reflection[1], places=9)
-                self.assertEqual(after_ref.updated_at, int(fg_after_reflection[2]))
-                self.assertEqual(after_ref.last_reflection_ts, ref_ts)
-                self.assertAlmostEqual(after_ref.tomorrow_mood_bias, 5.0, places=6)
-
-                drift_ts = ref_ts + 60
-                drift_res = asyncio.run(svc.run_weekly_drift_check(now_ts=drift_ts, force=True))
-                self.assertIsNotNone(drift_res)
-                after_drift = engine.get_state()
-                self.assertAlmostEqual(after_drift.mood_fast, fg_after_reflection[0], places=9)
-                self.assertAlmostEqual(after_drift.energy, fg_after_reflection[1], places=9)
-                self.assertEqual(after_drift.updated_at, int(fg_after_reflection[2]))
-                self.assertEqual(after_drift.last_drift_check_ts, drift_ts)
-            finally:
-                store.close()
+            drift_ts = ref_ts + 60
+            drift_res = asyncio.run(svc.run_weekly_drift_check(now_ts=drift_ts, force=True))
+            self.assertIsNotNone(drift_res)
+            after_drift = env.engine.get_state()
+            self.assertAlmostEqual(after_drift.mood_fast, fg_after_reflection[0], places=9)
+            self.assertAlmostEqual(after_drift.energy, fg_after_reflection[1], places=9)
+            self.assertEqual(after_drift.updated_at, int(fg_after_reflection[2]))
+            self.assertEqual(after_drift.last_drift_check_ts, drift_ts)
 
     def test_proactive_share_send_failure_does_not_dirty_state_and_allows_retry(self) -> None:
-        class _ConfigurableSendAdapter(PlatformAdapter):
-            platform_name = "qq"
+        base_ts = int(datetime(2026, 12, 26, 14, 0).timestamp())
+        with make_test_env(
+            seed=23,
+            send_outcomes=[None, "", RuntimeError("gateway_disconnected"), "msg-ok-1"],
+        ) as env:
+            mat_id = env.store.timeline.add_event(
+                event_type="chat_highlight",
+                first_person_summary="聊到了星际公民新飞船涂装",
+                sanitized_source_platform="qq",
+                timestamp=base_ts - 600,
+            )
 
-            def __init__(self, caps: AdapterCapabilities) -> None:
-                self.capabilities = caps
-                self.outcomes: list[ExternalMessageId | None | Exception] = []
-                self.attempts: list[tuple[str, str, bool]] = []
+            async def _strong_llm(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+                del prompt
+                self.assertEqual(schema, PROACTIVE_SCHEMA)
+                return {
+                    "hook_quality": "strong",
+                    "should_send": True,
+                    "message": "刚才看到新飞船涂装实拍，感觉你会喜欢喵~",
+                    "material_id": str(mat_id),
+                    "timeline_note": "主动分享了飞船涂装",
+                }
 
-            async def send_text(
-                self,
-                *,
-                target_id: str,
-                text: str,
-                is_private: bool,
-                reply_message_id: ExternalMessageIdInput = None,
-            ) -> ExternalMessageId | None:
-                del reply_message_id
-                self.attempts.append((target_id, text, is_private))
-                outcome = self.outcomes.pop(0)
-                if isinstance(outcome, Exception):
-                    raise outcome
-                return outcome
+            scheduler = LifecycleScheduler(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                preset=env.preset,
+                prompt_path=PROACTIVE_PROMPT_PATH,
+                llm_caller=_strong_llm,
+                rng=random.Random(23),
+            )
 
-        with tempfile.TemporaryDirectory() as td:
-            preset = preview_fixture_persona(Path(td) / "instances")
-            store = MemoryStore(Path(td) / "memory.db")
-            try:
-                engine = StateEngine(
-                    store.db,
-                    knobs=preset.knobs,
-                    cue_overrides=preset.cue_overrides,
-                    rng=random.Random(23),
-                )
-                base_ts = int(datetime(2026, 12, 26, 14, 0).timestamp())
-                st = engine.get_state()
-                st.energy = 85.0
-                st.social_battery = 85.0
-                st.satiety = 80.0
-                st.satiety_updated_at = base_ts
-                st.activity_mode = "活跃"
-                st.last_active_ts = base_ts
-                engine.save_state(st)
-
-                mat_id = store.timeline.add_event(
-                    event_type="chat_highlight",
-                    first_person_summary="聊到了星际公民新飞船涂装",
-                    sanitized_source_platform="qq",
-                    timestamp=base_ts - 600,
-                )
-
-                async def _strong_llm(prompt: str, schema: dict) -> dict:
-                    del prompt
-                    self.assertEqual(schema, PROACTIVE_SCHEMA)
-                    return {
-                        "hook_quality": "strong",
-                        "should_send": True,
-                        "message": "刚才看到新飞船涂装实拍，感觉你会喜欢喵~",
-                        "material_id": str(mat_id),
-                        "timeline_note": "主动分享了飞船涂装",
-                    }
-
-                scheduler = LifecycleScheduler(
-                    state_engine=engine,
-                    timeline=store.timeline,
-                    preset=preset,
-                    prompt_path=PROACTIVE_PROMPT_PATH,
-                    llm_caller=_strong_llm,
-                    rng=random.Random(23),
-                )
-                adapter = _ConfigurableSendAdapter(
-                    AdapterCapabilities(
-                        supports_proactive=True,
-                        proactive_window_hours=24,
-                        supports_markdown=False,
-                        is_public_channel=False,
-                    )
-                )
-                adapter.outcomes = [
-                    None,
-                    "",
-                    RuntimeError("gateway_disconnected"),
-                    "msg-ok-1",
-                ]
-
-                failure_cases = [
-                    (base_ts, "send_failed"),
-                    (base_ts + 3700, "send_failed"),
-                    (base_ts + 7400, "send_error"),
-                ]
-                for attempt_ts, expected_reason in failure_cases:
-                    st = engine.get_state()
-                    st.energy = 85.0
-                    st.social_battery = 85.0
-                    st.satiety = 80.0
-                    st.satiety_updated_at = attempt_ts
-                    st.activity_mode = "活跃"
-                    st.last_active_ts = attempt_ts
-                    engine.save_state(st)
-
-                    dec = asyncio.run(
-                        scheduler.evaluate_and_maybe_send(
-                            adapter=adapter,
-                            target_session_id="qq:dm:10001",
-                            last_chat_ts=attempt_ts - 1800,
-                            now_ts=attempt_ts,
-                            local_hour=15,
-                        )
-                    )
-                    self.assertFalse(dec.sent)
-                    self.assertEqual(dec.blocked_reason, expected_reason)
-                    self.assertEqual(dec.material_id, str(mat_id))
-                    self.assertEqual(engine.get_state().consecutive_ignored, 0)
-                    unshared = store.timeline.get_unshared_events(event_types=("chat_highlight",))
-                    self.assertEqual([ev.id for ev in unshared], [mat_id])
-                    proactive_events = store.timeline.get_events_between(
-                        0,
-                        attempt_ts + 10,
-                        event_types=("proactive_share",),
-                    )
-                    self.assertEqual(proactive_events, [])
-
-                # 网关恢复并返回有效消息 ID 后，同一素材可成功重试并推进状态
-                retry_ts = base_ts + 11100
-                st = engine.get_state()
-                st.energy = 85.0
-                st.social_battery = 85.0
-                st.satiety = 80.0
-                st.satiety_updated_at = retry_ts
-                st.activity_mode = "活跃"
-                st.last_active_ts = retry_ts
-                engine.save_state(st)
-
-                dec_ok = asyncio.run(
+            for attempt_ts, expected_reason in [
+                (base_ts, "send_failed"),
+                (base_ts + 3700, "send_failed"),
+                (base_ts + 7400, "send_error"),
+            ]:
+                env.set_active_state(attempt_ts)
+                dec = asyncio.run(
                     scheduler.evaluate_and_maybe_send(
-                        adapter=adapter,
+                        adapter=env.adapter,
                         target_session_id="qq:dm:10001",
-                        last_chat_ts=retry_ts - 1800,
-                        now_ts=retry_ts,
-                        local_hour=16,
+                        last_chat_ts=attempt_ts - 1800,
+                        now_ts=attempt_ts,
+                        local_hour=15,
                     )
                 )
-                self.assertTrue(dec_ok.sent)
-                self.assertEqual(dec_ok.material_id, str(mat_id))
-                self.assertEqual(len(adapter.attempts), 4)
-                self.assertEqual(engine.get_state().consecutive_ignored, 1)
-                self.assertEqual(
-                    store.timeline.get_unshared_events(event_types=("chat_highlight",)),
-                    [],
-                )
-                proactive_events = store.timeline.get_events_between(
+                self.assertFalse(dec.sent)
+                self.assertEqual(dec.blocked_reason, expected_reason)
+                self.assertEqual(dec.material_id, str(mat_id))
+                self.assertEqual(env.engine.get_state().consecutive_ignored, 0)
+                unshared = env.store.timeline.get_unshared_events(event_types=("chat_highlight",))
+                self.assertEqual([ev.id for ev in unshared], [mat_id])
+                proactive_events = env.store.timeline.get_events_between(
                     0,
-                    retry_ts + 10,
+                    attempt_ts + 10,
                     event_types=("proactive_share",),
                 )
-                self.assertEqual(len(proactive_events), 1)
-            finally:
-                store.close()
+                self.assertEqual(proactive_events, [])
 
-    def test_proactive_share_outbound_intent_prevents_crash_duplicate_while_preserving_retry(
-        self,
-    ) -> None:
-        """QQ 主动分享接入 outbound_intents：明确失败可重试，发送后崩溃重启转 aborted 绝不重发，且不误伤 B 站意图。"""
-        from core.memory.runtime_state_store import OutboundIntentStatus
-        from tests.support import make_test_env
+            retry_ts = base_ts + 11100
+            env.set_active_state(retry_ts)
+            dec_ok = asyncio.run(
+                scheduler.evaluate_and_maybe_send(
+                    adapter=env.adapter,
+                    target_session_id="qq:dm:10001",
+                    last_chat_ts=retry_ts - 1800,
+                    now_ts=retry_ts,
+                    local_hour=16,
+                )
+            )
+            self.assertTrue(dec_ok.sent)
+            self.assertEqual(dec_ok.material_id, str(mat_id))
+            self.assertEqual(len(env.adapter.sent_messages), 4)
+            self.assertEqual(env.engine.get_state().consecutive_ignored, 1)
+            self.assertEqual(
+                env.store.timeline.get_unshared_events(event_types=("chat_highlight",)),
+                [],
+            )
+            proactive_events = env.store.timeline.get_events_between(
+                0,
+                retry_ts + 10,
+                event_types=("proactive_share",),
+            )
+            self.assertEqual(len(proactive_events), 1)
 
+    def test_proactive_outbound_intent_retries_explicit_failures_and_marks_sent(self) -> None:
         base_ts = int(datetime(2026, 12, 30, 15, 0).timestamp())
         with make_test_env(
             seed=17,
@@ -800,7 +650,6 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 runtime_state_repo=env.store.runtime_state,
             )
 
-            # 1. 前两次明确失败 -> 记录 failed，素材保持未分享且允许重试
             for idx, (attempt_ts, expected_reason) in enumerate(
                 [(base_ts, "send_error"), (base_ts + 3700, "send_failed")],
                 start=1,
@@ -823,7 +672,6 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 assert intent is not None
                 self.assertEqual(intent.status, OutboundIntentStatus.FAILED)
 
-            # 第 3 次成功 -> try:3 标记 sent 且写入 external_ref
             ok_ts = base_ts + 7400
             env.set_active_state(ok_ts)
             dec_ok = asyncio.run(
@@ -843,7 +691,9 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             self.assertEqual(sent_intent.status, OutboundIntentStatus.SENT)
             self.assertEqual(sent_intent.external_ref, "qq-msg-777")
 
-            # 2. 模拟新素材发送后崩溃（遗留 pending）且库中存在 B 站 pending 意图
+    def test_proactive_outbound_intent_aborts_crash_pending_without_affecting_bili(self) -> None:
+        ok_ts = int(datetime(2026, 12, 30, 17, 0).timestamp())
+        with make_test_env(seed=19) as env:
             mat_crash = env.store.timeline.add_event(
                 event_type="chat_highlight",
                 first_person_summary="刚看到一场很精彩的游戏比赛",
@@ -868,7 +718,6 @@ class TestReflectionAndLifecycle(unittest.TestCase):
                 ).claimed
             )
 
-            # 重启：遗留 proactive pending 自动转 aborted，不误伤 B 站意图，且 0 Token 拦截不重发
             llm_calls = 0
 
             async def counting_llm(_prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
