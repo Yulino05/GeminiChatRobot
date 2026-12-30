@@ -56,7 +56,7 @@ flowchart TD
 
 - `BotBrain` 瘦身成极薄的生命周期与阶段编排骨架，逐步清零协作者对 `self._brain` 私有属性的白盒直取。
 - 任何新器官（活体记忆、拟真情绪、本地感知插件、泛化预期与 DMN、未来桌面/语音感官）均挂载到对应标准插槽，避免多 Agent 在 `brain.py` / `reply_pipeline.py` 中心枢纽频繁冲突。
-- 严格遵守「**单轮单向 × 跨轮闭环**」原则（完整七大类人认知子系统与五条理智安全护栏详见远景文档 [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
+- 严格遵守「**单轮单向 × 跨轮闭环**」原则（完整九大类人认知子系统【含远期 ToM / SN】与六条理智安全护栏详见远景文档 [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 
 ---
 
@@ -206,7 +206,8 @@ flowchart LR
   - 确立外设感官与扩展的校验、故障隔离、权限白名单与无损卸载规范；单个扩展崩溃不阻塞主循环，禁止扩展绕过隐私膜或 `PublishGate`。
 - **首期桌面陪伴感官（复用 v0.7.4 `RapidOCR` + `bge-small-zh`）**：
   - **写代码看屏报错伴学**：按需截取编程/终端错误区域本地 OCR + 语义聚合，**硬性前置窗口黑名单（密码管理器、银行/支付、隐私聊天等）与 API Key/Token/路径脱敏**；
-  - **看番伴看字幕读取**：局部截取底部约 15% 字幕条实时本地读字，按需结合稀疏关键帧送云端视觉理解高能画面。
+  - **看番伴看字幕读取**：局部截取底部约 15% 字幕条实时本地读字，按需结合稀疏关键帧送云端视觉理解高能画面；
+  - **切换缝隙统一仲裁（远期 ToM / SN 雏形）**：桌面状态切换缝隙、主动开口与 DMN 念头汇入统一 0-Token 注意力与打扰成本仲裁（不打乱 v0.7.1–v0.7.6 排期）。
 - **预留重型多模态外置插槽（不常驻主核心）**：
   - 明确外置感官协议接口，支持未来按需挂载 `SenseVoice-Small`（语音 / 无字幕直播内录）、`CLIP`（纯无文字打游戏伴玩）、`Reranker`（记忆破千条后重排）；本地 LLM 直接经 v0.7.2 `openai_compat` 槽位接入。
 - **按需运行时治理**：视并发与延迟实测需要，择机合入治理支线 G1（同会话入站序号与顺序提交）与 G2（阶段 P50/P95 延迟观测与等待预算）。
@@ -235,7 +236,8 @@ flowchart LR
 | B 站视频能力 | [docs/updatePlans/bili_video_capabilities_plan.md](updatePlans/bili_video_capabilities_plan.md) | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、按接口熔断、稀疏关键帧看视频、**顺路拆分 `adapters/bilibili/adapter.py`** | B 站 `doctor` 检查归 v0.7.1；不卡主线版本，按需在 v0.7.2 后任意窗口立项施工 |
 | 运行时治理 | [docs/updatePlans/runtime_architecture_governance_plan.md](updatePlans/runtime_architecture_governance_plan.md) | G1 同会话入站序号顺序提交、G2 阶段性能观测与等待预算、G3 增量持久化、G4 扩展边界 | `doctor` 归 v0.7.1；能力门禁/SSRF 归 v0.7.5；G4 归 v0.8.0；G1/G2/G3 按实测瓶颈择机合入 |
 | 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（7 潮汐 + `18 h` 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 轻量中文 Embedding（无 ONNX 回退规则），**主线归属 v0.7.5（schema v10）** |
-| 人类认知回路远景 | [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) | 七大类人认知子系统、「单轮单向 × 跨轮闭环」原则与五条理智安全护栏 | 长期演化蓝图；泛化预期引擎与 DMN 默认模式网落地于 **v0.7.6**（前置门禁为 v0.7.5 情绪实测稳定） |
+| 人类认知回路远景 | [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) | 九大类人认知子系统（含远期 ToM / SN）、「单轮单向 × 跨轮闭环」原则与六条理智安全护栏 | 长期演化蓝图；泛化预期与 DMN 落地于 **v0.7.6**，快通路 SN 与轻量 ToM 雏形于 **v0.8.0** 起渐进接入 |
+| 日常陪伴与灵魂远景 | [docs/futureVision/DIGITAL_LIFE_COMPANION_VISION.md](futureVision/DIGITAL_LIFE_COMPANION_VISION.md) | 并行生活感、沉默共在、反完美主见、独立存续、时间纵深与八颗生命种子（纯文本愿景） | 项目底层精神与体验锚点，不直接对应单版排期 |
 
 支线施工前须按 `docs/AGENTS_PLAN_STANDARD.md` 另起 `docs/updatePlans/v<版本>_<topic>_plan.md`；如涉及新 schema，须先在本路线图第七章登记。
 
