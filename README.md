@@ -13,11 +13,13 @@
 GeminiChatRobot/
 ├── AGENTS.md                        # Agent 开发导航与 5 条不可逾越硬红线
 ├── docs/
+│   ├── guides/                      # 面向初次部署与自定义用户的指南（首次部署、人设与提示词）
+│   │   ├── FIRST_TIME_DEPLOY.md     # 新手零踩坑初次部署指南
+│   │   └── PERSONA_AND_PROMPTS_GUIDE.md # 人设蓝图、提示词模板与表情包分桶自定义指南
 │   ├── ARCHITECTURE_AND_FEATURES.md # 当前模块、主线程关系与功能全景（唯一现状视图）
 │   ├── ROADMAP.md                   # 未来版本排期与 schema 归属（唯一真相源）
 │   ├── UPDATELOG.md                 # 版本更新日志（动态版本号来源，机器人热读取）
 │   ├── DATABASE_SCHEMA.md           # SQLite schema v8 表结构与自动增量迁移说明
-│   ├── PERSONA_AND_PROMPTS_GUIDE.md # 人设蓝图、提示词模板与表情包分桶自定义指南
 │   ├── AGENTS_PLAN_STANDARD.md      # 版本计划书撰写、命名与编审标准
 │   ├── updatePlans/                 # 待施工主线计划书与独立支线设计
 │   ├── archive/                     # 已完成版本归档施工书（v0.4.0 → v0.7.0，一版本一文件）
@@ -35,6 +37,8 @@ GeminiChatRobot/
 ```
 
 ## 快速启动
+
+> 首次部署完整图文步骤与常见问题速查，请参阅 **[docs/guides/FIRST_TIME_DEPLOY.md](./docs/guides/FIRST_TIME_DEPLOY.md)**。
 
 1. **首次使用（配置 `.env` + 封存实例）**
    - 在 `ChatRobot/` 中复制 `.env.example` 为 `.env`（填写 `GEMINI_API_KEY`、白名单群号、`OWNER_QQ` 等）；

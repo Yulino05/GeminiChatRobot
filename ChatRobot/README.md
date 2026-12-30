@@ -12,7 +12,7 @@
 ## 核心特性
 
 ### 1. 生命实例、双尺度状态机与隐私膜
-- **蓝图与只读实例封存**：人设蓝图（`personas/<name>/persona.md`）与运行期实例（`instances/<instance_id>/`）解耦；支持内存试聊与 SHA-256 只读封存校验（`id_snapshot.md`），改人设后经 `tools/reseal_persona.py` 无损重封存（自定义指南见 [docs/PERSONA_AND_PROMPTS_GUIDE.md](../docs/PERSONA_AND_PROMPTS_GUIDE.md)）。
+- **蓝图与只读实例封存**：人设蓝图（`personas/<name>/persona.md`）与运行期实例（`instances/<instance_id>/`）解耦；支持内存试聊与 SHA-256 只读封存校验（`id_snapshot.md`），改人设后经 `tools/reseal_persona.py` 无损重封存（初次部署与自定义指南见 [docs/guides/](../docs/guides/)）。
 - **快慢双尺度情绪 + 施密特迟滞（`core/persona/state.py`）**：唯一 `dual_scale` 内核维护快情绪 `mood_fast` 与慢心境 `mood_slow`，经施密特迟滞双阈值与最小休眠时长驱动中文四档 `activity_mode`（`活跃` / `摸鱼` / `犯困` / `休眠`）；叠加 0 Token 饱食度懒衰减（`/投喂` 与 `FeedBotAction`）、P1–P7 张力短句与纯内存跨会话注意力 `GlobalAttentionTracker`。
 - **结构性单向隐私膜（`core/memory/privacy_membrane.py`）**：按 `ChannelProfile` 裁剪读取边界；公开渠道（`PUBLIC_READONLY`）对所有私域表执行零查询、零注入，并自动跳过斜杠指令、动作工具与拆泡；公域脱敏经历可单向回流 `self_timeline`。
 - **SQLite schema v8 与活体记忆底座**：`migrations.py` 统一管理有序增量迁移（升级前强制 `sqlite3.Connection.backup()` 备份至 `backups/`，高版本库拒启）；已落地 `memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`（0 LLM 确定性更新、公域禁写）、`memory_tombstones`（墓碑永不复活）与 P1 休眠期单条小事务分批巩固（`sleep_consolidation`）。
