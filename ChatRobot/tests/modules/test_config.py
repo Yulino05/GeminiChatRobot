@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 import unittest
@@ -349,6 +350,41 @@ class TestConfigHotReload(unittest.TestCase):
             env_path.write_text("BILI_AUTO_BROWSE_STARTUP_GRACE_SECONDS=-50\n", encoding="utf-8")
             self.assertTrue(cfg.reload_if_changed())
             self.assertEqual(cfg.bili_auto_browse_startup_grace_seconds, 0)
+
+    def test_bili_owner_config_is_present_in_settings_and_platform_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text(
+                "BILI_OWNER_UID=123456\nBILI_CREDENTIAL_NOTIFY_OWNER=false\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env_path, runtime_dir=root / "runtime")
+            self.assertEqual(cfg.bili_owner_uid, "123456")
+            self.assertFalse(cfg.bili_credential_notify_owner)
+            self.assertEqual(cfg.platform_config.bili_owner_uid, "123456")
+            self.assertFalse(cfg.platform_config.bili_credential_notify_owner)
+
+    def test_qq_adapter_impl_is_startup_only_and_in_platform_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("QQ_ADAPTER_IMPL=modular\n", encoding="utf-8")
+            settings = Settings(env_path=env_path)
+            self.assertEqual(settings.qq_adapter_impl, "modular")
+            self.assertEqual(settings.platform_config.qq_adapter_impl, "modular")
+
+            env_path.write_text("QQ_ADAPTER_IMPL=experimental\n", encoding="utf-8")
+            mtime_ns = env_path.stat().st_mtime_ns + 1_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(settings.reload_if_changed())
+            self.assertEqual(settings.qq_adapter_impl, "modular")
+
+    def test_invalid_or_removed_qq_adapter_impl_falls_back_to_modular(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("QQ_ADAPTER_IMPL=legacy\n", encoding="utf-8")
+            settings = Settings(env_path=env_path)
+            self.assertEqual(settings.qq_adapter_impl, "modular")
 
 
 if __name__ == "__main__":

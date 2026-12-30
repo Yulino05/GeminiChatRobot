@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import re
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
+import main
+from adapters.qq import build_qq_adapter
 from adapters.qq.adapter import QQAdapter
 from core.config import Settings
 from integrations.onebot_v11.protocols import OneBotEvent
@@ -101,3 +106,36 @@ class TestQQAdapterLifecycle(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.sleep(0)
         self.assertEqual(brain.messages[0][0].session_id, "qq:group:100001")
+
+    def test_main_uses_factory_and_public_lifecycle_only(self) -> None:
+        source = inspect.getsource(main)
+        self.assertIn("build_qq_adapter", source)
+        self.assertNotIn("NapCatAdapter", source)
+        self.assertNotIn("._stop_event", source)
+
+    def test_default_factory_builds_modular_qq_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Settings(env_path=Path(td) / ".env")
+            brain = _Brain()
+            adapter = build_qq_adapter(cfg, brain)
+            self.assertIsInstance(adapter, QQAdapter)
+            self.assertEqual(brain.adapters, [adapter])
+
+    def test_legacy_napcat_imports_are_completely_removed_from_production(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        pattern = re.compile(
+            r"^\s*(?:from|import)\s+adapters\.napcat(?:_legacy|_parser)?(?:\s|\.|$)"
+        )
+        violations: list[str] = []
+        for path in (root / "src").rglob("*.py"):
+            relative = path.relative_to(root)
+            if "__pycache__" in relative.parts:
+                continue
+            for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if pattern.search(line):
+                    violations.append(f"{relative}:{line_number}")
+        self.assertEqual(violations, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

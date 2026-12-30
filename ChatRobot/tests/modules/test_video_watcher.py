@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -34,12 +35,61 @@ from skills.video_watcher import (
     build_keyframe_collage,
     extract_keyframes_with_ffmpeg,
 )
+from skills.video_watcher.models import VideoReport
 from skills.video_watcher.protocols import (
+    BrowseStatus,
     SourceComment,
     SourceSearchItem,
     SourceVideo,
     SourceVideoRef,
 )
+
+
+class _FakeVideoSourceClient:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def resolve(self, text: str) -> list[SourceVideoRef]:
+        del text
+        self.calls.append("resolve")
+        return [SourceVideoRef("demo", "demo-1", "https://example.test/demo-1")]
+
+    async def search(self, query: str, *, limit: int = 5) -> list[SourceSearchItem]:
+        del query
+        self.calls.append("search")
+        return [
+            SourceSearchItem(
+                ref=SourceVideoRef("demo", "demo-1", "https://example.test/demo-1"),
+                title="平台无关演示视频",
+                author="测试作者",
+                description="用于协议注入测试",
+                duration_sec=42,
+            )
+        ][:limit]
+
+    async def get_video(self, ref: SourceVideoRef) -> SourceVideo:
+        self.calls.append("get_video")
+        return SourceVideo(
+            ref=ref,
+            title="平台无关演示视频",
+            author="测试作者",
+            description="用于协议注入测试",
+            duration_sec=42,
+            source_url=ref.source_url,
+        )
+
+    async def get_subtitles(self, ref: SourceVideoRef, *, max_chars: int = 4000) -> list[str]:
+        del ref, max_chars
+        self.calls.append("get_subtitles")
+        return ["这是字幕内容"]
+
+    async def get_comments(self, ref: SourceVideoRef, *, limit: int = 20) -> list[SourceComment]:
+        del ref, limit
+        self.calls.append("get_comments")
+        return [SourceComment(author="评论者", content="评论内容", likes=3)]
+
+    async def aclose(self) -> None:
+        self.calls.append("aclose")
 
 
 class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
@@ -479,6 +529,178 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
             await reader.read_video(SourceVideoRef("bili", "BV-failure"))
         self.assertEqual(assets.saved, 0)
         self.assertEqual(timeline.writes, 0)
+
+    async def test_objective_caller_separates_medium_text_and_minimal_keyframes(self) -> None:
+        levels: list[str] = []
+
+        class _LLM:
+            async def generate_structured_json(self, **kwargs: object) -> dict[str, object]:
+                levels.append(str(kwargs["thinking_level"]))
+                return {"summary": "ok", "hooks": []}
+
+        skill = VideoWatcherSkill(llm=_LLM())
+        caller = skill._make_objective_llm_caller()
+        await caller("text", {}, [])
+        await caller(
+            "frames",
+            {},
+            [PreparedImage(data=b"jpeg", mime_type="image/jpeg", sha256="hash")],
+        )
+        self.assertEqual(levels, ["medium", "minimal"])
+
+    async def test_fake_source_client_generates_generic_report_and_timeline_ref(self) -> None:
+        client = _FakeVideoSourceClient()
+        with tempfile.TemporaryDirectory() as td:
+            memory = MemoryStore(Path(td) / "memory.db")
+            try:
+                reader = VideoWatcherReader(
+                    client=client, assets=memory.assets, timeline=memory.timeline
+                )
+                report = await reader.read_video(
+                    SourceVideoRef("demo", "demo-1", "https://example.test/demo-1")
+                )
+
+                self.assertEqual(report.source_platform, "demo")
+                self.assertEqual(report.source_id, "demo-1")
+                self.assertEqual(report.cache_key, "video:demo:demo-1")
+                self.assertEqual(report.schema_version, 2)
+                self.assertEqual(
+                    memory.timeline.get_recent_events(1)[0].source_ref_id, report.cache_key
+                )
+                self.assertNotIn("bvid", report.to_cache_payload())
+            finally:
+                memory.close()
+
+    async def test_injected_client_is_used_by_skill_browse_once(self) -> None:
+        client = _FakeVideoSourceClient()
+        skill = VideoWatcherSkill(client=client)
+        outcome = await skill.browse_once("演示")
+
+        self.assertEqual(outcome.status, BrowseStatus.SUCCESS)
+        assert outcome.report is not None
+        self.assertEqual(outcome.report.source_platform, "bili")
+        self.assertIn("search", client.calls)
+
+    def test_old_bvid_cache_reads_and_new_payload_is_platform_neutral(self) -> None:
+        modern_payload = MappingProxyType(
+            {
+                "source_id": "BV-new",
+                "title": "标准缓存",
+                "author": "作者",
+                "duration_sec": 10,
+                "tier_used": "tier0_metadata",
+                "source_url": "https://www.bilibili.com/video/BV-new",
+                "summary": "标准摘要",
+            }
+        )
+        report = VideoReport.from_cache_payload(modern_payload)
+        self.assertEqual(report.source_id, "BV-new")
+        self.assertEqual(report.cache_key, "video:bili:BV-new")
+        self.assertEqual(report.schema_version, 2)
+        self.assertNotIn("bvid", report.to_cache_payload())
+
+        legacy_bvid_only = MappingProxyType({"bvid": "BV-old", "title": "旧缓存"})
+        self.assertEqual(VideoReport.from_cache_payload(legacy_bvid_only).source_id, "")
+
+    def test_keyframe_rejects_remote_or_oversized_media_before_ffmpeg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "video.mp4"
+            path.write_bytes(b"small")
+            with patch("skills.video_watcher.reader.shutil.which", return_value="ffmpeg"):
+                self.assertIsNone(
+                    extract_keyframes_with_ffmpeg(
+                        "https://example.invalid/video.mp4",
+                        max_bytes=100,
+                    )
+                )
+                self.assertIsNone(
+                    extract_keyframes_with_ffmpeg(
+                        str(path),
+                        duration_sec=4000,
+                        max_duration_sec=1800,
+                    )
+                )
+                self.assertIsNone(extract_keyframes_with_ffmpeg(str(path), max_bytes=1))
+
+    async def test_candidate_filter_skips_irrelevant_and_repeated_failures(self) -> None:
+        class _Client:
+            async def search(
+                self, query: str, *, limit: int = 5, page: int = 1
+            ) -> list[SourceSearchItem]:
+                del query, limit, page
+                return [
+                    SourceSearchItem(
+                        SourceVideoRef("bili", "bad", "https://b/1"),
+                        "无关内容",
+                        "u",
+                        duration_sec=10,
+                    ),
+                    SourceSearchItem(
+                        SourceVideoRef("bili", "BVgood001", "https://b/2"),
+                        "星际战斗实测",
+                        "u",
+                        duration_sec=10,
+                    ),
+                ]
+
+        class _Reader:
+            assets = None
+            client = _Client()
+
+            async def read_video(self, ref: SourceVideoRef, **kwargs: object) -> VideoReport:
+                del ref, kwargs
+                raise RuntimeError("candidate failed")
+
+        skill = VideoWatcherSkill(reader=cast(Any, _Reader()))
+        for _ in range(3):
+            outcome = await skill.browse_by_topic("星际", limit=5)
+            self.assertEqual(outcome.status.value, "failed")
+        self.assertEqual(skill._candidate_failures.get("BVgood001"), 3)
+        outcome = await skill.browse_by_topic("星际", limit=5)
+        self.assertEqual(outcome.status.value, "empty")
+
+    async def test_candidate_filter_matches_unspaced_mixed_cjk_topic_terms(self) -> None:
+        class _Client:
+            async def search(
+                self, query: str, *, limit: int = 5, page: int = 1
+            ) -> list[SourceSearchItem]:
+                del query, limit, page
+                return [
+                    SourceSearchItem(
+                        SourceVideoRef("bili", "BVnoise01", "https://b/1"),
+                        "今日美食做饭日常",
+                        "厨师",
+                        duration_sec=120,
+                    ),
+                    SourceSearchItem(
+                        SourceVideoRef("bili", "BVai202601", "https://b/2"),
+                        "2026 AI 大模型趋势实测",
+                        "科技UP",
+                        duration_sec=180,
+                    ),
+                ]
+
+        class _Reader:
+            assets = None
+            client = _Client()
+
+            async def read_video(self, ref: SourceVideoRef, **kwargs: object) -> VideoReport:
+                del kwargs
+                return VideoReport(
+                    source_id=ref.source_id,
+                    title="2026 AI 大模型趋势实测",
+                    author="科技UP",
+                    duration_sec=180,
+                    tier_used="tier1",
+                    source_url=ref.source_url,
+                    summary="客观总结",
+                )
+
+        skill = VideoWatcherSkill(reader=cast(Any, _Reader()))
+        outcome = await skill.browse_by_topic("AI发展", limit=5)
+        self.assertEqual(outcome.status.value, "success")
+        assert outcome.report is not None
+        self.assertEqual(outcome.report.source_id, "BVai202601")
 
 
 if __name__ == "__main__":

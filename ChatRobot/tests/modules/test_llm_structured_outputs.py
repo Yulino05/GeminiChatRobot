@@ -1,4 +1,4 @@
-"""Phase 0A 后台结构化输出、错误模型和失败水位线契约测试。"""
+"""后台结构化输出、错误模型与失败水位线契约离线单元测试。"""
 
 from __future__ import annotations
 
@@ -35,7 +35,9 @@ class _FakeModels:
         self.response = response
         self.calls: list[tuple[str, Any, Any]] = []
 
-    async def generate_content(self, *, model: str, contents: object, config: object) -> _FakeResponse:
+    async def generate_content(
+        self, *, model: str, contents: object, config: object
+    ) -> _FakeResponse:
         self.calls.append((model, contents, config))
         return self.response
 
@@ -60,7 +62,7 @@ def _message(session_id: str, message_id: int = 1) -> StoredMessage:
     )
 
 
-class TestPhase0AStructuredFailures(unittest.IsolatedAsyncioTestCase):
+class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
     def _llm(self, tmp: Path, response: _FakeResponse) -> tuple[GeminiLLM, _FakeModels]:
         env = tmp / ".env"
         env.write_text(
@@ -71,7 +73,7 @@ class TestPhase0AStructuredFailures(unittest.IsolatedAsyncioTestCase):
         models = _FakeModels(response)
         reporter = LLMErrorReporter(logs_dir=tmp / "logs", get_api_key=lambda: "test-key")
         llm = GeminiLLM(settings, error_reporter=reporter)
-        llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
+        llm._get_client = lambda: _FakeClient(models)
         return llm, models
 
     async def test_profile_empty_result_is_success_and_uses_native_schema(self) -> None:
@@ -118,62 +120,68 @@ class TestPhase0AStructuredFailures(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             env = root / ".env"
-            env.write_text("OWNER_QQ=10001\nENABLE_OWNER_MEMORY=true\nAUTO_PROFILE_GROWTH=true\n", encoding="utf-8")
+            env.write_text(
+                "OWNER_QQ=10001\nENABLE_OWNER_MEMORY=true\nAUTO_PROFILE_GROWTH=true\n",
+                encoding="utf-8",
+            )
             cfg = Settings(env_path=env)
             store = MemoryStore(root / "memory.db")
+            try:
 
-            class _FailingLLM:
-                async def extract_owner_memories(self, **_: Any) -> None:
-                    return None
+                class _FailingLLM:
+                    async def extract_owner_memories(self, **_: Any) -> None:
+                        return None
 
-                async def extract_profiles_and_relations(self, **_: Any) -> None:
-                    return None
+                    async def extract_profiles_and_relations(self, **_: Any) -> None:
+                        return None
 
-            failing = _FailingLLM()
-            def discard_task(coro: Any) -> None:
-                close = getattr(coro, "close", None)
-                if close is not None:
-                    close()
+                failing = _FailingLLM()
 
-            owner = OwnerMemoryService(
-                cfg=cfg,
-                memory=store,
-                llm=cast(GeminiLLM, failing),
-                spawn_task=discard_task,
-            )
-            owner_sid = "qq:dm:10001"
-            store.save_message(
-                session_id=owner_sid,
-                message_id=11,
-                user_id="qq:user:10001",
-                nickname="主人",
-                role="user",
-                content="保留这条待处理消息",
-            )
-            saved, scanned = await owner.sync_from_private(owner_sid, "qq:user:10001")
-            self.assertEqual((saved, scanned), (0, 0))
-            self.assertEqual(store.get_last_owner_mem_msg_id(owner_sid), 0)
+                def discard_task(coro: Any) -> None:
+                    close = getattr(coro, "close", None)
+                    if close is not None:
+                        close()
 
-            profile = ProfileGrowthService(
-                cfg=cfg,
-                memory=store,
-                llm=cast(GeminiLLM, failing),
-                spawn_task=discard_task,
-            )
-            profile_sid = "qq:group:1"
-            for message_id in range(20, 28):
-                store.save_message(
-                    session_id=profile_sid,
-                    message_id=message_id,
-                    user_id="qq:user:20001",
-                    nickname="群友甲",
-                    role="user",
-                    content="有效发言",
+                owner = OwnerMemoryService(
+                    cfg=cfg,
+                    memory=store,
+                    llm=cast(GeminiLLM, failing),
+                    spawn_task=discard_task,
                 )
-            result = await profile.grow_session(profile_sid)
-            self.assertEqual(result, (0, 0, 0))
-            self.assertEqual(store.get_last_growth_msg_id(profile_sid), 0)
-            store.close()
+                owner_sid = "qq:dm:10001"
+                store.save_message(
+                    session_id=owner_sid,
+                    message_id=11,
+                    user_id="qq:user:10001",
+                    nickname="主人",
+                    role="user",
+                    content="保留这条待处理消息",
+                )
+                saved, scanned = await owner.sync_from_private(owner_sid, "qq:user:10001")
+                self.assertEqual((saved, scanned), (0, 0))
+                self.assertEqual(store.get_last_owner_mem_msg_id(owner_sid), 0)
+
+                profile = ProfileGrowthService(
+                    cfg=cfg,
+                    memory=store,
+                    llm=cast(GeminiLLM, failing),
+                    spawn_task=discard_task,
+                )
+                profile_sid = "qq:group:1"
+                for message_id in range(20, 28):
+                    store.save_message(
+                        session_id=profile_sid,
+                        message_id=message_id,
+                        user_id="qq:user:20001",
+                        nickname="群友甲",
+                        role="user",
+                        content="有效发言",
+                    )
+                result = await profile.grow_session(profile_sid)
+                self.assertEqual(result, (0, 0, 0))
+                self.assertEqual(store.get_last_growth_msg_id(profile_sid), 0)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":
