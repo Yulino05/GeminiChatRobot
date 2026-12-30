@@ -34,7 +34,7 @@
   - 定向与全量单测：`python -m unittest discover -s tests -v`（新增测试必须可被 `unittest` 发现）。
   - 统一离线门禁：`python tools/verify_offline.py`。
   - 增量静态检查：`python -m ruff check <changed.py>`、`python -m mypy --explicit-package-bases --follow-imports=skip <changed.py>`（工具未安装须明示，不得当作通过）。
-- **防文档碎片化**：归档施工书与发布留证坚持**一版本一文件**（`docs/archive/vX.Y.Z_*.md`、`docs/release/vX.Y.Z/release_report.md`），不随手散落过程碎文件。
+- **防文档碎片化**：归档施工书与发布留证坚持**一版本一文件**（`docs/archive/vX.Y.Z_*.md`、`docs/release/vX.Y.Z_release_report.md`），不随手散落过程碎文件。
 - **变更与提交门禁**：
   - 允许在每个小阶段验收通过后执行本地 `git commit`；**严禁**在未获明确指令前执行 `git push`。
   - 未获明确指令不修改 `docs/UPDATELOG.md` 版本号、不改写本地 `ChatRobot/.env`、不触碰生产实例数据库。

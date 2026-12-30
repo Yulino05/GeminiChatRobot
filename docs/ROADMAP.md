@@ -90,7 +90,7 @@ flowchart LR
 
 | 版本 | 状态 | 主线 | schema |
 | :--- | :--- | :--- | :--- |
-| v0.6.5 → v0.7.0 | ✅ | 受控真机观察与留证（合并归档于 `docs/release/v0.7.0/release_report.md`，含 B 站实弹观察例外与维护者特批） | v8（不变） |
+| v0.6.5 → v0.7.0 | ✅ | 受控真机观察与留证（合并归档于 `docs/release/v0.7.0_release_report.md`，含 B 站实弹观察例外与维护者特批） | v8（不变） |
 | v0.7.0 | ✅ | Soma（灵枢）：已退役 `shadow`/`legacy` 过渡分支与对应配置键，完成并发补测、迁移演练、回归门禁与离线留证（归档施工书 `docs/archive/v0.7.0_soma_cleanup_plan.md`） | v8（不变） |
 | v0.7.1 | 📋 | 重启连续性收尾、独立 Token 预算、`doctor`、B 站 429 分类 | **v9** |
 | v0.7.2 | 📋 | Provider 组合层与能力矩阵 | 不变 |
@@ -107,11 +107,11 @@ flowchart LR
 
 ## 四、✅ 实机观察门禁（v0.6.5 → v0.7.0，已留证）
 
-v0.7.0 删除过渡分支前的观察门禁、B 站实弹观察例外、迁移演练与回归门禁已统一合并归档至 `docs/release/v0.7.0/release_report.md`。本门禁**不以 MLP 遥测条数为门槛**。
+v0.7.0 删除过渡分支前的观察门禁、B 站实弹观察例外、迁移演练与回归门禁已统一合并归档至 `docs/release/v0.7.0_release_report.md`。本门禁**不以 MLP 遥测条数为门槛**。
 
 | 观察项 | 最终核验与处置 | 结果 |
 | :--- | :--- | :--- |
-| 风控内核单轨化 | 核心 `reduce_risk_state` + `scope_runtime_state` 成为唯一共享风控决策源；离线闭环与 412 跨重启熔断全部通过，真实 B 站账号实弹观察受条件限制以书面例外登记于 `release_report.md` | ✅（含书面例外） |
+| 风控内核单轨化 | 核心 `reduce_risk_state` + `scope_runtime_state` 成为唯一共享风控决策源；离线闭环与 412 跨重启熔断全部通过，真实 B 站账号实弹观察受条件限制以书面例外登记于 `v0.7.0_release_report.md` | ✅（含书面例外） |
 | 双尺度状态内核 | 完整昼夜、`sleep_consolidation` 巩固与 `activity_mode` 迟滞零抖动验证通过，`dual_scale` 成为唯一状态内核 | ✅ |
 | 挂机前补丁 | P0-1 / P1-1 / P1-6（含非 dry-run 缺仓库统一 fail-closed）无回退（见 1.2） | ✅ |
 
@@ -119,7 +119,7 @@ v0.7.0 删除过渡分支前的观察门禁、B 站实弹观察例外、迁移�
 
 ## 五、✅ v0.7.0　Soma（灵枢）发布门禁（已完成清理与留证）
 
-**只清理和验证，不加新功能。** 归档施工书见 `docs/archive/v0.7.0_soma_cleanup_plan.md`，发布证据见 `docs/release/v0.7.0/`。
+**只清理和验证，不加新功能。** 归档施工书见 `docs/archive/v0.7.0_soma_cleanup_plan.md`，发布证据见 `docs/release/v0.7.0_release_report.md`。
 
 ### 5.1 精准清理结果
 
@@ -131,13 +131,13 @@ v0.7.0 删除过渡分支前的观察门禁、B 站实弹观察例外、迁移�
 | 连带引用方 | `core/commands/bili_cmds.py` 模式枚举展示、`core/brain.py` 注入/热同步、`core/trigger_policy.py` 门控、`tools/simulate_state.py` 双核对比参数与 `schema_version: 2` 输出 | `simulate_state.py` 常规 `schema_version: 1` 输出结构不变 |
 | `docs/DATABASE_SCHEMA.md`、`AGENTS.md` | 同步 `AGENTS.md` 契约 6/7 与目录导航，复核契约 3/12/14 与 `docs/DATABASE_SCHEMA.md` schema v8 一致 | 无过渡开关表述残留 |
 
-### 5.2 补测与验收（✅ 已留证于 `docs/release/v0.7.0/`）
+### 5.2 补测与验收（✅ 已留证于 `docs/release/v0.7.0_release_report.md`）
 
 1. **P1 巩固并发测试（体检 P1-5）**：已落地 `tests/main_process/test_sleep_consolidation_concurrency.py`，覆盖单条提交后主链路并发写入、单批阻塞上界、首条/中段/末条中断续跑幂等与墓碑候选不复活。
-2. **离线门禁留证**：`tools/verify_offline.py` 已补齐机器可读 `[SUMMARY]` 最终汇总行（`NOT INSTALLED` 返回 `INCOMPLETE` 且退出码 `2`），留证于 `docs/release/v0.7.0/release_report.md`。
-3. **迁移演练**：v5→v8 升级、`backups/` 恢复、二次迁移幂等与高版本拒启已核验，留证于 `docs/release/v0.7.0/release_report.md`。
-4. **回归门禁**：P0-1 主动分享失败零脏写、QQ 主动分享与 B 站审批「发送后、标记前崩溃」不重发、审批重复点击幂等、412 熔断跨重启拦截、非 dry-run 缺仓库统一 fail-closed（P1-6）、公域 `MemoryRecallAction` 零私域查询（P1-1）已登记于 `docs/release/v0.7.0/release_report.md`。
-5. `python -m unittest discover -s tests -v`、`python tools/eval_replay.py --dry-run` 与 `python tools/verify_offline.py` 全部通过（合并留证于 `docs/release/v0.7.0/release_report.md`）。
+2. **离线门禁留证**：`tools/verify_offline.py` 已补齐机器可读 `[SUMMARY]` 最终汇总行（`NOT INSTALLED` 返回 `INCOMPLETE` 且退出码 `2`），留证于 `docs/release/v0.7.0_release_report.md`。
+3. **迁移演练**：v5→v8 升级、`backups/` 恢复、二次迁移幂等与高版本拒启已核验，留证于 `docs/release/v0.7.0_release_report.md`。
+4. **回归门禁**：P0-1 主动分享失败零脏写、QQ 主动分享与 B 站审批「发送后、标记前崩溃」不重发、审批重复点击幂等、412 熔断跨重启拦截、非 dry-run 缺仓库统一 fail-closed（P1-6）、公域 `MemoryRecallAction` 零私域查询（P1-1）已登记于 `docs/release/v0.7.0_release_report.md`。
+5. `python -m unittest discover -s tests -v`、`python tools/eval_replay.py --dry-run` 与 `python tools/verify_offline.py` 全部通过（合并留证于 `docs/release/v0.7.0_release_report.md`）。
 
 ---
 

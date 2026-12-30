@@ -23,7 +23,7 @@ GeminiChatRobot/
 │   ├── AGENTS_PLAN_STANDARD.md      # 版本计划书撰写、命名与编审标准
 │   ├── updatePlans/                 # 待施工主线计划书与独立支线设计
 │   ├── archive/                     # 已完成版本归档施工书（v0.4.0 → v0.7.0，一版本一文件）
-│   └── release/                     # 各版本发布留证总报告（如 v0.7.0/release_report.md）
+│   └── release/                     # 各版本发布留证总报告（一级平铺，如 v0.7.0_release_report.md）
 ├── start_alpha.bat                  # Local Alpha 一键无黑框常驻（静默 NapCat + Supervisor + 星光控制面板）
 ├── stop_alpha.bat                   # Local Alpha 一键按序安全关闭（面板 -> MUAI+Supervisor -> NapCat）
 ├── start_all.bat                    # 经典终端模式一键启动（NapCat + 机器人黑框）

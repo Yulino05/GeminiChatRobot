@@ -15,7 +15,7 @@
   - **待施工主线计划**：`docs/updatePlans/v<主>.<次>.<修订>_<topic>_plan.md`
   - **独立支线计划**：`docs/updatePlans/<topic>_plan.md`（不依赖主线 schema，需在 `docs/ROADMAP.md` 双向索引）
   - **完工归档（一版本一文件）**：版本验收并更新 `docs/UPDATELOG.md` 后，将计划书合并/移动至 `docs/archive/v<主>.<次>.<修订>_<topic>_plan.md`
-  - **发布留证（一版本一文件）**：统一汇总至 `docs/release/v<主>.<次>.<修订>/release_report.md`，不散落过程碎文件
+  - **发布留证（一版本一文件）**：统一汇总至 `docs/release/v<主>.<次>.<修订>_release_report.md`（保留一级平铺），不建子目录、不散落过程碎文件
 - **唯一真相源**：排期与 schema 归属唯一看 `docs/ROADMAP.md`；当前模块、主线程关系与功能全景看 `docs/ARCHITECTURE_AND_FEATURES.md`；重命名或移动文档前先全仓搜索并同步更新引用。
 
 ## 3. 自主实现与硬约束边界
@@ -41,7 +41,7 @@
    - 全部单测 100% 离线（`unittest` + `tempfile.TemporaryDirectory` + Mock 外部 I/O），至少包含 1 条真实临时 SQLite 跨模块串联用例；
    - **防测试膨胀纪律**：新增测试优先复用 `tests/support/`（如 `make_test_env` / `StubChannelAdapter`）减少样板复制；按**模块职责**命名（禁止再建 `test_v07x_*` / `test_phaseX_*` 杂物箱）；单测试方法保持精简单一职责；退役旧功能时同步清理僵尸测试；
    - 统一执行 `python tools/verify_offline.py` 及改动文件增量 `ruff` / `mypy`；
-   - 收尾核对 `git diff --name-only`（未触及 `.env`、生产库与 `id_snapshot.md`）→ 写入 `docs/release/<ver>/release_report.md` → 归档计划书至 `docs/archive/` → 获明确指令后更新 `docs/UPDATELOG.md`；
+   - 收尾核对 `git diff --name-only`（未触及 `.env`、生产库与 `id_snapshot.md`）→ 写入 `docs/release/<ver>_release_report.md` → 归档计划书至 `docs/archive/` → 获明确指令后更新 `docs/UPDATELOG.md`；
    - **随版本同步维护的文档清单（按变更触发，避免文档滞后）**：
      - `ChatRobot/.env.example`：新增/修改/删除配置键时同步（保持多级模块分类与安全默认值）；
      - `docs/DATABASE_SCHEMA.md`：发生 schema 迁移或表/列变更时同步；
