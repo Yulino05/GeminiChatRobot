@@ -41,7 +41,14 @@
    - 全部单测 100% 离线（`unittest` + `tempfile.TemporaryDirectory` + Mock 外部 I/O），至少包含 1 条真实临时 SQLite 跨模块串联用例；
    - **防测试膨胀纪律**：新增测试优先复用 `tests/support/`（如 `make_test_env` / `StubChannelAdapter`）减少样板复制；按**模块职责**命名（禁止再建 `test_v07x_*` / `test_phaseX_*` 杂物箱）；单测试方法保持精简单一职责；退役旧功能时同步清理僵尸测试；
    - 统一执行 `python tools/verify_offline.py` 及改动文件增量 `ruff` / `mypy`；
-   - 收尾核对 `git diff --name-only`（未触及 `.env`、生产库与 `id_snapshot.md`）→ 写入 `docs/release/<ver>/release_report.md` → 获明确指令后更新 `docs/UPDATELOG.md` → 归档计划书至 `docs/archive/` → 按需同步 `docs/ARCHITECTURE_AND_FEATURES.md` 与 `docs/ROADMAP.md`。
+   - 收尾核对 `git diff --name-only`（未触及 `.env`、生产库与 `id_snapshot.md`）→ 写入 `docs/release/<ver>/release_report.md` → 归档计划书至 `docs/archive/` → 获明确指令后更新 `docs/UPDATELOG.md`；
+   - **随版本同步维护的文档清单（按变更触发，避免文档滞后）**：
+     - `ChatRobot/.env.example`：新增/修改/删除配置键时同步（保持多级模块分类与安全默认值）；
+     - `docs/DATABASE_SCHEMA.md`：发生 schema 迁移或表/列变更时同步；
+     - `docs/ARCHITECTURE_AND_FEATURES.md`：模块增删、主线程/并发模型或主要功能变化时同步；
+     - `README.md` & `ChatRobot/README.md`：启动方式、目录骨架、核心特性、指令列表或基线指标变化时同步；
+     - `docs/ROADMAP.md`：版本收口后更新状态标记与后续排期衔接；
+     - `AGENTS.md`：仅在硬红线、四层骨架或开发门禁变化时同步。
 
 ## 5. 撰写自检清单
 
@@ -49,4 +56,5 @@
 - [ ] 文件是否放在 `docs/updatePlans/`，并在 `docs/ROADMAP.md` 中对齐了版本与 schema 归属？
 - [ ] 是否避免向高热点文件（`brain.py`、`trigger_policy.py`、`reply_pipeline.py`）堆砌逻辑，优先抽离独立纯本地模块？
 - [ ] 每个 Phase 是否明确了修改范围、禁止触碰区、离线验收标准与停顿审查点？
+- [ ] 收尾阶段是否已按触发条件纳入 `.env.example`、`DATABASE_SCHEMA.md`、`ARCHITECTURE_AND_FEATURES.md`、`README.md` 与 `ROADMAP.md` 的文档同步维护？
 - [ ] 文档中是否零敏感信息（无真实 QQ、群号、UID、API Key、Cookie）？
