@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import httpx
+
 import tests  # noqa: F401
 from adapters.common import (
     CircuitBreaker,
@@ -14,6 +16,9 @@ from adapters.common import (
     PollingRunner,
     ProcessedEventStore,
     RateLimitConfig,
+    ReadOnlyAccessError,
+    ReadOnlyRateLimitConfig,
+    ReadOnlyRequestExecutor,
     SlidingWindowRateLimiter,
     sanitize_reply_text,
 )
@@ -206,6 +211,38 @@ class TestAdapterCommon(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await runner.run_once(local_hour=14))
         self.assertEqual(runner.consecutive_errors, 0)
         self.assertEqual(runner.compute_next_delay(), 60.0)
+
+    async def test_readonly_executor_network_failure_retries_without_counting_risk(self) -> None:
+        attempts = 0
+
+        async def _no_sleep(_: float) -> None:
+            return None
+
+        async def _request() -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            raise httpx.ConnectError(
+                "offline", request=httpx.Request("GET", "https://example.test")
+            )
+
+        executor = ReadOnlyRequestExecutor(
+            config=ReadOnlyRateLimitConfig(
+                min_interval_seconds=0,
+                max_requests=100,
+                max_retries=1,
+                initial_backoff_seconds=0,
+                max_backoff_seconds=0,
+                risk_failure_threshold=3,
+                circuit_cooldown_seconds=120,
+            ),
+            sleep=_no_sleep,
+        )
+        with self.assertRaises(ReadOnlyAccessError) as ctx:
+            await executor.execute(_request, operation="test_network")
+        self.assertEqual(ctx.exception.category, "network_error")
+        self.assertEqual(ctx.exception.attempts, 2)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(executor.breaker.state_summary()["risk_failures"], 0)
 
 
 if __name__ == "__main__":

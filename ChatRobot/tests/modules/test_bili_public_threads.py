@@ -1,4 +1,4 @@
-"""Phase 3 离线测试：B 站公开线程归属、路人回复与自主评论边界。"""
+"""B 站公开线程归属、路人回复与自主评论边界离线单元测试。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+import tests  # noqa: F401
 from adapters.bilibili import BiliApprovalStore, BilibiliAdapter, BiliThreadStore
 from adapters.common import ProcessedEventStore, RateLimitConfig, SlidingWindowRateLimiter
 from core.memory import MemoryStore
@@ -60,6 +61,7 @@ class _WriteFreeClient:
         )
 
     async def get_user_name(self, mid: str) -> str | None:
+        del mid
         return "公开主人"
 
     async def get_at_notifications(self, *, limit: int = 20) -> list[BiliAtNotification]:
@@ -69,6 +71,7 @@ class _WriteFreeClient:
         return self.reply_notifications[:limit]
 
     async def post_comment(self, **kwargs: Any) -> Any:
+        del kwargs
         self.post_calls += 1
         raise AssertionError("演练模式不应调用发评接口")
 
@@ -76,11 +79,11 @@ class _WriteFreeClient:
         return None
 
 
-def _make_cfg(root: Path, *, mode: str = "reply_and_at") -> Any:
+def _make_cfg(root: Path, *, mode: str = "reply_and_at", dry_run: bool = True) -> Any:
     return SimpleNamespace(
         runtime_dir=root / "runtime",
         bili_credentials_path=root / "runtime" / "bili_credentials.json",
-        bili_dry_run=True,
+        bili_dry_run=dry_run,
         bili_comment_mode=mode,
         enable_bilibili_adapter=True,
         bili_owner_uid="424242",
@@ -90,7 +93,62 @@ def _make_cfg(root: Path, *, mode: str = "reply_and_at") -> Any:
     )
 
 
-class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
+def _make_live_thread_adapter(
+    root: Path,
+    memory: MemoryStore,
+    brain: _Brain,
+    clock_box: list[int],
+    *,
+    base_rpid: int,
+    max_per_hour: int = 5,
+    per_user_max_per_day: int = 3,
+    per_target_max_per_day: int = 3,
+    per_thread_max_total: int = 1,
+) -> tuple[BilibiliAdapter, _WriteFreeClient, list[dict[str, Any]]]:
+    cfg = _make_cfg(root, dry_run=False)
+    auth = BiliAuthManager(cfg.bili_credentials_path)
+    auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="99"))
+    client: Any = _WriteFreeClient()
+    posted: list[dict[str, Any]] = []
+
+    async def post_comment(**kwargs: Any) -> BiliPostCommentResult:
+        posted.append(kwargs)
+        return BiliPostCommentResult(
+            ok=True,
+            code=0,
+            http_status=200,
+            rpid=base_rpid + len(posted),
+        )
+
+    object.__setattr__(client, "post_comment", post_comment)
+    adapter = BilibiliAdapter(
+        cfg,
+        brain,
+        client=client,
+        auth=auth,
+        runtime_state_repo=memory.runtime_state,
+        approval_store=BiliApprovalStore(
+            cfg.runtime_dir / "bili_approval_queue.json",
+            clock=lambda: float(clock_box[0]),
+        ),
+        wall_clock=lambda: float(clock_box[0]),
+        rate_limiter=SlidingWindowRateLimiter(
+            RateLimitConfig(
+                min_global_interval_seconds=0,
+                max_per_hour=max_per_hour,
+                max_per_day=15,
+                per_user_cooldown_seconds=0,
+                per_user_max_per_day=per_user_max_per_day,
+                per_target_max_per_day=per_target_max_per_day,
+                per_thread_max_total=per_thread_max_total,
+            )
+        ),
+        send_delay_range=(0.0, 0.0),
+    )
+    return adapter, client, posted
+
+
+class TestBiliPublicThreads(unittest.IsolatedAsyncioTestCase):
     async def test_thread_store_is_atomic_bounded_and_restores_opaque_token(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "bili_thread_store.json"
@@ -263,49 +321,15 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
     async def test_real_success_records_thread_and_reply_uses_public_token(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg = _make_cfg(root)
-            cfg.bili_dry_run = False
-            auth = BiliAuthManager(cfg.bili_credentials_path)
-            auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="99"))
-            client: Any = _WriteFreeClient()
-            posted: list[dict[str, Any]] = []
-
-            async def post_comment(**kwargs: Any) -> BiliPostCommentResult:
-                posted.append(kwargs)
-                return BiliPostCommentResult(
-                    ok=True,
-                    code=0,
-                    http_status=200,
-                    rpid=700 + len(posted),
-                )
-
-            object.__setattr__(client, "post_comment", post_comment)
             memory = MemoryStore(root / "memory.db")
-            now_ts = 1_750_000_000
+            clock_box = [1_750_000_000]
             try:
-                adapter = BilibiliAdapter(
-                    cfg,
+                adapter, _client, posted = _make_live_thread_adapter(
+                    root,
+                    memory,
                     _Brain(),
-                    client=client,
-                    auth=auth,
-                    runtime_state_repo=memory.runtime_state,
-                    approval_store=BiliApprovalStore(
-                        cfg.runtime_dir / "bili_approval_queue.json",
-                        clock=lambda: float(now_ts),
-                    ),
-                    wall_clock=lambda: float(now_ts),
-                    rate_limiter=SlidingWindowRateLimiter(
-                        RateLimitConfig(
-                            min_global_interval_seconds=0,
-                            max_per_hour=5,
-                            max_per_day=15,
-                            per_user_cooldown_seconds=0,
-                            per_user_max_per_day=3,
-                            per_target_max_per_day=3,
-                            per_thread_max_total=1,
-                        )
-                    ),
-                    send_delay_range=(0.0, 0.0),
+                    clock_box,
+                    base_rpid=700,
                 )
                 report = SimpleNamespace(
                     source_id="BV1xx411c7mD",
@@ -322,7 +346,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
 
                 main_approved = await adapter.approve_pending_comment(
                     pending_main[0].approval_id,
-                    now_ts=now_ts,
+                    now_ts=clock_box[0],
                 )
                 self.assertTrue(main_approved.ok)
                 self.assertEqual(main_approved.external_id, "701")
@@ -332,7 +356,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(refs[0]["public_token"], pending_main[0].public_token)
                 self.assertNotIn("701", refs[0]["public_token"])
 
-                now_ts += 60
+                clock_box[0] += 60
                 reply_enqueued = await adapter.send_thread_reply(
                     public_token=refs[0]["public_token"],
                     text="线程内回复",
@@ -345,7 +369,7 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
 
                 reply_approved = await adapter.approve_pending_comment(
                     pending_reply[0].approval_id,
-                    now_ts=now_ts,
+                    now_ts=clock_box[0],
                 )
                 self.assertTrue(reply_approved.ok)
                 self.assertEqual(reply_approved.external_id, "702")
@@ -360,53 +384,22 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg = _make_cfg(root)
-            cfg.bili_dry_run = False
-            auth = BiliAuthManager(cfg.bili_credentials_path)
-            auth.save_credentials(BiliCredentials(sessdata="s", bili_jct="c", dede_user_id="99"))
-            client: Any = _WriteFreeClient()
-            posted: list[dict[str, Any]] = []
-
-            async def post_comment(**kwargs: Any) -> BiliPostCommentResult:
-                posted.append(kwargs)
-                return BiliPostCommentResult(
-                    ok=True,
-                    code=0,
-                    http_status=200,
-                    rpid=6000 + len(posted),
-                )
-
-            object.__setattr__(client, "post_comment", post_comment)
             brain = _Brain()
             memory = MemoryStore(root / "memory.db")
-            now_ts = 1_750_000_000
+            clock_box = [1_750_000_000]
             try:
-                adapter = BilibiliAdapter(
-                    cfg,
+                adapter, client, _posted = _make_live_thread_adapter(
+                    root,
+                    memory,
                     brain,
-                    client=client,
-                    auth=auth,
-                    runtime_state_repo=memory.runtime_state,
-                    approval_store=BiliApprovalStore(
-                        cfg.runtime_dir / "bili_approval_queue.json",
-                        clock=lambda: float(now_ts),
-                    ),
-                    wall_clock=lambda: float(now_ts),
-                    rate_limiter=SlidingWindowRateLimiter(
-                        RateLimitConfig(
-                            min_global_interval_seconds=0,
-                            max_per_hour=10,
-                            max_per_day=15,
-                            per_user_cooldown_seconds=0,
-                            per_user_max_per_day=5,
-                            per_target_max_per_day=5,
-                            per_thread_max_total=5,
-                        )
-                    ),
-                    send_delay_range=(0.0, 0.0),
+                    clock_box,
+                    base_rpid=6000,
+                    max_per_hour=10,
+                    per_user_max_per_day=5,
+                    per_target_max_per_day=5,
+                    per_thread_max_total=5,
                 )
 
-                # 1) 首次 @ 入站（尚未归属线程）
                 client.at_notifications = [
                     BiliAtNotification(
                         notify_id=1,
@@ -439,18 +432,16 @@ class TestPhase3PublicInteraction(unittest.IsolatedAsyncioTestCase):
                     f"bilibili:thread:{pending_first[0].public_token}",
                 )
 
-                # 2) 审批发评后，线程登记复用同一个 public_token
                 approved_first = await adapter.approve_pending_comment(
                     pending_first[0].approval_id,
-                    now_ts=now_ts,
+                    now_ts=clock_box[0],
                 )
                 self.assertTrue(approved_first.ok)
                 threads = adapter.thread_store.snapshot()["threads"]
                 self.assertEqual(len(threads), 1)
                 self.assertEqual(threads[0]["public_token"], first_msg.target_id)
 
-                # 3) 同楼连续两条后续路人回复：必须复用同一个 bilibili:thread:{public_token}，且事件 message_id 互异
-                now_ts += 60
+                clock_box[0] += 60
                 client.at_notifications = []
                 client.reply_notifications = [
                     BiliReplyNotification(

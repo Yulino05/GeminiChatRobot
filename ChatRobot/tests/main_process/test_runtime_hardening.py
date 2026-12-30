@@ -6,7 +6,7 @@ from typing import Any
 
 import tests  # noqa: F401
 from integrations.napcat.gateway import NapCatQQGateway, NapCatTransport
-from main import _run_bili_startup_credential_check
+from main import _CompactConsoleFormatter, _run_bili_startup_credential_check
 
 
 class _FakeStartupAdapter:
@@ -130,6 +130,10 @@ class TestRuntimeHardening(unittest.IsolatedAsyncioTestCase):
             timeout=0.5,
         )
         self.assertFalse(called)
+
+    def test_bili_logger_short_name_is_compact(self) -> None:
+        self.assertEqual(_CompactConsoleFormatter._short_name("muai.bili.client"), "bili.client")
+        self.assertEqual(_CompactConsoleFormatter._short_name("muai.bili.reader"), "bili.reader")
 
 
 if __name__ == "__main__":

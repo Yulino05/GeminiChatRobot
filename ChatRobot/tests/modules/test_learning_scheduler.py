@@ -98,6 +98,43 @@ class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(after_grace)
             self.assertEqual(len(browse_calls), 2)
 
+    async def test_empty_browse_result_has_its_own_backoff(self) -> None:
+        class _Interests:
+            def list_interests(self, **_: object) -> list[object]:
+                return [SimpleNamespace(topic="测试主题")]
+
+        class _Memory:
+            interests = _Interests()
+
+        class _Cfg:
+            enable_bili_auto_browse = True
+            bili_auto_browse_interval_hours = 3.0
+
+        class _Brain:
+            _bili_browse_failure_until_ts = 0
+            _last_bili_browse_ts = 0
+            _next_bili_browse_interval_sec = 0.0
+            cfg = _Cfg()
+            memory = _Memory()
+
+        class _Watcher:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def browse_once(self, topic: str, *, limit: int = 5) -> BrowseOutcome:
+                del topic, limit
+                self.calls += 1
+                return BrowseOutcome(BrowseStatus.EMPTY)
+
+        brain = _Brain()
+        watcher = _Watcher()
+        scheduler = LearningScheduler(cast(Any, brain), video_watcher_getter=lambda: watcher)
+        self.assertIsNone(await scheduler.run_bili_auto_browse_tick(now_ts=100, force=True))
+        self.assertIsNone(await scheduler.run_bili_auto_browse_tick(now_ts=101, force=True))
+        self.assertEqual(watcher.calls, 1)
+        self.assertIsNone(await scheduler.run_bili_auto_browse_tick(now_ts=1000, force=True))
+        self.assertEqual(watcher.calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

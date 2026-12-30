@@ -1,4 +1,4 @@
-"""Phase 4 B 站凭证续期离线测试。"""
+"""B 站凭证续期与适配层静默检查离线单元测试。"""
 
 from __future__ import annotations
 
@@ -9,12 +9,13 @@ from typing import Any, cast
 
 import httpx
 
+import tests  # noqa: F401
 from adapters.bilibili.adapter import BilibiliAdapter
 from core.config import Settings
 from integrations.bilibili import BiliAuthManager, BiliCredentials
 
 
-class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
+class TestBiliCredentials(unittest.IsolatedAsyncioTestCase):
     async def test_missing_credentials_is_explicit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             auth = BiliAuthManager(Path(td) / "credentials.json")
@@ -24,6 +25,7 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
 
     async def test_refresh_success_saves_only_complete_result(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
+            del request
             return httpx.Response(
                 200,
                 json={"code": 0, "data": {"refresh_token": "new_refresh"}},
@@ -34,9 +36,7 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as td:
             auth = BiliAuthManager(Path(td) / "credentials.json")
-            auth.save_credentials(
-                BiliCredentials("old_sess", "old_csrf", "42", "old_refresh")
-            )
+            auth.save_credentials(BiliCredentials("old_sess", "old_csrf", "42", "old_refresh"))
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 result = await auth.refresh_credentials(client, force=True)
             self.assertTrue(result.ok)
@@ -49,6 +49,7 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
 
     async def test_api_rejection_and_network_failure_are_categorized(self) -> None:
         def rejected(request: httpx.Request) -> httpx.Response:
+            del request
             return httpx.Response(200, json={"code": -101, "message": "denied"})
 
         def offline(request: httpx.Request) -> httpx.Response:
@@ -65,11 +66,15 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
                 offline_result = await auth.refresh_credentials(client, force=True)
             self.assertEqual(offline_result.reason_category, "network_error")
 
-    async def test_valid_cookie_without_refresh_token_returns_not_needed_when_not_forced(self) -> None:
+    async def test_valid_cookie_without_refresh_token_returns_not_needed_when_not_forced(
+        self,
+    ) -> None:
         def not_needed_handler(request: httpx.Request) -> httpx.Response:
+            del request
             return httpx.Response(200, json={"code": 0, "data": {"refresh": False}})
 
         def need_refresh_handler(request: httpx.Request) -> httpx.Response:
+            del request
             return httpx.Response(200, json={"code": 0, "data": {"refresh": True}})
 
         with tempfile.TemporaryDirectory() as td:
@@ -92,6 +97,7 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
 
     async def test_adapter_refresh_credentials_if_needed_is_silent_when_not_needed(self) -> None:
         def not_needed_handler(request: httpx.Request) -> httpx.Response:
+            del request
             return httpx.Response(200, json={"code": 0, "data": {"refresh": False}})
 
         with tempfile.TemporaryDirectory() as td:
@@ -104,6 +110,7 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
 
             class _Brain:
                 def register_adapter(self, adapter: object) -> None:
+                    del adapter
                     return None
 
             async with httpx.AsyncClient(
@@ -124,4 +131,3 @@ class TestPhase4Credentials(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -803,6 +804,38 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(getattr(out_main, "status", ""), "rejected")
             self.assertEqual(adapter.list_pending_approvals(), [])
             self.assertEqual(adapter.rate_limiter.quota_summary()["used_day"], 0)
+
+    async def test_bili_adapter_close_is_idempotent_and_stops_polling(self) -> None:
+        class _ClosableClient:
+            def __init__(self) -> None:
+                self.close_calls = 0
+
+            async def aclose(self) -> None:
+                self.close_calls += 1
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = SimpleNamespace(
+                runtime_dir=root / "runtime",
+                bili_credentials_path=root / "credentials.json",
+                bili_dry_run=True,
+                bili_comment_mode="at_only",
+                enable_bilibili_adapter=True,
+                bili_allowed_video_oids=set(),
+                bili_allowed_user_mids=set(),
+            )
+            client = _ClosableClient()
+            adapter = BilibiliAdapter(
+                cfg,
+                object(),
+                client=client,
+                auth=BiliAuthManager(cfg.bili_credentials_path),
+                send_delay_range=(0.0, 0.0),
+            )
+            await adapter.close()
+            await adapter.close()
+            self.assertTrue(adapter._stop_event.is_set())
+            self.assertEqual(client.close_calls, 1)
 
 
 if __name__ == "__main__":

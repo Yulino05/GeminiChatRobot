@@ -5,8 +5,9 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
@@ -14,6 +15,8 @@ from google.genai import types
 from PIL import Image
 
 import tests  # noqa: F401
+from adapters.common import ReadOnlyAccessError
+from core.media import PreparedImage
 from core.memory import MemoryStore
 from integrations.bilibili import (
     BiliAuthManager,
@@ -31,15 +34,20 @@ from skills.video_watcher import (
     build_keyframe_collage,
     extract_keyframes_with_ffmpeg,
 )
-from skills.video_watcher.protocols import SourceSearchItem
+from skills.video_watcher.protocols import (
+    SourceComment,
+    SourceSearchItem,
+    SourceVideo,
+    SourceVideoRef,
+)
 
 
 class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
     def test_decoupling_boundaries_and_schema_validation(self) -> None:
         # 1. core/brain.py 严禁直接 import integrations.bilibili 或 adapters.bilibili
-        brain_src = (
-            Path(__file__).resolve().parents[2] / "src" / "core" / "brain.py"
-        ).read_text(encoding="utf-8")
+        brain_src = (Path(__file__).resolve().parents[2] / "src" / "core" / "brain.py").read_text(
+            encoding="utf-8"
+        )
         self.assertNotIn("integrations.bilibili", brain_src)
         self.assertNotIn("adapters.bilibili", brain_src)
 
@@ -264,7 +272,7 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
                             "result": [
                                 {
                                     "bvid": "BV1xx411c7mD",
-                                    "title": "<em class=\"keyword\">星际公民</em> 4.0 Pyro 攻略",
+                                    "title": '<em class="keyword">星际公民</em> 4.0 Pyro 攻略',
                                     "author": "星际老舰长",
                                     "duration": "7:00",
                                     "description": "新手入门指南",
@@ -279,7 +287,9 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
         transport = httpx.MockTransport(_handler)
         llm_calls = 0
 
-        async def _mock_summary_caller(prompt: str, schema: dict[str, Any], images: Any) -> dict[str, Any]:
+        async def _mock_summary_caller(
+            prompt: str, schema: dict[str, Any], images: Any
+        ) -> dict[str, Any]:
             nonlocal llm_calls
             llm_calls += 1
             # 验证阶段一提示词严格客观且包含字幕与热评
@@ -363,7 +373,9 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
                         timeline=fallback_timeline,
                         summary_caller=_failing_llm,
                     )
-                    fb_report = await reader_fallback.read_video("BV1xx411c7mD", record_timeline=True)
+                    fb_report = await reader_fallback.read_video(
+                        "BV1xx411c7mD", record_timeline=True
+                    )
                     self.assertEqual(fb_report.tier_used, "tier0_metadata")
                     self.assertFalse(fb_report.analysis_succeeded)
                     self.assertEqual(fallback_assets.saved, 0)
@@ -397,6 +409,76 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
         # 未安装 ffmpeg 时静默返回 None，绝不抛异常
         with patch("skills.video_watcher.reader.shutil.which", return_value=None):
             self.assertIsNone(extract_keyframes_with_ffmpeg("fake_video.mp4", duration_sec=60))
+
+    async def test_reader_does_not_write_cache_or_timeline_after_read_failure(self) -> None:
+        class _FailingSource:
+            async def resolve(self, text: str) -> list[SourceVideoRef]:
+                del text
+                return []
+
+            async def search(self, query: str, *, limit: int = 5) -> list[SourceSearchItem]:
+                del query, limit
+                return []
+
+            async def get_video(self, ref: SourceVideoRef) -> SourceVideo:
+                return SourceVideo(ref=ref, title="测试", author="作者")
+
+            async def get_subtitles(
+                self, ref: SourceVideoRef, *, max_chars: int = 4000
+            ) -> list[str]:
+                del ref, max_chars
+                raise ReadOnlyAccessError("timeout", "subtitle timeout", retryable=True)
+
+            async def get_comments(
+                self, ref: SourceVideoRef, *, limit: int = 20
+            ) -> list[SourceComment]:
+                del ref, limit
+                return []
+
+            async def aclose(self) -> None:
+                return None
+
+        class _Assets:
+            def __init__(self) -> None:
+                self.saved = 0
+
+            def get_media_cache(self, key: str) -> None:
+                del key
+                return None
+
+            def save_media_cache(self, key: str, payload: dict[str, object]) -> None:
+                del key, payload
+                self.saved += 1
+
+        class _Timeline:
+            def __init__(self) -> None:
+                self.writes = 0
+
+            def add_event(self, **kwargs: object) -> None:
+                del kwargs
+                self.writes += 1
+
+        assets = _Assets()
+        timeline = _Timeline()
+
+        async def summary(
+            prompt: str,
+            schema: Mapping[str, Any],
+            images: Sequence[PreparedImage],
+        ) -> Any:
+            del prompt, schema, images
+            return {"summary": "ok", "hooks": []}
+
+        reader = VideoWatcherReader(
+            client=cast(Any, _FailingSource()),
+            assets=assets,
+            timeline=timeline,
+            summary_caller=summary,
+        )
+        with self.assertRaises(ReadOnlyAccessError):
+            await reader.read_video(SourceVideoRef("bili", "BV-failure"))
+        self.assertEqual(assets.saved, 0)
+        self.assertEqual(timeline.writes, 0)
 
 
 if __name__ == "__main__":
