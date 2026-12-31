@@ -291,19 +291,21 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs["inter_op_num_threads"], 1)
 
             v2_params = build_rapidocr_v2_params(models_dir, verification.manifest, 8)
-            self.assertEqual(v2_params["Det.engine_type"], "onnxruntime")
+            self.assertNotIn("Det.engine_type", v2_params)
             self.assertEqual(v2_params["Det.model_path"], kwargs["det_model_path"])
-            self.assertEqual(v2_params["Rec.engine_type"], "onnxruntime")
             self.assertEqual(v2_params["Rec.model_path"], kwargs["rec_model_path"])
             self.assertEqual(v2_params["Rec.rec_keys_path"], kwargs["rec_keys_path"])
-            self.assertEqual(v2_params["Cls.engine_type"], "onnxruntime")
             self.assertEqual(v2_params["Cls.model_path"], kwargs["cls_model_path"])
             self.assertEqual(v2_params["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
             self.assertEqual(v2_params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
 
             captured_v2_params: dict[str, Any] = {}
+            fake_onnx_enum = object()
 
             class _FakeRapidOcrV2Module:
+                class EngineType:
+                    ONNXRUNTIME = fake_onnx_enum
+
                 class RapidOCR:
                     def __init__(self, *, params: dict[str, Any]) -> None:
                         captured_v2_params.update(params)
@@ -320,6 +322,9 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
             ):
                 _load_rapidocr_backend(models_dir, verification.manifest, 1)
                 mock_import_v2.assert_called_once_with("rapidocr")
+            self.assertIs(captured_v2_params["Det.engine_type"], fake_onnx_enum)
+            self.assertIs(captured_v2_params["Rec.engine_type"], fake_onnx_enum)
+            self.assertIs(captured_v2_params["Cls.engine_type"], fake_onnx_enum)
             self.assertEqual(captured_v2_params["EngineConfig.onnxruntime.intra_op_num_threads"], 1)
             self.assertEqual(captured_v2_params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
             self.assertEqual(captured_v2_params["Det.model_path"], kwargs["det_model_path"])

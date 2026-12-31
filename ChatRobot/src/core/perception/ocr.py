@@ -503,20 +503,23 @@ def build_rapidocr_v2_params(
     models_dir: Path,
     manifest: ModelManifest,
     intra_op_threads: int,
+    *,
+    engine_type: Any | None = None,
 ) -> dict[str, Any]:
     """Build explicit local-only `rapidocr` v2/v3+ `params` dict (ZERO remote auto-download)."""
     legacy_kwargs = build_rapidocr_init_kwargs(models_dir, manifest, intra_op_threads)
     params: dict[str, Any] = {
         "Global.log_level": "warning",
-        "Det.engine_type": "onnxruntime",
         "Det.model_path": legacy_kwargs["det_model_path"],
-        "Rec.engine_type": "onnxruntime",
         "Rec.model_path": legacy_kwargs["rec_model_path"],
-        "Cls.engine_type": "onnxruntime",
         "Cls.model_path": legacy_kwargs["cls_model_path"],
         "EngineConfig.onnxruntime.intra_op_num_threads": legacy_kwargs["intra_op_num_threads"],
         "EngineConfig.onnxruntime.inter_op_num_threads": legacy_kwargs["inter_op_num_threads"],
     }
+    if engine_type is not None:
+        params["Det.engine_type"] = engine_type
+        params["Rec.engine_type"] = engine_type
+        params["Cls.engine_type"] = engine_type
     if "rec_keys_path" in legacy_kwargs:
         params["Rec.rec_keys_path"] = legacy_kwargs["rec_keys_path"]
     return params
@@ -529,8 +532,14 @@ def _load_rapidocr_backend(
 ) -> Any:
     """Lazily import `rapidocr` (Python 3.13+) or legacy `rapidocr_onnxruntime` strictly from verified local files."""
     if importlib.util.find_spec("rapidocr") is not None:
-        params = build_rapidocr_v2_params(models_dir, manifest, intra_op_threads)
         rapidocr_mod: Any = importlib.import_module("rapidocr")
+        onnx_enum = getattr(getattr(rapidocr_mod, "EngineType", None), "ONNXRUNTIME", None)
+        params = build_rapidocr_v2_params(
+            models_dir,
+            manifest,
+            intra_op_threads,
+            engine_type=onnx_enum,
+        )
         rapidocr_cls: Any = rapidocr_mod.RapidOCR
         return rapidocr_cls(params=params)
     init_kwargs = build_rapidocr_init_kwargs(models_dir, manifest, intra_op_threads)

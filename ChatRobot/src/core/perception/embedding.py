@@ -146,6 +146,28 @@ class _OnnxBgeBackend:
         self._tokenizer = None
 
 
+def _configure_tokenizer(tokenizers_mod: Any, tokenizer: Any, max_len: int) -> Any:
+    """Configure truncation & padding compatibly across `tokenizers` 0.x and 1.x."""
+    enable_trunc = getattr(tokenizer, "enable_truncation", None)
+    if callable(enable_trunc):
+        enable_trunc(max_length=max_len)
+        enable_pad = getattr(tokenizer, "enable_padding", None)
+        if callable(enable_pad):
+            enable_pad(length=None)
+        return tokenizer
+
+    trunc_cls = getattr(tokenizers_mod, "Truncation", None)
+    if trunc_cls is not None:
+        tokenizer.truncation = trunc_cls(max_length=max_len)
+    pad_cls = getattr(tokenizers_mod, "Padding", None)
+    if pad_cls is not None:
+        tokenizer.padding = pad_cls()
+    compile_fn = getattr(tokenizer, "compile", None)
+    if callable(compile_fn):
+        return compile_fn()
+    return tokenizer
+
+
 def _load_onnx_embedding_backend(
     models_dir: Path,
     manifest: ModelManifest,
@@ -181,10 +203,9 @@ def _load_onnx_embedding_backend(
         providers=["CPUExecutionProvider"],
     )
 
-    tokenizer = tokenizer_cls.from_file(str(tokenizer_path))
+    raw_tokenizer = tokenizer_cls.from_file(str(tokenizer_path))
     max_len = manifest.max_length or DEFAULT_MAX_TOKEN_LENGTH
-    tokenizer.enable_truncation(max_length=max_len)
-    tokenizer.enable_padding(length=None)
+    tokenizer = _configure_tokenizer(tokenizers_mod, raw_tokenizer, max_len)
 
     return _OnnxBgeBackend(
         session=session,

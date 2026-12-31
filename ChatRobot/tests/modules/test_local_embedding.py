@@ -428,6 +428,47 @@ class TestLocalEmbeddingPlugin(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime_ok.aclose()
 
+    def test_configure_tokenizer_supports_both_v0_and_v1_apis(self) -> None:
+        from types import SimpleNamespace
+
+        from core.perception.embedding import _configure_tokenizer
+
+        # 1) tokenizers 0.x style (enable_truncation / enable_padding)
+        v0_calls: list[tuple[str, Any]] = []
+
+        class _V0Tok:
+            def enable_truncation(self, *, max_length: int) -> None:
+                v0_calls.append(("trunc", max_length))
+
+            def enable_padding(self, *, length: int | None) -> None:
+                v0_calls.append(("pad", length))
+
+        v0 = _V0Tok()
+        res_v0 = _configure_tokenizer(SimpleNamespace(), v0, 512)
+        self.assertIs(res_v0, v0)
+        self.assertEqual(v0_calls, [("trunc", 512), ("pad", None)])
+
+        # 2) tokenizers 1.x style (Truncation / Padding + compile())
+        compiled_sentinel = object()
+
+        class _V1Tok:
+            def __init__(self) -> None:
+                self.truncation: Any = None
+                self.padding: Any = None
+
+            def compile(self) -> Any:
+                return compiled_sentinel
+
+        v1 = _V1Tok()
+        fake_mod = SimpleNamespace(
+            Truncation=lambda *, max_length: ("Truncation", max_length),
+            Padding=lambda: ("Padding",),
+        )
+        res_v1 = _configure_tokenizer(fake_mod, v1, 256)
+        self.assertIs(res_v1, compiled_sentinel)
+        self.assertEqual(v1.truncation, ("Truncation", 256))
+        self.assertEqual(v1.padding, ("Padding",))
+
 
 if __name__ == "__main__":
     unittest.main()
