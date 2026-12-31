@@ -16,6 +16,36 @@ from core.config_values import (
     LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT,
     LLM_FAILOVER_FAILURE_THRESHOLD_MAX,
     LLM_FAILOVER_FAILURE_THRESHOLD_MIN,
+    LOCAL_EMBEDDING_DEDUP_THRESHOLD_DEFAULT,
+    LOCAL_EMBEDDING_DEDUP_THRESHOLD_MAX,
+    LOCAL_EMBEDDING_DEDUP_THRESHOLD_MIN,
+    LOCAL_EMBEDDING_LORE_MIN_SCORE_DEFAULT,
+    LOCAL_EMBEDDING_LORE_MIN_SCORE_MAX,
+    LOCAL_EMBEDDING_LORE_MIN_SCORE_MIN,
+    LOCAL_OCR_MIN_CHARS_DEFAULT,
+    LOCAL_OCR_MIN_CHARS_MAX,
+    LOCAL_OCR_MIN_CHARS_MIN,
+    LOCAL_OCR_MIN_CONFIDENCE_DEFAULT,
+    LOCAL_OCR_MIN_CONFIDENCE_MAX,
+    LOCAL_OCR_MIN_CONFIDENCE_MIN,
+    LOCAL_ONNX_COOLDOWN_SECONDS_DEFAULT,
+    LOCAL_ONNX_COOLDOWN_SECONDS_MAX,
+    LOCAL_ONNX_COOLDOWN_SECONDS_MIN,
+    LOCAL_ONNX_FAILURE_THRESHOLD_DEFAULT,
+    LOCAL_ONNX_FAILURE_THRESHOLD_MAX,
+    LOCAL_ONNX_FAILURE_THRESHOLD_MIN,
+    LOCAL_ONNX_IDLE_UNLOAD_SECONDS_DEFAULT,
+    LOCAL_ONNX_IDLE_UNLOAD_SECONDS_MAX,
+    LOCAL_ONNX_IDLE_UNLOAD_SECONDS_MIN,
+    LOCAL_ONNX_MAX_IN_FLIGHT_DEFAULT,
+    LOCAL_ONNX_MAX_IN_FLIGHT_MAX,
+    LOCAL_ONNX_MAX_IN_FLIGHT_MIN,
+    LOCAL_ONNX_THREADS_DEFAULT,
+    LOCAL_ONNX_THREADS_MAX,
+    LOCAL_ONNX_THREADS_MIN,
+    LOCAL_ONNX_TIMEOUT_SECONDS_DEFAULT,
+    LOCAL_ONNX_TIMEOUT_SECONDS_MAX,
+    LOCAL_ONNX_TIMEOUT_SECONDS_MIN,
     TOKEN_BUDGET_DAILY_LIMIT_DEFAULT,
     TOKEN_BUDGET_DAILY_LIMIT_MAX,
     TOKEN_BUDGET_DAILY_LIMIT_MIN,
@@ -27,6 +57,7 @@ from core.config_values import (
     TOKEN_BUDGET_OWNER_RESERVE_DEFAULT,
     TOKEN_BUDGET_OWNER_RESERVE_MIN,
     LLMConfig,
+    LocalPerceptionConfig,
     MemoryConfig,
     PathConfig,
     PlatformConfig,
@@ -332,6 +363,23 @@ class Settings:
     llm_error_notify_owner: bool = True
     llm_error_notify_cooldown_seconds: float = 60.0
 
+    # 本地轻量感知两件套（可选 ONNX 插件，默认关闭）
+    enable_local_perception: bool = False
+    local_models_dir: Path = field(default_factory=lambda: RUNTIME_DIR / "models")
+    local_onnx_threads: int = LOCAL_ONNX_THREADS_DEFAULT
+    local_onnx_max_in_flight: int = LOCAL_ONNX_MAX_IN_FLIGHT_DEFAULT
+    local_onnx_timeout_seconds: float = LOCAL_ONNX_TIMEOUT_SECONDS_DEFAULT
+    local_onnx_idle_unload_seconds: int = LOCAL_ONNX_IDLE_UNLOAD_SECONDS_DEFAULT
+    local_onnx_failure_threshold: int = LOCAL_ONNX_FAILURE_THRESHOLD_DEFAULT
+    local_onnx_cooldown_seconds: int = LOCAL_ONNX_COOLDOWN_SECONDS_DEFAULT
+    enable_local_embedding: bool = True
+    local_embedding_dedup_threshold: float = LOCAL_EMBEDDING_DEDUP_THRESHOLD_DEFAULT
+    local_embedding_lore_min_score: float = LOCAL_EMBEDDING_LORE_MIN_SCORE_DEFAULT
+    enable_local_ocr: bool = True
+    local_ocr_min_confidence: float = LOCAL_OCR_MIN_CONFIDENCE_DEFAULT
+    local_ocr_min_chars: int = LOCAL_OCR_MIN_CHARS_DEFAULT
+    local_ocr_skip_cloud_vision: bool = True
+
     # 内部记录 .env 上次修改时间
     _env_mtime_ns: int = field(default=-1, init=False, repr=False)
 
@@ -474,6 +522,27 @@ class Settings:
             config_valid=self.token_budget_config_valid,
         )
 
+    @property
+    def local_perception_config(self) -> LocalPerceptionConfig:
+        """返回本地轻量感知两件套（可选 ONNX 插件）的只读配置快照。"""
+        return LocalPerceptionConfig(
+            enable_local_perception=self.enable_local_perception,
+            local_models_dir=self.local_models_dir,
+            local_onnx_threads=self.local_onnx_threads,
+            local_onnx_max_in_flight=self.local_onnx_max_in_flight,
+            local_onnx_timeout_seconds=self.local_onnx_timeout_seconds,
+            local_onnx_idle_unload_seconds=self.local_onnx_idle_unload_seconds,
+            local_onnx_failure_threshold=self.local_onnx_failure_threshold,
+            local_onnx_cooldown_seconds=self.local_onnx_cooldown_seconds,
+            enable_local_embedding=self.enable_local_embedding,
+            local_embedding_dedup_threshold=self.local_embedding_dedup_threshold,
+            local_embedding_lore_min_score=self.local_embedding_lore_min_score,
+            enable_local_ocr=self.enable_local_ocr,
+            local_ocr_min_confidence=self.local_ocr_min_confidence,
+            local_ocr_min_chars=self.local_ocr_min_chars,
+            local_ocr_skip_cloud_vision=self.local_ocr_skip_cloud_vision,
+        )
+
     def _validate_failover_startup_config(self) -> None:
         """启动期 fail-fast 校验显式备用 Provider 配置完整性。"""
         fallback = (self.llm_fallback_provider or "").strip().lower()
@@ -577,6 +646,13 @@ class Settings:
                 default=False,
             )
             self.bili_dry_run = _parse_bool(env.get("BILI_DRY_RUN", ""), default=True)
+            raw_local_models_dir = env.get("LOCAL_MODELS_DIR", "").strip()
+            if raw_local_models_dir:
+                self.local_models_dir = normalize_path(raw_local_models_dir, base_dir=BASE_DIR)
+            elif self.local_models_dir == RUNTIME_DIR / "models":
+                self.local_models_dir = normalize_path(self.runtime_dir / "models")
+            else:
+                self.local_models_dir = normalize_path(self.local_models_dir, base_dir=BASE_DIR)
 
         # 以下为可安全热重载的运行时参数
         self.active_instance_id = env.get(
@@ -1174,6 +1250,97 @@ class Settings:
             field_name="LLM_ERROR_NOTIFY_COOLDOWN_SECONDS",
             min_val=0.0,
             max_val=3600.0,
+        )
+
+        # 本地轻量感知两件套（除 LOCAL_MODELS_DIR 外支持运行期热重载；LOCAL_ONNX_THREADS 修改后需重建会话）
+        self.enable_local_perception = _parse_bool(
+            env.get("ENABLE_LOCAL_PERCEPTION", ""),
+            default=False,
+        )
+        self.local_onnx_threads = _safe_int(
+            env.get("LOCAL_ONNX_THREADS", ""),
+            fallback=max(
+                LOCAL_ONNX_THREADS_MIN,
+                min(LOCAL_ONNX_THREADS_MAX, self.local_onnx_threads),
+            ),
+            field_name="LOCAL_ONNX_THREADS",
+            min_val=LOCAL_ONNX_THREADS_MIN,
+            max_val=LOCAL_ONNX_THREADS_MAX,
+        )
+        self.local_onnx_max_in_flight = _safe_int(
+            env.get("LOCAL_ONNX_MAX_IN_FLIGHT", ""),
+            fallback=self.local_onnx_max_in_flight,
+            field_name="LOCAL_ONNX_MAX_IN_FLIGHT",
+            min_val=LOCAL_ONNX_MAX_IN_FLIGHT_MIN,
+            max_val=LOCAL_ONNX_MAX_IN_FLIGHT_MAX,
+        )
+        self.local_onnx_timeout_seconds = _safe_float(
+            env.get("LOCAL_ONNX_TIMEOUT_SECONDS", ""),
+            fallback=self.local_onnx_timeout_seconds,
+            field_name="LOCAL_ONNX_TIMEOUT_SECONDS",
+            min_val=LOCAL_ONNX_TIMEOUT_SECONDS_MIN,
+            max_val=LOCAL_ONNX_TIMEOUT_SECONDS_MAX,
+        )
+        self.local_onnx_idle_unload_seconds = _safe_int(
+            env.get("LOCAL_ONNX_IDLE_UNLOAD_SECONDS", ""),
+            fallback=self.local_onnx_idle_unload_seconds,
+            field_name="LOCAL_ONNX_IDLE_UNLOAD_SECONDS",
+            min_val=LOCAL_ONNX_IDLE_UNLOAD_SECONDS_MIN,
+            max_val=LOCAL_ONNX_IDLE_UNLOAD_SECONDS_MAX,
+        )
+        self.local_onnx_failure_threshold = _safe_int(
+            env.get("LOCAL_ONNX_FAILURE_THRESHOLD", ""),
+            fallback=self.local_onnx_failure_threshold,
+            field_name="LOCAL_ONNX_FAILURE_THRESHOLD",
+            min_val=LOCAL_ONNX_FAILURE_THRESHOLD_MIN,
+            max_val=LOCAL_ONNX_FAILURE_THRESHOLD_MAX,
+        )
+        self.local_onnx_cooldown_seconds = _safe_int(
+            env.get("LOCAL_ONNX_COOLDOWN_SECONDS", ""),
+            fallback=self.local_onnx_cooldown_seconds,
+            field_name="LOCAL_ONNX_COOLDOWN_SECONDS",
+            min_val=LOCAL_ONNX_COOLDOWN_SECONDS_MIN,
+            max_val=LOCAL_ONNX_COOLDOWN_SECONDS_MAX,
+        )
+        self.enable_local_embedding = _parse_bool(
+            env.get("ENABLE_LOCAL_EMBEDDING", ""),
+            default=True,
+        )
+        self.local_embedding_dedup_threshold = _safe_float(
+            env.get("LOCAL_EMBEDDING_DEDUP_THRESHOLD", ""),
+            fallback=self.local_embedding_dedup_threshold,
+            field_name="LOCAL_EMBEDDING_DEDUP_THRESHOLD",
+            min_val=LOCAL_EMBEDDING_DEDUP_THRESHOLD_MIN,
+            max_val=LOCAL_EMBEDDING_DEDUP_THRESHOLD_MAX,
+        )
+        self.local_embedding_lore_min_score = _safe_float(
+            env.get("LOCAL_EMBEDDING_LORE_MIN_SCORE", ""),
+            fallback=self.local_embedding_lore_min_score,
+            field_name="LOCAL_EMBEDDING_LORE_MIN_SCORE",
+            min_val=LOCAL_EMBEDDING_LORE_MIN_SCORE_MIN,
+            max_val=LOCAL_EMBEDDING_LORE_MIN_SCORE_MAX,
+        )
+        self.enable_local_ocr = _parse_bool(
+            env.get("ENABLE_LOCAL_OCR", ""),
+            default=True,
+        )
+        self.local_ocr_min_confidence = _safe_float(
+            env.get("LOCAL_OCR_MIN_CONFIDENCE", ""),
+            fallback=self.local_ocr_min_confidence,
+            field_name="LOCAL_OCR_MIN_CONFIDENCE",
+            min_val=LOCAL_OCR_MIN_CONFIDENCE_MIN,
+            max_val=LOCAL_OCR_MIN_CONFIDENCE_MAX,
+        )
+        self.local_ocr_min_chars = _safe_int(
+            env.get("LOCAL_OCR_MIN_CHARS", ""),
+            fallback=self.local_ocr_min_chars,
+            field_name="LOCAL_OCR_MIN_CHARS",
+            min_val=LOCAL_OCR_MIN_CHARS_MIN,
+            max_val=LOCAL_OCR_MIN_CHARS_MAX,
+        )
+        self.local_ocr_skip_cloud_vision = _parse_bool(
+            env.get("LOCAL_OCR_SKIP_CLOUD_VISION", ""),
+            default=True,
         )
 
         self._env_mtime_ns = mtime_ns

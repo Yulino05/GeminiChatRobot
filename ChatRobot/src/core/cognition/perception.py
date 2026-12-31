@@ -13,7 +13,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from array import array as py_array
+from collections.abc import Mapping, MutableSequence, MutableSet
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
@@ -32,6 +33,14 @@ if TYPE_CHECKING:
 
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
+_np: Any
+try:
+    import numpy as _np_mod
+
+    _np = _np_mod
+except ImportError:  # pragma: no cover
+    _np = None
+
 
 class EvidenceSource(StrEnum):
     """感知帧来源监控轻契约标签。"""
@@ -43,17 +52,30 @@ class EvidenceSource(StrEnum):
 
 
 def freeze_value(value: Any) -> Any:
-    """递归将可变容器转换为只读不可变副本（dict→MappingProxyType、list→tuple、set→frozenset）。"""
+    """递归将可变容器与数值数组转换为只读不可变副本。
+
+    - ``Mapping`` -> ``MappingProxyType``
+    - ``numpy.ndarray`` -> 递归冻结的不可变 ``tuple``（0 维标量数组转为标量）
+    - ``numpy.generic`` -> 原生 Python 不可变标量
+    - ``list`` / ``tuple`` / ``array.array`` / 其它 ``MutableSequence``（排除 ``bytearray``）-> ``tuple``
+    - ``set`` / ``frozenset`` / 其它 ``MutableSet`` -> ``frozenset``
+    - ``bytearray`` / ``memoryview`` -> ``bytes``
+    """
     if isinstance(value, Mapping):
         return MappingProxyType({k: freeze_value(v) for k, v in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(freeze_value(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return frozenset(freeze_value(item) for item in value)
     if isinstance(value, bytearray):
         return bytes(value)
     if isinstance(value, memoryview):
         return value.tobytes()
+    if _np is not None:
+        if isinstance(value, _np.ndarray):
+            return freeze_value(value.tolist())
+        if isinstance(value, _np.generic):
+            return value.item()
+    if isinstance(value, (list, tuple, py_array, MutableSequence)):
+        return tuple(freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset, MutableSet)):
+        return frozenset(freeze_value(item) for item in value)
     return value
 
 

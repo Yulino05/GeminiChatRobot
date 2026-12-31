@@ -7,7 +7,8 @@
   3. `timeline_events`
   4. `self_knowledge_notes`
 - 提供规范化文本 SHA-256 精确去重 + 停用词过滤后的中文 2-gram / 字母数字词元重叠去重
-  （默认阈值 `DEDUP_OVERLAP_THRESHOLD = 0.72`，最低有效词元数 `>= 3` 防短句/停用词误删）；
+  （默认阈值 `DEDUP_OVERLAP_THRESHOLD = 0.72`，最低有效词元数 `>= 3` 防短句/停用词误删）+
+  可选调用方预计算向量语义近义去重（默认阈值 `DEDUP_SEMANTIC_THRESHOLD = 0.86`）；
 - 输出不可变 `ContextDedupResult` 与严格脱敏的 `DroppedContextItem`（零原文、零昵称、零用户 ID）。
 """
 
@@ -17,12 +18,13 @@ import hashlib
 import math
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 # === 去重阈值与四源固定优先级常量 ===
 DEDUP_OVERLAP_THRESHOLD: float = 0.72
+DEDUP_SEMANTIC_THRESHOLD: float = 0.86
 MIN_DEDUP_EFFECTIVE_TOKENS: int = 3
 
 SOURCE_RECENT_MESSAGES: str = "recent_messages"
@@ -39,6 +41,7 @@ DEDUP_SOURCE_PRIORITY: tuple[str, ...] = (
 
 REASON_EXACT_HASH: str = "exact_hash"
 REASON_TOKEN_OVERLAP: str = "token_overlap"
+REASON_SEMANTIC_SIMILARITY: str = "semantic_similarity"
 
 # === 正则与停用词表 ===
 _LEADING_BULLET_AND_TAG_RE = re.compile(r"^(?:[-*•·]\s*)?(?:\[[^\]]{1,20}\]\s*)?")
@@ -179,6 +182,7 @@ class _IndexedEntry:
     source: str
     normalized_hash: str
     tokens: frozenset[str]
+    unit_vector: tuple[float, ...] | None = None
 
 
 def normalize_dedup_text(text: str) -> str:
@@ -268,15 +272,59 @@ def _build_redacted_item_key(item: Any, *, index: int, digest: str) -> str:
     return f"idx:{index}:sha:{short_hash}"
 
 
+def _normalize_semantic_vector(raw_vector: Any) -> tuple[float, ...] | None:
+    """将输入向量校验并 L2 归一化为不可变单位元组；非法、含非有限数或零向量返回 None。"""
+    if raw_vector is None or isinstance(raw_vector, (str, bytes, bytearray, Mapping)):
+        return None
+    if not isinstance(raw_vector, Iterable):
+        return None
+
+    values: list[float] = []
+    norm_sq = 0.0
+    for item in raw_vector:
+        if isinstance(item, bool):
+            return None
+        try:
+            numeric = float(item)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(numeric):
+            return None
+        values.append(numeric)
+        norm_sq += numeric * numeric
+
+    if not values or not math.isfinite(norm_sq) or norm_sq <= 0.0:
+        return None
+    norm = math.sqrt(norm_sq)
+    if not math.isfinite(norm) or norm <= 0.0:
+        return None
+    return tuple(val / norm for val in values)
+
+
+def _cosine_similarity_unit(
+    vec_a: tuple[float, ...],
+    vec_b: tuple[float, ...],
+) -> float:
+    """计算两个同维单位向量的余弦相似度；维度不等或结果非有限时安全返回 0.0。"""
+    if not vec_a or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
+    if not math.isfinite(dot):
+        return 0.0
+    return max(-1.0, min(1.0, dot))
+
+
 def _find_duplicate_match(
     *,
     digest: str,
     tokens: frozenset[str],
+    unit_vector: tuple[float, ...] | None,
     kept_by_priority: dict[str, list[_IndexedEntry]],
     kept_hashes_by_priority: dict[str, set[str]],
     overlap_threshold: float,
+    semantic_threshold: float,
 ) -> tuple[str, str] | None:
-    """按四源固定优先级查找重复来源，命中返回 `(reason, kept_by_source)`。"""
+    """按四源固定优先级与 `exact_hash -> token_overlap -> semantic_similarity` 递进查找重复。"""
     if digest:
         for prio_source in DEDUP_SOURCE_PRIORITY:
             if digest in kept_hashes_by_priority[prio_source]:
@@ -288,15 +336,24 @@ def _find_duplicate_match(
                 ratio = compute_token_overlap_ratio(tokens, ref.tokens)
                 if ratio >= overlap_threshold:
                     return REASON_TOKEN_OVERLAP, prio_source
+
+    if unit_vector is not None:
+        vec_dim = len(unit_vector)
+        for prio_source in DEDUP_SOURCE_PRIORITY:
+            for ref in kept_by_priority[prio_source]:
+                if ref.unit_vector is None or len(ref.unit_vector) != vec_dim:
+                    continue
+                if _cosine_similarity_unit(unit_vector, ref.unit_vector) >= semantic_threshold:
+                    return REASON_SEMANTIC_SIMILARITY, prio_source
     return None
 
 
-def _validate_overlap_threshold(value: float) -> float:
+def _validate_threshold(value: float, *, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
-        raise TypeError("overlap_threshold 必须为 (0.0, 1.0] 内的数值")
+        raise TypeError(f"{name} 必须为 (0.0, 1.0] 内的数值")
     threshold = float(value)
     if math.isnan(threshold) or math.isinf(threshold) or not (0.0 < threshold <= 1.0):
-        raise ValueError("overlap_threshold 必须在 (0.0, 1.0] 范围内")
+        raise ValueError(f"{name} 必须在 (0.0, 1.0] 范围内")
     return threshold
 
 
@@ -307,9 +364,26 @@ def deduplicate_context[TMessage = Any, TDeepMemory = Any, TTimelineEvent = Any]
     timeline_events: Sequence[TTimelineEvent] = (),
     self_knowledge_lines: Sequence[str] = (),
     overlap_threshold: float = DEDUP_OVERLAP_THRESHOLD,
+    semantic_vectors: Mapping[str, Sequence[float]] | None = None,
+    semantic_threshold: float = DEDUP_SEMANTIC_THRESHOLD,
 ) -> ContextDedupResult[TMessage, TDeepMemory, TTimelineEvent]:
     """执行主回复四源确定性去重（严格排除 `summaries`，保护 `recent_messages` 永不裁剪）。"""
-    threshold = _validate_overlap_threshold(overlap_threshold)
+    threshold = _validate_threshold(overlap_threshold, name="overlap_threshold")
+    sem_threshold = _validate_threshold(semantic_threshold, name="semantic_threshold")
+    if semantic_vectors is not None and not isinstance(semantic_vectors, Mapping):
+        raise TypeError("semantic_vectors 必须为映射类型或 None")
+
+    normalized_vector_cache: dict[str, tuple[float, ...] | None] = {}
+
+    def _lookup_unit_vector(digest: str) -> tuple[float, ...] | None:
+        if semantic_vectors is None or not digest:
+            return None
+        if digest in normalized_vector_cache:
+            return normalized_vector_cache[digest]
+        raw_vec = semantic_vectors.get(digest)
+        normalized = _normalize_semantic_vector(raw_vec)
+        normalized_vector_cache[digest] = normalized
+        return normalized
 
     kept_by_priority: dict[str, list[_IndexedEntry]] = {src: [] for src in DEDUP_SOURCE_PRIORITY}
     kept_hashes_by_priority: dict[str, set[str]] = {src: set() for src in DEDUP_SOURCE_PRIORITY}
@@ -321,14 +395,16 @@ def deduplicate_context[TMessage = Any, TDeepMemory = Any, TTimelineEvent = Any]
         text = _extract_item_text(msg, source=SOURCE_RECENT_MESSAGES)
         digest = compute_normalized_dedup_hash(text)
         tokens = extract_effective_dedup_tokens(text)
+        unit_vec = _lookup_unit_vector(digest)
         if digest:
             kept_hashes_by_priority[SOURCE_RECENT_MESSAGES].add(digest)
-        if digest or tokens:
+        if digest or tokens or unit_vec is not None:
             kept_by_priority[SOURCE_RECENT_MESSAGES].append(
                 _IndexedEntry(
                     source=SOURCE_RECENT_MESSAGES,
                     normalized_hash=digest,
                     tokens=tokens,
+                    unit_vector=unit_vec,
                 )
             )
 
@@ -342,12 +418,15 @@ def deduplicate_context[TMessage = Any, TDeepMemory = Any, TTimelineEvent = Any]
             text = _extract_item_text(item, source=source)
             digest = compute_normalized_dedup_hash(text)
             tokens = extract_effective_dedup_tokens(text)
+            unit_vec = _lookup_unit_vector(digest)
             hit = _find_duplicate_match(
                 digest=digest,
                 tokens=tokens,
+                unit_vector=unit_vec,
                 kept_by_priority=kept_by_priority,
                 kept_hashes_by_priority=kept_hashes_by_priority,
                 overlap_threshold=threshold,
+                semantic_threshold=sem_threshold,
             )
             if hit is not None:
                 reason, kept_by_source = hit
@@ -363,12 +442,13 @@ def deduplicate_context[TMessage = Any, TDeepMemory = Any, TTimelineEvent = Any]
             kept_items.append(item)
             if digest:
                 kept_hashes_by_priority[source].add(digest)
-            if digest or tokens:
+            if digest or tokens or unit_vec is not None:
                 kept_by_priority[source].append(
                     _IndexedEntry(
                         source=source,
                         normalized_hash=digest,
                         tokens=tokens,
+                        unit_vector=unit_vec,
                     )
                 )
         return kept_items

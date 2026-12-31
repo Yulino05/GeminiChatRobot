@@ -6,13 +6,15 @@ import os
 import tempfile
 import time
 import unittest
-from dataclasses import fields
+from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
+from typing import Any, cast
 
 import tests  # noqa: F401
-from core.config import Settings
+from core.config import BASE_DIR, Settings
 from core.config_values import (
     LLMConfig,
+    LocalPerceptionConfig,
     MemoryConfig,
     PathConfig,
     PlatformConfig,
@@ -21,6 +23,7 @@ from core.config_values import (
     TokenBudgetConfig,
     read_env_file,
 )
+from core.path_policy import normalize_path
 
 
 class TestConfigHotReload(unittest.TestCase):
@@ -571,6 +574,176 @@ class TestConfigHotReload(unittest.TestCase):
             self.assertTrue(cfg.token_budget_config_valid)
             self.assertEqual(cfg.token_budget_daily_limit, 20_000)
             self.assertEqual(cfg.token_budget_owner_reserve, 5_000)
+
+    def test_local_perception_config_defaults_clamping_fallback_and_hot_reload(self) -> None:
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        expected_example_lines = (
+            "ENABLE_LOCAL_PERCEPTION=false",
+            "LOCAL_MODELS_DIR=runtime/models",
+            "LOCAL_ONNX_THREADS=2",
+            "LOCAL_ONNX_MAX_IN_FLIGHT=4",
+            "LOCAL_ONNX_TIMEOUT_SECONDS=3.0",
+            "LOCAL_ONNX_IDLE_UNLOAD_SECONDS=600",
+            "LOCAL_ONNX_FAILURE_THRESHOLD=3",
+            "LOCAL_ONNX_COOLDOWN_SECONDS=300",
+            "ENABLE_LOCAL_EMBEDDING=true",
+            "LOCAL_EMBEDDING_DEDUP_THRESHOLD=0.86",
+            "LOCAL_EMBEDDING_LORE_MIN_SCORE=0.72",
+            "ENABLE_LOCAL_OCR=true",
+            "LOCAL_OCR_MIN_CONFIDENCE=0.78",
+            "LOCAL_OCR_MIN_CHARS=12",
+            "LOCAL_OCR_SKIP_CLOUD_VISION=true",
+        )
+        for line in expected_example_lines:
+            self.assertIn(line, example)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text("", encoding="utf-8")
+            custom_runtime = root / "runtime"
+            cfg = Settings(env_path=env_path, runtime_dir=custom_runtime)
+
+            # 1) 默认值与只读快照（总开关默认 false）
+            self.assertFalse(cfg.enable_local_perception)
+            self.assertEqual(cfg.local_models_dir, normalize_path(custom_runtime / "models"))
+            self.assertEqual(cfg.local_onnx_threads, 2)
+            self.assertEqual(cfg.local_onnx_max_in_flight, 4)
+            self.assertAlmostEqual(cfg.local_onnx_timeout_seconds, 3.0)
+            self.assertEqual(cfg.local_onnx_idle_unload_seconds, 600)
+            self.assertEqual(cfg.local_onnx_failure_threshold, 3)
+            self.assertEqual(cfg.local_onnx_cooldown_seconds, 300)
+            self.assertTrue(cfg.enable_local_embedding)
+            self.assertAlmostEqual(cfg.local_embedding_dedup_threshold, 0.86)
+            self.assertAlmostEqual(cfg.local_embedding_lore_min_score, 0.72)
+            self.assertTrue(cfg.enable_local_ocr)
+            self.assertAlmostEqual(cfg.local_ocr_min_confidence, 0.78)
+            self.assertEqual(cfg.local_ocr_min_chars, 12)
+            self.assertTrue(cfg.local_ocr_skip_cloud_vision)
+
+            snap = cfg.local_perception_config
+            self.assertIsInstance(snap, LocalPerceptionConfig)
+            self.assertEqual(len(fields(LocalPerceptionConfig)), 15)
+            self.assertEqual(snap.enable_local_perception, False)
+            self.assertEqual(snap.local_models_dir, cfg.local_models_dir)
+            with self.assertRaises(FrozenInstanceError):
+                cast(Any, snap).enable_local_perception = True
+
+            # 2) LOCAL_MODELS_DIR 仅启动期解析并经 normalize_path 归一化，热重载不生效
+            env_rel = root / ".env_rel"
+            env_rel.write_text("LOCAL_MODELS_DIR=custom/onnx_models\n", encoding="utf-8")
+            cfg_rel = Settings(env_path=env_rel)
+            expected_rel_dir = normalize_path("custom/onnx_models", base_dir=BASE_DIR)
+            self.assertEqual(cfg_rel.local_models_dir, expected_rel_dir)
+
+            env_rel.write_text("LOCAL_MODELS_DIR=other/models_dir\n", encoding="utf-8")
+            mtime_ns = max(env_rel.stat().st_mtime_ns, cfg_rel._env_mtime_ns) + 2_000_000
+            os.utime(env_rel, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg_rel.reload_if_changed())
+            self.assertEqual(cfg_rel.local_models_dir, expected_rel_dir)
+
+            # 3) 上界越界钳制与合法热重载
+            env_path.write_text(
+                "ENABLE_LOCAL_PERCEPTION=true\n"
+                "LOCAL_MODELS_DIR=should_not_hot_reload\n"
+                "LOCAL_ONNX_THREADS=8\n"
+                "LOCAL_ONNX_MAX_IN_FLIGHT=99\n"
+                "LOCAL_ONNX_TIMEOUT_SECONDS=99.5\n"
+                "LOCAL_ONNX_IDLE_UNLOAD_SECONDS=99999\n"
+                "LOCAL_ONNX_FAILURE_THRESHOLD=50\n"
+                "LOCAL_ONNX_COOLDOWN_SECONDS=99999\n"
+                "ENABLE_LOCAL_EMBEDDING=false\n"
+                "LOCAL_EMBEDDING_DEDUP_THRESHOLD=1.5\n"
+                "LOCAL_EMBEDDING_LORE_MIN_SCORE=1.2\n"
+                "ENABLE_LOCAL_OCR=false\n"
+                "LOCAL_OCR_MIN_CONFIDENCE=1.5\n"
+                "LOCAL_OCR_MIN_CHARS=999\n"
+                "LOCAL_OCR_SKIP_CLOUD_VISION=false\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertTrue(cfg.enable_local_perception)
+            self.assertEqual(cfg.local_models_dir, normalize_path(custom_runtime / "models"))
+            self.assertEqual(cfg.local_onnx_threads, 2)
+            self.assertEqual(cfg.local_onnx_max_in_flight, 16)
+            self.assertAlmostEqual(cfg.local_onnx_timeout_seconds, 15.0)
+            self.assertEqual(cfg.local_onnx_idle_unload_seconds, 7200)
+            self.assertEqual(cfg.local_onnx_failure_threshold, 10)
+            self.assertEqual(cfg.local_onnx_cooldown_seconds, 3600)
+            self.assertFalse(cfg.enable_local_embedding)
+            self.assertAlmostEqual(cfg.local_embedding_dedup_threshold, 0.99)
+            self.assertAlmostEqual(cfg.local_embedding_lore_min_score, 0.99)
+            self.assertFalse(cfg.enable_local_ocr)
+            self.assertAlmostEqual(cfg.local_ocr_min_confidence, 0.99)
+            self.assertEqual(cfg.local_ocr_min_chars, 200)
+            self.assertFalse(cfg.local_ocr_skip_cloud_vision)
+
+            # 4) 下界越界钳制
+            env_path.write_text(
+                "LOCAL_ONNX_THREADS=0\n"
+                "LOCAL_ONNX_MAX_IN_FLIGHT=0\n"
+                "LOCAL_ONNX_TIMEOUT_SECONDS=0.01\n"
+                "LOCAL_ONNX_IDLE_UNLOAD_SECONDS=5\n"
+                "LOCAL_ONNX_FAILURE_THRESHOLD=0\n"
+                "LOCAL_ONNX_COOLDOWN_SECONDS=1\n"
+                "LOCAL_EMBEDDING_DEDUP_THRESHOLD=0.10\n"
+                "LOCAL_EMBEDDING_LORE_MIN_SCORE=0.05\n"
+                "LOCAL_OCR_MIN_CONFIDENCE=0.01\n"
+                "LOCAL_OCR_MIN_CHARS=1\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.local_onnx_threads, 1)
+            self.assertEqual(cfg.local_onnx_max_in_flight, 1)
+            self.assertAlmostEqual(cfg.local_onnx_timeout_seconds, 0.5)
+            self.assertEqual(cfg.local_onnx_idle_unload_seconds, 60)
+            self.assertEqual(cfg.local_onnx_failure_threshold, 1)
+            self.assertEqual(cfg.local_onnx_cooldown_seconds, 30)
+            self.assertAlmostEqual(cfg.local_embedding_dedup_threshold, 0.50)
+            self.assertAlmostEqual(cfg.local_embedding_lore_min_score, 0.40)
+            self.assertAlmostEqual(cfg.local_ocr_min_confidence, 0.30)
+            self.assertEqual(cfg.local_ocr_min_chars, 4)
+
+            # 5) 非法字符串 / NaN / Inf 回退保留上一次有效值
+            env_path.write_text(
+                "LOCAL_ONNX_THREADS=bad\n"
+                "LOCAL_ONNX_MAX_IN_FLIGHT=bad\n"
+                "LOCAL_ONNX_TIMEOUT_SECONDS=nan\n"
+                "LOCAL_ONNX_IDLE_UNLOAD_SECONDS=abc\n"
+                "LOCAL_ONNX_FAILURE_THRESHOLD=xyz\n"
+                "LOCAL_ONNX_COOLDOWN_SECONDS=oops\n"
+                "LOCAL_EMBEDDING_DEDUP_THRESHOLD=inf\n"
+                "LOCAL_EMBEDDING_LORE_MIN_SCORE=-inf\n"
+                "LOCAL_OCR_MIN_CONFIDENCE=not_a_float\n"
+                "LOCAL_OCR_MIN_CHARS=not_an_int\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.local_onnx_threads, 1)
+            self.assertEqual(cfg.local_onnx_max_in_flight, 1)
+            self.assertAlmostEqual(cfg.local_onnx_timeout_seconds, 0.5)
+            self.assertEqual(cfg.local_onnx_idle_unload_seconds, 60)
+            self.assertEqual(cfg.local_onnx_failure_threshold, 1)
+            self.assertEqual(cfg.local_onnx_cooldown_seconds, 30)
+            self.assertAlmostEqual(cfg.local_embedding_dedup_threshold, 0.50)
+            self.assertAlmostEqual(cfg.local_embedding_lore_min_score, 0.40)
+            self.assertAlmostEqual(cfg.local_ocr_min_confidence, 0.30)
+            self.assertEqual(cfg.local_ocr_min_chars, 4)
+            # 缺省 bool 键回退安全默认（总开关回落 false）
+            self.assertFalse(cfg.enable_local_perception)
+            self.assertTrue(cfg.enable_local_embedding)
+            self.assertTrue(cfg.enable_local_ocr)
+            self.assertTrue(cfg.local_ocr_skip_cloud_vision)
+
+            # 6) 直接构造 Settings 传入越界 local_onnx_threads 也强制钳制在 1..2
+            cfg_clamped = Settings(env_path=env_rel, local_onnx_threads=16)
+            self.assertEqual(cfg_clamped.local_onnx_threads, 2)
 
 
 if __name__ == "__main__":

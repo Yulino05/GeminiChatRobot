@@ -48,6 +48,7 @@ class PreparedImage:
     mime_type: str = "image/jpeg"
     source_url: str = ""
     sha256: str = ""
+    is_animated: bool = False
 
 
 def format_timestamp(ts: int) -> str:
@@ -86,11 +87,11 @@ def _to_rgb_white_bg(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def _process_image_sync(raw_bytes: bytes) -> bytes:
-    """将图片或动图表情包转为适合大模型识别的紧凑 JPEG。
+def _process_image_with_meta_sync(raw_bytes: bytes) -> tuple[bytes, bool]:
+    """将图片或动图表情包转为紧凑 JPEG，并返回 ``(jpeg_bytes, is_animated)``。
 
     - 透明底 PNG/WebP 会合成白底，避免发黑。
-    - 动态 GIF/WebP 最多抽取 3 帧（首/中/尾）横向拼接，保留动图梗的语义。
+    - 动态 GIF/WebP 最多抽取 3 帧（首/中/尾）横向拼接，同时显式保留原始动图标记。
     """
     with Image.open(io.BytesIO(raw_bytes)) as img:
         total_frames = int(getattr(img, "n_frames", 1))
@@ -123,7 +124,12 @@ def _process_image_sync(raw_bytes: bytes) -> bytes:
 
         out = io.BytesIO()
         final_img.save(out, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-        return out.getvalue()
+        return out.getvalue(), is_animated
+
+
+def _process_image_sync(raw_bytes: bytes) -> bytes:
+    """将图片或动图表情包转为适合大模型识别的紧凑 JPEG（向后兼容仅返回字节流）。"""
+    return _process_image_with_meta_sync(raw_bytes)[0]
 
 
 async def download_and_prepare_image(
@@ -149,13 +155,16 @@ async def download_and_prepare_image(
         if len(resp.content) > MAX_IMAGE_BYTES:
             logger.warning("图片体积过大 (%d bytes)，跳过: %s", len(resp.content), url)
             return None
-        processed = await asyncio.to_thread(_process_image_sync, resp.content)
+        processed, is_animated = await asyncio.to_thread(
+            _process_image_with_meta_sync, resp.content
+        )
         digest = hashlib.sha256(processed).hexdigest()
         return PreparedImage(
             data=processed,
             mime_type="image/jpeg",
             source_url=url,
             sha256=digest,
+            is_animated=is_animated,
         )
     except Exception as exc:
         logger.warning("下载或处理图片失败 (%s): %s", url, exc)

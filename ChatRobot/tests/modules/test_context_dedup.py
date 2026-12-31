@@ -12,9 +12,11 @@ from typing import Any, cast
 import tests  # noqa: F401
 from core.context_dedup import (
     DEDUP_OVERLAP_THRESHOLD,
+    DEDUP_SEMANTIC_THRESHOLD,
     DEDUP_SOURCE_PRIORITY,
     MIN_DEDUP_EFFECTIVE_TOKENS,
     REASON_EXACT_HASH,
+    REASON_SEMANTIC_SIMILARITY,
     REASON_TOKEN_OVERLAP,
     SOURCE_DEEP_MEMORIES,
     SOURCE_RECENT_MESSAGES,
@@ -84,6 +86,8 @@ class TestContextDedupPurityAndContract(unittest.TestCase):
 
     def test_four_source_priority_strictly_excludes_summaries(self) -> None:
         self.assertEqual(DEDUP_OVERLAP_THRESHOLD, 0.72)
+        self.assertEqual(DEDUP_SEMANTIC_THRESHOLD, 0.86)
+        self.assertEqual(REASON_SEMANTIC_SIMILARITY, "semantic_similarity")
         self.assertEqual(MIN_DEDUP_EFFECTIVE_TOKENS, 3)
         self.assertEqual(
             DEDUP_SOURCE_PRIORITY,
@@ -105,15 +109,23 @@ class TestContextDedupPurityAndContract(unittest.TestCase):
                 "timeline_events",
                 "self_knowledge_lines",
                 "overlap_threshold",
+                "semantic_vectors",
+                "semantic_threshold",
             },
         )
 
-    def test_invalid_overlap_threshold_rejected(self) -> None:
+    def test_invalid_overlap_and_semantic_thresholds_rejected(self) -> None:
         for bad in (0.0, -0.1, 1.01, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 deduplicate_context(overlap_threshold=bad)
+            with self.assertRaises(ValueError):
+                deduplicate_context(semantic_threshold=bad)
         with self.assertRaises(TypeError):
             deduplicate_context(overlap_threshold=cast(Any, True))
+        with self.assertRaises(TypeError):
+            deduplicate_context(semantic_threshold=cast(Any, True))
+        with self.assertRaises(TypeError):
+            deduplicate_context(semantic_vectors=cast(Any, [1.0, 2.0]))
 
 
 class TestContextDedupBehavior(unittest.TestCase):
@@ -261,6 +273,113 @@ class TestContextDedupBehavior(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             cast(Any, result.dropped_items[0]).reason = "tampered"
         self.assertIsInstance(result.dropped_items[0], DroppedContextItem)
+
+    def test_semantic_similarity_dedup_priority_and_recent_protection(self) -> None:
+        recent_a = _StubMsg(id=1, content="夜里总是睡不着")
+        recent_b = _StubMsg(id=2, content="通宵失眠很精神")
+        deep_paraphrase = _StubDeepMem(id=10, content="经常半夜清醒难入眠")
+        deep_novel = _StubDeepMem(id=11, content="打算去露营看银河")
+        tl_paraphrase_deep = _StubTimeline(id=20, first_person_summary="计划野外扎营拍星河")
+        tl_novel = _StubTimeline(id=21, first_person_summary="刚修好老式胶片相机")
+        sk_paraphrase_tl = "- [自述] 最近把复古胶卷机调好了"
+        sk_novel = "- [自述] 偏爱清淡手冲绿茶"
+
+        vectors = {
+            compute_normalized_dedup_hash(recent_a.content): (1.0, 0.0, 0.0),
+            compute_normalized_dedup_hash(recent_b.content): (0.99, 0.14, 0.0),
+            compute_normalized_dedup_hash(deep_paraphrase.content): (0.98, 0.19, 0.0),
+            compute_normalized_dedup_hash(deep_novel.content): (0.0, 1.0, 0.0),
+            compute_normalized_dedup_hash(tl_paraphrase_deep.first_person_summary): (
+                0.0,
+                0.96,
+                0.28,
+            ),
+            compute_normalized_dedup_hash(tl_novel.first_person_summary): (0.0, 0.0, 1.0),
+            compute_normalized_dedup_hash(sk_paraphrase_tl): (0.0, 0.15, 0.988),
+            compute_normalized_dedup_hash(sk_novel): (0.5, 0.5, 0.707),
+        }
+
+        # 无向量时回退 v0.7.3 纯规则，词面无重叠则全部保留
+        baseline = deduplicate_context(
+            recent_messages=(recent_a, recent_b),
+            deep_memories=(deep_paraphrase, deep_novel),
+            timeline_events=(tl_paraphrase_deep, tl_novel),
+            self_knowledge_lines=(sk_paraphrase_tl, sk_novel),
+            semantic_vectors=None,
+        )
+        self.assertEqual(baseline.dropped_items, ())
+        self.assertEqual(len(baseline.deep_memories), 2)
+        self.assertEqual(len(baseline.timeline_events), 2)
+        self.assertEqual(len(baseline.self_knowledge_lines), 2)
+
+        # 提供语义向量后，按四源优先级裁剪近义条目，但 recent_messages 永不裁剪
+        result = deduplicate_context(
+            recent_messages=(recent_a, recent_b),
+            deep_memories=(deep_paraphrase, deep_novel),
+            timeline_events=(tl_paraphrase_deep, tl_novel),
+            self_knowledge_lines=(sk_paraphrase_tl, sk_novel),
+            semantic_vectors=vectors,
+        )
+        self.assertEqual(result.recent_messages, (recent_a, recent_b))
+        self.assertEqual(result.deep_memories, (deep_novel,))
+        self.assertEqual(result.timeline_events, (tl_novel,))
+        self.assertEqual(result.self_knowledge_lines, (sk_novel,))
+        self.assertEqual(
+            [(d.source, d.reason, d.kept_by_source) for d in result.dropped_items],
+            [
+                (SOURCE_DEEP_MEMORIES, REASON_SEMANTIC_SIMILARITY, SOURCE_RECENT_MESSAGES),
+                (SOURCE_TIMELINE_EVENTS, REASON_SEMANTIC_SIMILARITY, SOURCE_DEEP_MEMORIES),
+                (SOURCE_SELF_KNOWLEDGE_NOTES, REASON_SEMANTIC_SIMILARITY, SOURCE_TIMELINE_EVENTS),
+            ],
+        )
+        self.assertEqual(
+            result.to_redacted_summary()["dropped_reasons"],
+            {REASON_SEMANTIC_SIMILARITY: 3},
+        )
+
+    def test_match_precedence_and_invalid_or_mismatched_vectors_fallback(self) -> None:
+        recent_exact = _StubMsg(id=1, content="周末整理了星际公民飞船涂装配色方案")
+        deep_exact = _StubDeepMem(id=10, content="周末整理了星际公民飞船涂装配色方案！")
+        deep_overlap = _StubDeepMem(id=11, content="整理了星际公民飞船涂装配色方案")
+        deep_bad_vec = _StubDeepMem(id=12, content="完全不同的零向量测试文本")
+        deep_dim_mismatch = _StubDeepMem(id=13, content="维度不匹配的安全回退条目")
+        deep_nan_vec = _StubDeepMem(id=14, content="含非有限数的安全回退条目")
+        deep_missing_vec = _StubDeepMem(id=15, content="缺失向量的条目正常保留")
+
+        vectors: dict[str, Any] = {
+            compute_normalized_dedup_hash(recent_exact.content): [1.0, 0.0],
+            compute_normalized_dedup_hash(deep_exact.content): [1.0, 0.0],
+            compute_normalized_dedup_hash(deep_overlap.content): [1.0, 0.0],
+            compute_normalized_dedup_hash(deep_bad_vec.content): [0.0, 0.0],
+            compute_normalized_dedup_hash(deep_dim_mismatch.content): [1.0, 0.0, 0.0],
+            compute_normalized_dedup_hash(deep_nan_vec.content): [float("nan"), 1.0],
+        }
+
+        result = deduplicate_context(
+            recent_messages=(recent_exact,),
+            deep_memories=(
+                deep_exact,
+                deep_overlap,
+                deep_bad_vec,
+                deep_dim_mismatch,
+                deep_nan_vec,
+                deep_missing_vec,
+            ),
+            semantic_vectors=vectors,
+        )
+        # exact_hash 与 token_overlap 严格先于 semantic_similarity 命中
+        self.assertEqual(
+            [(d.item_key, d.reason, d.kept_by_source) for d in result.dropped_items],
+            [
+                ("id:10", REASON_EXACT_HASH, SOURCE_RECENT_MESSAGES),
+                ("id:11", REASON_TOKEN_OVERLAP, SOURCE_RECENT_MESSAGES),
+            ],
+        )
+        # 零向量、维度不匹配、NaN 向量与缺向量均安全保留且不抛异常
+        self.assertEqual(
+            result.deep_memories,
+            (deep_bad_vec, deep_dim_mismatch, deep_nan_vec, deep_missing_vec),
+        )
 
 
 if __name__ == "__main__":

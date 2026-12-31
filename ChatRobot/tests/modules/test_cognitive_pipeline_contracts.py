@@ -5,10 +5,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import unittest
+from array import array as py_array
+from collections import deque
 from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
+
+import numpy as np
 
 import tests  # noqa: F401
 from core.cognition import (
@@ -34,6 +38,7 @@ from core.cognition import (
     guard_expression_plan_for_execution,
 )
 from core.cognition.expression import MAX_DYNAMIC_TAIL_CHARS
+from core.cognition.perception import freeze_value
 from core.media import PreparedImage
 from core.memory.living_memory_store import DeepMemory, ProspectiveNote, RelationState
 from core.memory.models import StoredMessage, TimelineEvent, UserProfile, UserRelation
@@ -229,11 +234,23 @@ class TestPreparedImageImmutability(unittest.TestCase):
             source_url="https://example.test/img.jpg",
             sha256="abc123",
         )
+        self.assertFalse(img.is_animated)
         self.assertIsInstance(hash(img), int)
+        anim_img = PreparedImage(
+            data=b"\xff\xd8\xff",
+            mime_type="image/jpeg",
+            source_url="https://example.test/anim.gif",
+            sha256="def456",
+            is_animated=True,
+        )
+        self.assertTrue(anim_img.is_animated)
+        self.assertIsInstance(hash(anim_img), int)
         with self.assertRaises(FrozenInstanceError):
             cast(Any, img).source_url = "https://example.test/tampered.jpg"
         with self.assertRaises(FrozenInstanceError):
             cast(Any, img).data = b"tampered"
+        with self.assertRaises(FrozenInstanceError):
+            cast(Any, img).is_animated = True
 
 
 class TestPerceptionFrameContracts(unittest.TestCase):
@@ -398,6 +415,99 @@ class TestPerceptionFrameContracts(unittest.TestCase):
         self.assertEqual(len(frame.sensor_signals), 0)
         with self.assertRaises(TypeError):
             cast(Any, frame.sensor_signals)["x"] = 1
+
+    def test_sensor_signals_deeply_freezes_ndarray_numeric_sequences_and_ocr_dicts(self) -> None:
+        scope, profile = _make_scope_and_profile(is_private=True)
+        vec_1d = np.array([0.6, 0.8], dtype=np.float32)
+        mat_2d = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+        scalar_0d = np.array(0.95, dtype=np.float32)
+        raw_array = py_array("f", [0.25, 0.75])
+        raw_deque = deque(["line1", "line2"])
+        ocr_entry: dict[str, Any] = {
+            "image_sha256": "deadbeef",
+            "char_count": np.int64(42),
+            "avg_confidence": np.float32(0.91),
+            "text_area_ratio": 0.22,
+            "intercepted": np.bool_(True),
+            "text_preview": "ValueError: something failed",
+            "boxes": np.array([[0.0, 0.1], [0.5, 0.6]], dtype=np.float32),
+        }
+        raw_signals: dict[str, Any] = {
+            "embedding_meta": {
+                "available": True,
+                "model_version": "bge-small-zh-v1.5-int8",
+                "dim": np.int32(512),
+            },
+            "query_embedding": vec_1d,
+            "matrix": mat_2d,
+            "scalar": scalar_0d,
+            "arr": raw_array,
+            "dq": raw_deque,
+            "ocr": [ocr_entry],
+        }
+        anim_img = PreparedImage(
+            data=b"gifbytes",
+            source_url="https://example.test/anim.gif",
+            sha256="deadbeef",
+            is_animated=True,
+        )
+
+        frame = PerceptionFrame(
+            scope=scope,
+            channel_profile=profile,
+            burst_sender="测试用户",
+            clean_text="看图",
+            query_text="看图",
+            prepared_images=(anim_img,),
+            sensor_signals=raw_signals,
+            is_private=True,
+        )
+
+        # 上游就地篡改 numpy 数组、deque、array 与 dict，PerceptionFrame 必须完全免疫
+        vec_1d[0] = 999.0
+        mat_2d[0, 0] = -999.0
+        raw_array[0] = 99.0
+        raw_deque.append("injected")
+        ocr_entry["text_preview"] = "TAMPERED"
+        ocr_entry["boxes"][0, 0] = 888.0
+        raw_signals["ocr"].append({"image_sha256": "injected"})
+
+        self.assertTrue(frame.prepared_images[0].is_animated)
+        self.assertIsInstance(frame.sensor_signals["query_embedding"], tuple)
+        self.assertNotIsInstance(frame.sensor_signals["query_embedding"], np.ndarray)
+        self.assertAlmostEqual(frame.sensor_signals["query_embedding"][0], 0.6, places=5)
+        self.assertAlmostEqual(frame.sensor_signals["query_embedding"][1], 0.8, places=5)
+        self.assertEqual(frame.sensor_signals["matrix"], ((1.0, 2.0), (3.0, 4.0)))
+        self.assertIsInstance(frame.sensor_signals["scalar"], float)
+        self.assertAlmostEqual(frame.sensor_signals["scalar"], 0.95, places=5)
+        self.assertEqual(frame.sensor_signals["arr"], (0.25, 0.75))
+        self.assertEqual(frame.sensor_signals["dq"], ("line1", "line2"))
+
+        meta = frame.sensor_signals["embedding_meta"]
+        self.assertIsInstance(meta, MappingProxyType)
+        self.assertIs(type(meta["dim"]), int)
+        self.assertEqual(meta["dim"], 512)
+
+        ocr_tuple = frame.sensor_signals["ocr"]
+        self.assertIsInstance(ocr_tuple, tuple)
+        self.assertEqual(len(ocr_tuple), 1)
+        self.assertIsInstance(ocr_tuple[0], MappingProxyType)
+        self.assertEqual(ocr_tuple[0]["text_preview"], "ValueError: something failed")
+        self.assertIs(type(ocr_tuple[0]["char_count"]), int)
+        self.assertIs(type(ocr_tuple[0]["avg_confidence"]), float)
+        self.assertIs(type(ocr_tuple[0]["intercepted"]), bool)
+        self.assertIsInstance(ocr_tuple[0]["boxes"], tuple)
+        self.assertAlmostEqual(ocr_tuple[0]["boxes"][0][0], 0.0, places=5)
+        with self.assertRaises(TypeError):
+            cast(Any, ocr_tuple[0])["intercepted"] = False
+
+        # object dtype ndarray 内嵌可变容器也递归冻结
+        nested_obj_arr = np.empty(1, dtype=object)
+        nested_obj_arr[0] = {"k": [1, 2]}
+        frozen_nested = freeze_value(nested_obj_arr)
+        self.assertIsInstance(frozen_nested, tuple)
+        self.assertIsInstance(frozen_nested[0], MappingProxyType)
+        self.assertEqual(frozen_nested[0]["k"], (1, 2))
 
     def test_public_channel_physically_zeroes_memory_snapshot_and_owner_dm(self) -> None:
         pub_scope, pub_profile = _make_scope_and_profile(is_public_channel=True)

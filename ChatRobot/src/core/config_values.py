@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,9 +90,10 @@ def _parse_str_list(raw: str, default: list[str]) -> list[str]:
 
 
 def _parse_bool(raw: str, default: bool = False) -> bool:
-    if not raw:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
         return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return cleaned in {"1", "true", "yes", "on"}
 
 
 def _parse_float_range(
@@ -330,13 +332,17 @@ def _safe_float(
     if not raw.strip():
         return fallback
     try:
-        value = max(min_val, float(raw.strip()))
-        if max_val is not None:
-            value = min(max_val, value)
-        return value
+        parsed = float(raw.strip())
     except ValueError:
         logger.warning(".env 中 %s=%r 不是有效小数，保留旧值 %s", field_name, raw, fallback)
         return fallback
+    if not math.isfinite(parsed):
+        logger.warning(".env 中 %s=%r 不是有限小数，保留旧值 %s", field_name, raw, fallback)
+        return fallback
+    value = max(min_val, parsed)
+    if max_val is not None:
+        value = min(max_val, value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -485,3 +491,56 @@ class TokenBudgetConfig:
     input_reserve: int = TOKEN_BUDGET_INPUT_RESERVE_DEFAULT
     max_call_reservation: int = TOKEN_BUDGET_MAX_CALL_RESERVATION_DEFAULT
     config_valid: bool = True
+
+
+LOCAL_ONNX_THREADS_DEFAULT: int = 2
+LOCAL_ONNX_THREADS_MIN: int = 1
+LOCAL_ONNX_THREADS_MAX: int = 2
+LOCAL_ONNX_MAX_IN_FLIGHT_DEFAULT: int = 4
+LOCAL_ONNX_MAX_IN_FLIGHT_MIN: int = 1
+LOCAL_ONNX_MAX_IN_FLIGHT_MAX: int = 16
+LOCAL_ONNX_TIMEOUT_SECONDS_DEFAULT: float = 3.0
+LOCAL_ONNX_TIMEOUT_SECONDS_MIN: float = 0.5
+LOCAL_ONNX_TIMEOUT_SECONDS_MAX: float = 15.0
+LOCAL_ONNX_IDLE_UNLOAD_SECONDS_DEFAULT: int = 600
+LOCAL_ONNX_IDLE_UNLOAD_SECONDS_MIN: int = 60
+LOCAL_ONNX_IDLE_UNLOAD_SECONDS_MAX: int = 7200
+LOCAL_ONNX_FAILURE_THRESHOLD_DEFAULT: int = 3
+LOCAL_ONNX_FAILURE_THRESHOLD_MIN: int = 1
+LOCAL_ONNX_FAILURE_THRESHOLD_MAX: int = 10
+LOCAL_ONNX_COOLDOWN_SECONDS_DEFAULT: int = 300
+LOCAL_ONNX_COOLDOWN_SECONDS_MIN: int = 30
+LOCAL_ONNX_COOLDOWN_SECONDS_MAX: int = 3600
+LOCAL_EMBEDDING_DEDUP_THRESHOLD_DEFAULT: float = 0.86
+LOCAL_EMBEDDING_DEDUP_THRESHOLD_MIN: float = 0.50
+LOCAL_EMBEDDING_DEDUP_THRESHOLD_MAX: float = 0.99
+LOCAL_EMBEDDING_LORE_MIN_SCORE_DEFAULT: float = 0.72
+LOCAL_EMBEDDING_LORE_MIN_SCORE_MIN: float = 0.40
+LOCAL_EMBEDDING_LORE_MIN_SCORE_MAX: float = 0.99
+LOCAL_OCR_MIN_CONFIDENCE_DEFAULT: float = 0.78
+LOCAL_OCR_MIN_CONFIDENCE_MIN: float = 0.30
+LOCAL_OCR_MIN_CONFIDENCE_MAX: float = 0.99
+LOCAL_OCR_MIN_CHARS_DEFAULT: int = 12
+LOCAL_OCR_MIN_CHARS_MIN: int = 4
+LOCAL_OCR_MIN_CHARS_MAX: int = 200
+
+
+@dataclass(frozen=True)
+class LocalPerceptionConfig:
+    """本地轻量感知两件套（可选 ONNX 插件）只读配置快照。"""
+
+    enable_local_perception: bool = False
+    local_models_dir: Path = Path("runtime/models")
+    local_onnx_threads: int = LOCAL_ONNX_THREADS_DEFAULT
+    local_onnx_max_in_flight: int = LOCAL_ONNX_MAX_IN_FLIGHT_DEFAULT
+    local_onnx_timeout_seconds: float = LOCAL_ONNX_TIMEOUT_SECONDS_DEFAULT
+    local_onnx_idle_unload_seconds: int = LOCAL_ONNX_IDLE_UNLOAD_SECONDS_DEFAULT
+    local_onnx_failure_threshold: int = LOCAL_ONNX_FAILURE_THRESHOLD_DEFAULT
+    local_onnx_cooldown_seconds: int = LOCAL_ONNX_COOLDOWN_SECONDS_DEFAULT
+    enable_local_embedding: bool = True
+    local_embedding_dedup_threshold: float = LOCAL_EMBEDDING_DEDUP_THRESHOLD_DEFAULT
+    local_embedding_lore_min_score: float = LOCAL_EMBEDDING_LORE_MIN_SCORE_DEFAULT
+    enable_local_ocr: bool = True
+    local_ocr_min_confidence: float = LOCAL_OCR_MIN_CONFIDENCE_DEFAULT
+    local_ocr_min_chars: int = LOCAL_OCR_MIN_CHARS_DEFAULT
+    local_ocr_skip_cloud_vision: bool = True
