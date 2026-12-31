@@ -11,6 +11,13 @@ from adapters.qq.adapter import QQAdapter
 from adapters.qq.factory import build_qq_adapter
 from core.config import Settings
 from core.identifiers import make_user_id
+from core.protocol import (
+    AdapterHostPort,
+    AdapterRegistryPort,
+    ChannelAdapter,
+    IncomingMessage,
+    MessageIngressPort,
+)
 from integrations.onebot_v11.protocols import OneBotEvent, OneBotMessage
 
 
@@ -224,3 +231,99 @@ class TestQQAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(modular, QQAdapter)
         with self.assertRaises(ValueError):
             build_qq_adapter(cfg, brain, impl="legacy")  # type: ignore[arg-type]
+
+    async def test_minimal_adapter_host_port_with_explicit_version_label_getter(self) -> None:
+        class _MinimalHost:
+            __slots__ = ("adapters", "events")
+
+            def __init__(self) -> None:
+                self.adapters: list[ChannelAdapter] = []
+                self.events: list[tuple[IncomingMessage, ChannelAdapter]] = []
+
+            def register_adapter(self, adapter: ChannelAdapter) -> None:
+                self.adapters.append(adapter)
+
+            async def handle_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None:
+                self.events.append((msg, adapter))
+
+        host = _MinimalHost()
+        self.assertIsInstance(host, AdapterRegistryPort)
+        self.assertIsInstance(host, MessageIngressPort)
+        self.assertIsInstance(host, AdapterHostPort)
+        self.assertFalse(hasattr(host, "changelog"))
+        self.assertFalse(hasattr(host, "memory"))
+        self.assertFalse(hasattr(host, "state_engine"))
+
+        gateway = _Gateway()
+        adapter = QQAdapter(
+            _settings(),
+            host,
+            gateway,
+            version_label_getter=lambda: "v0.7.2-narrow-test",
+        )
+        self.assertEqual(host.adapters, [adapter])
+
+        with self.assertLogs("jiqimao.adapter.qq", level="INFO") as logs:
+            await adapter._handle_event(
+                OneBotEvent(
+                    post_type="meta_event",
+                    event_type="lifecycle",
+                    payload={
+                        "post_type": "meta_event",
+                        "meta_event_type": "lifecycle",
+                        "sub_type": "connect",
+                        "self_id": 99999,
+                    },
+                )
+            )
+        self.assertTrue(any("v0.7.2-narrow-test" in line for line in logs.output))
+
+        await adapter._handle_event(
+            OneBotEvent(
+                post_type="message",
+                event_type="group",
+                payload={
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": 100001,
+                    "user_id": 20001,
+                    "self_id": 99999,
+                    "message_id": 701,
+                    "sender": {"nickname": "测试群友"},
+                    "message": [{"type": "text", "data": {"text": "窄接口测试"}}],
+                },
+            )
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(len(host.events), 1)
+        self.assertEqual(host.events[0][0].session_id, "qq:group:100001")
+        self.assertIs(host.events[0][1], adapter)
+
+        # 未注入 version_label_getter 且宿主无 changelog 属性时也不抛异常
+        fallback_adapter = QQAdapter(_settings(), host, _Gateway())
+        with self.assertLogs("jiqimao.adapter.qq", level="INFO") as fallback_logs:
+            await fallback_adapter._handle_event(
+                OneBotEvent(
+                    post_type="meta_event",
+                    event_type="lifecycle",
+                    payload={
+                        "post_type": "meta_event",
+                        "meta_event_type": "lifecycle",
+                        "sub_type": "connect",
+                        "self_id": 99999,
+                    },
+                )
+            )
+        self.assertTrue(any("unknown" in line for line in fallback_logs.output))
+
+        # 工厂同样支持最小 AdapterHostPort 与显式 version_label_getter 透传
+        factory_host = _MinimalHost()
+        built = build_qq_adapter(
+            _settings(),
+            factory_host,
+            version_label_getter=lambda: "v0.7.2-factory-label",
+        )
+        self.assertIsInstance(built, QQAdapter)
+        self.assertEqual(factory_host.adapters, [built])
+        assert isinstance(built, QQAdapter)
+        self.assertEqual(built._get_version_label(), "v0.7.2-factory-label")

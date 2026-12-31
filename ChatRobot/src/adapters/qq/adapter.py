@@ -9,12 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from adapters.base import AdapterCapabilities, PlatformAdapter
-from core.brain import BotBrain
 from core.config import Settings
 from core.identifiers import (
     ExternalMessageId,
@@ -27,7 +26,7 @@ from core.identifiers import (
     normalize_external_message_id,
 )
 from core.media import encode_file_to_base64
-from core.protocol import IncomingMessage
+from core.protocol import AdapterHostPort, IncomingMessage
 from integrations.onebot_v11.parser import (
     ParsedGroupEvent,
     ParsedPrivateEvent,
@@ -51,10 +50,18 @@ class QQAdapter(PlatformAdapter):
         is_public_channel=False,
     )
 
-    def __init__(self, cfg: Settings, brain: BotBrain, gateway: QQGateway) -> None:
+    def __init__(
+        self,
+        cfg: Settings,
+        brain: AdapterHostPort,
+        gateway: QQGateway,
+        *,
+        version_label_getter: Callable[[], str] | None = None,
+    ) -> None:
         self.cfg = cfg
         self.brain = brain
         self.gateway = gateway
+        self._version_label_getter = version_label_getter
         self._stop_event = asyncio.Event()
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
@@ -191,6 +198,17 @@ class QQAdapter(PlatformAdapter):
             return
         self._spawn(self.brain.handle_incoming(incoming, self))
 
+    def _get_version_label(self) -> str:
+        if self._version_label_getter is not None:
+            return self._version_label_getter()
+        # 临时过渡兼容路径：仅兼容未显式传入 version_label_getter 的既有 BotBrain 调用方；
+        # 严禁将 BotBrain 恢复为适配器类型契约或在此新增新的 brain.* 属性读取。
+        changelog = getattr(self.brain, "changelog", None)
+        getter = getattr(changelog, "get_current_version_label", None)
+        if callable(getter):
+            return str(getter())
+        return "unknown"
+
     def _handle_meta_event(self, payload: Mapping[str, Any]) -> None:
         if payload.get("meta_event_type") != "lifecycle" or payload.get("sub_type") != "connect":
             return
@@ -198,7 +216,7 @@ class QQAdapter(PlatformAdapter):
         logger.info(
             "%s 上岗啦喵~ 当前版本：%s",
             self.cfg.bot_name,
-            self.brain.changelog.get_current_version_label(),
+            self._get_version_label(),
         )
 
     def _spawn(self, coroutine: Any) -> None:

@@ -59,6 +59,7 @@ from core.memory.runtime_state_store import (
 )
 from core.protocol import (
     AdapterCapabilities,
+    AdapterHostPort,
     ChannelProfile,
     IncomingMessage,
     PlatformAdapter,
@@ -222,7 +223,7 @@ class BilibiliAdapter(PlatformAdapter):
     def __init__(
         self,
         cfg: Settings,
-        brain: Any,
+        brain: AdapterHostPort,
         *,
         client: BilibiliClient | None = None,
         auth: BiliAuthManager | None = None,
@@ -238,6 +239,7 @@ class BilibiliAdapter(PlatformAdapter):
         approval_store: BiliApprovalStore | None = None,
         http_client: httpx.AsyncClient | None = None,
         runtime_state_repo: RuntimeStateRepository | None = None,
+        sleep_hours: tuple[int, int] | Callable[[], tuple[int, int]] | None = None,
         provocation_filter: ProvocationFilter | None = None,
         risk_config: RiskConfig | None = None,
         wall_clock: Callable[[], float] | None = None,
@@ -245,7 +247,7 @@ class BilibiliAdapter(PlatformAdapter):
         rate_limit_alert_cooldown_seconds: float = _DEFAULT_RATE_LIMIT_ALERT_COOLDOWN_SECONDS,
     ) -> None:
         self.cfg = cfg
-        self.brain = brain
+        self.brain: AdapterHostPort = brain
         self._wall_clock: Callable[[], float] = wall_clock or time.time
         self._local_date_fn: Callable[[int], str] = local_date_fn or (
             lambda ts: time.strftime("%Y-%m-%d", time.localtime(ts))
@@ -280,6 +282,8 @@ class BilibiliAdapter(PlatformAdapter):
         )
         resolved_repo = runtime_state_repo
         if resolved_repo is None:
+            # 临时过渡兼容路径：仅兼容未显式传入 runtime_state_repo 的既有 BotBrain 调用方；
+            # 严禁将 BotBrain 作为适配器类型契约或在此新增新的 brain.* 属性读取。
             brain_memory = getattr(brain, "memory", None)
             candidate_repo = getattr(brain_memory, "runtime_state", None)
             if isinstance(candidate_repo, RuntimeStateRepository):
@@ -319,17 +323,27 @@ class BilibiliAdapter(PlatformAdapter):
 
         self._recover_persistent_risk_and_intents()
 
-        sleep_hours = getattr(
-            getattr(getattr(brain, "state_engine", None), "knobs", None),
-            "sleep_hours",
-            (1, 8),
-        )
+        resolved_sleep_hours: tuple[int, int]
+        if sleep_hours is not None:
+            raw_sleep_hours = sleep_hours() if callable(sleep_hours) else sleep_hours
+            resolved_sleep_hours = (int(raw_sleep_hours[0]), int(raw_sleep_hours[1]))
+        else:
+            # 临时过渡兼容路径：仅兼容未显式传入 sleep_hours 的既有 BotBrain 调用方；
+            # 严禁将 BotBrain 作为适配器类型契约或在此新增新的 brain.* 属性读取。
+            fallback_sleep_hours = getattr(
+                getattr(getattr(brain, "state_engine", None), "knobs", None),
+                "sleep_hours",
+                (1, 8),
+            )
+            resolved_sleep_hours = (int(fallback_sleep_hours[0]), int(fallback_sleep_hours[1]))
         self.polling_runner = PollingRunner(
             poll_fn=self.poll_once,
             min_interval_seconds=poll_interval_range[0],
             max_interval_seconds=poll_interval_range[1],
-            sleep_hours=sleep_hours,
+            sleep_hours=resolved_sleep_hours,
         )
+        # 遵守 AGENTS.md 红线 #5：满足 AdapterHostPort 的宿主须在 __init__ 末尾立即注册；
+        # 保留 hasattr 守卫以兼容既有风控单测传入占位的非宿主对象（过渡兼容）。
         if hasattr(brain, "register_adapter"):
             brain.register_adapter(self)
 

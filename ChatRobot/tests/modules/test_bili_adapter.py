@@ -23,7 +23,13 @@ from core.llm import ChatReplyResult
 from core.media import PreparedImage
 from core.memory import MemoryStore
 from core.persona import LifecycleScheduler, StateEngine
-from core.protocol import AdapterCapabilities, PlatformAdapter
+from core.protocol import (
+    AdapterCapabilities,
+    AdapterHostPort,
+    ChannelAdapter,
+    IncomingMessage,
+    PlatformAdapter,
+)
 from integrations.bilibili import (
     BiliAtNotification,
     BiliAuthManager,
@@ -36,6 +42,7 @@ from tests.support import (
     FIXTURE_INSTANCE_ID,
     FIXTURE_PERSONAS_DIR,
     clear_readonly_tree,
+    make_test_env,
     preview_fixture_persona,
     seal_fixture_instance,
 )
@@ -836,6 +843,112 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
             await adapter.close()
             self.assertTrue(adapter._stop_event.is_set())
             self.assertEqual(client.close_calls, 1)
+
+    async def test_minimal_adapter_host_port_with_explicit_runtime_repo_and_sleep_hours(
+        self,
+    ) -> None:
+        class _MinimalBiliHost:
+            __slots__ = ("adapters", "events")
+
+            def __init__(self) -> None:
+                self.adapters: list[ChannelAdapter] = []
+                self.events: list[tuple[IncomingMessage, ChannelAdapter]] = []
+
+            def register_adapter(self, adapter: ChannelAdapter) -> None:
+                self.adapters.append(adapter)
+
+            async def handle_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None:
+                self.events.append((msg, adapter))
+
+        class _SingleAtClient:
+            def __init__(self) -> None:
+                self.notifs = [
+                    BiliAtNotification(
+                        notify_id=88001,
+                        rpid=88001,
+                        root_rpid=0,
+                        parent_rpid=88001,
+                        oid=654321,
+                        bvid="BV1xx411c7mD",
+                        video_title="窄接口测试视频",
+                        sender_mid="555001",
+                        sender_name="友善观众",
+                        content="@暮暮 窄接口测试",
+                        created_at=1_700_000_200,
+                    )
+                ]
+
+            async def get_at_notifications(self, *, limit: int = 20) -> list[BiliAtNotification]:
+                del limit
+                return list(self.notifs)
+
+            async def get_reply_notifications(self, *, limit: int = 20) -> list[Any]:
+                del limit
+                return []
+
+        host = _MinimalBiliHost()
+        self.assertIsInstance(host, AdapterHostPort)
+        self.assertFalse(hasattr(host, "memory"))
+        self.assertFalse(hasattr(host, "state_engine"))
+        self.assertFalse(hasattr(host, "changelog"))
+
+        with make_test_env() as env:
+            rules_path = env.root / "provocation.txt"
+            rules_path.write_text("flame_bait | keywords | 0.85 | 出来对线\n", encoding="utf-8")
+            env_path = env.root / ".env"
+            env_path.write_text(
+                "ENABLE_BILIBILI_ADAPTER=true\nBILI_COMMENT_MODE=at_only\nBILI_DRY_RUN=true\n"
+                "BILI_ALLOWED_USER_MIDS=555001\nBILI_ALLOWED_VIDEO_OIDS=BV1xx411c7mD\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(
+                env_path=env_path,
+                runtime_dir=env.root / "runtime",
+                provocation_rules_path=rules_path,
+            )
+            auth = BiliAuthManager(cfg.bili_credentials_path)
+            auth.save_credentials(
+                BiliCredentials(
+                    sessdata="sess_test",
+                    bili_jct="csrf_test",
+                    dede_user_id="888999",
+                    refresh_token="ref_test",
+                )
+            )
+            adapter = BilibiliAdapter(
+                cfg,
+                host,
+                client=_SingleAtClient(),
+                auth=auth,
+                runtime_state_repo=env.store.runtime_state,
+                sleep_hours=(2, 6),
+                send_delay_range=(0.0, 0.0),
+            )
+            self.assertEqual(host.adapters, [adapter])
+            self.assertIs(adapter.runtime_state_repo, env.store.runtime_state)
+            self.assertEqual(adapter.polling_runner.sleep_hours, (2, 6))
+
+            dispatched = await adapter.poll_once()
+            self.assertEqual(dispatched, 1)
+            self.assertEqual(len(host.events), 1)
+            incoming, source_adapter = host.events[0]
+            self.assertEqual(incoming.platform, "bilibili")
+            self.assertTrue(incoming.session_id.startswith("bilibili:thread:"))
+            self.assertIs(source_adapter, adapter)
+
+            # 支持 callable 形式注入 sleep_hours
+            host_callable = _MinimalBiliHost()
+            adapter_callable = BilibiliAdapter(
+                cfg,
+                host_callable,
+                client=_SingleAtClient(),
+                auth=auth,
+                runtime_state_repo=env.store.runtime_state,
+                sleep_hours=lambda: (3, 7),
+                send_delay_range=(0.0, 0.0),
+            )
+            self.assertEqual(host_callable.adapters, [adapter_callable])
+            self.assertEqual(adapter_callable.polling_runner.sleep_hours, (3, 7))
 
 
 if __name__ == "__main__":

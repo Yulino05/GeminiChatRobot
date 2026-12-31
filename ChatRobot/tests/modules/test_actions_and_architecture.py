@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import tempfile
 import unittest
@@ -15,15 +16,32 @@ from actions import (
     AI_ACTION_TOOL_NAME,
     ActionContext,
     ActionRegistry,
+    ActionTool,
     KeywordStickerAction,
     RepeatPlusOneAction,
 )
 from adapters import QQAdapter
+from core.brain import BotBrain
 from core.commands import CommandContext, CommandHandler
+from core.config import Settings
 from core.content_assets import StickerManager
 from core.memory import MemoryStore
 from core.profile_growth import ProfileGrowthService
+from core.protocol import AdapterHostPort
+from core.wiring import (
+    ActionWiringDeps,
+    SkillWiringDeps,
+    default_action_registry_factory,
+    default_skill_registry_factory,
+)
 from main import SingleInstanceLock
+from skills import BaseSkill, SkillRegistry
+from tests.support import (
+    FIXTURE_INSTANCE_ID,
+    FIXTURE_PERSONAS_DIR,
+    clear_readonly_tree,
+    seal_fixture_instance,
+)
 
 
 class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
@@ -146,6 +164,128 @@ class TestActionsAndArchitecture(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res_at_fallback["target_at_uids"], [target_uid])
             finally:
                 mem.close()
+
+    async def test_wiring_default_assembly_and_brain_registry_injection(self) -> None:
+        class _CustomAction(ActionTool):
+            name = "custom_injected_action"
+
+        class _CustomSkill(BaseSkill):
+            name = "custom_injected_skill"
+            display_name = "自定义测试技能"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / ".env"
+            env_path.write_text("ENABLE_SATIETY=true\n", encoding="utf-8")
+            cl_path = root / "CHANGELOG.md"
+            cl_path.write_text("## v0.7.2 | 2026-12-31 | 测试\n- ok\n", encoding="utf-8")
+            inst_dir = root / "instances"
+            seal_fixture_instance(inst_dir)
+            cfg = Settings(
+                env_path=env_path,
+                runtime_dir=root / "runtime",
+                knowledge_db_path=root / "knowledge.db",
+                changelog_path=cl_path,
+                personas_dir=FIXTURE_PERSONAS_DIR,
+                instances_dir=inst_dir,
+                active_instance_id=FIXTURE_INSTANCE_ID,
+            )
+
+            default_brain: BotBrain | None = None
+            custom_brain: BotBrain | None = None
+            factory_brain: BotBrain | None = None
+            try:
+                # 1) 默认装配保持 100% 向后兼容，且 BotBrain 满足 AdapterHostPort 窄协议
+                default_brain = BotBrain(cfg)
+                self.assertIsInstance(default_brain, AdapterHostPort)
+                self.assertEqual(
+                    default_brain.skills.list_skill_names(),
+                    ["star_citizen_guide", "video_watcher"],
+                )
+                self.assertEqual(
+                    default_brain.actions.list_tool_names(),
+                    ["action_sticker_ai", "feed_bot_ai", "repeat_plus_one", "memory_recall"],
+                )
+                self.assertIsNotNone(default_brain.kb)
+                self.assertIsNotNone(default_brain.video_watcher)
+
+                # 2) 直接注入自定义 ActionRegistry / SkillRegistry 覆写默认装配
+                custom_actions = ActionRegistry()
+                custom_actions.register(_CustomAction())
+                custom_skills = SkillRegistry()
+                custom_skills.register(_CustomSkill())
+                custom_brain = BotBrain(
+                    cfg,
+                    action_registry=custom_actions,
+                    skill_registry=custom_skills,
+                )
+                self.assertIs(custom_brain.actions, custom_actions)
+                self.assertIs(custom_brain.skills, custom_skills)
+                self.assertEqual(custom_brain.actions.list_tool_names(), ["custom_injected_action"])
+                self.assertEqual(custom_brain.skills.list_skill_names(), ["custom_injected_skill"])
+                self.assertIsNone(custom_brain.kb)
+                self.assertIsNone(custom_brain.video_watcher)
+
+                # 3) 组合根工厂路径复用大脑单实例 memory/llm，不重复构造核心依赖
+                captured_skill_deps: list[SkillWiringDeps] = []
+                captured_action_deps: list[ActionWiringDeps] = []
+
+                def _skill_factory(deps: SkillWiringDeps) -> SkillRegistry:
+                    captured_skill_deps.append(deps)
+                    return default_skill_registry_factory(deps)
+
+                def _action_factory(deps: ActionWiringDeps) -> ActionRegistry:
+                    captured_action_deps.append(deps)
+                    return default_action_registry_factory(deps)
+
+                factory_brain = BotBrain(
+                    cfg,
+                    skill_registry_factory=_skill_factory,
+                    action_registry_factory=_action_factory,
+                )
+                self.assertEqual(len(captured_skill_deps), 1)
+                self.assertEqual(len(captured_action_deps), 1)
+                self.assertIs(captured_skill_deps[0].memory, factory_brain.memory)
+                self.assertIs(captured_skill_deps[0].llm, factory_brain.llm)
+                self.assertIs(captured_action_deps[0].memory, factory_brain.memory)
+                self.assertIs(captured_action_deps[0].knowledge, factory_brain.kb)
+
+                # 4) registry 实例与 factory 不可同时传入
+                with self.assertRaises(ValueError):
+                    BotBrain(
+                        cfg,
+                        action_registry=custom_actions,
+                        action_registry_factory=default_action_registry_factory,
+                    )
+                with self.assertRaises(ValueError):
+                    BotBrain(
+                        cfg,
+                        skill_registry=custom_skills,
+                        skill_registry_factory=default_skill_registry_factory,
+                    )
+            finally:
+                for b in (factory_brain, custom_brain, default_brain):
+                    if b is not None:
+                        await b.shutdown()
+                clear_readonly_tree(root)
+
+    def test_adapters_never_import_core_brain(self) -> None:
+        adapters_root = Path(__file__).resolve().parents[2] / "src" / "adapters"
+        violations: list[str] = []
+        for path in sorted(adapters_root.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "core.brain" or alias.name.startswith("core.brain."):
+                            violations.append(f"{path.name}:{node.lineno}:{alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "core.brain" or mod.startswith("core.brain."):
+                        violations.append(f"{path.name}:{node.lineno}:{mod}")
+                    elif mod == "core" and any(alias.name == "brain" for alias in node.names):
+                        violations.append(f"{path.name}:{node.lineno}:core.brain")
+        self.assertEqual(violations, [])
 
 
 if __name__ == "__main__":

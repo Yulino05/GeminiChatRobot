@@ -21,9 +21,6 @@ from actions import (
     ActionContext,
     ActionRegistry,
     FeedBotAction,
-    KeywordStickerAction,
-    MemoryRecallAction,
-    RepeatPlusOneAction,
 )
 from core.brain_dispatch import dispatch_private_message
 from core.brain_runtime import BrainRuntime
@@ -79,6 +76,14 @@ from core.runtime_context import RuntimeContext
 from core.simulation import GlobalAttentionTracker
 from core.telemetry import BiliHotCommentCollector, TelemetryWriter
 from core.trigger_policy import TriggerPolicy
+from core.wiring import (
+    ActionRegistryFactory,
+    ActionWiringDeps,
+    SkillRegistryFactory,
+    SkillWiringDeps,
+    default_action_registry_factory,
+    default_skill_registry_factory,
+)
 from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
 from skills.video_watcher.protocols import VideoSourceClient
@@ -99,8 +104,19 @@ class BotBrain:
     """跨平台共用大脑（MUAI v2 唯一主路径），统一管理实例状态、记忆、技能、注意力与互动工具。"""
 
     def __init__(
-        self, cfg: Settings, *, video_source_client: VideoSourceClient | None = None
+        self,
+        cfg: Settings,
+        *,
+        video_source_client: VideoSourceClient | None = None,
+        action_registry: ActionRegistry | None = None,
+        skill_registry: SkillRegistry | None = None,
+        action_registry_factory: ActionRegistryFactory | None = None,
+        skill_registry_factory: SkillRegistryFactory | None = None,
     ) -> None:
+        if action_registry is not None and action_registry_factory is not None:
+            raise ValueError("action_registry 与 action_registry_factory 不能同时传入")
+        if skill_registry is not None and skill_registry_factory is not None:
+            raise ValueError("skill_registry 与 skill_registry_factory 不能同时传入")
         self.cfg = cfg
         self.active_instance_id: str = cfg.resolve_active_instance_id()
         self.instance_manager = InstanceManager(cfg.personas_dir, cfg.instances_dir)
@@ -188,51 +204,9 @@ class BotBrain:
         self.stickers = StickerManager(cfg.stickers_dir)
         self.foods = FoodLexiconManager(cfg.foods_path)
         self.persona_lore = PersonaLoreManager(cfg.persona_lore_path)
-        self.actions = ActionRegistry()
-        self.actions.register(
-            KeywordStickerAction(
-                rules_path=cfg.keyword_stickers_path,
-                stickers=self.stickers,
-            )
-        )
-        if cfg.enable_satiety:
-            self.actions.register(
-                FeedBotAction(
-                    foods=self.foods,
-                    stickers=self.stickers,
-                    is_enabled=lambda: self.cfg.enable_satiety,
-                )
-            )
-        self.actions.register(RepeatPlusOneAction())
         self.catchphrases = CatchphraseManager(cfg.catchphrases_path)
         self.memes = MemeManager(cfg.memes_path)
         self.changelog = ChangelogManager(cfg.changelog_path)
-
-        # 注册可插拔领域技能（星际公民本地 RAG 攻略技能）
-        self.skills = SkillRegistry()
-        self._sc_guide_skill = StarCitizenGuideSkill(
-            cfg=cfg,
-            llm=self.llm,
-            memory=self.memory,
-            stickers=self.stickers,
-        )
-        self.skills.register(self._sc_guide_skill)
-        self.actions.register(
-            MemoryRecallAction(
-                memory=self.memory,
-                knowledge=self._sc_guide_skill.kb,
-                knowledge_maintainer=self.knowledge_maintainer,
-                owner_user_ids=cfg.owner_users,
-                is_enabled=lambda: self.cfg.enable_memory_pull_tools,
-            )
-        )
-
-        self._reply_pipeline = ReplyPipeline(self, runtime_ctx=self.runtime_ctx)
-        self.debouncer: MessageDebouncer[_PendingMessageItem] = MessageDebouncer(
-            on_flush=self._reply_pipeline.flush_burst,
-            get_delay=lambda: self.cfg.message_debounce_seconds,
-            max_items=_MAX_BURST_ITEMS,
-        )
         self.http_client = httpx.AsyncClient(
             headers={"User-Agent": f"JiqimaoBot/{self.changelog.get_current_version()}"},
             timeout=_HTTP_TIMEOUT_SECONDS,
@@ -247,15 +221,54 @@ class BotBrain:
             enabled=cfg.enable_bili_hot_comment_collection,
             ttl_days=cfg.bili_hot_comment_ttl_days,
         )
-        # 注册跨平台视频阅读技能（仅通过 SkillRegistry 接入，不直接 import integrations/bilibili）
-        self._video_watcher_skill = VideoWatcherSkill(
-            cfg=cfg,
-            llm=self.llm,
-            memory=self.memory,
-            client=video_source_client,
-            comment_collector=self.bili_hot_comment_collector.collect,
+
+        # 组合根注入或默认工厂装配领域技能与互动工具（仅经 core.wiring，不重复构造核心单实例）
+        if skill_registry is not None:
+            self.skills = skill_registry
+        else:
+            resolved_skill_factory = skill_registry_factory or default_skill_registry_factory
+            self.skills = resolved_skill_factory(
+                SkillWiringDeps(
+                    cfg=cfg,
+                    llm=self.llm,
+                    memory=self.memory,
+                    stickers=self.stickers,
+                    video_source_client=video_source_client,
+                    comment_collector=self.bili_hot_comment_collector.collect,
+                )
+            )
+        sc_skill = self.skills.get_skill(StarCitizenGuideSkill.name)
+        self._sc_guide_skill: StarCitizenGuideSkill | None = (
+            sc_skill if isinstance(sc_skill, StarCitizenGuideSkill) else None
         )
-        self.skills.register(self._video_watcher_skill)
+        vw_skill = self.skills.get_skill(VideoWatcherSkill.name)
+        self._video_watcher_skill: VideoWatcherSkill | None = (
+            vw_skill if isinstance(vw_skill, VideoWatcherSkill) else None
+        )
+
+        if action_registry is not None:
+            self.actions = action_registry
+        else:
+            resolved_action_factory = action_registry_factory or default_action_registry_factory
+            self.actions = resolved_action_factory(
+                ActionWiringDeps(
+                    cfg=cfg,
+                    memory=self.memory,
+                    stickers=self.stickers,
+                    foods=self.foods,
+                    knowledge=(
+                        self._sc_guide_skill.kb if self._sc_guide_skill is not None else None
+                    ),
+                    knowledge_maintainer=self.knowledge_maintainer,
+                )
+            )
+
+        self._reply_pipeline = ReplyPipeline(self, runtime_ctx=self.runtime_ctx)
+        self.debouncer: MessageDebouncer[_PendingMessageItem] = MessageDebouncer(
+            on_flush=self._reply_pipeline.flush_burst,
+            get_delay=lambda: self.cfg.message_debounce_seconds,
+            max_items=_MAX_BURST_ITEMS,
+        )
 
         # 单一事实源运行时状态（由 RuntimeContext 集中持有，四大协作者显式经 runtime_ctx 读写）
         self.global_attention = GlobalAttentionTracker()
@@ -463,9 +476,9 @@ class BotBrain:
         return await self.notify_owners_text(dm_text)
 
     @property
-    def kb(self) -> KnowledgeBase:
+    def kb(self) -> KnowledgeBase | None:
         """兼容访问内置攻略技能的知识库实例。"""
-        return self._sc_guide_skill.kb
+        return self._sc_guide_skill.kb if self._sc_guide_skill is not None else None
 
     @staticmethod
     async def _noop_send_text(**kwargs: Any) -> ExternalMessageId | None:
@@ -848,7 +861,7 @@ class BotBrain:
         return await self._learning_scheduler.run_learning_tick(now_ts=now_ts)
 
     @property
-    def video_watcher(self) -> VideoWatcherSkill:
+    def video_watcher(self) -> VideoWatcherSkill | None:
         """返回由装配层注入的公开视频技能端口。"""
         return self._video_watcher_skill
 

@@ -2,7 +2,8 @@
 
 职责与边界：
 - 定义 `SessionScope`、`ExecutionResult`、`PublishDecision`、`PublishGate`、`TaskSchedule`、
-  `ChannelAdapter`、`IncomingMessage`、`AdapterCapabilities`、`PlatformAdapter`、
+  `ChannelAdapter`、`AdapterRegistryPort`、`MessageIngressPort`、`AdapterHostPort`、
+  `IncomingMessage`、`AdapterCapabilities`、`PlatformAdapter`、
   `ChannelProfile`（含 `InteractionMode`、`MemoryReadScope`、`MemoryWriteScope` 与纯推导函数）
   以及核心风控事件协议 `RuntimeEventKind`、`RuntimeEvent`；
 - 不依赖 `adapters/*` 或 `integrations/*`，也不读取全局可变配置。
@@ -179,6 +180,25 @@ class ChannelAdapter(Protocol):
     async def run_forever(self) -> None: ...
 
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class AdapterRegistryPort(Protocol):
+    """核心宿主最小注册端口：供外设在构造收尾立即注册自身。"""
+
+    def register_adapter(self, adapter: ChannelAdapter) -> None: ...
+
+
+@runtime_checkable
+class MessageIngressPort(Protocol):
+    """核心宿主最小入站端口：供外设向核心投递跨平台标准化入站消息。"""
+
+    async def handle_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None: ...
+
+
+@runtime_checkable
+class AdapterHostPort(AdapterRegistryPort, MessageIngressPort, Protocol):
+    """外设依赖的核心宿主最小组合端口（仅含注册与入站，不含平台专属配置或仓储属性）。"""
 
 
 @dataclass

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal, Protocol
 
-from core.brain import BotBrain
 from core.config import Settings
-from core.protocol import ChannelAdapter
+from core.protocol import AdapterHostPort, ChannelAdapter
 from integrations.napcat.gateway import NapCatQQGateway, NapCatTransport
 
 from .adapter import QQAdapter
@@ -20,9 +20,10 @@ class QQAdapterFactory(Protocol):
     def build(
         self,
         cfg: Settings,
-        brain: BotBrain,
+        brain: AdapterHostPort,
         *,
         impl: QQAdapterImpl,
+        version_label_getter: Callable[[], str] | None = None,
     ) -> ChannelAdapter: ...
 
 
@@ -30,24 +31,36 @@ class _DefaultQQAdapterFactory:
     def build(
         self,
         cfg: Settings,
-        brain: BotBrain,
+        brain: AdapterHostPort,
         *,
         impl: QQAdapterImpl,
+        version_label_getter: Callable[[], str] | None = None,
     ) -> ChannelAdapter:
         del impl
         gateway = NapCatQQGateway(NapCatTransport(cfg.napcat_ws_url, cfg.napcat_access_token))
-        return QQAdapter(cfg, brain, gateway)
+        return QQAdapter(
+            cfg,
+            brain,
+            gateway,
+            version_label_getter=version_label_getter,
+        )
 
 
 def build_qq_adapter(
     cfg: Settings,
-    brain: BotBrain,
+    brain: AdapterHostPort,
     *,
     impl: QQAdapterImpl | None = None,
+    version_label_getter: Callable[[], str] | None = None,
 ) -> ChannelAdapter:
     """Build the configured QQ implementation through the single factory boundary."""
 
     selected = impl or getattr(cfg, "qq_adapter_impl", "modular") or "modular"
     if selected != "modular":
         raise ValueError(f"unsupported QQ adapter implementation: {selected!r}")
-    return _DefaultQQAdapterFactory().build(cfg, brain, impl="modular")
+    return _DefaultQQAdapterFactory().build(
+        cfg,
+        brain,
+        impl="modular",
+        version_label_getter=version_label_getter,
+    )

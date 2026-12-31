@@ -24,6 +24,7 @@ from adapters.qq.factory import build_qq_adapter
 from core.brain import BotBrain
 from core.config import settings
 from core.path_policy import resolve_log_file_paths
+from core.wiring import default_action_registry_factory, default_skill_registry_factory
 from integrations.bilibili.auth import BiliAuthManager
 from integrations.bilibili.client import BilibiliClient
 
@@ -382,8 +383,17 @@ async def main(*, control_stdio: bool = False) -> None:
     needs_bili_client = bool(settings.enable_bilibili_adapter or settings.enable_video_watcher)
     bili_auth = BiliAuthManager(settings.bili_credentials_path) if needs_bili_client else None
     bili_client = BilibiliClient(auth=bili_auth) if bili_auth is not None else None
-    brain = BotBrain(settings, video_source_client=bili_client)
-    qq_adapter = build_qq_adapter(settings, brain)
+    brain = BotBrain(
+        settings,
+        video_source_client=bili_client,
+        skill_registry_factory=default_skill_registry_factory,
+        action_registry_factory=default_action_registry_factory,
+    )
+    qq_adapter = build_qq_adapter(
+        settings,
+        brain,
+        version_label_getter=brain.changelog.get_current_version_label,
+    )
     napcat_adapter = cast(_QQStartupAdapter, qq_adapter)
     adapters: list[ChannelAdapter] = [
         qq_adapter,
@@ -395,7 +405,9 @@ async def main(*, control_stdio: bool = False) -> None:
             brain,
             auth=bili_auth,
             client=bili_client,
-            video_reader=brain.video_watcher.reader,
+            video_reader=(brain.video_watcher.reader if brain.video_watcher is not None else None),
+            runtime_state_repo=brain.memory.runtime_state,
+            sleep_hours=lambda: brain.state_engine.knobs.sleep_hours,
             on_risk_alert=brain.notify_owners_text,
         )
         adapters.append(bili_adapter)
