@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import tests  # noqa: F401
 from core.brain import BotBrain
@@ -309,8 +310,6 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                         text="直接接话没毛病", thinking_level="low", latency_sec=0.02
                     )
 
-                brain.llm.chat_reply_with_tools = _fake_chat_reply
-
                 async def _run() -> None:
                     try:
                         now_ts = int(time.time()) - 30
@@ -380,7 +379,8 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
                     finally:
                         await brain.shutdown()
 
-                asyncio.run(_run())
+                with patch.object(brain.llm, "chat_reply_with_tools", new=_fake_chat_reply):
+                    asyncio.run(_run())
             finally:
                 close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
