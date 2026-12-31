@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.1 候选基线）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.1 基线）
 
-> **统计基线**：`v0.7.1` 候选（待维护者发布签收与 `UPDATELOG` 更新；schema `v9`，556 项离线单测全通过，全仓 `mypy src` 119 源文件 0 错误）
+> **统计基线**：`v0.7.1` 已发布（schema `v9`，556 项离线单测全通过，全仓 `mypy src` 119 源文件与全分支 48 改动文件均 0 错误）
 >
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
@@ -79,7 +79,7 @@ flowchart TB
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.1 候选）
+## 三、当前全部功能全景汇报（截至 v0.7.1）
 
 ### 1. 核心大脑与对话管线
 - **多轮与纯时间序上下文**：固定 `chronological` 纯时间序上下文，支持原生 `user/model` 多轮轨迹、媒体描述过期自动隐藏、跨日 `--- MM-DD ---` 分隔线。
@@ -151,7 +151,7 @@ flowchart TB
 
 ## 四、后续演进与当前接缝（详见 [docs/ROADMAP.md](ROADMAP.md)）
 
-1. **长跑底座与运行态解耦已落盘（v0.7.1 候选，schema v9）**：独立日历日 Token 预算、`RuntimeContext` 与跨重启调度恢复、只读 `tools/doctor.py`、B 站 429 分类告警及统一 `path_policy` 已完成 Phase 0–6 离线验收，待维护者签收发布。
+1. **长跑底座与运行态解耦已发布（v0.7.1，schema v9）**：独立日历日 Token 预算、`RuntimeContext` 与跨重启调度恢复、只读 `tools/doctor.py`、B 站 429 分类告警及统一 `path_policy` 已完成归档与发布留证。
 2. **内核四段解耦与模型无关 Provider 组合层（v0.7.2）**：在 v0.7.1 `RuntimeContext` 与供应商无关 usage DTO 基础上，将 `core/` 内部收口为「`PerceptionFrame` → 认知演化 → `ExpressionPlanner` → 模型无关 Provider 组合层」四段标准插槽并清理废弃 D2。
 3. **活体记忆、轻量感知与认知闭环（v0.7.3 – v0.7.6）**：v0.7.3 一次性闭合私域活体记忆生产、审批与墓碑删除传播；v0.7.4 以可选插件接入 `bge-small-zh` + `RapidOCR` 本地轻量两件套；v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁；待情绪实测稳定后，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 4. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。
