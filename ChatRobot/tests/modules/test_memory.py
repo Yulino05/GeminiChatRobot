@@ -29,6 +29,7 @@ from core.memory import (
     ProfileRepository,
     apply_migrations,
     backup_database,
+    compute_content_hash,
     get_schema_version,
     restore_database_backup,
 )
@@ -638,6 +639,179 @@ class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
             manual_res = await growth.grow_session(qq_group_sid, manual=True)
             self.assertEqual(manual_res, (0, 0, 3))
             self.assertEqual(llm_extract_calls, [qq_group_sid])
+
+    def test_clear_session_messages_clears_stale_summaries_without_tombstones_and_allows_resummarize(
+        self,
+    ) -> None:
+        sid_a = "qq:group:100001"
+        sid_b = "qq:group:200002"
+        now_ts = int(time.time())
+
+        self.store.save_message(
+            session_id=sid_a,
+            message_id="clr-1",
+            user_id="qq:user:20001",
+            nickname="甲",
+            role="user",
+            content="旧消息一",
+            created_at=now_ts - 30,
+        )
+        self.store.save_message(
+            session_id=sid_a,
+            message_id="clr-2",
+            user_id="qq:user:20002",
+            nickname="乙",
+            role="user",
+            content="旧消息二",
+            created_at=now_ts - 20,
+        )
+        self.store.save_summary(sid_a, now_ts - 30, now_ts - 20, "甲群相同文本总结")
+        self.store.save_summary(sid_b, now_ts - 30, now_ts - 20, "乙群保留总结")
+
+        self.assertEqual(
+            set(self.store.get_recent_group_summaries_since(since_ts=now_ts - 120, limit=10)),
+            {"甲群相同文本总结", "乙群保留总结"},
+        )
+
+        # 清空甲群上下文：返回被删消息条数，同事务清空甲群旧 summaries，保留乙群 summaries，零墓碑写入
+        deleted_msgs = self.store.clear_session_messages(sid_a)
+        self.assertEqual(deleted_msgs, 2)
+        self.assertEqual(self.store.count_session_messages(sid_a), 0)
+        self.assertEqual(
+            self.store.get_recent_group_summaries_since(since_ts=now_ts - 120, limit=10),
+            ["乙群保留总结"],
+        )
+        tomb_cnt = int(
+            self.store.db.conn.execute("SELECT COUNT(*) FROM memory_tombstones").fetchone()[0]
+        )
+        self.assertEqual(tomb_cnt, 0)
+
+        # 重新 /总结 产出完全相同的文本立即可用，无任何墓碑阻断
+        new_sum_id = self.store.save_summary(sid_a, now_ts - 5, now_ts, "甲群相同文本总结")
+        self.assertGreater(new_sum_id, 0)
+        self.assertEqual(
+            set(self.store.get_recent_group_summaries_since(since_ts=now_ts - 120, limit=10)),
+            {"甲群相同文本总结", "乙群保留总结"},
+        )
+
+    def test_timeline_and_owner_memory_reads_filter_tombstones_across_all_entrypoints(
+        self,
+    ) -> None:
+        t0 = 1_771_000_000
+        e_keep = self.store.timeline.add_event(
+            event_type="watched_video",
+            first_person_summary="保留的公开视频记录",
+            sanitized_source_platform="public",
+            timestamp=t0 + 10,
+        )
+        e_revoke_id = self.store.timeline.add_event(
+            event_type="watched_video",
+            first_person_summary="即将按事件撤回的记录",
+            sanitized_source_platform="public",
+            timestamp=t0 + 20,
+        )
+        e_revoke_hash = self.store.timeline.add_event(
+            event_type="daily_diary",
+            first_person_summary="跨表内容哈希命中的日记",
+            sanitized_source_platform="internal",
+            timestamp=t0 + 30,
+        )
+        self.assertEqual(self.store.timeline.count_events(), 3)
+
+        # 空 content_hash 墓碑绝不误伤无关事件
+        self.store.living.add_tombstone(
+            "prospective_notes",
+            "999",
+            content_hash="",
+            reason="empty_hash_guard",
+            now_ts=t0 + 35,
+        )
+        self.assertEqual(self.store.timeline.count_events(), 3)
+
+        # 撤回 e_revoke_id（幂等）+ 通过非空 content_hash 拦截 e_revoke_hash
+        self.assertTrue(
+            self.store.revoke_timeline_event(
+                e_revoke_id,
+                deleted_by="owner_test",
+                reason="manual_revoke",
+                now_ts=t0 + 40,
+            )
+        )
+        self.assertFalse(
+            self.store.revoke_timeline_event(
+                e_revoke_id,
+                deleted_by="owner_test",
+                reason="manual_revoke",
+                now_ts=t0 + 41,
+            )
+        )
+        self.assertFalse(self.store.revoke_timeline_event(999999, now_ts=t0 + 42))
+        self.store.living.add_tombstone(
+            "deep_memories",
+            "888",
+            content_hash="",
+            now_ts=t0 + 42,
+        )
+        self.store.living.add_tombstone(
+            "deep_memories",
+            "889",
+            content_hash=compute_content_hash("  跨表内容哈希命中的日记  "),
+            now_ts=t0 + 43,
+        )
+
+        self.assertEqual([e.id for e in self.store.timeline.get_recent_events(limit=1)], [e_keep])
+        self.assertEqual(
+            [e.id for e in self.store.timeline.get_events_between(t0, t0 + 100, limit=1)],
+            [e_keep],
+        )
+        self.assertEqual(
+            [e.id for e in self.store.timeline.get_unshared_events(limit=1)],
+            [e_keep],
+        )
+        self.assertEqual(self.store.timeline.count_events(), 1)
+        self.assertNotIn(
+            e_revoke_hash, [e.id for e in self.store.timeline.get_recent_events(limit=10)]
+        )
+
+        # OwnerMemoryRepository 全部读入口过墓碑（且在应用 limit 前过滤，不被墓碑行挤占名额）
+        owner_uid = "qq:user:10001"
+        om_keep = self.store.upsert_owner_memory(
+            owner_id=owner_uid,
+            category="偏好",
+            content="主人保留的正常记忆",
+            share_in_group=True,
+        )
+        om_by_id = self.store.upsert_owner_memory(
+            owner_id=owner_uid,
+            category="偏好",
+            content="主人按ID墓碑拦截记忆",
+            share_in_group=True,
+        )
+        om_by_hash = self.store.upsert_owner_memory(
+            owner_id=owner_uid,
+            category="偏好",
+            content="主人按哈希墓碑拦截记忆",
+            share_in_group=True,
+        )
+        self.store.living.add_tombstone(
+            "owner_memories",
+            str(om_by_id),
+            content_hash="",
+            now_ts=t0 + 50,
+        )
+        self.store.living.add_tombstone(
+            "deep_memories",
+            "990",
+            content_hash=compute_content_hash("主人按哈希墓碑拦截记忆"),
+            now_ts=t0 + 51,
+        )
+
+        visible_owners = self.store.get_owner_memories([owner_uid], for_group=True, limit=1)
+        self.assertEqual([m.id for m in visible_owners], [om_keep])
+        self.assertEqual(self.store.count_owner_memories([owner_uid]), 1)
+        self.assertNotIn(
+            om_by_hash, [m.id for m in self.store.get_owner_memories([owner_uid], limit=10)]
+        )
 
 
 if __name__ == "__main__":

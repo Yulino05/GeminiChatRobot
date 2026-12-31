@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import tests  # noqa: F401
 from core.memory import (
@@ -934,6 +936,361 @@ class TestLivingMemoryStore(unittest.TestCase):
                 lazy_expire=lazy_flag,
             )
             self.assertEqual([c.id for c in visible], [c_ok])
+
+    def test_revoke_deep_memory_single_tx_four_step_cascade_and_summaries_independence(
+        self,
+    ) -> None:
+        sid = "qq:group:100001"
+        other_sid = "qq:dm:10001"
+        t0 = 1_771_100_000
+        secret_text = "卡丘最喜欢喝低温手冲耶加雪菲"
+
+        # 写入同文本 /总结，验证活体撤回绝不触碰 summaries
+        self.store.save_summary(sid, t0 - 60, t0, secret_text)
+
+        # 步骤 1 主深层记忆
+        c_primary = self.living.upsert_memory_candidate(sid, secret_text, now_ts=t0)
+        assert c_primary is not None
+        dm_primary = self.living.promote_candidate_to_deep_memory(c_primary, now_ts=t0 + 1)
+        assert dm_primary is not None
+
+        # 步骤 2 依赖深层记忆：按 source_memory_ids、传递链、以及跨会话同 content_hash
+        c_dep_src = self.living.upsert_memory_candidate(
+            sid,
+            "由主记忆衍生的咖啡偏好结论",
+            source_memory_ids=[dm_primary],
+            now_ts=t0 + 2,
+        )
+        c_dep_hash = self.living.upsert_memory_candidate(
+            other_sid,
+            f"  {secret_text}  ",
+            now_ts=t0 + 2,
+        )
+        c_unrelated = self.living.upsert_memory_candidate(
+            sid,
+            "完全无关的保留记忆条目",
+            now_ts=t0 + 2,
+        )
+        assert c_dep_src and c_dep_hash and c_unrelated
+        dm_dep_src = self.living.promote_candidate_to_deep_memory(c_dep_src, now_ts=t0 + 3)
+        dm_dep_hash = self.living.promote_candidate_to_deep_memory(c_dep_hash, now_ts=t0 + 3)
+        dm_unrelated = self.living.promote_candidate_to_deep_memory(c_unrelated, now_ts=t0 + 3)
+        assert dm_dep_src and dm_dep_hash and dm_unrelated
+
+        # 传递依赖深层记忆（source_memory_ids 指向 dm_dep_src）
+        c_dep_chain = self.living.upsert_memory_candidate(
+            sid,
+            "二级传递衍生记忆",
+            source_memory_ids=[dm_dep_src],
+            now_ts=t0 + 4,
+        )
+        assert c_dep_chain is not None
+        dm_dep_chain = self.living.promote_candidate_to_deep_memory(c_dep_chain, now_ts=t0 + 5)
+        assert dm_dep_chain is not None
+
+        # 步骤 3 关联 pending 与 needs_approval 候选（分别命中 source_memory_ids 与 content_hash）+ 元数据
+        cand_pending = self.living.upsert_memory_candidate(
+            sid,
+            "关联 pending 候选",
+            source_memory_ids=[dm_primary],
+            now_ts=t0 + 6,
+        )
+        cand_approval = self.living.upsert_memory_candidate(
+            other_sid,
+            secret_text,
+            now_ts=t0 + 6,
+        )
+        cand_keep = self.living.upsert_memory_candidate(
+            sid,
+            "无关保留 pending 候选",
+            now_ts=t0 + 6,
+        )
+        assert cand_pending and cand_approval and cand_keep
+        self.assertEqual(
+            self.living.mark_candidate_needs_approval(cand_approval, now_ts=t0 + 7), "moved"
+        )
+        for cid in (cand_pending, cand_approval, cand_keep):
+            self.living.save_candidate_meta(
+                cid,
+                make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+                now_ts=t0 + 7,
+            )
+
+        # 步骤 4 关联活跃小纸条（分别命中主哈希与衍生哈希）+ 无关小纸条
+        note_hit_primary = self.living.add_prospective_note(sid, secret_text, now_ts=t0 + 8)
+        note_hit_derived = self.living.add_prospective_note(
+            sid, "由主记忆衍生的咖啡偏好结论", now_ts=t0 + 8
+        )
+        note_keep = self.living.add_prospective_note(sid, "无关保留小纸条", now_ts=t0 + 8)
+        assert note_hit_primary and note_hit_derived and note_keep
+
+        # 执行单事务 4 步级联撤回
+        self.assertTrue(
+            self.living.revoke_deep_memory(
+                dm_primary,
+                reason="cascade_test",
+                deleted_by="qq:user:10001",
+                now_ts=t0 + 20,
+            )
+        )
+
+        # 校验步骤 1 & 2：主记忆及 3 条依赖深层记忆全置 revoked + 写非空 content_hash 墓碑，无关项完好
+        for revoked_id in (dm_primary, dm_dep_src, dm_dep_hash, dm_dep_chain):
+            row = self.store.db.conn.execute(
+                "SELECT status FROM deep_memories WHERE id = ?", (revoked_id,)
+            ).fetchone()
+            assert row is not None
+            self.assertEqual(str(row["status"]), "revoked")
+            self.assertTrue(
+                self.living.is_tombstoned(target_table="deep_memories", target_id=str(revoked_id))
+            )
+        self.assertEqual(
+            [m.id for m in self.living.get_active_deep_memories(sid, now_ts=t0 + 25)],
+            [dm_unrelated],
+        )
+        self.assertEqual(self.living.get_active_deep_memories(other_sid, now_ts=t0 + 25), [])
+
+        # 校验步骤 3：关联 pending / needs_approval 候选置 rejected 且元数据已回收，无关候选完好
+        for rej_cid in (cand_pending, cand_approval):
+            cand = self.living.get_candidate(rej_cid)
+            assert cand is not None
+            self.assertEqual(cand.status, "rejected")
+            self.assertNotIn(rej_cid, self.living.get_candidate_meta_map())
+        kept_cand = self.living.get_candidate(cand_keep)
+        assert kept_cand is not None
+        self.assertEqual(kept_cand.status, "pending")
+        self.assertIn(cand_keep, self.living.get_candidate_meta_map())
+
+        # 校验步骤 4：关联小纸条置 revoked，无关小纸条完好
+        for rev_nid in (note_hit_primary, note_hit_derived):
+            nrow = self.store.db.conn.execute(
+                "SELECT status FROM prospective_notes WHERE id = ?", (rev_nid,)
+            ).fetchone()
+            assert nrow is not None
+            self.assertEqual(str(nrow["status"]), "revoked")
+        self.assertEqual(
+            [n.id for n in self.living.get_active_prospective_notes(sid, now_ts=t0 + 25)],
+            [note_keep],
+        )
+
+        # 校验 summaries 零触碰、零摘要墓碑
+        self.assertEqual(
+            self.store.get_recent_group_summaries_since(since_ts=t0 - 120, limit=10),
+            [secret_text],
+        )
+        sum_tombs = int(
+            self.store.db.conn.execute(
+                "SELECT COUNT(*) FROM memory_tombstones WHERE target_table = 'summaries'"
+            ).fetchone()[0]
+        )
+        self.assertEqual(sum_tombs, 0)
+
+    def test_delete_owner_memory_single_tx_four_step_cascade_atomicity_and_summaries_independence(
+        self,
+    ) -> None:
+        owner_uid = "qq:user:10001"
+        dm_sid = "qq:dm:10001"
+        grp_sid = "qq:group:100001"
+        t0 = 1_771_200_000
+        owner_text = "主人每周三固定去打羽毛球"
+
+        om_id = self.store.upsert_owner_memory(
+            owner_id=owner_uid,
+            category="偏好",
+            content=owner_text,
+            share_in_group=True,
+        )
+        om_keep_id = self.store.upsert_owner_memory(
+            owner_id=owner_uid,
+            category="偏好",
+            content="主人保留的吉他习惯",
+            share_in_group=True,
+        )
+        self.store.save_summary(grp_sid, t0 - 60, t0, owner_text)
+
+        # 依赖深层记忆（分别命中 owner_memories.id 与 content_hash）
+        c_dm_src = self.living.upsert_memory_candidate(
+            dm_sid,
+            "记住周三别打扰主人打球",
+            source_memory_ids=[om_id],
+            now_ts=t0,
+        )
+        c_dm_hash = self.living.upsert_memory_candidate(grp_sid, owner_text, now_ts=t0)
+        assert c_dm_src and c_dm_hash
+        dm_src = self.living.promote_candidate_to_deep_memory(c_dm_src, now_ts=t0 + 1)
+        dm_hash = self.living.promote_candidate_to_deep_memory(c_dm_hash, now_ts=t0 + 1)
+        assert dm_src and dm_hash
+
+        # 关联 pending 与 needs_approval 候选 + 元数据
+        c_pend = self.living.upsert_memory_candidate(
+            dm_sid,
+            "衍生候选羽毛球装备",
+            source_memory_ids=[om_id],
+            now_ts=t0 + 2,
+        )
+        c_appr = self.living.upsert_memory_candidate(dm_sid, owner_text, now_ts=t0 + 2)
+        assert c_pend and c_appr
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_appr, now_ts=t0 + 3), "moved")
+        self.living.save_candidate_meta(
+            c_pend, make_candidate_meta(CandidateSourceKind.USER_EXPLICIT), now_ts=t0 + 3
+        )
+        self.living.save_candidate_meta(
+            c_appr, make_candidate_meta(CandidateSourceKind.USER_EXPLICIT), now_ts=t0 + 3
+        )
+
+        # 关联小纸条
+        note_hit = self.living.add_prospective_note(dm_sid, owner_text, now_ts=t0 + 4)
+        note_keep = self.living.add_prospective_note(dm_sid, "问主人吉他弦换了没", now_ts=t0 + 4)
+        assert note_hit and note_keep
+
+        # 1) 验证单事务原子回滚：若步骤 2~4 抛错，步骤 1 删除与主墓碑必须整体回滚
+        with (
+            patch.object(
+                self.living,
+                "_cascade_revoke_unlocked",
+                side_effect=RuntimeError("synthetic cascade failure"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.store.delete_owner_memory([owner_uid], "羽毛球", now_ts=t0 + 10)
+        self.assertEqual(self.store.count_owner_memories([owner_uid], now_ts=t0 + 10), 2)
+        self.assertFalse(
+            self.living.is_tombstoned(target_table="owner_memories", target_id=str(om_id))
+        )
+
+        # 2) 正常执行单事务 4 步级联删除
+        deleted = self.store.delete_owner_memory([owner_uid], "羽毛球", now_ts=t0 + 20)
+        self.assertEqual(deleted, 1)
+        self.assertEqual(
+            [m.id for m in self.store.get_owner_memories([owner_uid], now_ts=t0 + 25)],
+            [om_keep_id],
+        )
+        self.assertTrue(
+            self.living.is_tombstoned(
+                target_table="owner_memories",
+                target_id=str(om_id),
+                content_hash=compute_content_hash(owner_text),
+            )
+        )
+        self.assertEqual(self.living.get_active_deep_memories(dm_sid, now_ts=t0 + 25), [])
+        self.assertEqual(self.living.get_active_deep_memories(grp_sid, now_ts=t0 + 25), [])
+        for cid in (c_pend, c_appr):
+            cand = self.living.get_candidate(cid)
+            assert cand is not None
+            self.assertEqual(cand.status, "rejected")
+            self.assertNotIn(cid, self.living.get_candidate_meta_map())
+        self.assertEqual(
+            [n.id for n in self.living.get_active_prospective_notes(dm_sid, now_ts=t0 + 25)],
+            [note_keep],
+        )
+        # summaries 零触碰
+        self.assertEqual(
+            self.store.get_recent_group_summaries_since(since_ts=t0 - 120, limit=10),
+            [owner_text],
+        )
+
+        # 3) 直接调用 OwnerMemoryRepository.delete_owner_memory 同样写主墓碑并执行 4 步级联
+        c_guitar = self.living.upsert_memory_candidate(dm_sid, "主人保留的吉他习惯", now_ts=t0 + 30)
+        assert c_guitar is not None
+        dm_guitar = self.living.promote_candidate_to_deep_memory(c_guitar, now_ts=t0 + 31)
+        assert dm_guitar is not None
+        self.assertEqual(
+            self.store.owners.delete_owner_memory([owner_uid], str(om_keep_id), now_ts=t0 + 35),
+            1,
+        )
+        self.assertTrue(
+            self.living.is_tombstoned(target_table="owner_memories", target_id=str(om_keep_id))
+        )
+        self.assertEqual(self.living.get_active_deep_memories(dm_sid, now_ts=t0 + 40), [])
+
+    def test_backup_restore_zero_resurrection_across_all_six_memory_assets(self) -> None:
+        owner_uid = "qq:user:10001"
+        dm_sid = "qq:dm:10001"
+        grp_sid = "qq:group:100001"
+        t0 = 1_771_300_000
+
+        # 1) deep_memories + 2) memory_candidates + 4) prospective_notes
+        c_deep = self.living.upsert_memory_candidate(grp_sid, "备份前撤回深层记忆", now_ts=t0)
+        assert c_deep is not None
+        dm_id = self.living.promote_candidate_to_deep_memory(c_deep, now_ts=t0 + 1)
+        assert dm_id is not None
+        c_rej = self.living.upsert_memory_candidate(dm_sid, "备份前拒绝候选记忆", now_ts=t0 + 2)
+        assert c_rej is not None
+        note_id = self.living.add_prospective_note(grp_sid, "备份前撤回深层记忆", now_ts=t0 + 3)
+        assert note_id is not None
+        # 3) owner_memories
+        om_id = self.store.upsert_owner_memory(
+            owner_id=owner_uid,
+            category="近况",
+            content="备份前删除主人记忆",
+            share_in_group=True,
+        )
+        # 5) self_timeline
+        tl_id = self.store.timeline.add_event(
+            event_type="watched_video",
+            first_person_summary="备份前撤回时间线事件",
+            sanitized_source_platform="public",
+            timestamp=t0 + 4,
+        )
+        # 6) knowledge_notes (auto_learned)
+        kn_id = "shared_events_backup001"
+        kn_content = "备份前屏蔽的知识笔记正文"
+
+        # 执行全部 6 类记忆资产的删除/撤回/落墓碑
+        self.assertTrue(self.living.revoke_deep_memory(dm_id, reason="revoke", now_ts=t0 + 10))
+        self.assertEqual(
+            self.living.reject_candidate(c_rej, write_tombstone=True, now_ts=t0 + 11),
+            "rejected",
+        )
+        self.assertEqual(
+            self.store.delete_owner_memory([owner_uid], str(om_id), now_ts=t0 + 12),
+            1,
+        )
+        self.assertTrue(self.store.revoke_timeline_event(tl_id, now_ts=t0 + 13))
+        self.living.revoke_knowledge_note(kn_id, kn_content, now_ts=t0 + 14)
+
+        # 使用 sqlite3.Connection.backup() 备份至全新 DB 文件并重启全新 MemoryStore
+        restored_path = Path(self._tmpdir.name) / "restored_from_backup.db"
+        dst_conn = sqlite3.connect(str(restored_path))
+        try:
+            self.store.db.conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+
+        restored = MemoryStore(restored_path)
+        try:
+            # 6 类资产全部零召回、零复活
+            self.assertEqual(restored.living.get_active_deep_memories(grp_sid, now_ts=t0 + 20), [])
+            self.assertEqual(restored.living.list_pending_candidates(now_ts=t0 + 20), [])
+            self.assertEqual(restored.living.list_needs_approval_candidates(now_ts=t0 + 20), [])
+            self.assertEqual(restored.get_owner_memories([owner_uid], now_ts=t0 + 20), [])
+            self.assertEqual(
+                restored.living.get_active_prospective_notes(grp_sid, now_ts=t0 + 20), []
+            )
+            self.assertEqual(restored.timeline.get_recent_events(limit=10), [])
+            self.assertTrue(restored.living.is_knowledge_note_tombstoned(kn_id, kn_content))
+
+            # 尝试重新写入同内容候选与小纸条仍被恢复后的墓碑阻断
+            self.assertIsNone(
+                restored.living.upsert_memory_candidate(
+                    grp_sid, "备份前撤回深层记忆", now_ts=t0 + 30
+                )
+            )
+            self.assertIsNone(
+                restored.living.upsert_memory_candidate(
+                    dm_sid, "备份前拒绝候选记忆", now_ts=t0 + 30
+                )
+            )
+            self.assertIsNone(
+                restored.living.upsert_memory_candidate(
+                    dm_sid, "备份前删除主人记忆", now_ts=t0 + 30
+                )
+            )
+            self.assertIsNone(
+                restored.living.add_prospective_note(grp_sid, "备份前撤回深层记忆", now_ts=t0 + 30)
+            )
+        finally:
+            restored.close()
 
 
 if __name__ == "__main__":

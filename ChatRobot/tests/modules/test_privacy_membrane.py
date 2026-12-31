@@ -15,7 +15,7 @@ from unittest.mock import patch
 import tests  # noqa: F401
 from actions import ActionRegistry
 from core.changelog_tool import ChangelogManager
-from core.config import Settings
+from core.config import KNOWLEDGE_PROMPT_PATH, Settings
 from core.content_assets import (
     CatchphraseManager,
     MemeManager,
@@ -23,6 +23,7 @@ from core.content_assets import (
     StickerManager,
 )
 from core.context_attention import ContextAttentionEngine
+from core.knowledge import KnowledgeMaintainer
 from core.llm import ChatReplyResult
 from core.memory import (
     MemoryStore,
@@ -41,6 +42,7 @@ from core.protocol import (
     derive_channel_profile,
 )
 from core.reply_pipeline import ReplyPipeline
+from core.trigger_policy import TriggerPolicy
 from skills import SkillRegistry
 from tests.support import StubChannelAdapter, make_test_env
 
@@ -763,6 +765,170 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
             allow_session_memes=False,
         )
         self.assertEqual(render_living_memory_tail(pub_dummy), "")
+
+    def test_privacy_membrane_filters_tombstoned_timeline_and_owner_memories_with_zero_public_private_sql(
+        self,
+    ) -> None:
+        # 撤回既有公域时间线事件，并新增一条未撤回的公域事件
+        existing_pub = [
+            ev
+            for ev in self.store.timeline.get_recent_events(limit=20)
+            if ev.sanitized_source_platform == "public"
+        ]
+        self.assertEqual(len(existing_pub), 1)
+        self.assertTrue(self.store.revoke_timeline_event(existing_pub[0].id, now_ts=self.t0 + 60))
+        keep_pub_id = self.store.timeline.add_event(
+            event_type="bili_comment",
+            first_person_summary="在公开视频评论区聊了新型航天服材质",
+            sanitized_source_platform="public",
+            timestamp=self.t0 + 61,
+        )
+        # 删除群聊可见的主人记忆“桂花拿铁”
+        self.assertEqual(
+            self.store.delete_owner_memory(["qq:user:10001"], "桂花拿铁", now_ts=self.t0 + 62),
+            1,
+        )
+
+        pub_caps = AdapterCapabilities(is_public_channel=True)
+        pub_scope = SessionScope(
+            platform="bilibili",
+            session_id="bilibili:thread:t_pub_tomb",
+            target_id="t_pub_tomb",
+            is_private=False,
+            is_public_channel=True,
+        )
+        sql_statements: list[str] = []
+        self.store.db.conn.set_trace_callback(sql_statements.append)
+        try:
+            pub_ctx = self.membrane.assemble(
+                scope=pub_scope,
+                capabilities=pub_caps,
+                profile_user_ids=["qq:user:20001"],
+                owner_user_ids=["qq:user:10001"],
+                now_ts=self.t0 + 70,
+            )
+        finally:
+            self.store.db.conn.set_trace_callback(None)
+
+        lowered_sql = "\n".join(sql_statements).lower()
+        for priv_tbl in PRIVATE_TABLES:
+            self.assertNotIn(priv_tbl, lowered_sql)
+        self.assertEqual([ev.id for ev in pub_ctx.timeline_events], [keep_pub_id])
+        self.assertNotIn("飞船引擎音效", repr(pub_ctx.timeline_events))
+
+        # 私域群聊同样不再召回被撤回时间线与已删主人记忆
+        priv_caps = AdapterCapabilities(supports_proactive=True, is_public_channel=False)
+        grp_scope = SessionScope(
+            platform="qq",
+            session_id="qq:group:100001",
+            target_id="100001",
+            is_private=False,
+            is_public_channel=False,
+        )
+        grp_ctx = self.membrane.assemble(
+            scope=grp_scope,
+            capabilities=priv_caps,
+            owner_user_ids=["qq:user:10001"],
+            now_ts=self.t0 + 70,
+        )
+        self.assertNotIn("桂花拿铁", grp_ctx.owner_memory_context)
+        self.assertNotIn("飞船引擎音效", repr(grp_ctx.timeline_events))
+
+    def test_trigger_policy_build_self_knowledge_context_filters_tombstoned_diary_and_notes(
+        self,
+    ) -> None:
+        km = KnowledgeMaintainer(
+            self.root / "inst_self_ctx", KNOWLEDGE_PROMPT_PATH, persona_name="测试猫"
+        )
+        dec_keep = km.validate(
+            {
+                "reason_tag": "useful_reference",
+                "action": "create",
+                "category": "references",
+                "title": "保留笔记",
+                "content": "空间站停靠补给标准流程",
+                "replace_target": None,
+            },
+            source_trust="high",
+            source_ref="qq:group:100001",
+        )
+        dec_tomb_id = km.validate(
+            {
+                "reason_tag": "useful_reference",
+                "action": "create",
+                "category": "references",
+                "title": "按ID屏蔽笔记",
+                "content": "即将按 knowledge_notes 目标ID屏蔽的旧传闻",
+                "replace_target": None,
+            },
+            source_trust="medium",
+            source_ref="qq:group:100001",
+        )
+        dec_tomb_hash = km.validate(
+            {
+                "reason_tag": "useful_reference",
+                "action": "create",
+                "category": "references",
+                "title": "按哈希屏蔽笔记",
+                "content": "跨资产撤回后应同步屏蔽的知识正文",
+                "replace_target": None,
+            },
+            source_trust="medium",
+            source_ref="qq:group:100001",
+        )
+        note_keep = km.commit(dec_keep, now_ts=self.t0 + 100)
+        note_tomb_id = km.commit(dec_tomb_id, now_ts=self.t0 + 101)
+        note_tomb_hash = km.commit(dec_tomb_hash, now_ts=self.t0 + 102)
+        assert note_keep and note_tomb_id and note_tomb_hash
+
+        diary_keep = self.store.timeline.add_event(
+            event_type="daily_diary",
+            first_person_summary="今天和大家聊天很开心",
+            sanitized_source_platform="internal",
+            timestamp=self.t0 + 110,
+        )
+        diary_revoked = self.store.timeline.add_event(
+            event_type="daily_diary",
+            first_person_summary="这段日记应该被墓碑隐藏",
+            sanitized_source_platform="internal",
+            timestamp=self.t0 + 111,
+        )
+        self.assertTrue(self.store.revoke_timeline_event(diary_revoked, now_ts=self.t0 + 120))
+        self.store.living.revoke_knowledge_note(note_tomb_id.id, "", now_ts=self.t0 + 121)
+
+        # 通过撤回同正文 deep_memories 写入非空 content_hash 墓碑，跨资产屏蔽 note_tomb_hash
+        c_cross = self.store.living.upsert_memory_candidate(
+            "qq:dm:10001",
+            note_tomb_hash.content,
+            now_ts=self.t0 + 122,
+        )
+        assert c_cross is not None
+        dm_cross = self.store.living.promote_candidate_to_deep_memory(c_cross, now_ts=self.t0 + 123)
+        assert dm_cross is not None
+        self.assertTrue(self.store.living.revoke_deep_memory(dm_cross, now_ts=self.t0 + 124))
+
+        # 磁盘 markdown 文件严禁被物理删除
+        self.assertTrue(note_tomb_id.file_path.is_file())
+        self.assertTrue(note_tomb_hash.file_path.is_file())
+
+        brain_stub = SimpleNamespace(
+            memory=self.store,
+            knowledge_maintainer=km,
+        )
+        policy = TriggerPolicy(cast(Any, brain_stub), runtime_ctx=cast(Any, SimpleNamespace()))
+
+        owner_ctx = policy.build_self_knowledge_context(include_diary=True)
+        self.assertIn("空间站停靠补给标准流程", owner_ctx)
+        self.assertIn("今天和大家聊天很开心", owner_ctx)
+        self.assertNotIn("这段日记应该被墓碑隐藏", owner_ctx)
+        self.assertNotIn("按ID屏蔽笔记", owner_ctx)
+        self.assertNotIn("按哈希屏蔽笔记", owner_ctx)
+
+        group_ctx = policy.build_self_knowledge_context(include_diary=False)
+        self.assertIn("保留笔记", group_ctx)
+        self.assertNotIn("按ID屏蔽笔记", group_ctx)
+        self.assertNotIn("按哈希屏蔽笔记", group_ctx)
+        self.assertGreater(diary_keep, 0)
 
 
 if __name__ == "__main__":

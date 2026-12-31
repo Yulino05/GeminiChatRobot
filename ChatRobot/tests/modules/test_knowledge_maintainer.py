@@ -10,6 +10,8 @@ from pathlib import Path
 
 from core.config import KNOWLEDGE_PROMPT_PATH
 from core.knowledge import KNOWLEDGE_SCHEMA, KnowledgeMaintainer
+from core.knowledge.maintainer import compute_note_content_hash
+from core.memory import compute_content_hash
 from core.persona import InstanceManager
 from tests.support import FIXTURE_PERSONA_ID, FIXTURE_PERSONAS_DIR, clear_readonly_tree
 
@@ -213,6 +215,71 @@ class TestKnowledgeMaintainer(unittest.TestCase):
                 self.assertEqual(len(km.list_snapshots()), 2)
             finally:
                 clear_readonly_tree(root)
+
+    def test_readonly_tombstone_filter_helpers_preserve_disk_files_and_avoid_limit_starvation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            inst_dir = Path(td) / "inst_filter_test"
+            km = KnowledgeMaintainer(inst_dir, KNOWLEDGE_PROMPT_PATH, persona_name="测试猫")
+
+            note_high_blocked = km.commit(
+                km.validate(
+                    {
+                        "reason_tag": "useful_reference",
+                        "action": "create",
+                        "category": "references",
+                        "title": "飞船高权屏蔽笔记",
+                        "content": "飞船旧引擎参数已失效",
+                        "replace_target": None,
+                    },
+                    source_trust="high",
+                    source_ref="owner",
+                ),
+                now_ts=1_700_001_000,
+            )
+            note_keep = km.commit(
+                km.validate(
+                    {
+                        "reason_tag": "useful_reference",
+                        "action": "create",
+                        "category": "references",
+                        "title": "飞船保留笔记",
+                        "content": "飞船新引擎维护手册",
+                        "replace_target": None,
+                    },
+                    source_trust="medium",
+                    source_ref="qq:group:1",
+                ),
+                now_ts=1_700_001_100,
+            )
+            assert note_high_blocked and note_keep
+
+            self.assertEqual(
+                compute_note_content_hash(note_high_blocked),
+                compute_content_hash("  飞船旧引擎参数已失效  "),
+            )
+
+            blocked_hashes = {compute_note_content_hash(note_high_blocked)}
+
+            def _is_blocked(note: object) -> bool:
+                return getattr(note, "id", "") == note_high_blocked.id or (
+                    compute_note_content_hash(note) in blocked_hashes  # type: ignore[arg-type]
+                )
+
+            # load_all_notes / search(limit=1) / filter_notes 均只读过滤且不被高分屏蔽项挤占 limit
+            loaded = km.load_all_notes(is_blocked=_is_blocked)
+            self.assertEqual([n.id for n in loaded], [note_keep.id])
+
+            searched = km.search("飞船", limit=1, is_blocked=_is_blocked)
+            self.assertEqual([n.id for n in searched], [note_keep.id])
+
+            filtered = km.filter_notes(km.load_all_notes(), is_blocked=_is_blocked)
+            self.assertEqual([n.id for n in filtered], [note_keep.id])
+
+            # 磁盘文件绝对保留，零物理删除
+            self.assertTrue(note_high_blocked.file_path.is_file())
+            self.assertTrue(note_keep.file_path.is_file())
 
 
 if __name__ == "__main__":

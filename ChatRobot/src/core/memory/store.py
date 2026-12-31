@@ -40,13 +40,13 @@ class MemoryStore:
         self.messages = MessageRepository(self.db)
         self.profiles = ProfileRepository(self.db)
         self.assets = AssetRepository(self.db)
-        self.owners = OwnerMemoryRepository(self.db)
         self.timeline = TimelineRepository(self.db)
         self.interests = InterestRepository(self.db)
         self.identity_links = IdentityLinkRepository(self.db)
         self.runtime_state = RuntimeStateRepository(self.db)
         self.scheduler_state = SchedulerStateRepository(self.db)
         self.living = LivingMemoryRepository(self.db, scheduler_state=self.scheduler_state)
+        self.owners = OwnerMemoryRepository(self.db, living=self.living)
         self.token_budget = TokenBudgetRepository(self.db)
 
     def close(self) -> None:
@@ -346,8 +346,37 @@ class MemoryStore:
             owner_ids, for_group=for_group, limit=limit, now_ts=now_ts
         )
 
-    def delete_owner_memory(self, owner_ids: Sequence[UserId | int], id_or_keyword: str) -> int:
-        return self.owners.delete_owner_memory(owner_ids, id_or_keyword)
+    def delete_owner_memory(
+        self,
+        owner_ids: Sequence[UserId | int],
+        id_or_keyword: str,
+        *,
+        deleted_by: str = "owner_delete",
+        reason: str = "owner_deleted",
+        now_ts: int | None = None,
+    ) -> int:
+        return self.owners.delete_owner_memory(
+            owner_ids,
+            id_or_keyword,
+            deleted_by=deleted_by,
+            reason=reason,
+            now_ts=now_ts,
+        )
+
+    def revoke_timeline_event(
+        self,
+        event_id: int,
+        *,
+        deleted_by: str = "manual_revoke",
+        reason: str = "revoked",
+        now_ts: int | None = None,
+    ) -> bool:
+        return self.timeline.revoke_timeline_event(
+            event_id,
+            deleted_by=deleted_by,
+            reason=reason,
+            now_ts=now_ts,
+        )
 
     def count_owner_memories(
         self,

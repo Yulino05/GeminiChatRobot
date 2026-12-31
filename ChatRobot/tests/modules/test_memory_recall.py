@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,9 @@ from actions import (
     ActionContext,
     MemoryRecallAction,
 )
-from core.memory import MemoryStore
+from core.config import KNOWLEDGE_PROMPT_PATH
+from core.knowledge import KnowledgeMaintainer
+from core.memory import MemoryStore, compute_content_hash
 
 
 class TestMemoryRecallAction(unittest.TestCase):
@@ -384,6 +387,144 @@ class TestMemoryRecallAction(unittest.TestCase):
                 self.assertIn("公开渠道", res.get("error", ""))
 
         self.assertEqual(query_calls, [])
+
+    def test_recall_filters_tombstoned_timeline_owner_and_knowledge_notes_and_survives_backup_restore(
+        self,
+    ) -> None:
+        t0 = 1_771_400_000
+        km = KnowledgeMaintainer(
+            Path(self._tmpdir.name) / "inst_recall",
+            KNOWLEDGE_PROMPT_PATH,
+            persona_name="测试猫",
+        )
+        note_keep = km.commit(
+            km.validate(
+                {
+                    "reason_tag": "useful_reference",
+                    "action": "create",
+                    "category": "references",
+                    "title": "打捞保留指南",
+                    "content": "打捞残骸优先拆解主引擎模块",
+                    "replace_target": None,
+                },
+                source_trust="high",
+                source_ref="qq:group:100001",
+            ),
+            now_ts=t0,
+        )
+        note_tomb_id = km.commit(
+            km.validate(
+                {
+                    "reason_tag": "useful_reference",
+                    "action": "create",
+                    "category": "references",
+                    "title": "打捞屏蔽ID笔记",
+                    "content": "打捞旧路线已被按ID墓碑屏蔽",
+                    "replace_target": None,
+                },
+                source_trust="high",
+                source_ref="qq:group:100001",
+            ),
+            now_ts=t0 + 1,
+        )
+        note_tomb_hash = km.commit(
+            km.validate(
+                {
+                    "reason_tag": "useful_reference",
+                    "action": "create",
+                    "category": "references",
+                    "title": "打捞屏蔽哈希笔记",
+                    "content": "打捞旧情报已被按内容哈希跨表屏蔽",
+                    "replace_target": None,
+                },
+                source_trust="high",
+                source_ref="qq:group:100001",
+            ),
+            now_ts=t0 + 2,
+        )
+        assert note_keep and note_tomb_id and note_tomb_hash
+
+        # 撤回时间线事件“公开打捞视频”、删除主人记忆“热奶茶”、屏蔽两条知识笔记
+        pub_events = [
+            ev
+            for ev in self.memory.timeline.get_recent_events(limit=20)
+            if "公开打捞视频" in ev.first_person_summary
+        ]
+        self.assertEqual(len(pub_events), 1)
+        self.assertTrue(self.memory.revoke_timeline_event(pub_events[0].id, now_ts=t0 + 10))
+        self.assertEqual(
+            self.memory.delete_owner_memory([self.owner], "热奶茶", now_ts=t0 + 11),
+            1,
+        )
+        self.memory.living.revoke_knowledge_note(note_tomb_id.id, "", now_ts=t0 + 12)
+        self.memory.living.add_tombstone(
+            "deep_memories",
+            "dm-cross-1",
+            content_hash=compute_content_hash(note_tomb_hash.content),
+            reason="cross_asset_revoke",
+            now_ts=t0 + 13,
+        )
+
+        # 磁盘 markdown 文件保持完好（绝不物理删除）
+        self.assertTrue(note_tomb_id.file_path.is_file())
+        self.assertTrue(note_tomb_hash.file_path.is_file())
+
+        def _assert_zero_recall(mem_store: MemoryStore) -> None:
+            action = MemoryRecallAction(
+                memory=mem_store,
+                knowledge_maintainer=km,
+                owner_user_ids=[self.owner],
+            )
+            self_res = asyncio.run(
+                action.execute_ai_tool(
+                    SEARCH_MEMORY_TOOL_NAME,
+                    {"query": "打捞", "scope": "self"},
+                    self._ctx(),
+                )
+            )
+            self.assertTrue(self_res["ok"])
+            self.assertIn("打捞保留指南", self_res["result"])
+            self.assertNotIn("公开打捞视频", self_res["result"])
+            self.assertNotIn("打捞屏蔽ID笔记", self_res["result"])
+            self.assertNotIn("打捞屏蔽哈希笔记", self_res["result"])
+
+            kn_res = asyncio.run(
+                action.execute_ai_tool(
+                    SEARCH_KNOWLEDGE_TOOL_NAME,
+                    {"query": "打捞"},
+                    self._ctx(),
+                )
+            )
+            self.assertTrue(kn_res["ok"])
+            self.assertIn("打捞保留指南", kn_res["result"])
+            self.assertNotIn("打捞屏蔽ID笔记", kn_res["result"])
+            self.assertNotIn("打捞屏蔽哈希笔记", kn_res["result"])
+
+            owner_res = asyncio.run(
+                action.execute_ai_tool(
+                    SEARCH_MEMORY_TOOL_NAME,
+                    {"query": "热奶茶", "scope": "owner"},
+                    self._ctx(),
+                )
+            )
+            self.assertTrue(owner_res["ok"])
+            self.assertNotIn("热奶茶", owner_res["result"])
+
+        _assert_zero_recall(self.memory)
+
+        # 经 sqlite3.Connection.backup() 备份至新库并重启新 MemoryStore，全部墓碑项依然零召回
+        restored_db = Path(self._tmpdir.name) / "recall_backup.db"
+        dst_conn = sqlite3.connect(str(restored_db))
+        try:
+            self.memory.db.conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+
+        restored_store = MemoryStore(restored_db)
+        try:
+            _assert_zero_recall(restored_store)
+        finally:
+            restored_store.close()
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ from core.identifiers import (
     normalize_external_message_id,
 )
 from core.listening_window import BufferedTextItem
+from core.memory.living_memory_store import compute_content_hash
+from core.memory.timeline_store import TimelineRepository
 from core.pacing import should_trigger_reply
 from core.persona import PhysicalSignal
 from core.protocol import ChannelAdapter, IncomingMessage
@@ -375,6 +377,10 @@ class TriggerPolicy:
     def build_self_knowledge_context(self, *, include_diary: bool = False) -> str:
         """0 Token 拉取真实日记（仅主人私聊）、活跃兴趣与自我知识笔记，供自省/学习提问如实作答。"""
         b = self._brain
+        living = getattr(b.memory, "living", None)
+        is_note_tombstoned = getattr(living, "is_knowledge_note_tombstoned", None)
+        is_tombstoned = getattr(living, "is_tombstoned", None)
+
         interests = b.memory.interests.list_interests(limit=6, min_score=40.0)
         interest_lines = (
             [
@@ -385,8 +391,13 @@ class TriggerPolicy:
             if interests
             else ["- （暂无：最近还没培养出明显的新兴趣）"]
         )
+        raw_notes = b.knowledge_maintainer.load_all_notes(include_deprecated=False)
+        if callable(is_note_tombstoned):
+            raw_notes = [
+                n for n in raw_notes if not is_note_tombstoned(n.id, n.content, title=n.title)
+            ]
         notes = sorted(
-            b.knowledge_maintainer.load_all_notes(include_deprecated=False),
+            raw_notes,
             key=lambda n: n.updated_at or "",
             reverse=True,
         )[:4]
@@ -398,6 +409,19 @@ class TriggerPolicy:
         sections: list[str] = []
         if include_diary:
             recent_events = b.memory.timeline.get_recent_events(limit=12)
+            if not isinstance(b.memory.timeline, TimelineRepository) and callable(is_tombstoned):
+                filtered_events = []
+                for ev in recent_events:
+                    summary = str(ev.first_person_summary or "").strip()
+                    c_hash = compute_content_hash(summary) if summary else None
+                    if is_tombstoned(
+                        target_table="self_timeline",
+                        target_id=str(ev.id),
+                        content_hash=c_hash,
+                    ):
+                        continue
+                    filtered_events.append(ev)
+                recent_events = filtered_events
             diaries = [ev for ev in recent_events if ev.event_type == "daily_diary"][:3]
             diary_lines = (
                 [f"- {ev.first_person_summary}" for ev in diaries]

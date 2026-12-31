@@ -703,6 +703,183 @@ class LivingMemoryRepository(BaseRepository):
                 content_hash=content_hash,
             )
 
+    def is_knowledge_note_tombstoned(
+        self,
+        note_id: str,
+        content: str = "",
+        *,
+        title: str = "",
+    ) -> bool:
+        """判定自我知识库笔记（`knowledge/auto_learned`）是否命中 `memory_tombstones`。"""
+        clean_id = str(note_id or "").strip()
+        clean_content = str(content or "").strip()
+        clean_title = str(title or "").strip()
+        with self._lock:
+            if clean_id and self._is_tombstoned_unlocked(
+                target_table="knowledge_notes",
+                target_id=clean_id,
+            ):
+                return True
+            if clean_content and self._is_tombstoned_unlocked(
+                content_hash=compute_content_hash(clean_content),
+            ):
+                return True
+            if clean_title and clean_content:
+                combined_hash = compute_content_hash(f"{clean_title}\n{clean_content}")
+                if self._is_tombstoned_unlocked(content_hash=combined_hash):
+                    return True
+        return False
+
+    def revoke_knowledge_note(
+        self,
+        note_id: str,
+        content: str = "",
+        *,
+        deleted_by: str = "manual_revoke",
+        reason: str = "revoked",
+        now_ts: int | None = None,
+    ) -> int:
+        """为自我知识库笔记写入 `knowledge_notes` 墓碑（不物理删除磁盘文件）。"""
+        clean_id = str(note_id or "").strip()
+        if not clean_id:
+            raise ValueError("revoke_knowledge_note 必须提供非空 note_id")
+        clean_content = str(content or "").strip()
+        c_hash = compute_content_hash(clean_content) if clean_content else ""
+        return self.add_tombstone(
+            "knowledge_notes",
+            clean_id,
+            content_hash=c_hash,
+            reason=reason,
+            deleted_by=deleted_by,
+            now_ts=now_ts,
+        )
+
+    def _insert_tombstone_if_absent_unlocked(
+        self,
+        *,
+        target_table: str,
+        target_id: str,
+        content_hash: str,
+        reason: str,
+        deleted_by: str,
+        ts: int,
+    ) -> bool:
+        existing = self._conn.execute(
+            """
+            SELECT 1 FROM memory_tombstones
+            WHERE target_table = ? AND target_id = ? AND content_hash = ?
+            LIMIT 1
+            """,
+            (target_table, target_id, content_hash),
+        ).fetchone()
+        if existing is not None:
+            return False
+        self._conn.execute(
+            """
+            INSERT INTO memory_tombstones (
+                target_table, target_id, content_hash, reason, deleted_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (target_table, target_id, content_hash, reason, deleted_by, ts),
+        )
+        return True
+
+    def _cascade_revoke_unlocked(
+        self,
+        *,
+        primary_ids: set[int],
+        primary_hashes: set[str],
+        reason: str,
+        deleted_by: str,
+        ts: int,
+    ) -> list[int]:
+        """在调用方已持有的 `BEGIN IMMEDIATE` 事务内执行 4 步级联传播的第 2~4 步（零触碰 `summaries`）。
+
+        返回被级联拒绝的候选 ID 列表，供调用方在 `COMMIT` 之后回收 `cognitive:memory_candidate_meta`。
+        """
+        clean_reason = str(reason or "").strip()
+        clean_deleted_by = str(deleted_by or "").strip()
+        affected_ids: set[int] = {int(pid) for pid in primary_ids}
+        affected_hashes: set[str] = {
+            str(h).strip().lower() for h in primary_hashes if str(h or "").strip()
+        }
+
+        # 步骤 2：级联撤销依赖深层记忆（source_memory_ids 命中或非空 content_hash 匹配，不动点传播）
+        active_deep_rows = self._conn.execute(
+            "SELECT id, content, source_memory_ids FROM deep_memories WHERE status = 'active'"
+        ).fetchall()
+        revoked_deep_ids: set[int] = set()
+        changed = True
+        while changed:
+            changed = False
+            for drow in active_deep_rows:
+                did = int(drow["id"])
+                if did in revoked_deep_ids:
+                    continue
+                d_content = str(drow["content"] or "").strip()
+                d_hash = compute_content_hash(d_content) if d_content else ""
+                d_sources = _parse_int_tuple(drow["source_memory_ids"])
+                hits_source = any(src_id in affected_ids for src_id in d_sources)
+                hits_hash = bool(d_hash and d_hash in affected_hashes)
+                if hits_source or hits_hash:
+                    self._conn.execute(
+                        "UPDATE deep_memories SET status = 'revoked', updated_at = ? WHERE id = ?",
+                        (ts, did),
+                    )
+                    self._insert_tombstone_if_absent_unlocked(
+                        target_table="deep_memories",
+                        target_id=str(did),
+                        content_hash=d_hash,
+                        reason=clean_reason,
+                        deleted_by=clean_deleted_by,
+                        ts=ts,
+                    )
+                    revoked_deep_ids.add(did)
+                    affected_ids.add(did)
+                    if d_hash:
+                        affected_hashes.add(d_hash)
+                    changed = True
+
+        # 步骤 3：级联拒绝关联 pending / needs_approval 候选（元数据由调用方在 COMMIT 后回收）
+        candidate_rows = self._conn.execute(
+            """
+            SELECT id, content, source_memory_ids
+            FROM memory_candidates
+            WHERE status IN ('pending', 'needs_approval')
+            """
+        ).fetchall()
+        rejected_candidate_ids: list[int] = []
+        for crow in candidate_rows:
+            cid = int(crow["id"])
+            c_content = str(crow["content"] or "").strip()
+            c_hash = compute_content_hash(c_content) if c_content else ""
+            c_sources = _parse_int_tuple(crow["source_memory_ids"])
+            hits_source = any(src_id in affected_ids for src_id in c_sources)
+            hits_hash = bool(c_hash and c_hash in affected_hashes)
+            if hits_source or hits_hash:
+                self._conn.execute(
+                    "UPDATE memory_candidates SET status = 'rejected', updated_at = ? WHERE id = ?",
+                    (ts, cid),
+                )
+                rejected_candidate_ids.append(cid)
+
+        # 步骤 4：级联撤销关联活跃前瞻小纸条（按非空 content_hash 匹配）
+        if affected_hashes:
+            note_rows = self._conn.execute(
+                "SELECT id, content FROM prospective_notes WHERE status = 'active'"
+            ).fetchall()
+            for nrow in note_rows:
+                nid = int(nrow["id"])
+                n_content = str(nrow["content"] or "").strip()
+                n_hash = compute_content_hash(n_content) if n_content else ""
+                if n_hash and n_hash in affected_hashes:
+                    self._conn.execute(
+                        "UPDATE prospective_notes SET status = 'revoked', updated_at = ? WHERE id = ?",
+                        (ts, nid),
+                    )
+
+        return rejected_candidate_ids
+
     # === 2. 候选深层记忆 ===
     def upsert_memory_candidate(
         self,
@@ -1335,11 +1512,14 @@ class LivingMemoryRepository(BaseRepository):
             ).fetchall()
             results: list[DeepMemory] = []
             for row in rows:
-                c_hash = compute_content_hash(str(row["content"]))
+                clean_content = str(row["content"] or "").strip()
+                c_hash = compute_content_hash(clean_content) if clean_content else ""
                 if self._is_tombstoned_unlocked(
                     target_table="deep_memories",
                     target_id=str(row["id"]),
                     content_hash=c_hash,
+                ) or self._has_tombstoned_source_ids_unlocked(
+                    _parse_int_tuple(row["source_memory_ids"])
                 ):
                     continue
                 results.append(self._row_to_deep_memory(row))
@@ -1421,8 +1601,12 @@ class LivingMemoryRepository(BaseRepository):
         deleted_by: str = "",
         now_ts: int | None = None,
     ) -> bool:
+        """单事务 4 步级联撤回深层记忆（写入墓碑并级联撤回/拒绝活体关联记录，零触碰 `summaries`）。"""
         ts = self._resolve_ts(now_ts)
         mid = int(memory_id)
+        clean_reason = str(reason or "").strip()
+        clean_deleted_by = str(deleted_by or "").strip()
+        rejected_candidate_ids: list[int] = []
         with self._lock:
             self._begin_tx()
             try:
@@ -1433,25 +1617,38 @@ class LivingMemoryRepository(BaseRepository):
                 if row is None:
                     self._conn.execute("COMMIT")
                     return False
-                c_hash = compute_content_hash(str(row["content"]))
+                clean_content = str(row["content"] or "").strip()
+                c_hash = compute_content_hash(clean_content) if clean_content else ""
+                # 步骤 1：主记录置 revoked + 写入主墓碑（含非空 content_hash）
                 self._conn.execute(
                     "UPDATE deep_memories SET status = 'revoked', updated_at = ? WHERE id = ?",
                     (ts, mid),
                 )
-                self._conn.execute(
-                    """
-                    INSERT INTO memory_tombstones (
-                        target_table, target_id, content_hash, reason, deleted_by, created_at
-                    ) VALUES ('deep_memories', ?, ?, ?, ?, ?)
-                    """,
-                    (str(mid), c_hash, reason.strip(), deleted_by.strip(), ts),
+                self._insert_tombstone_if_absent_unlocked(
+                    target_table="deep_memories",
+                    target_id=str(mid),
+                    content_hash=c_hash,
+                    reason=clean_reason,
+                    deleted_by=clean_deleted_by,
+                    ts=ts,
+                )
+                # 步骤 2~4：同事务级联撤回依赖深层记忆、拒绝关联候选、撤回关联小纸条
+                rejected_candidate_ids = self._cascade_revoke_unlocked(
+                    primary_ids={mid},
+                    primary_hashes={c_hash} if c_hash else set(),
+                    reason=clean_reason,
+                    deleted_by=clean_deleted_by,
+                    ts=ts,
                 )
                 self._conn.execute("COMMIT")
-                return True
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+
+        if rejected_candidate_ids:
+            self.prune_candidate_meta(rejected_candidate_ids, now_ts=ts)
+        return True
 
     # === 4. 前瞻小纸条 ===
     def add_prospective_note(

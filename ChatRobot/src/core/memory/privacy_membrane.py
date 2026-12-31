@@ -27,8 +27,14 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from core.memory.living_memory_store import DeepMemory, ProspectiveNote, RelationState
+from core.memory.living_memory_store import (
+    DeepMemory,
+    ProspectiveNote,
+    RelationState,
+    compute_content_hash,
+)
 from core.memory.models import TimelineEvent, UserProfile, UserRelation
+from core.memory.timeline_store import TimelineRepository
 from core.protocol import (
     AdapterCapabilities,
     ChannelProfile,
@@ -119,6 +125,30 @@ class PrivacyMembrane:
     def __init__(self, memory: MemoryStore) -> None:
         self._memory = memory
 
+    def _filter_timeline_events(
+        self,
+        events: Sequence[TimelineEvent],
+    ) -> list[TimelineEvent]:
+        """对非 `TimelineRepository` 替身兜底过滤 `self_timeline` 墓碑（真实仓库已在读入口完成过滤）。"""
+        if isinstance(self._memory.timeline, TimelineRepository):
+            return list(events)
+        living_repo = getattr(self._memory, "living", None)
+        is_tombstoned = getattr(living_repo, "is_tombstoned", None)
+        if not callable(is_tombstoned):
+            return list(events)
+        filtered: list[TimelineEvent] = []
+        for ev in events:
+            summary = str(ev.first_person_summary or "").strip()
+            c_hash = compute_content_hash(summary) if summary else None
+            if is_tombstoned(
+                target_table="self_timeline",
+                target_id=str(ev.id),
+                content_hash=c_hash,
+            ):
+                continue
+            filtered.append(ev)
+        return filtered
+
     def _build_fallback_owner_context(
         self,
         *,
@@ -191,13 +221,13 @@ class PrivacyMembrane:
         if extract_platform(sid) in _PUBLIC_PLATFORMS:
             read_scope = MemoryReadScope.PUBLIC_READONLY
 
-        # 1. 公域只读路径：物理零私域查询，仅允许 sanitized_source_platform == "public" 的时间线事件
+        # 1. 公域只读路径：物理零私域查询，仅允许 sanitized_source_platform == "public" 的非墓碑时间线事件
         if read_scope is MemoryReadScope.PUBLIC_READONLY:
             public_timeline: tuple[TimelineEvent, ...] = ()
             if include_timeline and timeline_limit > 0:
                 eff_tl_limit = int(timeline_limit)
-                raw_events = self._memory.timeline.get_recent_events(
-                    limit=max(eff_tl_limit * 4, 16)
+                raw_events = self._filter_timeline_events(
+                    self._memory.timeline.get_recent_events(limit=max(eff_tl_limit * 4, 16))
                 )
                 public_timeline = tuple(
                     ev for ev in raw_events if ev.sanitized_source_platform == "public"
@@ -301,11 +331,13 @@ class PrivacyMembrane:
                     living_repo.get_relation_states_for_users(sid, target_state_uids)
                 )
 
-        # 5. 自我时间线（私域允许包含 sanitized_source_platform == "public" 的公域经历单向回流）
+        # 5. 自我时间线（私域允许包含 sanitized_source_platform == "public" 的公域经历单向回流，已过墓碑）
         timeline_events: tuple[TimelineEvent, ...] = ()
         if include_timeline and timeline_limit > 0:
             timeline_events = tuple(
-                self._memory.timeline.get_recent_events(limit=max(1, int(timeline_limit)))
+                self._filter_timeline_events(
+                    self._memory.timeline.get_recent_events(limit=max(1, int(timeline_limit)))
+                )
             )
 
         return ScopedMemoryContext(

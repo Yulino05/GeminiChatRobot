@@ -16,7 +16,14 @@ from actions.base import ActionContext, ActionTool
 from core.identifiers import UserId, extract_platform, normalize_user_id
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
 from core.llm_providers.protocol import ToolDefinition
-from core.memory import MemoryStore, StoredMessage, UserProfile, UserRelation
+from core.memory import (
+    MemoryStore,
+    StoredMessage,
+    TimelineRepository,
+    UserProfile,
+    UserRelation,
+    compute_content_hash,
+)
 from core.protocol import (
     AdapterCapabilities,
     ChannelProfile,
@@ -298,22 +305,65 @@ class MemoryRecallAction(ActionTool):
         matches = self._rank_matches(matches)
         return [f"[{mem.category}] {mem.content}" for _, mem in matches[: self.max_results]]
 
+    def _is_timeline_event_tombstoned(self, event: Any) -> bool:
+        if isinstance(getattr(self.memory, "timeline", None), TimelineRepository):
+            return False
+        living = getattr(self.memory, "living", None)
+        is_tombstoned = getattr(living, "is_tombstoned", None)
+        if not callable(is_tombstoned):
+            return False
+        summary = str(getattr(event, "first_person_summary", "") or "").strip()
+        c_hash = compute_content_hash(summary) if summary else None
+        return bool(
+            is_tombstoned(
+                target_table="self_timeline",
+                target_id=str(getattr(event, "id", "")),
+                content_hash=c_hash,
+            )
+        )
+
+    def _is_knowledge_note_tombstoned(self, note: Any) -> bool:
+        living = getattr(self.memory, "living", None)
+        checker = getattr(living, "is_knowledge_note_tombstoned", None)
+        if not callable(checker):
+            return False
+        note_id = str(getattr(note, "id", "") or "").strip()
+        note_content = str(getattr(note, "content", "") or "")
+        note_title = str(getattr(note, "title", "") or "")
+        return bool(checker(note_id, note_content, title=note_title))
+
+    def _search_maintainer_notes(self, query: str, *, limit: int) -> list[Any]:
+        if self.knowledge_maintainer is None:
+            return []
+        if isinstance(self.knowledge_maintainer, KnowledgeMaintainer):
+            return self.knowledge_maintainer.search(
+                query,
+                limit=limit,
+                include_deprecated=False,
+                is_blocked=self._is_knowledge_note_tombstoned,
+            )
+        raw_notes = self.knowledge_maintainer.search(
+            query,
+            limit=limit,
+            include_deprecated=False,
+        )
+        return [note for note in raw_notes if not self._is_knowledge_note_tombstoned(note)]
+
     def _search_self(self, ctx: ActionContext, query: str) -> list[str]:
         lines: list[tuple[tuple[int, int], str]] = []
         for event in self.memory.timeline.get_recent_events(limit=120):
+            if self._is_timeline_event_tombstoned(event):
+                continue
             if not self._owner_allowed(ctx) and event.event_type not in _PUBLIC_SELF_EVENT_TYPES:
                 continue
             text = f"{event.event_type} {event.first_person_summary} {event.source_ref_id}"
             score = self._match_score(query, text)
             if score > (0, 0):
                 lines.append((score, f"[{event.event_type}] {event.first_person_summary}"))
-        if self.knowledge_maintainer is not None:
-            for note in self.knowledge_maintainer.search(
-                query, limit=self.max_results, include_deprecated=False
-            ):
-                score = self._match_score(query, f"{note.title} {note.content}")
-                if score > (0, 0):
-                    lines.append((score, f"[{note.title}] {note.content}"))
+        for note in self._search_maintainer_notes(query, limit=self.max_results):
+            score = self._match_score(query, f"{note.title} {note.content}")
+            if score > (0, 0):
+                lines.append((score, f"[{note.title}] {note.content}"))
         ranked = self._rank_matches(lines)
         return [line for _, line in ranked[: self.max_results]]
 
@@ -345,11 +395,8 @@ class MemoryRecallAction(ActionTool):
                 formatted = self.knowledge.format_chunks_for_prompt(chunks)
                 if formatted:
                     lines.append(formatted)
-            if self.knowledge_maintainer is not None:
-                for note in self.knowledge_maintainer.search(
-                    query, limit=3, include_deprecated=False
-                ):
-                    lines.append(f"[{note.title}] {note.content}")
+            for note in self._search_maintainer_notes(query, limit=3):
+                lines.append(f"[{note.title}] {note.content}")
         except Exception as exc:
             logger.warning("按需知识检索失败，静默降级: %s", exc)
             return _RecallResult(False, error="知识库检索失败")

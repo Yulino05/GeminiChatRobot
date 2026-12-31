@@ -272,12 +272,16 @@ class MessageRepository(BaseRepository):
             return int(cursor.lastrowid or 0)
 
     def clear_session_messages(self, session_id: SessionId | int) -> int:
-        """清空指定会话的聊天流水并重置成长水位线（保留成员长期印象与图片缓存）。"""
+        """清空指定会话的聊天流水、该会话旧总结并重置成长水位线（保留成员长期印象与图片缓存）。"""
         sid = resolve_session_key(session_id)
         ts = int(time.time())
         with self._lock, self._conn:
             cursor = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
+                (sid,),
+            )
+            self._conn.execute(
+                "DELETE FROM summaries WHERE session_id = ?",
                 (sid,),
             )
             self._conn.execute(

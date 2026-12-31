@@ -17,13 +17,15 @@ import sqlite3
 import tempfile
 import time
 import zipfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from core.memory.living_memory_store import compute_content_hash
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,12 @@ class SnapshotInfo:
 
 def _tokenize(text: str) -> set[str]:
     return {tok.lower() for tok in _TOKEN_RE.findall(text or "") if tok.strip()}
+
+
+def compute_note_content_hash(note: KnowledgeNote) -> str:
+    """计算知识笔记正文的稳定规范化内容哈希（空正文返回空串，绝不参与墓碑哈希匹配）。"""
+    clean_content = (note.content or "").strip()
+    return compute_content_hash(clean_content) if clean_content else ""
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -216,7 +224,23 @@ class KnowledgeMaintainer:
         self.notes_dir.mkdir(parents=True, exist_ok=True)
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
 
-    def load_all_notes(self, *, include_deprecated: bool = False) -> list[KnowledgeNote]:
+    @staticmethod
+    def filter_notes(
+        notes: Sequence[KnowledgeNote],
+        *,
+        is_blocked: Callable[[KnowledgeNote], bool] | None = None,
+    ) -> list[KnowledgeNote]:
+        """按只读谓词过滤知识笔记（例如屏蔽命中 `memory_tombstones` 的条目），绝不物理删除文件。"""
+        if is_blocked is None:
+            return list(notes)
+        return [note for note in notes if not is_blocked(note)]
+
+    def load_all_notes(
+        self,
+        *,
+        include_deprecated: bool = False,
+        is_blocked: Callable[[KnowledgeNote], bool] | None = None,
+    ) -> list[KnowledgeNote]:
         notes: list[KnowledgeNote] = []
         if not self.notes_dir.is_dir():
             return notes
@@ -225,6 +249,8 @@ class KnowledgeMaintainer:
             if note is None:
                 continue
             if not include_deprecated and note.status == "deprecated":
+                continue
+            if is_blocked is not None and is_blocked(note):
                 continue
             notes.append(note)
         return notes
@@ -245,9 +271,13 @@ class KnowledgeMaintainer:
         limit: int = 5,
         include_deprecated: bool = False,
         category: str | None = None,
+        is_blocked: Callable[[KnowledgeNote], bool] | None = None,
     ) -> list[KnowledgeNote]:
         """按可信度等级（high/shared_experience > medium > low）与词元/FTS 相关性排序检索。"""
-        candidates = self.load_all_notes(include_deprecated=include_deprecated)
+        candidates = self.load_all_notes(
+            include_deprecated=include_deprecated,
+            is_blocked=is_blocked,
+        )
         if category and category in VALID_CATEGORIES:
             candidates = [n for n in candidates if n.category == category]
         if not candidates:
@@ -344,7 +374,9 @@ class KnowledgeMaintainer:
         title = str(proposal.get("title") or "").strip()[:80]
         content = str(proposal.get("content") or "").strip()
         raw_target = proposal.get("replace_target")
-        replace_target = str(raw_target).strip() if isinstance(raw_target, str) and raw_target.strip() else None
+        replace_target = (
+            str(raw_target).strip() if isinstance(raw_target, str) and raw_target.strip() else None
+        )
 
         if reason_tag not in VALID_REASON_TAGS or action not in VALID_ACTIONS:
             return KnowledgeDecision(
@@ -436,7 +468,9 @@ class KnowledgeMaintainer:
             replace_target=replace_target,
         )
 
-    def commit(self, decision: KnowledgeDecision, *, now_ts: int | None = None) -> KnowledgeNote | None:
+    def commit(
+        self, decision: KnowledgeDecision, *, now_ts: int | None = None
+    ) -> KnowledgeNote | None:
         """阶段 3（commit）：临时文件 + os.replace 原子写入，严禁物理删除旧文件。"""
         if decision.action == "ignore":
             return None
@@ -445,7 +479,9 @@ class KnowledgeMaintainer:
         iso_now = datetime.fromtimestamp(ts, tz=UTC).replace(microsecond=0).isoformat()
 
         if decision.action == "create":
-            digest = hashlib.sha256(f"{decision.category}:{decision.title}:{ts}".encode()).hexdigest()[:10]
+            digest = hashlib.sha256(
+                f"{decision.category}:{decision.title}:{ts}".encode()
+            ).hexdigest()[:10]
             note_id = f"{decision.category}_{digest}"
             target_path = self.notes_dir / decision.category / f"{note_id}.md"
             md = _format_note_markdown(
@@ -469,7 +505,8 @@ class KnowledgeMaintainer:
         if decision.action == "update":
             kept_trust = (
                 existing.source_trust
-                if TRUST_RANK.get(existing.source_trust, 1) > TRUST_RANK.get(decision.source_trust, 1)
+                if TRUST_RANK.get(existing.source_trust, 1)
+                > TRUST_RANK.get(decision.source_trust, 1)
                 else decision.source_trust
             )
             md = _format_note_markdown(
