@@ -189,6 +189,7 @@ flowchart LR
 - **8 维正负双极拟真人类情绪味道层**（详见 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)）：
   - 依托 v0.7.2 `PerceptionFrame` / `ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位 + `LocalTextMatcher` 原型向量匹配（无 ONNX 自动回退词面规则），**仅面向主人私聊**叠加 8 种人类标准情绪（4 积极 + 4 消极，含 **3 条通用表驱动阶段链**：`18 h` 委屈链、`4 h` 正向余温链与 `3 h` 中度原则生气退烧链，且任意时刻严格单链互斥 ≤ 1）；
   - `tanh` 软饱和、指数衰减、硬 TTL 兜底、≤70 字 Top-2 复合短句与 1–6 句私聊弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`；群聊与公域物理隔离）；读取上游置信度，**低置信度信号只作用于短暂表达，不推动长期情绪链**；
+  - 配套 3 项 0-Token 纯函数微机制（零新增表/列，仅主人私聊生效）：**感觉习惯化**（短窗重复同类刺激 $h \in [0.25, 1.0]$ 递减并指数恢复）、**告别闭合度**（`last_turn_closed_cleanly` 区分自然晚安道别与半途断线，防隔夜误触委屈/失落）、**情绪→拆泡节奏与表情包桶轻联动**（经 `ExpressionPlan` 调制 `pacing.py` 与表情包情绪桶有界偏置，中度生气单泡直出）；
   - **schema v10**：在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（窄字段原子更新，不覆写实时水位），并暴露不可变只读情绪快照（含极性与中度负情绪判定）供 v0.7.6 负情绪期降权防振荡。
 - **工具能力门禁、`ExecutionRequest` 副作用边界与防注入**：
   - 显式引入轻量 **`ExecutionRequest`** 边界，将“模型候选意图”与“真实外部副作用”硬切开；统一 capability 检查链：会话范围 → 平台范围 → 工具能力枚举 → 目标白名单 → 额度与熔断 → 参数清洗 → 预占 `outbound_intents` → 执行；模型参数不可越权扩大目标，配置损坏 fail-closed；

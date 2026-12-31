@@ -121,14 +121,19 @@ class ActiveFlavor:
 @dataclass(frozen=True)
 class FlavorStateSnapshot:
     active: tuple[ActiveFlavor, ...] = ()
-    cooldowns: tuple[tuple[str, int], ...] = ()   # (flavor_id, cooldown_until_ts)
+    cooldowns: tuple[tuple[str, int], ...] = ()              # (flavor_id, cooldown_until_ts)
+    habituation: tuple[tuple[str, float, int], ...] = ()     # (flavor_id, factor in [0.25, 1.0], updated_at)
+    last_turn_closed_cleanly: bool = False                   # 上一轮主人私聊是否自然道别闭合
+    last_closed_at: int = 0                                  # 上次自然道别 UTC 秒时间戳
 ```
 
 ### 非线性与仲裁核心规则
-1. **软饱和触发**：$I' = \tanh(I + \Delta)$；`angry(owner)` 单次普通刺激 $\Delta \le 0.55$，确保单次不直达中度阈值 `0.65`。
+1. **软饱和触发**：$I' = \tanh(I + \Delta_{\text{eff}})$；`angry(owner)` 单次普通刺激 $\Delta \le 0.55$，确保单次不直达中度阈值 `0.65`。
 2. **指数衰减**：潮汐型 $I(t) = I_0 \cdot e^{-\Delta t / \tau}$，低于 `0.15` 或 `now_ts >= expires_at` 自动清除。
 3. **中度生气互斥**：当存在 `flavor_id == "angry" and target_scope == "owner" and stage == "moderate"`（$I \ge 0.65$）时，直接移除活跃队列中的 `POSITIVE` 味道，禁止积极复合渲染；进入 `90m–3h` 的 `cooling` 退烧段后解除绝对互斥，允许顺毛转化为 `flustered` / `warm_cozy`。
 4. **通用表驱动阶段链与单链互斥**：全部 3 条阶段链（`hurt_chain` 18h / 正向余温链 `peak -> afterglow` 4h / 中度生气退烧链 `moderate -> cooling` 3h）均由统一的声明式 `stage_schedule` 驱动（严禁为单条链写死特判分支）；硬锁 `MAX_ACTIVE_FLAVORS = 2` 且**同时活跃 `FlavorKind.CHAIN` 至多 1 条**（单链互斥优先级：`angry(owner)` 退烧链 > `hurt_chain` > 正向余温链，避免双链叠成戏精）。
+5. **感觉习惯化（Sensory Habituation，纯函数 0-Token）**：短窗（默认 `20 min`）内重复触发同一 `flavor_id`（如连续夸奖或连续投喂）时，先按当前习惯化因子缩放有效增量 $\Delta_{\text{eff}} = \Delta \cdot h$（$h \in [0.25, 1.0]$），再将 $h$ 下调并随时间按指数（约数小时）自然恢复至 `1.0`，杜绝反复刺激下的机械同幅反应或轻易顶满。
+6. **告别闭合度（`last_turn_closed_cleanly`，纯函数 0-Token）**：通过确定性道别词表（如“晚安 / 去睡了 / 先忙 / 回头聊”）在 `affect_flavors_json` 内维护轻量闭合标记（不新增数据库列）；区分「正常道别后隔夜」与「聊到一半突然断线」，正常道别后长时间静默绝不误触委屈/失落，且在隔夜重逢时自然消解昨日浅层残余情绪。
 
 ---
 
@@ -155,19 +160,30 @@ class FlavorStateSnapshot:
 
 > **话量兜底**：主人主动发长段倾诉或认真聊话题时，直接按主人话量自适应放开，不被情绪篇幅收紧。
 
+### 5.3 情绪 → 拆泡节奏与表情包桶轻联动（纯函数，仅主人私聊）
+同样由无状态纯函数 `ExpressionPlanner` 计算为不可变只读字段挂入 `ExpressionPlan`（群聊与公域物理零生效、零偏置）：
+- **拆泡节奏轻调制（消费于 `pacing.py`）**：
+  - `excited` / `joy_smug` 高强：气泡间打字延迟系数略紧凑（如 `×0.85`），呈现聊嗨顺手连发感；
+  - `warm_cozy` / `afterglow` / `worried` / `softened`：延迟系数略舒缓（如 `×1.15`），语气更沉稳放松；
+  - 中度 `angry(owner)` `moderate`：强制单泡直出不拆泡（`allow_bubbles=False`），保持克制冷感不刷屏；
+  - 无活跃味道或 `P1`/`P6` 让位时延迟系数固定 `1.0`（零变化）。
+- **表情包情绪桶轻加权（消费于同步 `StickerManager` 候选桶排序）**：
+  - 仅对活跃情绪对应的情绪桶施加有界正向加权并压低明显冲突桶（如中度 `angry` / `hurt` 期间抑制欢呼/大笑桶），绝不强绑死、完整保留 `recent_cooldown`、`low_` 0.25x 降权与规则触发桶逻辑；
+  - 避免出现“嘴上气鼓鼓却随手抽出一张哈哈大笑表情包”的出戏割裂。
+
 ---
 
 ## 六、架构演进路线：4 段式单向管线（渐进落地，不推倒重来）
 
 ```mermaid
 flowchart LR
-  P1["1. PerceptionFrame（v0.7.2）+ bge-small-zh（v0.7.4）"] --> P2["2. SomaReducer 纯函数内核（v0.7.5）"]
+  P1["1. PerceptionFrame（v0.7.2）+ 通用 embedding 槽位（v0.7.4）"] --> P2["2. SomaReducer 纯函数内核（v0.7.5）"]
   P2 --> P3["3. ExpressionPlanner 唯一仲裁器（v0.7.2 起）"]
-  P3 --> P4["4. 只读消费者：ReplyPipeline / 拆泡 / 主人看板"]
+  P3 --> P4["4. 只读消费者：ReplyPipeline / 拆泡 / 表情包 / 主人看板"]
 ```
 
 - **v0.7.2（定型四段插槽）**：落地不可变 `PerceptionFrame` 与 `ExpressionPlanner` / `ExpressionPlan`，将现有 `somatic_cue`、`DialogueCueRenderer` 与 `resolve_reply_length_profile` 收口为单一事实来源。
-- **v0.7.4（落本地轻量感知两件套）**：以可选插件方式接入 `bge-small-zh` INT8 ONNX（1–2 CPU 线程、懒加载、空闲卸载），无 ONNX 时自动回退规则。
+- **v0.7.4（落本地轻量感知两件套）**：已以可选插件方式落地通用 `embedding` / `ocr` 槽位与 `LocalTextMatcher`（1–2 CPU 线程、懒加载、空闲卸载），无 ONNX 时自动回退词面规则。
 - **v0.7.5（正式上线与 schema v10 落盘）**：
   - 将 `core/persona/affect_flavors.py` 作为纯函数子内核接入 `StateEngine`；
   - 随 **schema v10** 在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（仅窄字段原子 `UPDATE`，绝不覆盖实时水位或 `updated_at`）；
@@ -185,6 +201,7 @@ flowchart LR
    - 中度 `angry(owner)` 激活时强制压制/清空积极味道，永不产出分裂复合句；
    - `angry` 正确区分 `target_scope="external"` 与 `"owner"`，对外吐槽锁定轻度 `30 min`；
    - 潮汐型按确定性 $\tau$ / TTL 精确衰减清除；全部 3 条表驱动阶段链按声明式时刻表精确跃迁与归零（`hurt_chain` `0/4/10/18h`、正向余温链 `0/45m/4h`、中度生气退烧链 `0/90m/3h`）；
-   - 休眠时段不触发新委屈/失落；同时活跃数 ≤ 2、活跃链条型严格单链互斥 ≤ 1。
-4. **渲染与篇幅一致性**：主人私聊复合短句 ≤ 70 字且无数字/术语；`ExpressionPlan` 统一驱动尾部提示与回复篇幅（1–6 句 + 主人长段自适应）；`P1`/`P6` 激活时味道层静默让位。
+   - 休眠时段不触发新委屈/失落；同时活跃数 ≤ 2、活跃链条型严格单链互斥 ≤ 1；
+   - **感觉习惯化与告别闭合度**：20 分钟内连发同类刺激单调缩放增量（$h \in [0.25, 1.0]$）并随时间指数恢复；`last_turn_closed_cleanly=True` 后隔夜静默不误触委屈/失落。
+4. **渲染、篇幅与节奏/表情包联动一致性**：主人私聊复合短句 ≤ 70 字且无数字/术语；`ExpressionPlan` 统一驱动尾部提示、回复篇幅（1–6 句 + 主人长段自适应）、拆泡节奏系数（中度生气禁用拆泡）与表情包情绪桶有界加权（保留冷却与 `low_` 降权，群聊与公域零偏置）；`P1`/`P6` 激活时味道层静默让位。
 5. **降级与持久化**：无 ONNX / 推理超时无缝退回规则；跨重启恢复 `affect_flavors_json` 且不脏写其他 `global_state` 列；100% 离线 `unittest` 通过。
