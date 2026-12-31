@@ -22,7 +22,7 @@
 | v0.7.1 | 长跑底座与运行态解耦：独立本地日历日 Token 预算门禁、`RuntimeContext` 协作者运行态收口与跨重启调度恢复、只读全仓自检 `tools/doctor.py`、B 站 429 分类告警与跨平台 `path_policy` | v9 | `docs/archive/v0.7.1_long_run_budget_plan.md` / `docs/release/v0.7.1_release_report.md` |
 | v0.7.2 | 内核四段认知管线、适配器窄接口与模型无关 Provider 组合层：深层只读 `PerceptionFrame` + 纯函数 `ExpressionPlanner` + 双道公域硬门禁、`AdapterHostPort` 与 `core/wiring.py` 组合根、8 能力 `ProviderRouter` 与单 claim 预算语义、清零非 Gemini SDK 泄漏与废弃 D2 | v9（不变） | `docs/archive/v0.7.2_provider_failover_plan.md` / `docs/release/v0.7.2_release_report.md` |
 | v0.7.3 | 活体记忆完整闭环与跨来源上下文减法：纯规则确定性生产与小纸条核销、单轨有界 `needs_approval`（20/7d）、主人私聊 `/记忆 待审\|通过\|拒绝` 前置零 SQL 审批、6 类记忆资产墓碑删除传播（解耦 `/总结`）、主回复四源去重与 2048 字符硬边界、`inspect-prompt` 升级 | v9（不变） | `docs/archive/v0.7.3_context_reduction_memory_plan.md` / `docs/release/v0.7.3_release_report.md` |
-| v0.7.4 | 本地轻量感知两件套可选插件（默认关闭）：`local-perception` 可选依赖组、`muai-local-onnx` 单 worker 受控 ONNX 执行器与 `manifest.py` SHA-256 校验、`similarity.py` 向量+词面回退、`bge-small-zh` INT8 Embedding、`RapidOCR` PP-OCRv4 Mobile INT8（含 `CropRegion`）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 第 18 项检查与 `dev_cli.py verify-models` | v9（不变） | `docs/archive/v0.7.4_local_perception_plugins_plan.md` / `docs/release/v0.7.4_release_report.md` |
+| v0.7.4 | 本地轻量感知两件套可选插件（默认关闭）：`local-perception` 可选依赖组（`onnxruntime`、`tokenizers>=1.0`、`rapidocr>=3.0`）、`muai-local-onnx` 单 worker 受控 ONNX 执行器与 `manifest.py` SHA-256 校验、`similarity.py` 向量+词面回退、通用 `embedding`（当前 `bge-base-zh-v1.5-int8` 768 维）与 `ocr`（当前 `rapidocr-ppocrv6-small-onnx`，含 `CropRegion`）槽位、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 第 18 项检查与 `dev_cli.py verify-models` | v9（不变） | `docs/archive/v0.7.4_local_perception_plugins_plan.md` / `docs/release/v0.7.4_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -113,7 +113,7 @@ flowchart LR
 | **v0.7.1** | ✅ | 长跑底座（独立 Token 预算、重启连续性、`doctor`、B 站 429）+ `BotBrain` 4 协作者运行态收口（详见 [docs/archive/v0.7.1_long_run_budget_plan.md](archive/v0.7.1_long_run_budget_plan.md) 与 [docs/release/v0.7.1_release_report.md](release/v0.7.1_release_report.md)） | **v9（已发布）** |
 | **v0.7.2** | ✅ | 内核四段认知管线定型（`PerceptionFrame` / `CognitionSnapshot` / 纯函数 `ExpressionPlanner` / 双道公域门禁）+ 适配器窄接口与组合根 + 8 能力模型无关 `ProviderRouter` + 清理废弃 D2（详见 [docs/archive/v0.7.2_provider_failover_plan.md](archive/v0.7.2_provider_failover_plan.md) 与 [docs/release/v0.7.2_release_report.md](release/v0.7.2_release_report.md)） | 不变（v9） |
 | **v0.7.3** | ✅ | 活体记忆完整闭环（纯规则生产、四源上下文减法、主人私聊零 SQL 审批、6 类资产墓碑删除传播，解耦 `/总结`；详见 [docs/archive/v0.7.3_context_reduction_memory_plan.md](archive/v0.7.3_context_reduction_memory_plan.md) 与 [docs/release/v0.7.3_release_report.md](release/v0.7.3_release_report.md)） | 不变（v9） |
-| **v0.7.4** | 📋 | 本地轻量感知两件套可选插件（`bge-small-zh` INT8 + `RapidOCR` PP-OCRv4 Mobile INT8） | 不变 |
+| **v0.7.4** | ✅ | 本地轻量感知两件套可选插件（模型无关通用 `embedding` / `ocr` 槽位与受控 ONNX 运行时，当前权重 `bge-base-zh-v1.5-int8` + `rapidocr-ppocrv6-small-onnx`；详见 [docs/archive/v0.7.4_local_perception_plugins_plan.md](archive/v0.7.4_local_perception_plugins_plan.md) 与 [docs/release/v0.7.4_release_report.md](release/v0.7.4_release_report.md)） | 不变（v9） |
 | **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
 | **v0.7.6** | 📋 | **Reverie（心澜）**：泛化预期引擎（EMA 基线 + 有界预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊，`Anima` 纪元收官） | 不变（v10） |
 | **v0.8.0** | 📋 | **Echo（映心）**：独立 `Desktop/` 生命载体 + 标准感官/插件边界（G4）+ 桌面看屏报错/看番字幕感知 + 预留重型多模态槽位 + 快通路 SN/轻量 ToM 雏形 + 按需运行时治理 | 视需要 |
@@ -175,13 +175,13 @@ flowchart LR
 - **统一本地 ONNX 轻量运行时**：
   - 归入独立可选依赖组，权重放 `runtime/models/`（不入 Git）并配 `meta.json`（版本、维度、SHA-256 校验）；
   - 专用受控执行器：**1–2 CPU 线程硬限** + **在途请求上限** + **懒加载** + **空闲自动卸载释放内存** + **连续超时熔断**（严禁无界 `to_thread` 堆积）。
-- **插件 ①：轻量中文 Embedding（`bge-small-zh` INT8 ONNX，~30 MB）**：
+- **插件 ①：轻量中文 Embedding（通用 `embedding` 槽位，当前采用 `bge-base-zh-v1.5-int8` 768 维，兼容 `bge-small-zh`）**：
   - 为 `deep_memories` / `persona_lore` / 知识库提供本地语义召回增强；
   - 升级 v0.7.3 跨来源上下文去重，补充语义近义去重；
   - 支持表情包语义检索，并为 v0.7.5 拟真情绪原型归因、v0.7.6 DMN 0-Token 跨源碰撞与 v0.8.0 字幕/报错语义聚合提供共享向量输出与纯本地轻量相似度匹配 helper。
-- **插件 ②：微型本地 OCR（`RapidOCR` PP-OCRv4 Mobile INT8 ONNX，~15 MB）**：
+- **插件 ②：微型本地 OCR（通用 `ocr` 槽位，基于 `rapidocr>=3.0`，当前采用 `rapidocr-ppocrv6-small-onnx`）**：
   - 聊天截图 / 梗图本地文字截流：纯文字截图、报错图或高文字占比梗图优先本地读字，显著减少云端视觉 API 调用成本（可配置置信度与回退云端识图门槛）；
-  - 表情包入库自动提取图内配文，与 `bge-small-zh` 联动提升表情包命中准确度；
+  - 表情包入库自动提取图内配文，与本地 Embedding 联动提升表情包命中准确度；
   - 提供独立、可复用的局部裁剪/区域 OCR 接口，为 v0.8.0 桌面看屏报错与看番字幕条复用。
 
 ### v0.7.5　拟真人类情绪味道层 + 安全治理（schema v10）
