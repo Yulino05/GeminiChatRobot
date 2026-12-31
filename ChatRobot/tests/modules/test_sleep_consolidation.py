@@ -9,6 +9,12 @@ from pathlib import Path
 
 import tests  # noqa: F401
 from core.memory import MemoryStore, compute_content_hash
+from core.memory.living_memory_store import (
+    MAX_NEEDS_APPROVAL_CANDIDATES,
+    NEEDS_APPROVAL_TTL_SECONDS,
+    CandidateSourceKind,
+    make_candidate_meta,
+)
 from core.simulation import (
     AFFECT_GAMMA,
     EXPIRE_WEIGHT_THRESHOLD,
@@ -130,7 +136,7 @@ class TestSleepConsolidation(unittest.TestCase):
             "不太确定的模糊猜测",
             confidence=0.68,
         )
-        # 4) 跨日多证据高置信度普通事实（confidence >= 0.85）：自动晋升
+        # 4) 跨日多证据高置信度普通事实（confidence >= 0.75）：v0.7.3 单轨化进入 needs_approval，绝不自动晋升
         promote_cand_id = self._add_multi_evidence_candidate(
             sid,
             "卡丘每周五晚上固定打捞团建",
@@ -164,15 +170,15 @@ class TestSleepConsolidation(unittest.TestCase):
         # 确认返回时底层连接不在未提交事务中（needs_approval 已在独立小事务外返回）
         self.assertFalse(self.store.db.conn.in_transaction)
 
-        self.assertEqual(len(report.promoted_ids), 1)
-        self.assertEqual(report.approval_required_ids, (sensitive_id, mid_conf_id))
+        self.assertEqual(report.promoted_ids, ())
+        self.assertEqual(
+            report.approval_required_ids,
+            (promote_cand_id, sensitive_id, mid_conf_id),
+        )
         self.assertEqual(report.candidates_expired, 1)
         self.assertEqual(report.candidates_rejected, 0)
-
-        active_mems = self.living.get_active_deep_memories(sid, now_ts=run_ts)
-        self.assertEqual([m.content for m in active_mems], ["卡丘每周五晚上固定打捞团建"])
-        self.assertEqual(active_mems[0].id, report.promoted_ids[0])
-        self.assertEqual(active_mems[0].source_candidate_id, promote_cand_id)
+        self.assertEqual(report.approval_deferred_by_cap, 0)
+        self.assertEqual(self.living.get_active_deep_memories(sid, now_ts=run_ts), [])
 
         statuses = {
             int(r["id"]): str(r["status"])
@@ -183,10 +189,21 @@ class TestSleepConsolidation(unittest.TestCase):
         self.assertEqual(statuses[joke_id], "pending")
         self.assertEqual(statuses[same_day_id], "pending")
         self.assertEqual(statuses[low_conf_id], "pending")
-        self.assertEqual(statuses[promote_cand_id], "promoted")
+        self.assertEqual(statuses[promote_cand_id], "needs_approval")
         self.assertEqual(statuses[sensitive_id], "needs_approval")
         self.assertEqual(statuses[mid_conf_id], "needs_approval")
         self.assertEqual(statuses[expired_cand_id], "expired")
+
+        # 显式经由仓储原子晋升接口模拟主人私聊审批通过，确认晋升链路完好
+        promoted_deep_id = self.living.promote_candidate_to_deep_memory(
+            promote_cand_id,
+            now_ts=run_ts,
+        )
+        self.assertIsNotNone(promoted_deep_id)
+        active_mems = self.living.get_active_deep_memories(sid, now_ts=run_ts)
+        self.assertEqual([m.content for m in active_mems], ["卡丘每周五晚上固定打捞团建"])
+        self.assertEqual(active_mems[0].id, promoted_deep_id)
+        self.assertEqual(active_mems[0].source_candidate_id, promote_cand_id)
 
     def test_batch_truncation_resume_without_starvation_and_same_timestamp_idempotency(
         self,
@@ -194,7 +211,7 @@ class TestSleepConsolidation(unittest.TestCase):
         sid = "qq:group:100001"
         run_ts = self.t0 + 2 * DAY_SEC
 
-        # 先插入 4 条尚不满足晋升条件的单条玩笑（位于队列头部），再插入 5 条满足跨日晋升的候选
+        # 先插入 4 条尚不满足晋升条件的单条玩笑（位于队列头部），再插入 5 条满足跨日待审条件的候选
         for idx in range(4):
             self.living.upsert_memory_candidate(
                 sid,
@@ -210,26 +227,44 @@ class TestSleepConsolidation(unittest.TestCase):
                 base_ts=self.t0 + 10 + idx,
             )
 
-        # batch_size=2：第 1 批不被头部单次玩笑饿死，精确晋升 2 条
+        # batch_size=2：第 1 批不被头部单次玩笑饿死，精确转入 needs_approval 2 条且绝不自动晋升
         r1 = run_sleep_consolidation_batch(self.living, now_ts=run_ts, batch_size=2)
-        self.assertEqual(len(r1.promoted_ids), 2)
+        self.assertEqual(r1.promoted_ids, ())
+        self.assertEqual(len(r1.approval_required_ids), 2)
 
-        # 第 2 批续跑：再晋升 2 条（同时第 1 批刚晋升且 last_confirmed_at==run_ts 的记忆在同时间戳下 0 重复写入）
+        # 第 2 批续跑：再转入 2 条
         r2 = run_sleep_consolidation_batch(self.living, now_ts=run_ts, batch_size=2)
-        self.assertEqual(len(r2.promoted_ids), 2)
+        self.assertEqual(r2.promoted_ids, ())
+        self.assertEqual(len(r2.approval_required_ids), 2)
         self.assertEqual(r2.memories_decayed, 0)
 
-        # 第 3 批续跑：晋升最后 1 条
+        # 第 3 批续跑：转入最后 1 条
         r3 = run_sleep_consolidation_batch(self.living, now_ts=run_ts, batch_size=2)
-        self.assertEqual(len(r3.promoted_ids), 1)
+        self.assertEqual(r3.promoted_ids, ())
+        self.assertEqual(len(r3.approval_required_ids), 1)
 
-        # 第 4 批同时间戳重复运行：严格幂等（0 晋升、0 衰减、0 过期）
+        # 第 4 批同时间戳重复运行：严格幂等（0 晋升、0 待审新增、0 衰减、0 过期）
         r4 = run_sleep_consolidation_batch(self.living, now_ts=run_ts, batch_size=2)
         self.assertEqual(r4.promoted_ids, ())
         self.assertEqual(r4.approval_required_ids, ())
         self.assertEqual(r4.memories_decayed, 0)
         self.assertEqual(r4.memories_expired, 0)
         self.assertEqual(r4.notes_expired, 0)
+
+        # 显式经由审批接口将 5 条 needs_approval 候选晋升为深层记忆，验证后续分批衰减与幂等
+        approved_cids = (
+            *r1.approval_required_ids,
+            *r2.approval_required_ids,
+            *r3.approval_required_ids,
+        )
+        self.assertEqual(len(approved_cids), 5)
+        for cid in approved_cids:
+            self.assertIsNotNone(self.living.promote_candidate_to_deep_memory(cid, now_ts=run_ts))
+
+        # 同时间戳下刚晋升记忆 0 重复写入
+        r_post_approve = run_sleep_consolidation_batch(self.living, now_ts=run_ts, batch_size=2)
+        self.assertEqual(r_post_approve.promoted_ids, ())
+        self.assertEqual(r_post_approve.memories_decayed, 0)
 
         all_active = self.living.get_active_deep_memories(sid, limit=10, now_ts=run_ts)
         self.assertEqual(len(all_active), 5)
@@ -282,8 +317,15 @@ class TestSleepConsolidation(unittest.TestCase):
         assert c_pending_tomb is not None
 
         first_batch = run_sleep_consolidation_batch(self.living, now_ts=promote_ts, batch_size=20)
-        self.assertEqual(len(first_batch.promoted_ids), 4)
-        del c_fragile, c_strong, c_hash_tomb, c_src_tomb
+        self.assertEqual(first_batch.promoted_ids, ())
+        self.assertEqual(
+            first_batch.approval_required_ids,
+            (c_fragile, c_strong, c_hash_tomb, c_src_tomb),
+        )
+        for cid in first_batch.approval_required_ids:
+            self.assertIsNotNone(
+                self.living.promote_candidate_to_deep_memory(cid, now_ts=promote_ts)
+            )
 
         mems_by_text = {
             m.content: m
@@ -346,6 +388,223 @@ class TestSleepConsolidation(unittest.TestCase):
         ).fetchone()
         assert note_row is not None
         self.assertEqual(str(note_row["status"]), "expired")
+
+    def test_cap_reached_defers_pending_without_losing_evidence_and_frees_on_approval(
+        self,
+    ) -> None:
+        dm_sid = "qq:dm:10001"
+        grp_sid = "qq:group:100001"
+        run_ts = self.t0 + 2 * DAY_SEC
+
+        cand_ids: list[int] = []
+        for idx in range(MAX_NEEDS_APPROVAL_CANDIDATES + 2):
+            sid = dm_sid if idx % 2 == 0 else grp_sid
+            cid = self._add_multi_evidence_candidate(
+                sid,
+                f"跨日达标候选-{idx}",
+                confidence=0.92,
+                base_ts=self.t0 + idx,
+            )
+            cand_ids.append(cid)
+
+        report = run_sleep_consolidation_batch(self.living, now_ts=run_ts, batch_size=30)
+        self.assertEqual(report.promoted_ids, ())
+        self.assertEqual(len(report.approval_required_ids), MAX_NEEDS_APPROVAL_CANDIDATES)
+        self.assertEqual(report.approval_deferred_by_cap, 2)
+
+        deferred_ids = cand_ids[-2:]
+        for did in deferred_ids:
+            row = self.living.get_candidate(did)
+            assert row is not None
+            self.assertEqual(row.status, "pending")
+            self.assertEqual(row.evidence_count, 2)
+            self.assertGreaterEqual(row.last_seen_at - row.first_seen_at, DAY_SEC)
+
+        # 主人审批通过 1 条后，下一轮巩固自动补位 1 条，仍严格不超过 20 且绝不自动晋升
+        self.assertIsNotNone(
+            self.living.promote_candidate_to_deep_memory(
+                report.approval_required_ids[0],
+                now_ts=run_ts + 5,
+            )
+        )
+        next_report = run_sleep_consolidation_batch(
+            self.living,
+            now_ts=run_ts + 10,
+            batch_size=30,
+        )
+        self.assertEqual(next_report.promoted_ids, ())
+        self.assertEqual(next_report.approval_required_ids, (deferred_ids[0],))
+        self.assertEqual(next_report.approval_deferred_by_cap, 1)
+        self.assertEqual(
+            len(self.living.list_needs_approval_candidates(limit=30, now_ts=run_ts + 10)),
+            MAX_NEEDS_APPROVAL_CANDIDATES,
+        )
+
+    def test_consolidation_cleans_needs_approval_and_blocks_external_media(self) -> None:
+        sid = "qq:group:100001"
+        move_ts = self.t0 + 2 * DAY_SEC
+
+        c_valid = self._add_multi_evidence_candidate(sid, "正常等待审批候选", confidence=0.90)
+        c_exp = self._add_multi_evidence_candidate(
+            sid,
+            "待审期间到期候选",
+            confidence=0.90,
+            expires_at=move_ts + 2 * DAY_SEC,
+        )
+        c_tomb = self._add_multi_evidence_candidate(sid, "待审期间被墓碑撤销候选", confidence=0.90)
+        c_ext = self._add_multi_evidence_candidate(
+            sid,
+            "外部媒体来源候选不得单独进待审",
+            confidence=0.90,
+        )
+        self.living.save_candidate_meta(
+            c_valid,
+            make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+            now_ts=self.t0,
+        )
+        self.living.save_candidate_meta(
+            c_exp,
+            make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+            now_ts=self.t0,
+        )
+        self.living.save_candidate_meta(
+            c_tomb,
+            make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+            now_ts=self.t0,
+        )
+        self.living.save_candidate_meta(
+            c_ext,
+            make_candidate_meta(CandidateSourceKind.EXTERNAL_MEDIA),
+            now_ts=self.t0,
+        )
+
+        # 首轮巩固：c_valid/c_exp/c_tomb 进入 needs_approval；external_media 保持 pending
+        r1 = run_sleep_consolidation_batch(self.living, now_ts=move_ts, batch_size=20)
+        self.assertEqual(r1.promoted_ids, ())
+        self.assertEqual(r1.approval_required_ids, (c_valid, c_exp, c_tomb))
+        ext_row = self.living.get_candidate(c_ext)
+        assert ext_row is not None
+        self.assertEqual(ext_row.status, "pending")
+        exp_row = self.living.get_candidate(c_exp)
+        valid_row = self.living.get_candidate(c_valid)
+        assert exp_row and valid_row
+        self.assertEqual(exp_row.expires_at, move_ts + 2 * DAY_SEC)
+        self.assertEqual(valid_row.expires_at, move_ts + NEEDS_APPROVAL_TTL_SECONDS)
+
+        # 注入 1 条非法公域会话的 needs_approval 脏行，并给 c_tomb 写墓碑
+        with self.store.db.lock, self.store.db.conn:
+            cursor = self.store.db.conn.execute(
+                """
+                INSERT INTO memory_candidates (
+                    session_id, subject_user_id, category, content,
+                    source_message_ids, source_memory_ids, evidence_count,
+                    first_seen_at, last_seen_at, confidence, affect_intensity,
+                    status, expires_at, created_at, updated_at
+                ) VALUES (
+                    'bilibili:thread:t_dirty_1', '', 'fact', '公域脏待审行',
+                    '[]', '[]', 2, ?, ?, 0.9, 0.0,
+                    'needs_approval', ?, ?, ?
+                )
+                """,
+                (self.t0, move_ts, move_ts + NEEDS_APPROVAL_TTL_SECONDS, move_ts, move_ts),
+            )
+            c_dirty_public = int(cursor.lastrowid or 0)
+        self.living.save_candidate_meta(
+            c_dirty_public,
+            make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+            now_ts=move_ts,
+        )
+        self.living.add_tombstone(
+            "manual_revoke",
+            "tomb-approval-1",
+            content_hash=compute_content_hash("待审期间被墓碑撤销候选"),
+            now_ts=move_ts + 100,
+        )
+
+        # 推进 3 天运行巩固：c_exp 过期、c_tomb 与 c_dirty_public 被拒绝、c_valid 仍留在 needs_approval（绝不自动晋升）
+        cleanup_ts = move_ts + 3 * DAY_SEC
+        r2 = run_sleep_consolidation_batch(self.living, now_ts=cleanup_ts, batch_size=20)
+        self.assertEqual(r2.promoted_ids, ())
+        self.assertEqual(r2.candidates_expired, 1)
+        self.assertEqual(r2.candidates_rejected, 2)
+
+        valid_after = self.living.get_candidate(c_valid)
+        exp_after = self.living.get_candidate(c_exp)
+        tomb_after = self.living.get_candidate(c_tomb)
+        dirty_after = self.living.get_candidate(c_dirty_public)
+        assert valid_after and exp_after and tomb_after and dirty_after
+        self.assertEqual(valid_after.status, "needs_approval")
+        self.assertEqual(exp_after.status, "expired")
+        self.assertEqual(tomb_after.status, "rejected")
+        self.assertEqual(dirty_after.status, "rejected")
+
+        # 终态元数据已回收，仅活跃候选元数据保留
+        meta_map = self.living.get_candidate_meta_map()
+        self.assertIn(c_valid, meta_map)
+        self.assertIn(c_ext, meta_map)
+        self.assertNotIn(c_exp, meta_map)
+        self.assertNotIn(c_tomb, meta_map)
+        self.assertNotIn(c_dirty_public, meta_map)
+
+    def test_cap_full_small_batch_size_bounds_deferred_work(self) -> None:
+        sid = "qq:dm:10001"
+        run_ts = self.t0 + 2 * DAY_SEC
+
+        # 先填满 20 条活跃 needs_approval
+        for idx in range(MAX_NEEDS_APPROVAL_CANDIDATES):
+            cid = self._add_multi_evidence_candidate(
+                sid,
+                f"已满额待审-{idx}",
+                confidence=0.90,
+                base_ts=self.t0 + idx,
+            )
+            self.assertEqual(self.living.mark_candidate_needs_approval(cid, now_ts=run_ts), "moved")
+
+        # 再插入 10 条达标 pending 候选
+        pending_ids = [
+            self._add_multi_evidence_candidate(
+                sid,
+                f"满额排队候选-{idx}",
+                confidence=0.90,
+                base_ts=self.t0 + 100 + idx,
+            )
+            for idx in range(10)
+        ]
+
+        mark_calls = 0
+        original_mark = self.living.mark_candidate_needs_approval
+
+        def counting_mark(
+            candidate_id: int,
+            *,
+            max_pending_approvals: int = MAX_NEEDS_APPROVAL_CANDIDATES,
+            approval_ttl_seconds: int = NEEDS_APPROVAL_TTL_SECONDS,
+            now_ts: int | None = None,
+        ) -> str:
+            nonlocal mark_calls
+            mark_calls += 1
+            return original_mark(
+                candidate_id,
+                max_pending_approvals=max_pending_approvals,
+                approval_ttl_seconds=approval_ttl_seconds,
+                now_ts=now_ts,
+            )
+
+        self.living.mark_candidate_needs_approval = counting_mark
+        try:
+            report = run_sleep_consolidation_batch(self.living, now_ts=run_ts, batch_size=3)
+        finally:
+            self.living.mark_candidate_needs_approval = original_mark
+
+        self.assertEqual(report.promoted_ids, ())
+        self.assertEqual(report.approval_required_ids, ())
+        self.assertEqual(report.approval_deferred_by_cap, 3)
+        self.assertEqual(mark_calls, 3)
+        for pid in pending_ids:
+            row = self.living.get_candidate(pid)
+            assert row is not None
+            self.assertEqual(row.status, "pending")
+            self.assertEqual(row.evidence_count, 2)
 
 
 if __name__ == "__main__":

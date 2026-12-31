@@ -2,10 +2,11 @@
 
 职责与边界：
 - 提供动态遗忘强化纯计算公式 `compute_retention_weight`；
-- 提供分批幂等小事务执行器 `run_sleep_consolidation_batch`，每轮以独立小事务结算候选晋升/过期/墓碑拒绝、
-  深层记忆权重衰减与墓碑联级失效、以及过期前瞻小纸条清理；
-- 需人工审批的候选（`needs_approval`）仅在数据库小事务提交后通过不可变 `ConsolidationReport` 返回给调用方，
-  绝不在事务内等待外部审批；
+- 提供分批幂等小事务执行器 `run_sleep_consolidation_batch`，每轮以独立小事务结算候选待审转入/过期/墓碑拒绝
+  （覆盖 `pending` 与 `needs_approval`）、深层记忆权重衰减与墓碑联级失效、以及过期前瞻小纸条清理；
+- 严格遵循单轨审批：休眠巩固绝不自动晋升 `deep_memories`，达标候选仅通过有界 `mark_candidate_needs_approval`
+  转入 `needs_approval` 队列（满额留 `pending` 且计数 `approval_deferred_by_cap`），并在事务提交后返回
+  不可变 `ConsolidationReport`；
 - 严禁导入隐式时钟、随机数或任何外设平台模块；
 - 对外入口：`H0_DAYS`、`RECALL_BETA`、`AFFECT_GAMMA`、`EXPIRE_WEIGHT_THRESHOLD`、
   `DEFAULT_CONSOLIDATION_BATCH_SIZE`、`ConsolidationReport`、`compute_retention_weight`、
@@ -18,7 +19,11 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from core.memory.living_memory_store import compute_content_hash, is_writable_private_session
+from core.memory.living_memory_store import (
+    CandidateSourceKind,
+    compute_content_hash,
+    is_writable_private_session,
+)
 
 if TYPE_CHECKING:
     from core.memory.living_memory_store import (
@@ -35,7 +40,6 @@ EXPIRE_WEIGHT_THRESHOLD: float = 0.05
 MIN_PROMOTION_EVIDENCE_COUNT: int = 2
 MIN_PROMOTION_SPAN_SECONDS: int = 86400
 MIN_PROMOTION_CONFIDENCE: float = 0.75
-AUTO_PROMOTE_CONFIDENCE: float = 0.85
 SENSITIVE_CANDIDATE_CATEGORY: str = "owner_sensitive"
 DEFAULT_CONSOLIDATION_BATCH_SIZE: int = 20
 
@@ -55,6 +59,7 @@ class ConsolidationReport:
     memories_expired: int = 0
     memories_revoked_by_tombstone: int = 0
     notes_expired: int = 0
+    approval_deferred_by_cap: int = 0
 
 
 def compute_retention_weight(
@@ -140,17 +145,18 @@ def run_sleep_consolidation_batch(
     eff_batch = batch_size
 
     candidates_scanned = 0
-    promoted_ids: list[int] = []
     approval_required_ids: list[int] = []
     candidates_rejected = 0
     candidates_expired = 0
+    approval_deferred_by_cap = 0
 
-    # 1. 候选记忆分批结算（单条玩笑/同日单证据保留 pending，但不会饿死后续可结算候选）
+    # 1. 候选记忆分批结算（同步扫描 needs_approval + pending；严禁自动晋升深层记忆）
+    candidate_meta_map = living_repo.get_candidate_meta_map()
     seen_candidate_ids: set[int] = set()
     candidate_actions = 0
     fetch_window = eff_batch
     while candidate_actions < eff_batch:
-        fetched = living_repo.list_pending_candidates(limit=fetch_window)
+        fetched = living_repo.list_consolidation_candidates(limit=fetch_window)
         new_items = [item for item in fetched if item.id not in seen_candidate_ids]
         if not new_items:
             break
@@ -178,34 +184,36 @@ def run_sleep_consolidation_batch(
                     candidate_actions += 1
                 continue
 
+            # 已在 needs_approval 队列中的有效候选仅做 TTL/墓碑/非私域巡检，绝不自动晋升
+            if candidate.status == "needs_approval":
+                continue
+
+            meta = candidate_meta_map.get(candidate.id)
+            if meta is not None and meta.source_kind == CandidateSourceKind.EXTERNAL_MEDIA:
+                continue
+
             span_seconds = candidate.last_seen_at - candidate.first_seen_at
             if (
                 candidate.evidence_count >= MIN_PROMOTION_EVIDENCE_COUNT
                 and span_seconds >= MIN_PROMOTION_SPAN_SECONDS
                 and candidate.confidence >= MIN_PROMOTION_CONFIDENCE
             ):
-                if (
-                    candidate.category == SENSITIVE_CANDIDATE_CATEGORY
-                    or candidate.confidence < AUTO_PROMOTE_CONFIDENCE
-                ):
-                    if living_repo.update_candidate_status(
-                        candidate.id,
-                        "needs_approval",
-                        now_ts=ts,
-                    ):
-                        approval_required_ids.append(candidate.id)
-                        candidate_actions += 1
-                else:
-                    deep_id = living_repo.promote_candidate_to_deep_memory(
-                        candidate.id,
-                        now_ts=ts,
-                    )
-                    if deep_id is not None:
-                        promoted_ids.append(deep_id)
-                        candidate_actions += 1
-                    else:
-                        candidates_rejected += 1
-                        candidate_actions += 1
+                outcome = living_repo.mark_candidate_needs_approval(
+                    candidate.id,
+                    now_ts=ts,
+                )
+                if outcome == "moved":
+                    approval_required_ids.append(candidate.id)
+                    candidate_actions += 1
+                elif outcome == "cap_reached":
+                    approval_deferred_by_cap += 1
+                    candidate_actions += 1
+                elif outcome == "expired":
+                    candidates_expired += 1
+                    candidate_actions += 1
+                elif outcome == "rejected":
+                    candidates_rejected += 1
+                    candidate_actions += 1
 
         if len(fetched) < fetch_window or candidate_actions >= eff_batch:
             break
@@ -311,7 +319,7 @@ def run_sleep_consolidation_batch(
 
     return ConsolidationReport(
         candidates_scanned=candidates_scanned,
-        promoted_ids=tuple(promoted_ids),
+        promoted_ids=(),
         approval_required_ids=tuple(approval_required_ids),
         candidates_rejected=candidates_rejected,
         candidates_expired=candidates_expired,
@@ -319,4 +327,5 @@ def run_sleep_consolidation_batch(
         memories_expired=memories_expired,
         memories_revoked_by_tombstone=memories_revoked_by_tombstone,
         notes_expired=notes_expired,
+        approval_deferred_by_cap=approval_deferred_by_cap,
     )

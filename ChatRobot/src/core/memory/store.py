@@ -45,9 +45,9 @@ class MemoryStore:
         self.interests = InterestRepository(self.db)
         self.identity_links = IdentityLinkRepository(self.db)
         self.runtime_state = RuntimeStateRepository(self.db)
-        self.living = LivingMemoryRepository(self.db)
-        self.token_budget = TokenBudgetRepository(self.db)
         self.scheduler_state = SchedulerStateRepository(self.db)
+        self.living = LivingMemoryRepository(self.db, scheduler_state=self.scheduler_state)
+        self.token_budget = TokenBudgetRepository(self.db)
 
     def close(self) -> None:
         self.db.close()

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 
 import tests  # noqa: F401
 from core.memory import (
+    MAX_PAYLOAD_JSON_BYTES,
     DeepMemory,
     LivingMemoryRepository,
     MemoryCandidate,
@@ -16,6 +19,16 @@ from core.memory import (
     ProspectiveNote,
     RelationState,
     compute_content_hash,
+)
+from core.memory.living_memory_store import (
+    CANDIDATE_META_STATE_KEY,
+    CANDIDATE_SOURCE_CONFIDENCE_CAPS,
+    MAX_NEEDS_APPROVAL_CANDIDATES,
+    NEEDS_APPROVAL_TTL_SECONDS,
+    CandidateConflictStatus,
+    CandidateMeta,
+    CandidateSourceKind,
+    make_candidate_meta,
 )
 
 DAY_SEC = 86400
@@ -460,6 +473,467 @@ class TestLivingMemoryStore(unittest.TestCase):
         self.assertTrue(self.living.update_prospective_note_status(nid, "expired", now_ts=t0 + 7))
         with self.assertRaises(ValueError):
             self.living.update_prospective_note_status(nid, "bad_status", now_ts=t0 + 8)
+
+    def test_frozen_constants_enums_and_candidate_meta_validation(self) -> None:
+        self.assertEqual(MAX_NEEDS_APPROVAL_CANDIDATES, 20)
+        self.assertEqual(NEEDS_APPROVAL_TTL_SECONDS, 7 * DAY_SEC)
+        self.assertEqual(CANDIDATE_META_STATE_KEY, "cognitive:memory_candidate_meta")
+        self.assertAlmostEqual(
+            CANDIDATE_SOURCE_CONFIDENCE_CAPS[CandidateSourceKind.USER_EXPLICIT], 0.85, places=6
+        )
+        self.assertAlmostEqual(
+            CANDIDATE_SOURCE_CONFIDENCE_CAPS[CandidateSourceKind.INFERRED], 0.72, places=6
+        )
+        self.assertAlmostEqual(
+            CANDIDATE_SOURCE_CONFIDENCE_CAPS[CandidateSourceKind.SUMMARY], 0.70, places=6
+        )
+        self.assertAlmostEqual(
+            CANDIDATE_SOURCE_CONFIDENCE_CAPS[CandidateSourceKind.EXTERNAL_MEDIA], 0.55, places=6
+        )
+
+        clamped = CandidateMeta(
+            source_kind=CandidateSourceKind.EXTERNAL_MEDIA,
+            confidence_cap=0.99,
+            conflict_status=CandidateConflictStatus.POTENTIAL_CONFLICT,
+            conflict_target_ids=(12, 12, -1, 0, 34),
+        )
+        self.assertAlmostEqual(clamped.confidence_cap, 0.55, places=6)
+        self.assertEqual(clamped.conflict_target_ids, (12, 34))
+
+        explicit_meta = make_candidate_meta(CandidateSourceKind.USER_EXPLICIT)
+        self.assertEqual(explicit_meta.source_kind, CandidateSourceKind.USER_EXPLICIT)
+        self.assertAlmostEqual(explicit_meta.confidence_cap, 0.85, places=6)
+
+        with self.assertRaises(ValueError):
+            CandidateMeta(confidence_cap=float("nan"))
+
+    def test_bounded_needs_approval_queue_non_extending_ttl_and_lazy_expiry(self) -> None:
+        t0 = 1_770_400_000
+        dm_sid = "qq:dm:10001"
+        grp_sid = "qq:group:100001"
+
+        # 1) 不延长已有更早过期时间，且将更晚过期时间收敛至 7 天
+        c_early = self.living.upsert_memory_candidate(
+            dm_sid,
+            "提前过期的待审候选",
+            expires_at=t0 + 2 * DAY_SEC,
+            now_ts=t0,
+        )
+        c_late = self.living.upsert_memory_candidate(
+            grp_sid,
+            "超长过期收敛为七天的待审候选",
+            expires_at=t0 + 30 * DAY_SEC,
+            now_ts=t0,
+        )
+        c_none = self.living.upsert_memory_candidate(
+            dm_sid,
+            "无默认过期时间的待审候选",
+            expires_at=None,
+            now_ts=t0,
+        )
+        assert c_early and c_late and c_none
+
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_early, now_ts=t0), "moved")
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_late, now_ts=t0), "moved")
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_none, now_ts=t0), "moved")
+
+        early_row = self.living.get_candidate(c_early)
+        late_row = self.living.get_candidate(c_late)
+        none_row = self.living.get_candidate(c_none)
+        assert early_row and late_row and none_row
+        self.assertEqual(early_row.expires_at, t0 + 2 * DAY_SEC)
+        self.assertEqual(late_row.expires_at, t0 + NEEDS_APPROVAL_TTL_SECONDS)
+        self.assertEqual(none_row.expires_at, t0 + NEEDS_APPROVAL_TTL_SECONDS)
+
+        # 2) 填满全局上限 20 条（跨多个私域会话共享上限）
+        for idx in range(17):
+            sid = dm_sid if idx % 2 == 0 else grp_sid
+            cid = self.living.upsert_memory_candidate(sid, f"待审占槽候选-{idx}", now_ts=t0 + idx)
+            assert cid is not None
+            self.assertEqual(
+                self.living.mark_candidate_needs_approval(cid, now_ts=t0 + 100),
+                "moved",
+            )
+
+        self.assertEqual(
+            len(self.living.list_needs_approval_candidates(limit=30, now_ts=t0 + 100)),
+            MAX_NEEDS_APPROVAL_CANDIDATES,
+        )
+
+        # 3) 第 21 条满额拦截：保持 pending 且不改写 evidence_count / first_seen_at / last_seen_at
+        c_overflow = self.living.upsert_memory_candidate(
+            dm_sid,
+            "满额滞留候选",
+            source_message_ids=[1],
+            now_ts=t0,
+        )
+        assert c_overflow is not None
+        self.living.upsert_memory_candidate(
+            dm_sid,
+            "满额滞留候选",
+            source_message_ids=[2],
+            now_ts=t0 + DAY_SEC,
+        )
+        before_overflow = self.living.get_candidate(c_overflow)
+        assert before_overflow is not None
+        self.assertEqual(
+            self.living.mark_candidate_needs_approval(c_overflow, now_ts=t0 + DAY_SEC + 10),
+            "cap_reached",
+        )
+        after_overflow = self.living.get_candidate(c_overflow)
+        assert after_overflow is not None
+        self.assertEqual(after_overflow.status, "pending")
+        self.assertEqual(after_overflow.evidence_count, before_overflow.evidence_count)
+        self.assertEqual(after_overflow.first_seen_at, before_overflow.first_seen_at)
+        self.assertEqual(after_overflow.last_seen_at, before_overflow.last_seen_at)
+        self.assertEqual(after_overflow.updated_at, before_overflow.updated_at)
+
+        # 4) c_early 到期后，mark_candidate_needs_approval 惰性清理并释放名额给 c_overflow
+        self.living.save_candidate_meta(
+            c_early,
+            make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+            now_ts=t0 + 100,
+        )
+        self.assertEqual(
+            self.living.mark_candidate_needs_approval(c_overflow, now_ts=t0 + 2 * DAY_SEC + 1),
+            "moved",
+        )
+        early_expired = self.living.get_candidate(c_early)
+        assert early_expired is not None
+        self.assertEqual(early_expired.status, "expired")
+        self.assertNotIn(c_early, self.living.get_candidate_meta_map())
+
+        # 5) 边界返回：已转待审/不存在返回 not_eligible，过期返回 expired，墓碑返回 rejected
+        self.assertEqual(
+            self.living.mark_candidate_needs_approval(c_overflow, now_ts=t0 + 2 * DAY_SEC + 2),
+            "not_eligible",
+        )
+        self.assertEqual(
+            self.living.mark_candidate_needs_approval(999999, now_ts=t0 + 2 * DAY_SEC + 2),
+            "not_eligible",
+        )
+        c_exp = self.living.upsert_memory_candidate(
+            dm_sid,
+            "已超时候选",
+            expires_at=t0 + 2 * DAY_SEC,
+            now_ts=t0,
+        )
+        assert c_exp is not None
+        self.assertEqual(
+            self.living.mark_candidate_needs_approval(c_exp, now_ts=t0 + 2 * DAY_SEC + 5),
+            "expired",
+        )
+        c_tomb = self.living.upsert_memory_candidate(dm_sid, "墓碑拦截候选", now_ts=t0)
+        assert c_tomb is not None
+        self.living.add_tombstone(
+            "memory_candidates",
+            str(c_tomb),
+            content_hash=compute_content_hash("墓碑拦截候选"),
+            now_ts=t0 + 10,
+        )
+        self.assertEqual(
+            self.living.mark_candidate_needs_approval(c_tomb, now_ts=t0 + 2 * DAY_SEC + 5),
+            "rejected",
+        )
+
+    def test_reject_candidate_promote_needs_approval_and_list_ordering(self) -> None:
+        sid = "qq:dm:10001"
+        t0 = 1_770_500_000
+
+        c_pend = self.living.upsert_memory_candidate(sid, "普通待巩固候选", now_ts=t0)
+        c_appr = self.living.upsert_memory_candidate(sid, "即将审批通过候选", now_ts=t0 + 1)
+        c_rej = self.living.upsert_memory_candidate(sid, "即将审批拒绝候选", now_ts=t0 + 2)
+        assert c_pend and c_appr and c_rej
+
+        self.living.save_candidate_meta(
+            c_appr,
+            make_candidate_meta(
+                CandidateSourceKind.USER_EXPLICIT,
+                conflict_status=CandidateConflictStatus.POTENTIAL_CONFLICT,
+                conflict_target_ids=(7,),
+            ),
+            now_ts=t0 + 5,
+        )
+        self.living.save_candidate_meta(
+            c_rej,
+            make_candidate_meta(CandidateSourceKind.INFERRED),
+            now_ts=t0 + 5,
+        )
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_appr, now_ts=t0 + 10), "moved")
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_rej, now_ts=t0 + 10), "moved")
+
+        # list_pending_candidates 保持只返回 pending，list_consolidation_candidates 先审后待
+        self.assertEqual([c.id for c in self.living.list_pending_candidates(limit=10)], [c_pend])
+        self.assertEqual(
+            [c.id for c in self.living.list_consolidation_candidates(limit=10)],
+            [c_appr, c_rej, c_pend],
+        )
+
+        # reject_candidate 同事务写墓碑 + 回收元数据 + 幂等防复活
+        self.assertEqual(
+            self.living.reject_candidate(
+                c_rej,
+                write_tombstone=True,
+                deleted_by="owner_command",
+                reason="owner_rejected",
+                now_ts=t0 + 20,
+            ),
+            "rejected",
+        )
+        self.assertEqual(
+            self.living.reject_candidate(c_rej, now_ts=t0 + 21),
+            "already_rejected",
+        )
+        self.assertEqual(self.living.reject_candidate(888888, now_ts=t0 + 21), "not_found")
+        self.assertNotIn(c_rej, self.living.get_candidate_meta_map())
+        self.assertTrue(
+            self.living.is_tombstoned(
+                target_table="memory_candidates",
+                target_id=str(c_rej),
+                content_hash=compute_content_hash("即将审批拒绝候选"),
+            )
+        )
+        # 墓碑条数仅 1 条（重复拒绝不重复写墓碑）
+        tomb_cnt = int(
+            self.store.db.conn.execute(
+                "SELECT COUNT(*) FROM memory_tombstones WHERE target_table = 'memory_candidates' AND target_id = ?",
+                (str(c_rej),),
+            ).fetchone()[0]
+        )
+        self.assertEqual(tomb_cnt, 1)
+        # 同内容再次入队被墓碑拦截
+        self.assertIsNone(
+            self.living.upsert_memory_candidate(sid, "即将审批拒绝候选", now_ts=t0 + 30)
+        )
+
+        # promote_candidate_to_deep_memory 从 needs_approval 晋升时，deep_memory.expires_at 为 None 且回收元数据
+        deep_id = self.living.promote_candidate_to_deep_memory(c_appr, now_ts=t0 + 25)
+        self.assertIsNotNone(deep_id)
+        self.assertEqual(self.living.reject_candidate(c_appr, now_ts=t0 + 26), "already_promoted")
+        self.assertNotIn(c_appr, self.living.get_candidate_meta_map())
+        active_deep = self.living.get_active_deep_memories(sid, now_ts=t0 + 30 * DAY_SEC)
+        self.assertEqual(len(active_deep), 1)
+        self.assertEqual(active_deep[0].id, deep_id)
+        self.assertIsNone(active_deep[0].expires_at)
+
+    def test_candidate_meta_redaction_budget_eviction_and_graceful_fallback(self) -> None:
+        sid = "qq:dm:10001"
+        t0 = 1_770_600_000
+
+        # 缺失键安全回退默认枚举，standalone LivingMemoryRepository(db) 同样可用
+        standalone = LivingMemoryRepository(self.store.db)
+        fallback = standalone.get_candidate_meta(12345)
+        self.assertEqual(fallback.source_kind, CandidateSourceKind.INFERRED)
+        self.assertAlmostEqual(fallback.confidence_cap, 0.72, places=6)
+        self.assertEqual(fallback.conflict_status, CandidateConflictStatus.NONE)
+        self.assertEqual(fallback.conflict_target_ids, ())
+
+        # 构造 5 条 needs_approval + 120 条 pending 候选并全部写入元数据，触发 <=8192 字节裁剪
+        approval_ids: list[int] = []
+        for idx in range(5):
+            cid = self.living.upsert_memory_candidate(
+                sid,
+                f"秘密正文_绝不写入元数据_审批_{idx}_qq:user:99999",
+                now_ts=t0 + idx,
+            )
+            assert cid is not None
+            self.assertEqual(
+                self.living.mark_candidate_needs_approval(cid, now_ts=t0 + 10), "moved"
+            )
+            self.assertTrue(
+                self.living.save_candidate_meta(
+                    cid,
+                    make_candidate_meta(
+                        CandidateSourceKind.USER_EXPLICIT,
+                        conflict_status=CandidateConflictStatus.POTENTIAL_CONFLICT,
+                        conflict_target_ids=(1, 2, 3, 4),
+                    ),
+                    now_ts=t0 + 10,
+                )
+            )
+            approval_ids.append(cid)
+
+        for idx in range(120):
+            cid = self.living.upsert_memory_candidate(
+                sid,
+                f"秘密正文_绝不写入元数据_待定_{idx}_qq:user:88888",
+                now_ts=t0 + 20 + idx,
+            )
+            assert cid is not None
+            self.assertTrue(
+                self.living.save_candidate_meta(
+                    cid,
+                    make_candidate_meta(
+                        CandidateSourceKind.INFERRED,
+                        conflict_status=CandidateConflictStatus.POTENTIAL_CONFLICT,
+                        conflict_target_ids=(10, 20, 30, 40, 50),
+                    ),
+                    now_ts=t0 + 20 + idx,
+                )
+            )
+
+        record = self.store.scheduler_state.get_state(CANDIDATE_META_STATE_KEY)
+        self.assertIsNotNone(record)
+        assert record is not None
+        raw_json = json.dumps(record.payload, ensure_ascii=False, separators=(",", ":"))
+        self.assertLessEqual(len(raw_json.encode("utf-8")), MAX_PAYLOAD_JSON_BYTES)
+        # 严禁泄漏正文或用户 ID
+        self.assertNotIn("秘密正文", raw_json)
+        self.assertNotIn("99999", raw_json)
+        self.assertNotIn("88888", raw_json)
+        # 优先保留全部 needs_approval 条目，驱逐最旧 pending 条目
+        stored_map = self.living.get_candidate_meta_map()
+        for aid in approval_ids:
+            self.assertIn(aid, stored_map)
+        self.assertLess(len(stored_map), 125)
+
+        # 写/读失败静默降级不阻断主流程
+        class _BrokenSchedulerState:
+            def get_payload(self, _key: str) -> dict[str, Any] | None:
+                raise RuntimeError("synthetic read failure")
+
+            def save_state(self, _key: str, _payload: Any, *, now_ts: int | None = None) -> Any:
+                del now_ts
+                raise RuntimeError("synthetic write failure")
+
+        degraded_repo = LivingMemoryRepository(
+            self.store.db,
+            scheduler_state=cast(Any, _BrokenSchedulerState()),
+        )
+        self.assertFalse(
+            degraded_repo.save_candidate_meta(
+                approval_ids[0],
+                make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+                now_ts=t0 + 500,
+            )
+        )
+        self.assertEqual(
+            degraded_repo.get_candidate_meta(approval_ids[0]).source_kind,
+            CandidateSourceKind.INFERRED,
+        )
+        self.assertEqual(degraded_repo.prune_candidate_meta([approval_ids[0]], now_ts=t0 + 500), 0)
+
+    def test_empty_content_hash_tombstone_never_matches_unrelated_rows(self) -> None:
+        t0 = 1_770_700_000
+        self.living.add_tombstone(
+            "prospective_notes",
+            "404",
+            content_hash="",
+            reason="id_only_tombstone",
+            now_ts=t0,
+        )
+        self.assertFalse(self.living.is_tombstoned(content_hash=""))
+        self.assertFalse(self.living.is_tombstoned(content_hash="   "))
+        self.assertFalse(
+            self.living.is_tombstoned(
+                target_table="memory_candidates",
+                target_id="404",
+                content_hash="",
+            )
+        )
+        self.assertTrue(
+            self.living.is_tombstoned(target_table="prospective_notes", target_id="404")
+        )
+
+    def test_promote_needs_approval_expiry_preservation_and_expired_rejection(self) -> None:
+        sid = "qq:dm:10001"
+        t0 = 1_770_800_000
+        shorter_exp = t0 + 2 * DAY_SEC
+
+        c_short = self.living.upsert_memory_candidate(
+            sid,
+            "带显式较短过期时间的待审候选",
+            expires_at=shorter_exp,
+            now_ts=t0,
+        )
+        c_queue_ttl = self.living.upsert_memory_candidate(
+            sid,
+            "仅带队列七天过期时间的待审候选",
+            expires_at=None,
+            now_ts=t0,
+        )
+        c_expired = self.living.upsert_memory_candidate(
+            sid,
+            "晋升时已过期的待审候选",
+            expires_at=t0 + DAY_SEC,
+            now_ts=t0,
+        )
+        assert c_short and c_queue_ttl and c_expired
+
+        for cid in (c_short, c_queue_ttl, c_expired):
+            self.living.save_candidate_meta(
+                cid,
+                make_candidate_meta(CandidateSourceKind.USER_EXPLICIT),
+                now_ts=t0,
+            )
+            self.assertEqual(self.living.mark_candidate_needs_approval(cid, now_ts=t0), "moved")
+
+        # 1) 显式较短过期时间在晋升为深层记忆时被保留
+        dm_short = self.living.promote_candidate_to_deep_memory(c_short, now_ts=t0 + 100)
+        self.assertIsNotNone(dm_short)
+        # 2) 仅由队列写入的 7 天 TTL 在晋升时清空为 None，交由遗忘曲线代谢
+        dm_queue = self.living.promote_candidate_to_deep_memory(c_queue_ttl, now_ts=t0 + 100)
+        self.assertIsNotNone(dm_queue)
+
+        active = {
+            m.id: m for m in self.living.get_active_deep_memories(sid, limit=10, now_ts=t0 + 200)
+        }
+        assert dm_short is not None and dm_queue is not None
+        self.assertEqual(active[dm_short].expires_at, shorter_exp)
+        self.assertIsNone(active[dm_queue].expires_at)
+
+        # 3) 晋升已过期 needs_approval 候选：返回 None、置为 expired、0 新增 deep_memories、回收元数据
+        deep_count_before = self._table_count("deep_memories")
+        self.assertIsNone(
+            self.living.promote_candidate_to_deep_memory(c_expired, now_ts=t0 + DAY_SEC + 1)
+        )
+        self.assertEqual(self._table_count("deep_memories"), deep_count_before)
+        expired_row = self.living.get_candidate(c_expired)
+        assert expired_row is not None
+        self.assertEqual(expired_row.status, "expired")
+        self.assertNotIn(c_expired, self.living.get_candidate_meta_map())
+
+    def test_list_needs_approval_filters_non_private_and_tombstoned_source_ids(self) -> None:
+        sid = "qq:dm:10001"
+        t0 = 1_770_900_000
+
+        c_ok = self.living.upsert_memory_candidate(sid, "正常可见待审候选", now_ts=t0)
+        c_src_tomb = self.living.upsert_memory_candidate(
+            sid,
+            "源记忆已入墓碑的待审候选",
+            source_memory_ids=[555],
+            now_ts=t0,
+        )
+        assert c_ok and c_src_tomb
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_ok, now_ts=t0), "moved")
+        self.assertEqual(self.living.mark_candidate_needs_approval(c_src_tomb, now_ts=t0), "moved")
+
+        # 注入 1 条非法公域会话的 needs_approval 脏行，并给 source_memory_id=555 写入墓碑
+        with self.store.db.lock, self.store.db.conn:
+            self.store.db.conn.execute(
+                """
+                INSERT INTO memory_candidates (
+                    session_id, subject_user_id, category, content,
+                    source_message_ids, source_memory_ids, evidence_count,
+                    first_seen_at, last_seen_at, confidence, affect_intensity,
+                    status, expires_at, created_at, updated_at
+                ) VALUES (
+                    'bilibili:thread:t_dirty_list', '', 'fact', '公域非法待审行',
+                    '[]', '[]', 2, ?, ?, 0.9, 0.0,
+                    'needs_approval', ?, ?, ?
+                )
+                """,
+                (t0, t0, t0 + NEEDS_APPROVAL_TTL_SECONDS, t0, t0),
+            )
+        self.living.add_tombstone("owner_memories", "555", now_ts=t0 + 10)
+
+        for lazy_flag in (True, False):
+            visible = self.living.list_needs_approval_candidates(
+                limit=20,
+                now_ts=t0 + 20,
+                lazy_expire=lazy_flag,
+            )
+            self.assertEqual([c.id for c in visible], [c_ok])
 
 
 if __name__ == "__main__":

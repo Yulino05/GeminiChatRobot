@@ -250,12 +250,20 @@ class TestPrivacyMemoryIntegration(unittest.TestCase):
                             [],
                         )
 
-                        # 凌晨 03:30 休眠时段：LearningScheduler 自动先 advance_time 并执行 P1 休眠分批巩固
+                        # 凌晨 03:30 休眠时段：LearningScheduler 自动先 advance_time 并执行 P1 休眠分批巩固（单轨转入待审）
                         sleep_ts = int(datetime(2026, 12, 28, 3, 30).timestamp())
                         sleep_tick = await brain.run_learning_tick(now_ts=sleep_ts)
                         cons_report = sleep_tick["sleep_consolidation"]
                         self.assertIsNotNone(cons_report)
-                        self.assertEqual(len(cons_report.promoted_ids), 3)
+                        self.assertEqual(cons_report.promoted_ids, ())
+                        self.assertEqual(len(cons_report.approval_required_ids), 3)
+                        for cid in cons_report.approval_required_ids:
+                            self.assertIsNotNone(
+                                brain.memory.living.promote_candidate_to_deep_memory(
+                                    cid,
+                                    now_ts=sleep_ts,
+                                )
+                            )
 
                         grp_mems = brain.memory.living.get_active_deep_memories(
                             grp_sid, now_ts=sleep_ts
@@ -269,7 +277,7 @@ class TestPrivacyMemoryIntegration(unittest.TestCase):
                         # 模拟巩固异常时静默降级不崩溃
                         with patch.object(
                             brain.memory.living,
-                            "list_pending_candidates",
+                            "list_consolidation_candidates",
                             side_effect=RuntimeError("synthetic db busy"),
                         ):
                             degraded_tick = await brain.run_learning_tick(now_ts=sleep_ts + 60)
