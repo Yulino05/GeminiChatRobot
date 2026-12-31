@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 9`），无需手动导入 `.sql` 文件。
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库 `memory.db` 严格维持 **`schema_version = 9`**，v0.7.4 零主库 DDL 迁移），无需手动导入 `.sql` 文件。
 >
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
@@ -194,7 +194,10 @@ CREATE TABLE IF NOT EXISTS scheduler_runtime_state (
 
 ## 四、本地 RAG 向量库：`runtime/knowledge.db`
 
-建表源码位置：`ChatRobot/src/core/knowledge/store.py`（自动按 `ChatRobot/knowledge/` 下 `.md` / `.txt` / `.pdf` 文档增量计算 SHA-256 与向量）。
+建表源码位置：`ChatRobot/src/core/knowledge/store.py`（自动按 `ChatRobot/knowledge/` 下 `.md` / `.txt` / `.pdf` 文档增量计算 SHA-256 与向量；独立于主记忆库 `memory.db`，主库维持 `schema_version = 9` 不变）。
+
+- **向量提供方优先级（v0.7.4）**：本地 Embedding（`bge-small-zh`，512 维）启用且校验可用时优先 0-Token 本地向量化；不可用时自动回退云端 `llm.embed_texts`（默认 768 维）或纯离线关键词检索。
+- **`kb_index_meta` 与 staging 原子切换（v0.7.4）**：幂等新增 `kb_index_meta` 表记录 `embedding_signature`（如 `local:bge-small-zh-v1.5-int8:512` / `cloud:<model>:768` / `lexical:none:0`）与 `index_state`（`ready` / `rebuilding`）。当检测到签名/维度变更或上次重建遗留 `rebuilding` 时，`sync_index()` 先将全量切片与新维度向量写入临时表 `kb_files_staging` / `kb_chunks_staging`，全部完成后在**单个 SQLite 事务内原子替换**正式表并写入新签名与 `ready`；若中途失败或中断则丢弃 staging 表并完整保留既有可读索引，杜绝混合维度与空表窗口。
 
 ```sql
 CREATE TABLE IF NOT EXISTS kb_files (
@@ -215,14 +218,21 @@ CREATE TABLE IF NOT EXISTS kb_chunks (
 
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_path
     ON kb_chunks (rel_path);
+
+CREATE TABLE IF NOT EXISTS kb_index_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);
 ```
 
 ---
 
 ## 五、其他运行时持久化文件（`ChatRobot/runtime/`）
 
-以下文件均自动创建并已加入 `.gitignore`：
+以下文件/目录均位于运行期目录并已加入 `.gitignore`（不随 Git 提交个人数据或大模型权重）：
 - `bot.lock`：OS 级单实例进程锁，防止误双开重复回复。
 - `bili_credentials.json`：B 站独立小号登录凭证（JSON，由 `tools/bili_login.py` 原子写入或手动配置）。
 - `bili_processed.json`：外设跨重启已处理事件防重表（JSON，由 `adapters/common/dedup.py` 维护，默认保留最近 10,000 条）。
+- `models/<plugin_id>/`（**v0.7.4 可选本地轻量感知模型目录**，默认由 `LOCAL_MODELS_DIR=runtime/models` 指向）：存放 `bge_small_zh/` 与 `rapidocr_ppocrv4/` 权重文件及 `meta.json`（`schema_version = 1`）安全清单；运行时绝不自动联网下载，须通过 `manifest.py` 资源上限、防路径穿越及逐文件 SHA-256 校验（可用 `python tools/dev_cli.py verify-models` 离线核验）。
+- `cache/sticker_ocr_index.json`（**v0.7.4 表情包 OCR 配文侧车缓存**）：由 `StickerOcrCache` 按表情包相对 POSIX 路径 + 文件 SHA-256 增量维护（含 `schema_version`、`ocr_model_version` 与 `items`），通过进程内 `threading.Lock` 串行协调与 `tempfile + fsync + os.replace` 原子写盘；绝不修改 `stickers/` 原始图片、绝不写入私域对话文本或向量，损坏时安全忽略并重建为空表。
 - `telemetry/`（默认关闭不创建）：启用 `ENABLE_INTERACTION_TELEMETRY=true` 后按 UTC 日期分片保存脱敏标量遥测 `telemetry_YYYY-MM-DD.jsonl` 与本地随机盐 `.salt`（按 `TELEMETRY_TTL_DAYS` 自动清理）。

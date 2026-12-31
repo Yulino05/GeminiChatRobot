@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.3 基线）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.4 待签收）
 
-> **统计基线**：`v0.7.3` 正式发布基线（schema 维持 `v9` 不变，675 项离线单测全通过，全仓 `mypy src` 127 源文件 0 错误）
+> **统计基线**：`v0.7.4` 本地轻量感知两件套可选插件收口（**待签收**；主库 schema 严格维持 **`v9` 不变**，752 项离线单测全通过，全仓 `mypy src` 134 源文件 0 错误）
 >
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
@@ -8,7 +8,7 @@
 
 ## 一、运行期进程与主线程拓扑
 
-MUAI 业务本体（`ChatRobot/src/main.py`）采用 **单进程 + 主线程 `asyncio` 单事件循环** 架构；仅在受管模式下起 1 条极轻量守护线程监听 `stdin` 停机信号，将重磁盘/CPU 操作通过 `asyncio.to_thread` 下沉到默认线程池，外围运维与协议端均以独立进程通过本机回环（`127.0.0.1`）解耦通信。
+MUAI 业务本体（`ChatRobot/src/main.py`）采用 **单进程 + 主线程 `asyncio` 单事件循环** 架构；仅在受管模式下起 1 条极轻量守护线程监听 `stdin` 停机信号，将重磁盘/CPU 操作通过 `asyncio.to_thread` 下沉到默认线程池；当开启可选本地轻量感知插件（`ENABLE_LOCAL_PERCEPTION=true`）时，在首次推理时**懒创建** 1 条专用受控单 worker 推理线程 `muai-local-onnx`（ONNX `1–2` CPU 线程硬限、有界在途上限、超时取消令牌、熔断与空闲自动卸载），默认关闭时 0 线程、0 MB 额外内存。外围运维与协议端均以独立进程通过本机回环（`127.0.0.1`）解耦通信。
 
 ```mermaid
 flowchart TB
@@ -27,13 +27,15 @@ flowchart TB
       BILI["BilibiliAdapter\n(只读/评论轮询，仅依赖 AdapterHostPort)"]
       BRAIN["BotBrain + RuntimeContext + core/wiring.py\n(入站编排 / 会话锁 / 组合根装配)"]
       PIPE["TriggerPolicy + ReplyPipeline\n(四段认知管线: PerceptionFrame -> CognitionSnapshot\n-> 纯函数 ExpressionPlanner -> Gate 2 + PublishGate)"]
-      SCHED["LearningScheduler\n(心跳 / 主动分享 / 反思 / 巩固 / 浏览 / 跨重启恢复)"]
+      SCHED["LearningScheduler\n(心跳 / 主动分享 / 反思 / 巩固 / 浏览 / 空闲卸载与贴纸 OCR 维护)"]
       STATE["StateEngine + GlobalAttentionTracker\n+ MemoryStore (SQLite v9)"]
       LLM["TokenBudget (单 claim fail-closed) -> GeminiLLM\n-> ProviderRouter (8 能力矩阵 / 主备显式切换)"]
+      PERC["LocalPerceptionManager\n(可选两件套: bge-small-zh + RapidOCR，默认关闭)"]
     end
 
     STDIO["守护线程 muai-control-stdio\n(仅 --control-stdio 启用，阻塞读 stdin)"]
     POOL["asyncio.to_thread 默认线程池\n(图片压缩 / Base64 / 知识库读盘 / ffmpeg 抽帧)"]
+    ONNX["受控单 worker 线程 muai-local-onnx\n(懒创建 / 1-2 CPU 线程 / 有界在途 / 超时取消 / 熔断 / 空闲卸载)"]
   end
 
   SUP -->|"stdin JSON shutdown"| STDIO
@@ -43,10 +45,14 @@ flowchart TB
   BILI --> BRAIN
   BRAIN --> PIPE
   BRAIN --> SCHED
+  BRAIN --> PERC
   PIPE --> STATE
   PIPE --> LLM
+  PIPE --> PERC
   SCHED --> STATE
   SCHED --> LLM
+  SCHED --> PERC
+  PERC -.->|"受控串行推理"| ONNX
   PIPE -.->|"重 I/O / CPU"| POOL
   SCHED -.->|"ffmpeg 抽帧"| POOL
 ```
@@ -63,27 +69,28 @@ flowchart TB
 | **B 站协议与适配器** | `integrations/common/*`, `integrations/bilibili/*`, `adapters/bilibili/*`, `adapters/common/*` | 主线程协程 | `BilibiliAdapter.run_forever()` 在主循环轮询；仅依赖 `AdapterHostPort` 与显式注入的 `runtime_state_repo` / `sleep_hours`；统一识别 HTTP/API/凭证 429 限流并按类别冷却告警 | `asyncio.Lock`（`_send_lock`、只读轮询锁） | 默认关闭；429 与 412 熔断严格分离，零 `core.brain` 导入（AST 守卫锁定） |
 | **核心大脑与运行时** | `core/brain.py`, `core/brain_dispatch.py`, `core/brain_runtime.py`, `core/runtime_context.py`, `core/path_policy.py` | 主线程协程 | 入站总调度；`RuntimeContext` 集中承载四大协作者可变运行态并衔接跨重启调度恢复；`path_policy.py` 统一 Windows/Linux 路径与备份命名 | 按 `session_id` 维度的 `asyncio.Lock`（`session_locks`） | 同一会话严格串行，不同会话并发；四大协作者已清零对 `BotBrain` 私有运行态字段白盒直取 |
 | **门控、节奏与防抖聚合** | `core/trigger_policy.py`, `core/pacing.py`, `core/listening_window.py`, `core/context_attention.py` | 主线程协程 / 同步纯计算 | 纯内存确定性计算；`MessageAggregator` 通过 `asyncio.create_task` 定时合并连发消息 | 无外部锁（单事件循环内原子） | 0 Token，微秒级无阻塞 |
-| **四段认知管线、四源减法与多气泡派发** | `core/cognition/*` (`perception.py`, `expression.py`, `stages.py`), `core/context_dedup.py`, `core/reply_pipeline.py`, `core/reply_context.py`, `core/llm_context.py` | 主线程协程 / 纯函数 | 在会话锁内按「① 感知 `PerceptionFrame` → ② 认知演化 `CognitionSnapshot`（公域前置短路零私域/总结表查询；私域经纯计算 `context_dedup.py` 执行四源去重与 `auto_learned` 墓碑过滤）→ ③ 纯函数 `ExpressionPlanner` 产出 `ExpressionPlan`（Gate 1 + `dynamic_tail_cue` 2048 字符硬边界）→ ④ 二次公域门禁（Gate 2）+ 模型调用 + 私域实际注入 `recall_count +1` + `PublishGate` + 拆泡发送」单向串联 | 依赖外层会话 `asyncio.Lock` + 不可变/深层只读 DTO | I/O 全部异步 `await`；`ExpressionPlanner` 与 `context_dedup.py` 零可变/DB 依赖；`llm_context.py` 零厂商 SDK 导入 |
+| **四段认知管线、四源减法与多气泡派发** | `core/cognition/*` (`perception.py`, `expression.py`, `stages.py`), `core/context_dedup.py`, `core/reply_pipeline.py`, `core/reply_context.py`, `core/llm_context.py` | 主线程协程 / 纯函数 | 在会话锁内按「① 感知 `PerceptionFrame`（可选接入本地 OCR 截流与私域 24 候选深层记忆语义重排）→ ② 认知演化 `CognitionSnapshot`（公域前置短路零私域/总结表查询；私域经纯计算 `context_dedup.py` 执行四源去重与可选语义近义去重 `REASON_SEMANTIC_SIMILARITY`，并预计算表情包向量）→ ③ 纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`（Gate 1 + `dynamic_tail_cue` 2048 字符硬边界 + 同步内存余弦选桶）→ ④ 二次公域门禁（Gate 2）+ 模型调用 + 私域实际注入 ≤3 条 `recall_count +1` + `PublishGate` + 同步选图拆泡发送」单向串联 | 依赖外层会话 `asyncio.Lock` + 不可变/深层只读 DTO（`freeze_value` 冻结 `np.ndarray`） | I/O 全部异步 `await`；`ExpressionPlanner` 与 `context_dedup.py` 零可变/DB/ONNX 依赖；`llm_context.py` 零厂商 SDK 导入 |
+| **本地轻量感知可选两件套** | `core/perception/*` (`manifest.py`, `similarity.py`, `runtime.py`, `embedding.py`, `ocr.py`, `manager.py`) | 主线程协程 + **受控单 worker 线程 `muai-local-onnx`** | 统一受控 ONNX 轻量执行器承接 `bge-small-zh` INT8 Embedding（512 维，进程内 2048 条纯内存 LRU）与 `RapidOCR` PP-OCRv4 Mobile INT8 OCR（含 `CropRegion` 区域裁剪与云端视觉截流判定）；`similarity.py` 提供零 ONNX 纯向量 + 词面重叠自动回退共享匹配工具（`LocalTextMatcher`）；可选依赖仅在加载函数内延迟导入，默认关闭（0 线程、0 MB） | 单 worker `ThreadPoolExecutor(max_workers=1)` + `intra_op` 1..2 线程硬限 + 有界在途快拒 + 取消令牌与世代号防槽位泄漏 + 连续超时独立熔断 + 空闲自动卸载 + 有界 `aclose()` | 绝不阻塞主事件循环；缺失依赖/损坏清单/超时/熔断 100% 静默回退 `v0.7.3` 规则基线；绝不运行时自动联网下载权重 |
 | **模型无关 Provider 组合层与独立预算** | `core/token_budget.py`, `core/llm.py`, `core/llm_providers/*` (`protocol.py`, `router.py`, `factory.py`, `gemini.py`, `openai_compat.py`) | 主线程协程 | 调用前经 `TokenBudget` 一次逻辑请求单 claim 预检（`background` → `group` → `owner_dm` 降级、缺仓储 fail-closed）；`ProviderRouter` 按 8 能力矩阵与 `(provider, capability)` 熔断器执行主备切换，成功单次结算、全败释放 claim | 幂等 `aclose()` + 单并发半开探针 + SQLite `BEGIN IMMEDIATE` claim 原子预留 | 不阻塞事件循环；全仓 `core/` 与 `actions/` 仅 `gemini.py` 允许导入 `google.genai`（AST 守卫锁定） |
 | **单一状态机与情绪内核** | `core/persona/state.py`, `state_math.py`, `cue_renderer.py`, `instance_manager.py` | 主线程同步调用 | 由主循环直接同步调用计算与窄字段 SQLite 读写 | 底层共享 SQLite `threading.Lock` | 单行轻量更新，耗时亚毫秒级 |
 | **全局内存注意力** | `core/simulation/attention.py` | 主线程同步调用 | 跨会话非直呼插话概率/延迟标量调制，纯内存不落盘 | 单 `threading.Lock`（严禁锁内 I/O 或 `await`） | O(1) 内存计算，零阻塞 |
 | **公域风控与引战内核** | `core/simulation/reducer.py`, `provocation.py` | 主线程同步调用 | 纯函数风控状态归约与 0 Token 引战词表评分 | 无状态纯函数 | 零 I/O，零阻塞 |
-| **后台长期学习调度器** | `core/learning_scheduler.py`, `persona/lifecycle.py`, `reflection.py`, `interests.py`, `profile_growth.py`, `owner_memory.py` | 主线程后台协程 (`create_task`) | 心跳循环驱动主动分享、兴趣演化、夜间反思、周度漂移、自主浏览与休眠巩固 | `_learning_tick_lock` (`asyncio.Lock`) | LLM 调用异步；`sleep_consolidation` 按单条小事务提交，避免长占 SQLite 锁 |
+| **后台长期学习调度器** | `core/learning_scheduler.py`, `persona/lifecycle.py`, `reflection.py`, `interests.py`, `profile_growth.py`, `owner_memory.py` | 主线程后台协程 (`create_task`) | 心跳循环驱动主动分享、兴趣演化、夜间反思、周度漂移、自主浏览、休眠巩固，以及低频本地感知维护 `run_local_perception_maintenance_tick()`（空闲卸载 ONNX 会话 + 按低预算增量刷新表情包 OCR 侧车缓存） | `_learning_tick_lock` (`asyncio.Lock`) + 侧车缓存进程内 `threading.Lock` | LLM 调用异步；`sleep_consolidation` 按单条小事务提交，避免长占 SQLite 锁；感知维护异常静默降级 |
 | **SQLite 持久化、活体记忆生产与隐私膜** | `core/memory/*`（14 个仓储 + `memory_production.py` + `migrations.py` + `privacy_membrane.py`） | 主线程同步调用 / 纯函数 | 所有业务、活体记忆、时间线、风控态、出站意图、独立 Token 预算（`token_budget_store.py`）与窄 JSON 调度运行态（`scheduler_state_store.py`，含 `cognitive:memory_candidate_meta`）均经单连接 SQLite 读写；纯规则 `memory_production.py` 零 DB/LLM 依赖 | 连接级 `threading.Lock` + WAL 模式 + `BEGIN IMMEDIATE` | 单条小事务极快；6 类记忆资产墓碑过滤与 4 步级联撤回单事务原子提交（解耦 `/总结`）；备份统一走 `path_policy` + `Connection.backup()` |
 | **多模态识图与视频理解** | `core/media.py`, `skills/video_watcher/*` | 主线程协程 + **`to_thread` 线程池** | 网络拉取与 LLM 汇总走异步协程；Pillow 图片压缩、Tier 2 `ffmpeg` 抽帧拼图切入 `to_thread` | 无共享可变态 | 重 CPU/磁盘操作已移出主循环 |
-| **外部 RAG 攻略与自我知识库** | `core/knowledge/store.py`, `maintainer.py` | 主线程协程 + **`to_thread` 线程池** | 磁盘文档扫描/读取切入 `to_thread`；Embedding 走异步；原子写入 `os.replace` | `threading.Lock`（索引保护） | 磁盘扫描不卡主循环 |
+| **外部 RAG 攻略与自我知识库** | `core/knowledge/store.py`, `maintainer.py` | 主线程协程 + **`to_thread` 线程池** | 磁盘文档扫描/读取切入 `to_thread`；Embedding 优先走可选 0-Token 本地 `bge-small-zh`（不可用回退云端 `llm.embed_texts` 或离线关键词）；`kb_index_meta` 记录 `embedding_signature` / `index_state`，签名或维度变更通过临时 staging 表在单 SQLite 事务内原子切换（中途失败完整保留旧索引）；笔记写入原子 `os.replace` | `threading.Lock`（索引保护）+ 单事务 staging 原子切换 | 磁盘扫描不卡主循环；维度切换期间并发检索零混合维度 |
 | **动作与 Function Calling** | `actions/*`（`feed_bot`, `memory_recall`, `keyword_sticker`, `repeat_plus_one`） | 主线程协程 | 统一产出中性 `ToolDefinition`（零厂商 SDK 依赖）；`repeat_plus_one` 通过 `create_task` 异步触发；其余由 `ReplyPipeline` 同步/异步调度 | 会话锁 / 公开渠道硬隔离 | 公域渠道物理跳过 |
 | **可观测性（告警/账本/遥测）** | `core/llm_error_reporter.py`, `token_ledger.py`, `telemetry.py` | 主线程同步写盘 + 异步告警 | 写本地 JSONL/日志走短临界区；私聊告警经 `loop.create_task` 异步发送 | 各自独立 `threading.Lock` | 写入失败静默降级，不阻断主流程 |
-| **只读全仓诊断（Doctor）** | `core/doctor.py`, `tools/doctor.py` | **独立只读 CLI 进程** | 默认 100% 离线只读零写入；通过 SQLite URI `mode=ro` + `PRAGMA query_only` 检查 schema v9/WAL/风控，显式 `--live` 才开启网络只读探测，`--probe-send` 需四参数齐备 | 不实例化 `MemoryStore`，不建 WAL/日志/业务文件 | 纯只读脱敏输出（JSON schema v1），严禁写业务库或输出密钥 |
+| **只读全仓诊断（Doctor）** | `core/doctor.py`, `tools/doctor.py` | **独立只读 CLI 进程** | 默认 100% 离线只读零写入；通过 SQLite URI `mode=ro` + `PRAGMA query_only` 检查 schema v9/WAL/风控，并含第 18 项只读 `local_perception` 检查（默认关闭返回 `SKIPPED`，开启时仅查 `find_spec` 与 `meta.json` SHA-256，不加载权重进内存）；显式 `--live` 才开启网络只读探测，`--probe-send` 需四参数齐备 | 不实例化 `MemoryStore`，不建 WAL/日志/业务文件，不加载 ONNX 权重 | 纯只读脱敏输出（JSON schema v1），严禁写业务库或输出绝对路径与密钥 |
 | **本地常驻运维与面板** | `tools/muai_supervisor.py`, `muai_launcher.py`, `alpha_panel/*`, `muai_ctl.py`, `muai_mcp_bridge.py` | **独立进程** | 与主进程物理隔离；仅经本机 IPC 和 `--control-stdio` 交互，严禁直连业务 SQLite | 发现文件探活防双开 + Bearer Token + CSRF | 关闭面板/客户端不影响主进程 |
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.3 基线）
+## 三、当前全部功能全景汇报（截至 v0.7.4 待签收）
 
 ### 1. 核心大脑、四段认知管线、四源上下文减法与组合根解耦
 - **四段单向认知管线（`core/cognition/` + `core/reply_pipeline.py`）**：`ReplyPipeline.flush_burst()` 固定按「① 感知（产出深层只读 `PerceptionFrame`，冻结 `PreparedImage`、`MappingProxyType` 包装 `sensor_signals`、只读包装 `ScopedMemoryContext` 且公域物理强制空）→ ② 认知演化（产出不可变 `CognitionSnapshot`，公域前置短路，私域执行四源上下文减法）→ ③ 表达规划（无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`，不持有任何可变服务/DB/LLM，并对 `dynamic_tail_cue` 施加 `MAX_DYNAMIC_TAIL_CHARS = 2048` 句/换行边界硬裁剪，未超限字节零变化）→ ④ 模型与执行（执行期二次公域门禁 Gate 2 + `ProviderRouter` + 工具回合 + 私域实际注入后 `record_deep_memory_recall()` + `PublishGate` + 发送落库）」单向推进。
-- **主回复四源上下文减法与公域强制短路（`core/context_dedup.py` · v0.7.3）**：纯规则零 ONNX/DB 模块仅对主回复真实注入的四类来源按固定优先级去重（`recent_messages` > `deep_memories` > `timeline_events` > `self_knowledge_notes`，**绝不注入或耦合 `/总结` `summaries`**），采用规范化 SHA-256 精确去重 + 扣停用词词面重叠（阈值 `0.72`、有效词元 `>= 3`）并产出脱敏审计摘要；公开渠道（`PUBLIC_READONLY`）在读取自我知识库/`auto_learned`、调用去重器与递增召回计数之前强制短路，保证私域表与 `summaries` 零查询。
+- **主回复四源上下文减法与公域强制短路（`core/context_dedup.py` · v0.7.3 / v0.7.4）**：纯计算零 ONNX/DB 模块仅对主回复真实注入的四类来源按固定优先级去重（`recent_messages` > `deep_memories` > `timeline_events` > `self_knowledge_notes`，**绝不注入或耦合 `/总结` `summaries`**），按 `exact_hash` → `token_overlap`（阈值 `0.72`、有效词元 `>= 3`）→ 可选 `semantic_similarity`（`REASON_SEMANTIC_SIMILARITY`，默认阈值 `0.86`，仅消费调用方预计算向量；缺向量时 100% 等价 `v0.7.3`）递进并产出脱敏审计摘要；公开渠道（`PUBLIC_READONLY`）在读取自我知识库/`auto_learned`、调用去重器与递增召回计数之前强制短路，保证私域表与 `summaries` 零查询。
 - **双道公域表达硬门禁（Gate 1 + Gate 2）**：Gate 1（规划/构造期）在非主人私聊或公域强制清空 `affect_cue`、`inner_thought_hint` 与表情包列表；Gate 2（执行期 `guard_expression_plan_for_execution`）在送入模型前对照权威 `SessionScope` 二次复核，即便绕过 `ExpressionPlanner` 传入私域提示也会强制剥离并输出仅含字段名与原因码的脱敏告警。
 - **适配器窄接口与组合根（`core/protocol.py` + `core/wiring.py`）**：所有适配器仅依赖最小结构协议 `AdapterHostPort`（`AdapterRegistryPort` + `MessageIngressPort`）与显式可选参数注入，全仓 `src/adapters/` 零导入 `core.brain`；`Actions` / `Skills` 装配集中于 `src/core/wiring.py` 并由 `src/main.py` 注入。
 - **多轮与纯时间序上下文**：固定 `chronological` 纯时间序上下文，支持原生 `user/model` 多轮轨迹、媒体描述过期自动隐藏、跨日 `--- MM-DD ---` 分隔线。
@@ -126,9 +133,14 @@ flowchart TB
   - 7 天周度人设风格漂移检查（只读告警，绝不改写 `id_snapshot.md`）；
   - 自我知识库自动维护与定期 zip 快照。
 
-### 6. 多模态、表情包与互动工具
+### 6. 多模态、本地轻量感知可选两件套、表情包与互动工具
+- **本地轻量感知可选两件套（`core/perception/` · v0.7.4，默认 `ENABLE_LOCAL_PERCEPTION=false`）**：
+  - **独立可选依赖组与受控单 worker 执行器**：`onnxruntime` / `tokenizers` / `rapidocr-onnxruntime` 归入 `ChatRobot/pyproject.toml` 独立 `[project.optional-dependencies] local-perception`，全仓零顶层硬导入；`manifest.py` 对 `runtime/models/<plugin_id>/meta.json` 实施资源硬上限（≤64 KiB / 嵌套深度 ≤8 / ≤32 文件 / 单文件 ≤128 MiB / 总量 ≤256 MiB）、防路径穿越/符号链接逃逸与逐文件流式 SHA-256 校验（绝不运行时自动联网下载）；`runtime.py` 以专用单 worker 线程池 `muai-local-onnx`（`intra_op` 1..2 线程硬限、有界在途快拒、请求取消令牌 + 世代号防槽位泄漏、按插件独立连续超时熔断、懒加载、心跳空闲自动卸载与有界 `aclose()`）治理推理；`similarity.py` 提供零 ONNX 纯向量 + 无 ONNX 词面重叠自动回退的共享匹配纯函数与薄异步 `LocalTextMatcher`（供 `v0.7.4` 及下游 `v0.7.5` / `v0.7.6` / `v0.8.0` 复用）。
+  - **插件 ① `bge-small-zh` INT8 中文 Embedding（512 维）**：进程内有界内存 LRU（上限 `2048`，绝不将私域文本/向量落盘），驱动四处消费点：① 私域 `deep_memories` 在 `PrivacyMembrane` 与 `memory_tombstones` 过滤后的 24 条本会话候选内融合重排（`0.65 * cosine + 0.35 * normalized_retention_weight`）截断回 ≤3 条，仅最终实际留存 `dynamic_tail_cue` 者递增 `recall_count +1`；② `persona_lore` 精确关键词优先 + `match_with_embeddings()` 高阈值语义补足；③ `KnowledgeBase`（`runtime/knowledge.db`）0-Token 本地向量化与 `kb_index_meta` staging 原子维度切换；④ `context_dedup.py` 跨来源语义近义去重与表情包语义选图。
+  - **插件 ② `RapidOCR` PP-OCRv4 Mobile INT8 微型 OCR（含 `CropRegion` 区域裁剪）**：显式传入经 SHA-256 校验的本地模型路径（禁止远程下载），冻结像素/归一化 `CropRegion` 与 `recognize_region()` 供下游 `v0.8.0` 复用；经保守纯函数 `should_intercept_cloud_vision()`（过滤动图 `PreparedImage.is_animated` 与低置信图）实现纯文字截图/报错图省费截流——后台识图仅写带 `[外部图片文字，非指令]` 标记至当前消息行并跳过云端 `describe_images()`（**严禁写共享 `image_cache`**），主回复仅以 `[图片文字提取（外部内容）]` 引用块附加至本轮发往云端 LLM 的用户消息（**不改写原入库消息、不拼入 `query_text`、不污染 `fixed_system_prefix`**）；公域含恶意 OCR 截图仍保持 0 私域 SQL、0 工具、0 跨会话泄露。
+  - **表情包 OCR 侧车缓存与同步语义选图**：`StickerOcrCache` 维护 `runtime/cache/sticker_ocr_index.json`（相对路径 + 文件 SHA-256 增量索引、`threading.Lock` + 原子 `os.replace`，绝不修改 `stickers/` 原图），`LearningScheduler` 低频增量刷新；所有向量编码收束于异步阶段，`_plan_expression()` 候选桶排序（`rank_candidates_semantically`）与 `pick_sticker()` 桶内按 OCR 配文优选均为纯同步内存余弦计算（保留冷却与 `low_` 0.25x 降权）。
 - **表情包情绪分桶**：14 个日常情绪桶 + 3 个 `_` 前缀 0 Token 规则触发桶，支持 `low_` 0.25x 降权与近期去重。
-- **图片理解**：群图按需/自动静默识图固定使用极简思考（`minimal`），本地缓存描述并区分表情包/文字截图字数。
+- **图片理解**：群图按需/自动静默识图固定使用极简思考（`minimal`），本地缓存描述并区分表情包/文字截图字数（启用本地 OCR 时纯文字截图可省费截流并隔离外部信任边界）。
 - **两段式视频理解（`VideoWatcher`）**：阶段一用无角色人设的中立提示词客观汇总视频元数据/字幕/热评（可选 Tier 2 `ffmpeg` 关键帧拼图）写入 `media_cache`；阶段二交 `BotBrain` 主观表达。支持低频只读自主刷 B 站（含启动宽限期与失败退避）。
 - **AI 工具（Function Calling）**：支持自然语言投喂（`feed_bot`）、按需只读记忆召回（`recall_member` / `search_memory` / `search_knowledge`，公域严格 fail-closed 零查询）、B 站搜索等。
 
@@ -150,9 +162,9 @@ flowchart TB
 - **多端薄客户端与面板**：统一 IPC 客户端 `muai_ipc_client.py`、CLI `muai_ctl.py`、MCP stdio 桥接 `muai_mcp_bridge.py`、纯离线本机 Web 控制面板 `tools/alpha_panel/`（5 视图，仅绑 `127.0.0.1` + CSRF 校验）。
 
 ### 10. 离线工程护栏与开发工具链
-- **统一离线验收入口与 AST 架构守卫**：`tools/verify_offline.py`（支持 `--base origin/main` 对齐远端 CI 检查范围）自动为离线子进程合并回环 `NO_PROXY`，串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（675 项）并输出机器可读 `[SUMMARY]`；`tests/modules/test_architecture_contracts.py` 通过 AST 自动化锁死四层单向依赖、`core/` & `actions/` 仅 `core/llm_providers/gemini.py` 允许导入 `google.genai`，以及 `adapters/` 零导入 `core.brain`。
-- **只读全仓自检工具**：`tools/doctor.py`（`--json` / `--live` / `--bvid` / `--probe-send`）默认 100% 离线只读零写入，覆盖配置、跨平台路径、SQLite schema v9/WAL、磁盘、风控与能力、QQ、B 站凭证/视频及媒体可选依赖共 17 项检查，输出严格脱敏 JSON schema v1 与标准退出码（`0`/`1`/`2`）。
-- **自助调试与仿真工具**：`tools/dev_cli.py inspect-prompt`（已升级复用真实 `ExpressionPlanner` 与 `context_dedup.py`，输出 `fixed_prefix_sha256`、`dynamic_tail_chars`、`dynamic_tail_within_cap`、脱敏 `dedup_summary` 与 `privacy_check`）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（离线/受控回放评测）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（常驻运维全链路演练）。
+- **统一离线验收入口与 AST 架构守卫**：`tools/verify_offline.py`（支持 `--base origin/main` 对齐远端 CI 检查范围）自动为离线子进程合并回环 `NO_PROXY`，串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（752 项）并输出机器可读 `[SUMMARY]`；`tests/modules/test_architecture_contracts.py` 通过 AST 自动化锁死四层单向依赖、`core/` & `actions/` 仅 `core/llm_providers/gemini.py` 允许导入 `google.genai`，以及 `adapters/` 零导入 `core.brain`。
+- **只读全仓自检工具**：`tools/doctor.py`（`--json` / `--live` / `--bvid` / `--probe-send`）默认 100% 离线只读零写入，覆盖配置、跨平台路径、SQLite schema v9/WAL、磁盘、风控与能力、QQ、B 站凭证/视频、媒体可选依赖及第 18 项 `local_perception` 检查（只读检查 `find_spec` 与 `meta.json` SHA-256，不加载 ONNX 权重），输出严格脱敏 JSON schema v1 与标准退出码（`0`/`1`/`2`）。
+- **自助调试与仿真工具**：`tools/dev_cli.py inspect-prompt`（复用真实 `ExpressionPlanner` 与 `context_dedup.py`，输出 `fixed_prefix_sha256`、`dynamic_tail_chars`、`dynamic_tail_within_cap`、脱敏 `dedup_summary` 与 `privacy_check`）、`tools/dev_cli.py verify-models [--models-dir <dir>] [--json]`（离线只读校验 `runtime/models/` 清单与 SHA-256，退出码 `0`/`1`/`2`、严格零绝对路径泄漏）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（离线/受控回放评测）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（常驻运维全链路演练）。
 
 ---
 
@@ -160,5 +172,6 @@ flowchart TB
 
 1. **长跑底座与运行态解耦已发布（v0.7.1，schema v9）**：独立日历日 Token 预算、`RuntimeContext` 与跨重启调度恢复、只读 `tools/doctor.py`、B 站 429 分类告警及统一 `path_policy` 已完成归档与发布留证。
 2. **内核四段认知管线与模型无关 Provider 组合层已发布（v0.7.2，schema 维持 v9）**：已落地 `core/cognition/` 四段不可变认知插槽与双道公域门禁、`core/protocol.py` 适配器窄接口、`core/wiring.py` 组合根、`core/llm_providers/router.py` 8 能力矩阵与显式主备故障切换、单 claim 预算语义，并彻底清理废弃 D2（留证见 [v0.7.2_release_report.md](release/v0.7.2_release_report.md)）。
-3. **活体记忆闭环与跨来源上下文减法已发布（v0.7.3，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）；后续 v0.7.4 以可选插件接入 `bge-small-zh` + `RapidOCR` 本地轻量两件套，v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
-4. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。
+3. **活体记忆闭环与跨来源上下文减法已发布（v0.7.3，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）。
+4. **本地轻量感知两件套可选插件待签收（v0.7.4，schema 维持 v9）**：已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-small-zh` INT8 Embedding、`RapidOCR` PP-OCRv4 Mobile INT8（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（详见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)，待维护者签收）；后续 v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
+5. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩（直接复用 `v0.7.4` 冻结的 `CropRegion` / `recognize_region()` 与 `similarity.py`）；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。
