@@ -1,6 +1,6 @@
 # MUAI 初次部署指南（First-Time Deployment）
 
-> 面向首次克隆本仓库的用户，按以下 6 步即可从零完成配置、封存实例并稳定启动（当前基线：**v0.7.0 · schema v8**）。
+> 面向首次克隆本仓库的用户，按以下 6 步即可从零完成配置、封存实例并稳定启动（当前基线：**v0.7.0 已发布 / v0.7.1 候选 · schema v9**）。
 
 ---
 
@@ -56,7 +56,8 @@ python tools/reseal_persona.py
 ```
 
 - 该脚本会生成只读快照 `instances/mumu_main/id_snapshot.md` 及 SHA-256 指纹；
-- **不需要手动建数据库**：首次启动程序时会自动创建 `instances/mumu_main/memory.db`（schema v8），详细表结构见 [../DATABASE_SCHEMA.md](../DATABASE_SCHEMA.md)。
+- **不需要手动建数据库**：首次启动程序时会自动创建 `instances/mumu_main/memory.db`（schema v9），详细表结构见 [../DATABASE_SCHEMA.md](../DATABASE_SCHEMA.md)；
+- **启动前只读自检（推荐）**：执行 `python tools/doctor.py`（或 `--json`）可在**零写入、纯离线、完全脱敏**前提下快速检查配置、路径权限、SQLite 状态、磁盘与可选依赖；如需联网核验 NapCat 回执或 B 站只读凭证状态，再显式附加 `--live`。
 
 ---
 
@@ -88,7 +89,16 @@ python tools/reseal_persona.py
      python tools/bili_login.py
      ```
    - 默认只开启视频链接阅读（`ENABLE_VIDEO_WATCHER=true`），评论区外设默认关闭且锁定演练模式（`ENABLE_BILIBILI_ADAPTER=false`、`BILI_DRY_RUN=true`）；实弹模式下所有发评仍强制经 QQ 侧人工审批（`/b站 待审`、`/b站 通过 <ID>`）。
-3. **导入本地攻略知识库**：将 `.md` / `.txt` / `.pdf` 攻略放入 `ChatRobot/knowledge/`，在 QQ 发 `暮暮 /更新知识库` 即可增量建立向量索引。
+3. **独立本地 Token 预算门禁（默认开启，支持热重载）**：
+   - 程序内置本地日历日 Token 预算计数器（独立于可选 `TokenLedger`），默认按 `后台任务 → 群聊 → 主人私聊` 顺序确定性降级，防止后台任务耗尽主人对话额度；可在 `.env` 中按需调整以下 4 项（保存即生效）：
+     ```env
+     TOKEN_BUDGET_DAILY_LIMIT=100000
+     TOKEN_BUDGET_OWNER_RESERVE=20000
+     TOKEN_BUDGET_INPUT_RESERVE=2048
+     TOKEN_BUDGET_MAX_CALL_RESERVATION=8192
+     ```
+   - 注意：`TOKEN_BUDGET_OWNER_RESERVE` 不能大于 `TOKEN_BUDGET_DAILY_LIMIT`，否则配置将触发 fail-closed 保护并暂停全部模型调用（可通过 `python tools/doctor.py` 立即发现）。
+4. **导入本地攻略知识库**：将 `.md` / `.txt` / `.pdf` 攻略放入 `ChatRobot/knowledge/`，在 QQ 发 `暮暮 /更新知识库` 即可增量建立向量索引。
 
 ---
 
@@ -96,6 +106,7 @@ python tools/reseal_persona.py
 
 | 现象 | 排查方向 |
 | :--- | :--- |
+| 启动前想一键排查环境/配置 | 在 `ChatRobot/` 运行 `python tools/doctor.py`（默认离线只读，不修改任何数据库或日志；排查网络连接时再加 `--live`） |
 | 提示「检测到已有另一个实例正在运行」 | 防双开锁 `runtime/bot.lock` 生效；先用 `stop_alpha.bat` 或关闭旧终端后再启动 |
 | 连不上 NapCat / 收不到消息 | 核对 NapCat 是否开启 OneBot v11 正向 WS 且端口与 `NAPCAT_WS_URL`、`NAPCAT_ACCESS_TOKEN` 一致 |
 | 群里说话没反应 | 确认群号已加入 `.env` 的 `ALLOWED_GROUPS`；先用 `@机器人 /状态` 或 `暮暮 /帮助` 验证链路 |

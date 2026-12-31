@@ -1,6 +1,6 @@
 # MUAI · 暮暮（机器人本体）
 
-> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前基线：**v0.7.0 · schema v8**）
+> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前基线：**v0.7.0 已发布 / v0.7.1 候选 · schema v9**）
 
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./pyproject.toml)
@@ -15,7 +15,7 @@
 - **蓝图与只读实例封存**：人设蓝图（`personas/<name>/persona.md`）与运行期实例（`instances/<instance_id>/`）解耦；支持内存试聊与 SHA-256 只读封存校验（`id_snapshot.md`），改人设后经 `tools/reseal_persona.py` 无损重封存（初次部署与自定义指南见 [docs/guides/](../docs/guides/)）。
 - **快慢双尺度情绪 + 施密特迟滞（`core/persona/state.py`）**：唯一 `dual_scale` 内核维护快情绪 `mood_fast` 与慢心境 `mood_slow`，经施密特迟滞双阈值与最小休眠时长驱动中文四档 `activity_mode`（`活跃` / `摸鱼` / `犯困` / `休眠`）；叠加 0 Token 饱食度懒衰减（`/投喂` 与 `FeedBotAction`）、P1–P7 张力短句与纯内存跨会话注意力 `GlobalAttentionTracker`。
 - **结构性单向隐私膜（`core/memory/privacy_membrane.py`）**：按 `ChannelProfile` 裁剪读取边界；公开渠道（`PUBLIC_READONLY`）对所有私域表执行零查询、零注入，并自动跳过斜杠指令、动作工具与拆泡；公域脱敏经历可单向回流 `self_timeline`。
-- **SQLite schema v8 与活体记忆底座**：`migrations.py` 统一管理有序增量迁移（升级前强制 `sqlite3.Connection.backup()` 备份至 `backups/`，高版本库拒启）；已落地 `memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`（0 LLM 确定性更新、公域禁写）、`memory_tombstones`（墓碑永不复活）与 P1 休眠期单条小事务分批巩固（`sleep_consolidation`）。
+- **SQLite schema v9 与活体记忆底座**：`migrations.py` 统一管理有序增量迁移（升级前统一经 `core/path_policy.py` 与 `sqlite3.Connection.backup()` 备份至 `backups/`，高版本库拒启）；已落地活体记忆五表（`memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`、`memory_tombstones`）及 P1 休眠期单条小事务分批巩固（`sleep_consolidation`），并在 v9 新增独立 Token 预算表（`token_budget_daily`、`token_budget_claims`）与通用窄 JSON 调度运行态表（`scheduler_runtime_state`）。
 
 ### 2. 拟人化群聊与 0 Token 省电门控
 - **三态动态监听窗口（`core/listening_window.py`）**：群聊在 `DORMANT`（静默省电 + 默认 35 条纯文本微缓存）/ `RANDOM_WINDOW`（随机窥屏 `90~180s`）/ `ACTIVE_DIRECT`（直呼 5 分钟常驻）间切换，按活力因子与占空比上限自动反推开窗概率（支持 `ENABLE_WINDOWED_LISTENING` 热开关）。
@@ -27,10 +27,11 @@
 - **四大后台演化循环（`core/learning_scheduler.py`）**：兴趣演化与 7 天衰减（高分兴趣并入 0 Token 唤醒词）、每日夜间反思（慢语义校准）、7 天周度人设漂移检查（只读告警）、自我知识库维护（`prepare → validate → commit` 原子写入 + zip 快照回滚）。
 - **多模态与知识检索**：透明底图转码、动图首/中/尾 3 帧拼接、`thinking_level="minimal"` 静默识图与哈希缓存；实时 Google Search 联网搜索；`runtime/knowledge.db` 本地攻略 RAG 向量检索。
 
-### 4. 双轨模型网关、B 站单轨风控与本地常驻运维
+### 4. 双轨模型网关、独立 Token 预算、B 站 429 分类与本地常驻运维
+- **独立本地 Token 预算门禁（`core/token_budget.py`）**：始终启用且与 `TokenLedger` 解耦，按本机本地日历日统计 `input_tokens + output_tokens`（不重复计入 `cached_tokens`），支持 4 项热重载键（`TOKEN_BUDGET_DAILY_LIMIT=100000`、`TOKEN_BUDGET_OWNER_RESERVE=20000`、`TOKEN_BUDGET_INPUT_RESERVE=2048`、`TOKEN_BUDGET_MAX_CALL_RESERVATION=8192`）；超限时按 `background → group → owner_dm` 顺序确定性降级，重启自动恢复遗留预留单，缺失仓储或 `daily_limit < owner_reserve` 统一 fail-closed 拒发。
 - **双轨模型网关与可观测性**：默认 `gemini` 原生通道（支持双档 `thinking_level` 与原生 Structured Outputs），可选 `openai_compat` 兼容通道；后台失败静默降级零脏写；三分流日志（`bot.log` / `error.log` / `http.log`）、`LLMErrorReporter` 脱敏告警、默认关闭的 `TokenLedger` 与脱敏遥测/D2 热评采集。
-- **B 站视频阅读与评论区外设**：两段式视频理解（先客观汇总写入 `media_cache`，再交 `BotBrain` 主观评价，支持可选 Tier 2 `ffmpeg` 关键帧拼图与低频只读自主刷 B 站）；评论区外设采用 `bilibili:thread:{opaque_key}` 隔离、唯一核心 `reduce_risk_state` + `scope_runtime_state` 风控（412 熔断跨重启拦截）、0 Token 引战下限、实弹强制人工审批队列与缺失仓库 fail-closed。
-- **Local Alpha 常驻运维（`tools/muai_*` & `tools/alpha_panel/`）**：独立进程 `muai_supervisor.py` 提供防双开、10 秒优雅退出、崩溃退避与 `FAILED` 人工恢复门禁，配合无黑框启动器 `muai_launcher.py`、Windows 计划任务托管、统一 IPC/CLI/MCP 薄客户端及纯离线本机控制面板 `alpha_panel`（仅绑 `127.0.0.1` + CSRF 校验，严禁直连业务 SQLite）。
+- **B 站视频阅读与评论区外设**：两段式视频理解（先客观汇总写入 `media_cache`，再交 `BotBrain` 主观评价，支持可选 Tier 2 `ffmpeg` 关键帧拼图与跨重启连续的低频只读自主刷 B 站）；评论区外设采用 `bilibili:thread:{opaque_key}` 隔离、唯一核心 `reduce_risk_state` + `scope_runtime_state` 风控（412 熔断跨重启拦截）、统一 HTTP/API/凭证 429 限流分类与按类别冷却脱敏告警（不误报 Cookie 失效、不改写凭证、不误触发 412 熔断）、0 Token 引战下限、实弹强制人工审批队列与缺失仓库 fail-closed。
+- **只读全仓自检与 Local Alpha 常驻运维（`tools/doctor.py`、`tools/muai_*` & `tools/alpha_panel/`）**：`tools/doctor.py` 提供默认 100% 离线只读零写入自检（SQLite URI `mode=ro`、JSON schema v1、严格脱敏、`--live` 显式网络只读）；独立进程 `muai_supervisor.py` 提供防双开、10 秒优雅退出、崩溃退避与 `FAILED` 人工恢复门禁，配合无黑框启动器 `muai_launcher.py`、Windows 计划任务托管、统一 IPC/CLI/MCP 薄客户端及纯离线本机控制面板 `alpha_panel`（仅绑 `127.0.0.1` + CSRF 校验，严禁直连业务 SQLite）。
 
 ---
 
@@ -50,11 +51,11 @@ ChatRobot/
 ├── knowledge/                  # 外部领域攻略文档（.md/.txt/.pdf）
 ├── runtime/                    # 运行锁、凭证、共享向量库、遥测/数据集（默认关闭）
 ├── logs/                       # 三分流按天轮转日志（bot.log / error.log / http.log / llm_errors.log）
-├── tools/                      # 常驻运维（muai_supervisor / alpha_panel / muai_ctl / muai_mcp_bridge）与开发工具
-├── tests/                      # 模块化离线测试套件（497 项，100% 离线，支持 unittest / pytest）
+├── tools/                      # 常驻运维（muai_supervisor / alpha_panel / muai_ctl / muai_mcp_bridge）、doctor 自检与开发工具
+├── tests/                      # 模块化离线测试套件（556 项，100% 离线，支持 unittest / pytest）
 └── src/                        # 四层单向解耦源码
     ├── main.py                 # 入口：三分流日志 + 单实例锁 + --control-stdio + 装配启动
-    ├── core/                   # 【大脑】brain / pipeline / persona / memory(v8) / simulation / llm_providers / commands / knowledge
+    ├── core/                   # 【大脑】brain / runtime_context / token_budget / doctor / path_policy / pipeline / persona / memory(v9) / simulation / llm_providers / commands / knowledge
     ├── integrations/           # 【协议层】common 凭证与只读执行器 / onebot_v11 / napcat / bilibili（零 core/adapters 依赖）
     ├── adapters/               # 【外设层】common 通用护栏 / qq / bilibili
     ├── skills/                 # 【技能层】star_citizen_guide / video_watcher
@@ -145,14 +146,22 @@ python tools/reseal_persona.py
 在 `ChatRobot/` 目录下运行（全部 100% 离线，不访问真实网络/LLM/生产库）：
 
 ```bash
-# 1. 统一离线验收门禁（增量 ruff + ruff format + mypy + 全量 497 项单测）
+# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 556 项单测）
 python tools/verify_offline.py
 
 # 2. 全量或定向单元测试
 python -m unittest discover -s tests -v
 python tools/dev_cli.py unit test_memory.py
 
-# 3. 自助排错、仿真与离线回放
+# 3. 只读全仓自检（默认离线零写入、脱敏输出；退出码 0=无FAIL / 1=有FAIL / 2=参数错）
+python tools/doctor.py
+python tools/doctor.py --json
+# 显式开启只读网络探测（可选附加 --bvid BV... 检查视频详情/字幕/热评）
+python tools/doctor.py --live
+# 显式发送一条 QQ 探针（必须同时提供以下 4 个参数，否则固定 SKIPPED）
+python tools/doctor.py --live --probe-send --qq-target <target> --confirm-send
+
+# 4. 自助排错、仿真与离线回放
 python tools/dev_cli.py inspect-prompt       # 透视拼装后的 Prompt 结构
 python tools/simulate_state.py --dry-run     # 离线状态机昼夜仿真
 python tools/eval_replay.py --dry-run        # 离线评测回放与体积统计
@@ -165,5 +174,6 @@ python tools/dev_cli.py chat                 # 终端模拟聊天（需 API Key�
 ## 常见问题
 
 - **提示「检测到已有另一个实例正在运行」**：内置 `runtime/bot.lock` 防双开锁生效；先关闭旧窗口（或执行 `stop_alpha.bat`）再启动。
-- **如何排查运行问题**：常规业务看 `logs/bot.log`（7 天），异常堆栈看 `logs/error.log`（14 天），底层 HTTP/SDK 请求看 `logs/http.log`（3 天）；模型报错会自动脱敏私聊 `OWNER_QQ` 并归档至 `logs/llm_errors.log`。
+- **如何排查运行问题**：先在 `ChatRobot/` 下运行 `python tools/doctor.py`（默认离线只读、不触碰数据库与日志，排查配置、路径、schema v9、磁盘、风控及依赖）；常规业务看 `logs/bot.log`（7 天），异常堆栈看 `logs/error.log`（14 天），底层 HTTP/SDK 请求看 `logs/http.log`（3 天）；模型报错会自动脱敏私聊 `OWNER_QQ` 并归档至 `logs/llm_errors.log`。
+- **每日预算调优**：可在 `.env` 中热调整 `TOKEN_BUDGET_DAILY_LIMIT`（默认 `100000`）与 `TOKEN_BUDGET_OWNER_RESERVE`（默认 `20000`）；注意必须保持 `TOKEN_BUDGET_DAILY_LIMIT >= TOKEN_BUDGET_OWNER_RESERVE`，否则出于防误配安全策略（fail-closed）将拒绝所有模型调用。
 - **如何新增自然语言互动表情包**：直接编辑 `prompts/lexicon/keyword_stickers.txt` 新增一行 `动作名 | 表情编号 | 触发场景说明`，保存即热生效。

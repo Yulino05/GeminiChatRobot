@@ -1,9 +1,9 @@
 # MUAI 主路线图（v0.7.0 基线 → v1.0.0）
 
 > **文档定位**：v0.7.0 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.7.0（Soma / 灵枢，schema v8）**，2026-12-31 按「航道 B（数字生命底座 + 本地轻量感知两件套 + 可插拔多模态感官）」完成路线图重组。
+> **当前基线**：**v0.7.0（Soma / 灵枢，schema v8）** 已发布；**v0.7.1（schema v9）** 已完成 Phase 0–6 实施与离线留证，等待维护者最终发布签收（尚未更新 `docs/UPDATELOG.md` 与归档施工计划书）。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
-> **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
+> **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜🟡 待发布签收（代码与离线留证已就绪，待维护者授权更新 `UPDATELOG` 与归档）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
@@ -105,8 +105,8 @@ flowchart LR
 
 | 版本 | 状态 | 定位与主线 | schema |
 | :--- | :---: | :--- | :---: |
-| **v0.7.0** | ✅ | Soma（灵枢）收口与发布留证 | v8（当前） |
-| **v0.7.1** | 📋 | 长跑底座（独立 Token 预算、重启连续性、`doctor`、B 站 429）+ `BotBrain` 4 协作者运行态收口 | **v9** |
+| **v0.7.0** | ✅ | Soma（灵枢）收口与发布留证 | v8（已发布） |
+| **v0.7.1** | 🟡 | 长跑底座（独立 Token 预算、重启连续性、`doctor`、B 站 429）+ `BotBrain` 4 协作者运行态收口（Phase 0–6 离线验收就绪，详见 [docs/release/v0.7.1_release_report.md](release/v0.7.1_release_report.md)，待维护者发布签收） | **v9（待签收）** |
 | **v0.7.2** | 📋 | 内核四段认知管线定型（`PerceptionFrame` / `ExpressionPlanner` / 4 阶段插槽）+ 模型无关 Provider 组合层 + 清理废弃 D2 | 不变 |
 | **v0.7.3** | 📋 | 活体记忆完整闭环（纯规则生产、上下文减法、主人私聊审批、完整墓碑删除传播） | 不变 |
 | **v0.7.4** | 📋 | 本地轻量感知两件套可选插件（`bge-small-zh` INT8 + `RapidOCR` PP-OCRv4 Mobile INT8） | 不变 |
@@ -120,7 +120,9 @@ flowchart LR
 
 ## 五、各版本详细规划
 
-### v0.7.1　长跑底座 + `BotBrain` 运行态解耦（schema v9）
+### v0.7.1　长跑底座 + `BotBrain` 运行态解耦（schema v9，🟡 Phase 0–6 就绪、待发布签收）
+
+> 施工计划书仍保留于 [docs/updatePlans/v0.7.1_long_run_budget_plan.md](updatePlans/v0.7.1_long_run_budget_plan.md)，离线发布留证见 [docs/release/v0.7.1_release_report.md](release/v0.7.1_release_report.md)；待维护者明确授权后再更新 `docs/UPDATELOG.md` 并归档计划书至 `docs/archive/`。
 
 - **独立 Token 预算计数器**（v9 新表）：不依赖 `TokenLedger`（默认关闭、只追加、不可作计费依据）；按本地日历日滚动；超预算按 `background → group → owner_dm` 优先级确定性降级；缺失仓储 fail-closed。验收：跨本地零点重置、`ENABLE_TOKEN_LEDGER=false` 时计数仍准确。
 - **重启连续性收尾**：持久化 `TaskSchedule` 墙钟恢复信息、主动陪伴退避、B 站自主浏览节奏等剩余内存态（注：QQ 主动分享防崩溃重发已于 v0.7.0 提前经 `outbound_intents` 收口）；`scheduler_state_store` 设计为按 key 存窄 JSON（带命名空间前缀、体积上界与单 key 原子写），供 `v0.7.6` 复用从而避免升 schema v11。
@@ -258,8 +260,8 @@ flowchart LR
 | v5 | v0.6.0 / v0.6.1 | 基础表与有序增量迁移框架 | ✅ |
 | v6 | v0.6.2 | `scope_runtime_state`、`outbound_intents` | ✅ |
 | v7 | v0.6.3 | `global_state` 新增 `mood_fast`、`mood_slow`、`activity_mode_since` | ✅ |
-| v8 | v0.6.4 | 活体记忆五表（`memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`、`memory_tombstones`）；`summaries` 覆盖区间列 | ✅ 当前 |
-| **v9** | **v0.7.1** | 独立 Token 预算计数表与调度运行态持久化表 | 📋 |
+| v8 | v0.6.4 | 活体记忆五表（`memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`、`memory_tombstones`）；`summaries` 覆盖区间列 | ✅ 已发布 |
+| **v9** | **v0.7.1** | 独立 Token 预算计数表（`token_budget_daily`、`token_budget_claims`）与通用窄 JSON 调度运行态表（`scheduler_runtime_state`） | 🟡 待签收 |
 | **v10** | **v0.7.5** | `global_state.affect_flavors_json`（窄字段原子更新）；按需包含治理/审计列 | 📋 |
 | — | v0.9.0 | 不新增 schema，冻结核心契约 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |

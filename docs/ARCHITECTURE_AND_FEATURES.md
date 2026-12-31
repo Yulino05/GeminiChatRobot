@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.0 基线）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.1 候选基线）
 
-> **统计基线**：`v0.7.0`（schema `v8`，497 项离线单测全通过，全仓 `mypy src` 113 源文件 0 错误）  
+> **统计基线**：`v0.7.1` 候选（待维护者发布签收与 `UPDATELOG` 更新；schema `v9`，556 项离线单测全通过，全仓 `mypy src` 119 源文件 0 错误）  
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
 ---
@@ -24,11 +24,11 @@ flowchart TB
     subgraph LOOP["主线程 MainThread（asyncio 单事件循环）"]
       QQ["QQAdapter + OneBotClient\n(WS 读循环 + 事件派发协程)"]
       BILI["BilibiliAdapter\n(只读/评论轮询协程)"]
-      BRAIN["BotBrain\n(入站编排 / 会话锁 / 分发)"]
+      BRAIN["BotBrain + RuntimeContext\n(入站编排 / 会话锁 / 协作者运行态容器)"]
       PIPE["TriggerPolicy + ReplyPipeline\n(防抖聚合 / 隐私膜 / LLM / 拆泡)"]
-      SCHED["LearningScheduler\n(心跳 / 主动分享 / 反思 / 巩固 / 浏览)"]
-      STATE["StateEngine + GlobalAttentionTracker\n+ MemoryStore (SQLite v8)"]
-      LLM["GeminiLLM -> LLMProvider\n(Gemini / OpenAI-compat 异步请求)"]
+      SCHED["LearningScheduler\n(心跳 / 主动分享 / 反思 / 巩固 / 浏览 / 跨重启恢复)"]
+      STATE["StateEngine + GlobalAttentionTracker\n+ MemoryStore (SQLite v9)"]
+      LLM["TokenBudget (fail-closed) -> GeminiLLM -> LLMProvider\n(Gemini / OpenAI-compat 异步请求)"]
     end
 
     STDIO["守护线程 muai-control-stdio\n(仅 --control-stdio 启用，阻塞读 stdin)"]
@@ -59,25 +59,26 @@ flowchart TB
 | **主入口与单实例锁** | `src/main.py` | 主线程 (`asyncio.run`) | 宿主入口；装配 `BotBrain` 与适配器并驱动 `asyncio.gather` | 文件锁 `SingleInstanceLock` (`bot.lock` / `bot.pid`) | 启动/退出协调核心 |
 | **Supervisor 停机通道** | `src/main.py` (`_start_control_stdio`) | **独立守护线程** `muai-control-stdio` | 仅 `--control-stdio` 时启动；阻塞读 `stdin`，经 `loop.call_soon_threadsafe` 触发主循环 `stop_event` | 线程安全回调 `call_soon_threadsafe` | 零业务访问，不碰状态与数据库 |
 | **QQ 协议与适配器** | `integrations/onebot_v11/*`, `integrations/napcat/*`, `adapters/qq/*` | 主线程协程 + `to_thread` | WS 读循环与事件派发在主循环协程运行；发送图片 Base64 编码切入 `to_thread` | `asyncio.Lock`（reader 启动锁） | 异步非阻塞；断线重连受控收口 |
-| **B 站协议与适配器** | `integrations/common/*`, `integrations/bilibili/*`, `adapters/bilibili/*`, `adapters/common/*` | 主线程协程 | `BilibiliAdapter.run_forever()` 在主循环轮询；`httpx.AsyncClient` 异步请求 | `asyncio.Lock`（`_send_lock`、只读轮询锁） | 默认关闭；协议与适配器严格单向依赖 |
-| **核心大脑与运行时** | `core/brain.py`, `core/brain_dispatch.py`, `core/brain_runtime.py` | 主线程协程 | 入站总调度；通过 `create_task` 派发后台异步任务并集中跟踪收口 | 按 `session_id` 维度的 `asyncio.Lock`（`session_locks`） | 同一会话严格串行，不同会话并发 |
+| **B 站协议与适配器** | `integrations/common/*`, `integrations/bilibili/*`, `adapters/bilibili/*`, `adapters/common/*` | 主线程协程 | `BilibiliAdapter.run_forever()` 在主循环轮询；`httpx.AsyncClient` 异步请求；统一识别 HTTP/API/凭证 429 限流并按类别冷却告警 | `asyncio.Lock`（`_send_lock`、只读轮询锁） | 默认关闭；429 与 412 熔断严格分离，协议与适配器严格单向依赖 |
+| **核心大脑与运行时** | `core/brain.py`, `core/brain_dispatch.py`, `core/brain_runtime.py`, `core/runtime_context.py`, `core/path_policy.py` | 主线程协程 | 入站总调度；`RuntimeContext` 集中承载四大协作者可变运行态并衔接跨重启调度恢复；`path_policy.py` 统一 Windows/Linux 路径与备份命名 | 按 `session_id` 维度的 `asyncio.Lock`（`session_locks`） | 同一会话严格串行，不同会话并发；四大协作者已清零对 `BotBrain` 私有运行态字段白盒直取 |
 | **门控、节奏与防抖聚合** | `core/trigger_policy.py`, `core/pacing.py`, `core/listening_window.py`, `core/context_attention.py` | 主线程协程 / 同步纯计算 | 纯内存确定性计算；`MessageAggregator` 通过 `asyncio.create_task` 定时合并连发消息 | 无外部锁（单事件循环内原子） | 0 Token，微秒级无阻塞 |
 | **回复生成与多气泡管线** | `core/reply_pipeline.py`, `core/reply_context.py`, `core/llm_context.py` | 主线程协程 | 在会话锁内组装上下文、经 `PrivacyMembrane` 裁剪、异步调 LLM 并拆泡发送 | 依赖外层会话 `asyncio.Lock` | I/O 全部异步 `await` |
-| **双轨 LLM 网关** | `core/llm.py`, `core/llm_providers/*` | 主线程协程 | 异步调用 Gemini SDK (`aio`) 或 `OpenAICompatProvider` (`httpx.AsyncClient`) | 幂等 `aclose()` | 不阻塞事件循环 |
+| **双轨 LLM 网关与独立预算** | `core/token_budget.py`, `core/llm.py`, `core/llm_providers/*` | 主线程协程 | 调用前经 `TokenBudget` 确定性预检（`background` → `group` → `owner_dm` 降级、缺仓储 fail-closed），异步调用 Gemini SDK (`aio`) 或 `OpenAICompatProvider` (`httpx.AsyncClient`) 并按供应商无关 DTO 结算 | 幂等 `aclose()` + SQLite `BEGIN IMMEDIATE` claim 原子预留 | 不阻塞事件循环；与 `TokenLedger` 完全独立 |
 | **单一状态机与情绪内核** | `core/persona/state.py`, `state_math.py`, `cue_renderer.py`, `instance_manager.py` | 主线程同步调用 | 由主循环直接同步调用计算与窄字段 SQLite 读写 | 底层共享 SQLite `threading.Lock` | 单行轻量更新，耗时亚毫秒级 |
 | **全局内存注意力** | `core/simulation/attention.py` | 主线程同步调用 | 跨会话非直呼插话概率/延迟标量调制，纯内存不落盘 | 单 `threading.Lock`（严禁锁内 I/O 或 `await`） | O(1) 内存计算，零阻塞 |
 | **公域风控与引战内核** | `core/simulation/reducer.py`, `provocation.py` | 主线程同步调用 | 纯函数风控状态归约与 0 Token 引战词表评分 | 无状态纯函数 | 零 I/O，零阻塞 |
 | **后台长期学习调度器** | `core/learning_scheduler.py`, `persona/lifecycle.py`, `reflection.py`, `interests.py`, `profile_growth.py`, `owner_memory.py` | 主线程后台协程 (`create_task`) | 心跳循环驱动主动分享、兴趣演化、夜间反思、周度漂移、自主浏览与休眠巩固 | `_learning_tick_lock` (`asyncio.Lock`) | LLM 调用异步；`sleep_consolidation` 按单条小事务提交，避免长占 SQLite 锁 |
-| **SQLite 持久化与隐私膜** | `core/memory/*`（12 个仓储 + `migrations.py` + `privacy_membrane.py`） | 主线程同步调用 | 所有业务、记忆、时间线、风控态、出站意图均经单连接 SQLite 读写 | 连接级 `threading.Lock` + WAL 模式 + `BEGIN IMMEDIATE` | 单条小事务极快；备份统一走 `Connection.backup()` |
+| **SQLite 持久化与隐私膜** | `core/memory/*`（14 个仓储 + `migrations.py` + `privacy_membrane.py`） | 主线程同步调用 | 所有业务、记忆、时间线、风控态、出站意图、独立 Token 预算（`token_budget_store.py`）与窄 JSON 调度运行态（`scheduler_state_store.py`）均经单连接 SQLite 读写 | 连接级 `threading.Lock` + WAL 模式 + `BEGIN IMMEDIATE` | 单条小事务极快；备份统一走 `path_policy` + `Connection.backup()` |
 | **多模态识图与视频理解** | `core/media.py`, `skills/video_watcher/*` | 主线程协程 + **`to_thread` 线程池** | 网络拉取与 LLM 汇总走异步协程；Pillow 图片压缩、Tier 2 `ffmpeg` 抽帧拼图切入 `to_thread` | 无共享可变态 | 重 CPU/磁盘操作已移出主循环 |
 | **外部 RAG 攻略与自我知识库** | `core/knowledge/store.py`, `maintainer.py` | 主线程协程 + **`to_thread` 线程池** | 磁盘文档扫描/读取切入 `to_thread`；Embedding 走异步；原子写入 `os.replace` | `threading.Lock`（索引保护） | 磁盘扫描不卡主循环 |
 | **动作与 Function Calling** | `actions/*`（`feed_bot`, `memory_recall`, `keyword_sticker`, `repeat_plus_one`） | 主线程协程 | `repeat_plus_one` 通过 `create_task` 异步触发；其余由 `ReplyPipeline` 同步/异步调度 | 会话锁 / 公开渠道硬隔离 | 公域渠道物理跳过 |
 | **可观测性（告警/账本/遥测）** | `core/llm_error_reporter.py`, `token_ledger.py`, `telemetry.py` | 主线程同步写盘 + 异步告警 | 写本地 JSONL/日志走短临界区；私聊告警经 `loop.create_task` 异步发送 | 各自独立 `threading.Lock` | 写入失败静默降级，不阻断主流程 |
+| **只读全仓诊断（Doctor）** | `core/doctor.py`, `tools/doctor.py` | **独立只读 CLI 进程** | 默认 100% 离线只读零写入；通过 SQLite URI `mode=ro` + `PRAGMA query_only` 检查 schema v9/WAL/风控，显式 `--live` 才开启网络只读探测，`--probe-send` 需四参数齐备 | 不实例化 `MemoryStore`，不建 WAL/日志/业务文件 | 纯只读脱敏输出（JSON schema v1），严禁写业务库或输出密钥 |
 | **本地常驻运维与面板** | `tools/muai_supervisor.py`, `muai_launcher.py`, `alpha_panel/*`, `muai_ctl.py`, `muai_mcp_bridge.py` | **独立进程** | 与主进程物理隔离；仅经本机 IPC 和 `--control-stdio` 交互，严禁直连业务 SQLite | 发现文件探活防双开 + Bearer Token + CSRF | 关闭面板/客户端不影响主进程 |
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.0）
+## 三、当前全部功能全景汇报（截至 v0.7.1 候选）
 
 ### 1. 核心大脑与对话管线
 - **多轮与纯时间序上下文**：固定 `chronological` 纯时间序上下文，支持原生 `user/model` 多轮轨迹、媒体描述过期自动隐藏、跨日 `--- MM-DD ---` 分隔线。
@@ -92,8 +93,8 @@ flowchart TB
 - **P1–P7 张力短句与不对称边界**：本地 0 Token 合成 ≤45 字无数字分值的态势短句；低 `social_battery` 仅对主人私聊被动回复放宽（P2），低 `energy`/休眠期（P1）及主动分享路径一律不放宽。
 - **纯内存跨会话注意力**：`GlobalAttentionTracker` 对异群非直呼插话施加标量概率与延迟调制，绝不落盘、不泄露其他会话内容。
 
-### 3. 记忆系统、单向隐私膜与持久化（schema `v8`）
-- **有序增量迁移与安全备份**：`migrations.py` 统一管理 v5 → v8 增量 DDL，升级前强制使用 `sqlite3.Connection.backup()` 备份至 `backups/`（保留最近 3 份），库版本高于代码版本拒绝启动。
+### 3. 记忆系统、单向隐私膜与持久化（schema `v9`）
+- **有序增量迁移与安全备份**：`migrations.py` 统一管理 v5 → v9 增量 DDL，升级前统一经 `core/path_policy.py` 与 `sqlite3.Connection.backup()` 备份至 `backups/`（保留最近 3 份），库版本高于代码版本拒绝启动。v9 新增 `token_budget_daily`、`token_budget_claims`（独立 Token 预算持久化）与 `scheduler_runtime_state`（按命名空间 `state_key` 存窄 JSON，上限 8192 字节，预留 `cognitive:*` 供 v0.7.6 复用）。
 - **结构性单向隐私膜（`PrivacyMembrane`）**：按 `ChannelProfile.memory_read_scope` 严格裁剪上下文；公开渠道（`PUBLIC_READONLY`）对 `user_profiles`、`user_relations`、`owner_memories`、`deep_memories`、`prospective_notes`、`relation_state` 执行零查询、零注入；公域经历经脱敏单向回流至 `self_timeline`。
 - **活体记忆与墓碑防复活（v0.6.4 底座）**：已落地 `memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`（纯本地 0 LLM 确定性关系演进，公域物理禁写）、`memory_tombstones` 五表及 P1 休眠期单条小事务分批巩固（`sleep_consolidation`，已通过主链路并发写入、中断续跑与墓碑不复活并发验证）。
   > 注：活体记忆的私域生产入队闭环与主人审批指令按路线图规划在 `v0.7.3` / `v0.8.0` 接通。
@@ -109,8 +110,9 @@ flowchart TB
 - **动态触发与友军熔断**：支持分群冷却、分群插话概率、冷场/主人/热聊倍率调制、注意力关键词唤醒，以及 `BOT_PEER_USERS` 友军机器人互聊轮数上限与强制冷却熔断。
 - **斜杠指令路由**：采用命名空间子命令与分级 `/帮助`（`/帮助` + `/帮助 管理`），覆盖普通指令（`/帮助`、`/搜索`、`/投喂`、`/看视频`、`/搜B站`、`/总结`、`/梗`、`/更新日志`）与 10 个管理员/主人主入口（`/静音`、`/恢复`、`/清空上下文`、`/状态 [详细]`、`/猫薄荷`、`/档案`（含快捷 `/记住`）、`/梗 [学/忘]`、`/白名单`、`/b站`、`/主人记忆`）；显式指令不受休眠拦截，公开渠道一律跳过。
 
-### 5. 主动陪伴与后台长期学习
-- **主动日常分享（`LifecycleScheduler`）**：7 项 0 Token 本地硬门禁 + 代码层 `hook_quality == "strong"` 二次复核 + 被忽略指数退避 + `watched_video` 硬锁定仅推主人 QQ 私聊；已接入 `outbound_intents` 发送前原子预占与重启 `pending -> aborted` 恢复（明确发送失败记 `failed` 保留 P0-1 重试，发送后崩溃绝不重发）。
+### 5. 主动陪伴、运行态解耦与后台长期学习
+- **`RuntimeContext` 协作者运行态收口与跨重启连续性**：`core/runtime_context.py` 集中承载四大协作者可变运行态，将 `learning_scheduler` / `reply_pipeline` / `trigger_policy` / `brain_dispatch` 对 `BotBrain` 私有运行态字段的白盒直取从 46 处清零至 0 处；启动时经 `scheduler_state_store` 按 `scheduler:proactive` / `scheduler:bili_browse` 恢复墙钟节奏（墙钟倒退钳制为零经过时间，保持 `TaskSchedule.due()` 纯 monotonic 语义），成功/失败/空结果边界单 key 原子写回。
+- **主动日常分享（`LifecycleScheduler`）**：7 项 0 Token 本地硬门禁 + 代码层 `hook_quality == "strong"` 二次复核 + 被忽略指数退避 + `watched_video` 硬锁定仅推主人 QQ 私聊；已接入 `outbound_intents` 发送前原子预占与重启 `pending -> aborted` 恢复（明确发送失败记 `failed` 保留 P0-1 重试，发送后崩溃绝不重发），并跨重启恢复错误退避截止时间（`proactive_error_until_ts`）。
 - **四大后台演化循环**：
   - 兴趣演化与 7 天衰减（QQ 群降权，高分兴趣并入 0 Token 唤醒词）；
   - 每日夜间反思（走主模型/反思模型，慢语义校准次日情绪偏置与 `owner_signal_note`）；
@@ -123,15 +125,16 @@ flowchart TB
 - **两段式视频理解（`VideoWatcher`）**：阶段一用无角色人设的中立提示词客观汇总视频元数据/字幕/热评（可选 Tier 2 `ffmpeg` 关键帧拼图）写入 `media_cache`；阶段二交 `BotBrain` 主观表达。支持低频只读自主刷 B 站（含启动宽限期与失败退避）。
 - **AI 工具（Function Calling）**：支持自然语言投喂（`feed_bot`）、按需只读记忆召回（`recall_member` / `search_memory` / `search_knowledge`，公域严格 fail-closed 零查询）、B 站搜索等。
 
-### 7. 双轨模型网关与可观测性
+### 7. 双轨模型网关、独立 Token 预算与可观测性
+- **独立本地 Token 预算门禁（`core/token_budget.py`）**：始终启用且与 `TokenLedger` 完全解耦（`ENABLE_TOKEN_LEDGER=false` 时仍独立写入 SQLite）；按本机本地日历日滚动计数（`input_tokens + output_tokens`，不重复叠加 `cached_tokens`），支持 4 项热重载配置键（`TOKEN_BUDGET_DAILY_LIMIT` / `OWNER_RESERVE` / `INPUT_RESERVE` / `MAX_CALL_RESERVATION`）；超限时按 `background → group → owner_dm` 优先级确定性降级且不触发 `LLMErrorReporter` 重复告警；重启自动恢复遗留 `reserved` claim 为 `aborted`；缺失仓储或非法配置（如 `daily_limit < owner_reserve`）统一 fail-closed 拒发；缺失 usage 时成功按预留上限结算并记 `usage_missing`，失败释放预留零脏写。
 - **双轨 Provider**：默认 `gemini` 原生通道（支持双档 `thinking_level`、原生 Structured Outputs、联网搜索、Embedding），可选 `openai_compat` 兼容通道；统一供应商无关 DTO，后台失败静默降级、零脏写。
-- **三维度分流日志**：`logs/bot.log`（7 天主业务）、`logs/error.log`（14 天告警堆栈）、`logs/http.log`（3 天底层网络），单测自动隔离不落盘。
+- **三维度分流日志**：经 `core/path_policy.py` 统一派生 `logs/bot.log`（7 天主业务）、`logs/error.log`（14 天告警堆栈）、`logs/http.log`（3 天底层网络），单测自动隔离不落盘。
 - **错误告警、Token 账本与脱敏采集**：`LLMErrorReporter` 分类脱敏并按冷却私聊告警主人；`TokenLedger` 按 UTC 日记录脱敏用量；`core/telemetry.py` 支持脱敏交互遥测与数据轨 D2 B 站热评 0 额外请求被动采集（默认关闭，带 TTL 清理）。
 
 ### 8. 跨平台外设适配器
 - **QQ / NapCat 适配器**：四层解耦（OneBot v11 协议 → NapCat Gateway → `QQAdapter`），通过 `adapters/qq/factory.py` 唯一工厂装配，幂等优雅关闭。
-- **B 站评论区外设（`v0.7.0` 单轨风控）**：支持二维码登录、WBI 签名缓存、`b23.tv` 展开、线程键 `bilibili:thread:{opaque_key}` 隔离；唯一核心 `reduce_risk_state` + `scope_runtime_state` 风控决策（412 熔断跨重启生效）、0 Token 引战拦截、细粒度护栏、实弹人工审批队列（上限 20 条 + TTL）与非 dry-run 缺仓库统一 fail-closed。
-  > 注：B 站真实账号实弹发布、真实 412 与真实去重因账号受限保持未验证例外状态。
+- **B 站评论区外设（单轨风控 + 统一 429 分类）**：支持二维码登录、WBI 签名缓存、`b23.tv` 展开、线程键 `bilibili:thread:{opaque_key}` 隔离；唯一核心 `reduce_risk_state` + `scope_runtime_state` 风控决策（412 熔断跨重启生效）、0 Token 引战拦截、细粒度护栏、实弹人工审批队列（上限 20 条 + TTL）与非 dry-run 缺仓库统一 fail-closed；统一识别 HTTP 429（`http_429_rate_limit` + `Retry-After` 1..3600s 限幅）、API 429（`api_429_rate_limit`）与凭证续期 429（`credential_rate_limited`），按类别冷却发送脱敏告警，绝不误报 Cookie 失效、不改写凭证文件、不误触发 412 写通道熔断。
+  > 注：B 站真实账号实弹发布、真实 412/429 与真实去重因账号受限保持未验证例外状态。
 
 ### 9. 本地常驻运维与本机控制面板（Local Alpha，v0.6.5）
 - **守护与托管**：`tools/muai_supervisor.py`（10 秒优雅退出、防双开、崩溃退避与 `FAILED` 人工恢复门禁）、`tools/muai_launcher.py`（Windows 无黑框常驻）、`tools/muai_task_scheduler.py`（计划任务托管）。
@@ -139,14 +142,15 @@ flowchart TB
 - **多端薄客户端与面板**：统一 IPC 客户端 `muai_ipc_client.py`、CLI `muai_ctl.py`、MCP stdio 桥接 `muai_mcp_bridge.py`、纯离线本机 Web 控制面板 `tools/alpha_panel/`（5 视图，仅绑 `127.0.0.1` + CSRF 校验）。
 
 ### 10. 离线工程护栏与开发工具链
-- **统一离线验收入口**：`tools/verify_offline.py` 串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（497 项）并输出机器可读 `[SUMMARY]`。
+- **统一离线验收入口**：`tools/verify_offline.py` 自动为离线子进程合并回环 `NO_PROXY`（避免受宿主机代理干扰），串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（556 项）并输出机器可读 `[SUMMARY]`。
+- **只读全仓自检工具**：`tools/doctor.py`（`--json` / `--live` / `--bvid` / `--probe-send`）默认 100% 离线只读零写入，覆盖配置、跨平台路径、SQLite schema v9/WAL、磁盘、风控与能力、QQ、B 站凭证/视频及媒体可选依赖共 17 项检查，输出严格脱敏 JSON schema v1 与标准退出码（`0`/`1`/`2`）。
 - **自助调试与仿真工具**：`tools/dev_cli.py inspect-prompt`（Prompt 透视）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（离线/受控回放评测）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（常驻运维全链路演练）。
 
 ---
 
 ## 四、后续演进与当前接缝（详见 [docs/ROADMAP.md](ROADMAP.md)）
 
-1. **底座已极度稳固**：主线程单事件循环 + `to_thread` 卸载重 I/O + 独立外围 Supervisor 的架构边界非常清晰，无历史过渡分支残留，schema 停在干净的 `v8`。
-2. **内核四段解耦与长跑底座（v0.7.1 – v0.7.2）**：补齐独立日历日 Token 预算、调度运行态持久化与只读 `doctor`，并将 `core/` 内部收口为「`PerceptionFrame` → 认知演化 → `ExpressionPlanner` → 模型无关 Provider 组合层」四段标准插槽。
+1. **长跑底座与运行态解耦已落盘（v0.7.1 候选，schema v9）**：独立日历日 Token 预算、`RuntimeContext` 与跨重启调度恢复、只读 `tools/doctor.py`、B 站 429 分类告警及统一 `path_policy` 已完成 Phase 0–6 离线验收，待维护者签收发布。
+2. **内核四段解耦与模型无关 Provider 组合层（v0.7.2）**：在 v0.7.1 `RuntimeContext` 与供应商无关 usage DTO 基础上，将 `core/` 内部收口为「`PerceptionFrame` → 认知演化 → `ExpressionPlanner` → 模型无关 Provider 组合层」四段标准插槽并清理废弃 D2。
 3. **活体记忆、轻量感知与认知闭环（v0.7.3 – v0.7.6）**：v0.7.3 一次性闭合私域活体记忆生产、审批与墓碑删除传播；v0.7.4 以可选插件接入 `bge-small-zh` + `RapidOCR` 本地轻量两件套；v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁；待情绪实测稳定后，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 4. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。

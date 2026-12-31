@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](./docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./ChatRobot/pyproject.toml)
 
-本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）**架构，以 **MUAI 生命实例（schema v8）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、单向隐私膜（`PrivacyMembrane`）保障公域零泄露、0 Token 群聊动态监听窗口、B 站核心风控与人工审批、以及独立进程托管的 Local Alpha 本地常驻与本机控制面板。
+本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）**架构，以 **MUAI 生命实例（schema v9）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、单向隐私膜（`PrivacyMembrane`）保障公域零泄露、独立本地日历日 Token 预算门禁、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检，以及独立进程托管的 Local Alpha 本地常驻与本机控制面板。
 
 ## 仓库目录结构
 
@@ -19,7 +19,7 @@ GeminiChatRobot/
 │   ├── ARCHITECTURE_AND_FEATURES.md # 当前模块、主线程关系与功能全景（唯一现状视图）
 │   ├── ROADMAP.md                   # 未来版本排期与 schema 归属（唯一真相源）
 │   ├── UPDATELOG.md                 # 版本更新日志（动态版本号来源，机器人热读取）
-│   ├── DATABASE_SCHEMA.md           # SQLite schema v8 表结构与自动增量迁移说明
+│   ├── DATABASE_SCHEMA.md           # SQLite schema v9 表结构与自动增量迁移说明
 │   ├── AGENTS_PLAN_STANDARD.md      # 版本计划书撰写、命名与编审标准
 │   ├── updatePlans/                 # 待施工主线计划书与独立支线设计
 │   ├── archive/                     # 已完成版本归档施工书（v0.4.0 → v0.7.0，一版本一文件）
@@ -40,12 +40,13 @@ GeminiChatRobot/
 
 > 首次部署完整图文步骤与常见问题速查，请参阅 **[docs/guides/FIRST_TIME_DEPLOY.md](./docs/guides/FIRST_TIME_DEPLOY.md)**。
 
-1. **首次使用（配置 `.env` + 封存实例）**
-   - 在 `ChatRobot/` 中复制 `.env.example` 为 `.env`（填写 `GEMINI_API_KEY`、白名单群号、`OWNER_QQ` 等）；
-   - 首次克隆仓库或修改 `personas/mumu/persona.md` 后，运行内置无损封存脚本生成/刷新只读 `instances/mumu_main/id_snapshot.md`（绝不触碰 `memory.db`，首次启动会自动完成 schema v8 建库，详见 [docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)）：
+1. **首次使用（配置 `.env` + 封存实例 + 只读自检）**
+   - 在 `ChatRobot/` 中复制 `.env.example` 为 `.env`（填写 `GEMINI_API_KEY`、白名单群号、`OWNER_QQ` 等；独立本地 Token 预算 4 项配置 `TOKEN_BUDGET_*` 默认已开箱生效且支持热重载）；
+   - 首次克隆仓库或修改 `personas/mumu/persona.md` 后，运行内置无损封存脚本生成/刷新只读 `instances/mumu_main/id_snapshot.md`（绝不触碰 `memory.db`，首次启动会自动完成 schema v9 建库，详见 [docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)）：
      ```bash
      cd ChatRobot
      python tools/reseal_persona.py
+     python tools/doctor.py          # 默认离线只读自检（零写入、脱敏输出，支持 --json / --live）
      ```
 2. **一键启动**
    - **无黑框后台常驻（推荐）**：双击根目录 `start_alpha.bat`，自动静默启动 NapCat、无黑框常驻 Supervisor + MUAI，并打开「星光陪伴」本机控制面板（`http://127.0.0.1:8765`，关闭网页不影响后台运行）；如需彻底停机，双击 `stop_alpha.bat` 按序安全关闭全部服务。

@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +22,7 @@ REPOSITORY_ROOT = CHATROBOT_ROOT.parent
 # This historical module keeps its established layout. A pure formatting pass
 # belongs in a separate style-only change and must not block functional CI.
 _RUFF_FORMAT_EXCLUDED_FILES = frozenset({"src/core/persona/state.py"})
+_LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -35,11 +36,49 @@ class CheckResult:
     detail: str = ""
 
 
-def _run_command(name: str, command: Sequence[str]) -> CheckResult:
+def _merge_loopback_no_proxy(existing: str | None) -> str:
+    """Return a deduplicated NO_PROXY list containing local loopback hosts."""
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw in (existing or "").split(","):
+        entry = raw.strip()
+        if entry and entry.lower() not in seen:
+            items.append(entry)
+            seen.add(entry.lower())
+    for host in _LOOPBACK_NO_PROXY_HOSTS:
+        if host.lower() not in seen:
+            items.append(host)
+            seen.add(host.lower())
+    return ",".join(items)
+
+
+def _build_offline_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Ensure offline subprocesses bypass host proxies for loopback traffic."""
+    env = dict(os.environ if base_env is None else base_env)
+    existing_parts = [
+        value for key, value in env.items() if key.lower() == "no_proxy" and value.strip()
+    ]
+    merged = _merge_loopback_no_proxy(",".join(existing_parts))
+    for key in [k for k in env if k.lower() == "no_proxy"]:
+        del env[key]
+    env["NO_PROXY"] = merged
+    if os.name != "nt":
+        env["no_proxy"] = merged
+    return env
+
+
+def _run_command(
+    name: str,
+    command: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> CheckResult:
+    subprocess_env = _build_offline_env() if env is None else dict(env)
     try:
         completed = subprocess.run(
             command,
             cwd=CHATROBOT_ROOT,
+            env=subprocess_env,
             check=False,
             text=True,
             encoding="utf-8",
