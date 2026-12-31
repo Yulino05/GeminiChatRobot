@@ -48,7 +48,7 @@ def strip_json_fence(text: str) -> str:
 
 
 def parse_and_validate_json(text: str, schema: Mapping[str, Any]) -> Any:
-    """剥除 Markdown 围栏并验证必填字段与基础类型。"""
+    """剥除 Markdown 围栏并验证必填字段、枚举与基础类型（fail-closed，不退回自由文本）。"""
 
     try:
         value = json.loads(strip_json_fence(text))
@@ -63,6 +63,9 @@ def _validate_value(value: Any, schema: Mapping[str, Any], *, path: str) -> None
     allowed = expected if isinstance(expected, list) else [expected]
     if expected and not any(_matches_type(value, item) for item in allowed):
         raise ValueError(f"structured_schema_type:{path}")
+    enum_values = schema.get("enum")
+    if isinstance(enum_values, list) and enum_values and value not in enum_values:
+        raise ValueError(f"structured_schema_enum:{path}")
     if isinstance(value, Mapping):
         properties = schema.get("properties", {})
         required = schema.get("required", [])

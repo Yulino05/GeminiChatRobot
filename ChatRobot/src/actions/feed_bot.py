@@ -9,11 +9,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from google.genai import types
-
 from actions.base import ActionContext, ActionTool
 from core.content_assets import FoodLexiconManager, StickerManager
 from core.identifiers import ExternalMessageId
+from core.llm_providers.protocol import ToolDefinition
 
 logger = logging.getLogger(__name__)
 
@@ -47,31 +46,31 @@ class FeedBotAction(ActionTool):
     def _enabled(self) -> bool:
         return True if self._is_enabled is None else bool(self._is_enabled())
 
-    def get_ai_tool_declarations(self) -> list[types.FunctionDeclaration]:
+    def get_ai_tool_declarations(self) -> list[ToolDefinition]:
         if not self._enabled():
             return []
         return [
-            types.FunctionDeclaration(
+            ToolDefinition(
                 name=AI_FEED_TOOL_NAME,
                 description=(
                     "自然语言投喂工具。仅当用户用自然语言明确给你喂食、请你吃或喝某样东西时调用"
                     "（例如「给你小鱼干」「请暮暮喝奶茶」「喂你吃草莓蛋糕」）。"
                     "普通闲聊美食、询问你喜欢吃什么、讨论饭店或未明确投喂时严禁调用。"
                 ),
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={
-                        "food_name": types.Schema(
-                            type=types.Type.STRING,
-                            description="用户明确投喂的食物或饮品名称（例如：小鱼干、奶茶、草莓蛋糕）",
-                        ),
-                        "comment": types.Schema(
-                            type=types.Type.STRING,
-                            description="可选，收到投喂后用你的人设口吻回复的一句简短吐槽或感谢（不超过 30 字）",
-                        ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "food_name": {
+                            "type": "string",
+                            "description": "用户明确投喂的食物或饮品名称（例如：小鱼干、奶茶、草莓蛋糕）",
+                        },
+                        "comment": {
+                            "type": "string",
+                            "description": "可选，收到投喂后用你的人设口吻回复的一句简短吐槽或感谢（不超过 30 字）",
+                        },
                     },
-                    required=["food_name"],
-                ),
+                    "required": ["food_name"],
+                },
             )
         ]
 

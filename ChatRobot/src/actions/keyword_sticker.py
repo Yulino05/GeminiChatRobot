@@ -10,11 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from google.genai import types
-
 from actions.base import ActionContext, ActionTool
 from core.content_assets import StickerManager
 from core.identifiers import ExternalMessageId, UserId, normalize_user_id
+from core.llm_providers.protocol import ToolDefinition
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +69,11 @@ class ActionStickerRuleManager:
             if len(parts) < 2:
                 continue
             kw_raw = parts[0].replace("，", ",").replace("、", ",")
-            actions = [k.strip().lstrip("@").strip() for k in kw_raw.split(",") if k.strip().lstrip("@").strip()]
+            actions = [
+                k.strip().lstrip("@").strip()
+                for k in kw_raw.split(",")
+                if k.strip().lstrip("@").strip()
+            ]
             sticker_ref = parts[1].strip()
             description = parts[2].strip() if len(parts) >= 3 else ""
             if actions and sticker_ref:
@@ -114,7 +117,7 @@ class KeywordStickerAction(ActionTool):
         self.rule_manager = ActionStickerRuleManager(rules_path)
         self.stickers = stickers
 
-    def get_ai_tool_declarations(self) -> list[types.FunctionDeclaration]:
+    def get_ai_tool_declarations(self) -> list[ToolDefinition]:
         rules = self.rule_manager.load_rules()
         if not rules:
             return []
@@ -130,30 +133,30 @@ class KeywordStickerAction(ActionTool):
         actions_list_str = "、".join(action_names)
         rules_summary = "；".join(rule_hints)
         return [
-            types.FunctionDeclaration(
+            ToolDefinition(
                 name=AI_ACTION_TOOL_NAME,
                 description=(
                     "互动图工具。明确要求才调用，自动发图并按需@目标。"
                     f"动作/条件：{rules_summary}。普通闲聊或问答勿用。"
                 ),
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={
-                        "action_name": types.Schema(
-                            type=types.Type.STRING,
-                            description=f"要执行的动作名，优先选：{actions_list_str}",
-                        ),
-                        "target_qq": types.Schema(
-                            type=types.Type.STRING,
-                            description="被 @ 的目标成员用户 ID（如 `qq:user:123456` 或纯数字，从身份卡/历史记录中提取；不确定时可填对方昵称或留空）",
-                        ),
-                        "comment": types.Schema(
-                            type=types.Type.STRING,
-                            description="可选，发在表情包前的一句极简口语吐槽（不超过 18 字；只想直接甩表情包时留空）",
-                        ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action_name": {
+                            "type": "string",
+                            "description": f"要执行的动作名，优先选：{actions_list_str}",
+                        },
+                        "target_qq": {
+                            "type": "string",
+                            "description": "被 @ 的目标成员用户 ID（如 `qq:user:123456` 或纯数字，从身份卡/历史记录中提取；不确定时可填对方昵称或留空）",
+                        },
+                        "comment": {
+                            "type": "string",
+                            "description": "可选，发在表情包前的一句极简口语吐槽（不超过 18 字；只想直接甩表情包时留空）",
+                        },
                     },
-                    required=["action_name"],
-                ),
+                    "required": ["action_name"],
+                },
             )
         ]
 
@@ -255,7 +258,9 @@ class KeywordStickerAction(ActionTool):
             ctx.record_reply_sent(ctx.session_id, True)
 
         saved_text = comment or (
-            f"（@了群友并发动了「{action_label}」表情包）" if target_at_uids else "（发了一张表情包）"
+            f"（@了群友并发动了「{action_label}」表情包）"
+            if target_at_uids
+            else "（发了一张表情包）"
         )
         if ctx.save_assistant_message is not None:
             ctx.save_assistant_message(ctx.session_id, sent_msg_id, ctx.self_id, saved_text)

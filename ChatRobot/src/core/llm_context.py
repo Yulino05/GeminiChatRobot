@@ -1,18 +1,26 @@
 """无 SDK I/O 的聊天提示词组装与 LLM 请求配置构建。
 
-本模块只根据设置、模板和已准备好的上下文构造请求数据，不创建 Gemini
-客户端、不执行网络调用，也不负责失败降级。
+本模块只根据设置、模板和已准备好的上下文构造供应商无关请求数据，不导入
+任何具体厂商 SDK、不执行网络调用，也不负责失败降级。
 """
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from google.genai import types
-
 from core.config import Settings
+from core.llm_providers.protocol import (
+    LLMRequest,
+    LLMResponse,
+    ModelSlot,
+    ProviderCapability,
+    ProviderMessage,
+    ProviderPart,
+    ToolDefinition,
+)
 from core.memory import StoredMessage, UserProfile, UserRelation
 from core.pacing import (
     PreparedImage,
@@ -43,6 +51,7 @@ THINKING_LEVEL_MIN_OUTPUT_TOKENS: dict[str, int] = {
     "high": 4096,
     "xhigh": 8192,
 }
+_VALID_THINKING_LEVELS: frozenset[str] = frozenset(THINKING_LEVEL_MIN_OUTPUT_TOKENS.keys())
 
 
 @dataclass
@@ -51,21 +60,39 @@ class ChatPromptData:
     config_kwargs: dict[str, Any]
     thinking_level: str
     has_skill_mode: bool
+    messages: tuple[ProviderMessage, ...] = ()
+    system_instruction: str = ""
+    temperature: float = TEMP_CHAT
+    max_output_tokens: int = 0
+    tools: tuple[ToolDefinition, ...] = ()
+
+    def to_llm_request(
+        self,
+        *,
+        model: str = "",
+        model_slot: ModelSlot | str = ModelSlot.CHAT,
+        capability: ProviderCapability | str = ProviderCapability.CHAT,
+    ) -> LLMRequest:
+        """转换为供应商无关的 LLMRequest。"""
+        return LLMRequest(
+            model=model,
+            messages=self.messages,
+            temperature=self.temperature,
+            thinking_level=self.thinking_level or None,
+            max_output_tokens=self.max_output_tokens or None,
+            tools=self.tools,
+            system_instruction=self.system_instruction,
+            capability=capability,
+            model_slot=model_slot,
+        )
 
 
-def build_thinking_config(thinking_level: str) -> types.ThinkingConfig | None:
-    """构造 ThinkingConfig，旧版 SDK 不支持时返回空值。"""
+def build_thinking_config(thinking_level: str) -> Any:
+    """构造供应商无关的思考档位字典，无效档位返回 None。"""
     level = (thinking_level or "").strip().lower()
-    if not level or not hasattr(types, "ThinkingConfig"):
+    if level not in _VALID_THINKING_LEVELS:
         return None
-    thinking_levels = getattr(types, "ThinkingLevel", None)
-    thinking_enum = getattr(thinking_levels, level.upper(), None)
-    if thinking_enum is None:
-        return None
-    try:
-        return types.ThinkingConfig(thinking_level=thinking_enum)
-    except Exception:
-        return None
+    return {"thinking_level": level.upper()}
 
 
 def apply_thinking_token_floor(max_tokens: int, thinking_level: str) -> int:
@@ -74,8 +101,10 @@ def apply_thinking_token_floor(max_tokens: int, thinking_level: str) -> int:
     return max(int(max_tokens), floor)
 
 
-def extract_text(response: types.GenerateContentResponse) -> str:
-    """从响应中安全提取纯文本。"""
+def extract_text(response: Any) -> str:
+    """从中性或兼容响应对象中安全提取纯文本。"""
+    if isinstance(response, LLMResponse):
+        return (response.text or "").strip()
     parts_text: list[str] = []
     candidates = getattr(response, "candidates", None) or []
     if candidates:
@@ -87,13 +116,15 @@ def extract_text(response: types.GenerateContentResponse) -> str:
                     continue
                 text = getattr(part, "text", None)
                 if text:
-                    parts_text.append(text)
+                    parts_text.append(str(text))
             return "".join(parts_text).strip()
-    return (getattr(response, "text", None) or "").strip()
+    return str(getattr(response, "text", None) or "").strip()
 
 
-def extract_function_calls(response: types.GenerateContentResponse) -> list[Any]:
-    """从响应中提取 Gemini Function Calling 调用数据。"""
+def extract_function_calls(response: Any) -> list[Any]:
+    """从中性或兼容响应对象中提取 Function Calling 调用数据。"""
+    if isinstance(response, LLMResponse):
+        return [(call.name, dict(call.arguments)) for call in response.tool_calls]
     calls: list[Any] = []
     candidates = getattr(response, "candidates", None) or []
     if candidates:
@@ -102,9 +133,103 @@ def extract_function_calls(response: types.GenerateContentResponse) -> list[Any]
             function_call = getattr(part, "function_call", None)
             if function_call is not None and getattr(function_call, "name", None):
                 raw_args = getattr(function_call, "args", None)
-                args_dict = dict(raw_args) if isinstance(raw_args, dict) else {}
+                args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
                 calls.append((str(function_call.name), args_dict))
     return calls
+
+
+def _schema_to_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    converter = getattr(value, "to_json_dict", None)
+    if callable(converter):
+        converted = converter()
+        if isinstance(converted, Mapping):
+            return dict(converted)
+    return {}
+
+
+def _normalize_tool_definitions(declarations: Sequence[Any]) -> tuple[ToolDefinition, ...]:
+    normalized: list[ToolDefinition] = []
+    for item in declarations or ():
+        if isinstance(item, ToolDefinition):
+            normalized.append(item)
+            continue
+        if isinstance(item, Mapping):
+            name = str(item.get("name", "") or "").strip()
+            if not name:
+                continue
+            normalized.append(
+                ToolDefinition(
+                    name=name,
+                    description=str(item.get("description", "") or ""),
+                    parameters=_schema_to_dict(item.get("parameters", {})),
+                )
+            )
+            continue
+        name = str(getattr(item, "name", "") or "").strip()
+        if not name:
+            continue
+        normalized.append(
+            ToolDefinition(
+                name=name,
+                description=str(getattr(item, "description", "") or ""),
+                parameters=_schema_to_dict(getattr(item, "parameters", {})),
+            )
+        )
+    return tuple(normalized)
+
+
+def _decode_inline_bytes(raw_data: Any) -> bytes:
+    if isinstance(raw_data, (bytes, bytearray)):
+        return bytes(raw_data)
+    if isinstance(raw_data, str) and raw_data:
+        try:
+            return base64.b64decode(raw_data)
+        except Exception:
+            return b""
+    return b""
+
+
+def _raw_part_to_provider_part(part: Any) -> ProviderPart | None:
+    if isinstance(part, ProviderPart):
+        return part
+    if isinstance(part, str):
+        return ProviderPart(kind="text", text=part)
+    if isinstance(part, Mapping):
+        if "text" in part:
+            return ProviderPart(kind="text", text=str(part.get("text", "")))
+        inline = part.get("inlineData") or part.get("inline_data")
+        if isinstance(inline, Mapping):
+            mime_type = str(inline.get("mimeType") or inline.get("mime_type") or "image/jpeg")
+            data = _decode_inline_bytes(inline.get("data"))
+            return ProviderPart(kind="image", data=data, mime_type=mime_type)
+    text = getattr(part, "text", None)
+    if text is not None:
+        return ProviderPart(kind="text", text=str(text))
+    inline_attr = getattr(part, "inline_data", None)
+    if inline_attr is not None:
+        return ProviderPart(
+            kind="image",
+            data=_decode_inline_bytes(getattr(inline_attr, "data", b"")),
+            mime_type=str(getattr(inline_attr, "mime_type", "image/jpeg") or "image/jpeg"),
+        )
+    return None
+
+
+def _native_contents_to_messages(
+    contents: Sequence[Mapping[str, Any]],
+) -> tuple[ProviderMessage, ...]:
+    messages: list[ProviderMessage] = []
+    for item in contents:
+        role = str(item.get("role", "user") or "user")
+        parts: list[ProviderPart] = []
+        for raw_part in item.get("parts", ()) or ():
+            converted = _raw_part_to_provider_part(raw_part)
+            if converted is not None:
+                parts.append(converted)
+        messages.append(ProviderMessage(role=role, parts=tuple(parts)))
+    return tuple(messages)
 
 
 def format_history(messages: Sequence[StoredMessage]) -> str:
@@ -180,7 +305,7 @@ def build_chat_prompt(
     is_question_mode: bool,
     system_instruction_override: str | Mapping[str, Any],
     dynamic_tail_cue: str,
-    function_declarations: Sequence[types.FunctionDeclaration],
+    function_declarations: Sequence[ToolDefinition | Any],
     native_contents: Sequence[dict[str, Any]] | None,
 ) -> ChatPromptData:
     tpl = templates
@@ -372,10 +497,19 @@ def build_chat_prompt(
                 last_parts.insert(0, {"text": native_tail})
             else:
                 text_part["text"] = f"{text_part.get('text', '').rstrip()}\n\n{native_tail}"
+        messages = _native_contents_to_messages(contents)
     else:
-        contents = ["\n\n".join([*prompt_sections, trigger_guidance])]
-        for img in images:
-            contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
+        prompt_text = "\n\n".join([*prompt_sections, trigger_guidance])
+        image_parts = [
+            ProviderPart(kind="image", data=img.data, mime_type=img.mime_type) for img in images
+        ]
+        contents = [prompt_text, *image_parts]
+        messages = (
+            ProviderMessage(
+                role="user",
+                parts=(ProviderPart(kind="text", text=prompt_text), *image_parts),
+            ),
+        )
 
     chat_temp = getattr(settings, "gemini_chat_temperature", TEMP_CHAT)
     temperature = (
@@ -388,24 +522,46 @@ def build_chat_prompt(
     if isinstance(raw_system_instruction, Mapping):
         # systemInstruction 是独立配置字段，不接受 role=user 的 contents 形状。
         raw_parts = raw_system_instruction.get("parts", [])
-        system_instruction: Any = "\n".join(
+        system_instruction = "\n".join(
             str(part.get("text", "")) for part in raw_parts if isinstance(part, Mapping)
         ).strip()
     else:
         system_instruction = str(raw_system_instruction or "").strip() or settings.system_prompt
+    effective_max_tokens = apply_thinking_token_floor(max_tokens, chat_thinking_level)
+    normalized_tools = (
+        _normalize_tool_definitions(function_declarations)
+        if function_declarations and not has_skill_mode
+        else ()
+    )
     config_kwargs: dict[str, Any] = {
         "system_instruction": str(system_instruction),
         "temperature": temperature,
-        "max_output_tokens": apply_thinking_token_floor(max_tokens, chat_thinking_level),
+        "max_output_tokens": effective_max_tokens,
     }
     thinking_cfg = build_thinking_config(chat_thinking_level)
     if thinking_cfg is not None:
         config_kwargs["thinking_config"] = thinking_cfg
-    if function_declarations and not has_skill_mode:
-        config_kwargs["tools"] = [types.Tool(function_declarations=list(function_declarations))]
+    if normalized_tools:
+        config_kwargs["tools"] = [
+            {
+                "function_declarations": [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": dict(tool.parameters),
+                    }
+                    for tool in normalized_tools
+                ]
+            }
+        ]
     return ChatPromptData(
         contents=contents,
         config_kwargs=config_kwargs,
         thinking_level=chat_thinking_level,
         has_skill_mode=has_skill_mode,
+        messages=messages,
+        system_instruction=str(system_instruction),
+        temperature=float(temperature),
+        max_output_tokens=effective_max_tokens,
+        tools=normalized_tools,
     )

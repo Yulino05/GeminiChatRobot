@@ -6,11 +6,15 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 
 import tests  # noqa: F401
 from core.config import Settings
 from core.llm import GeminiLLM, ToolCallRequest
+from core.llm_context import build_chat_prompt
+from core.llm_providers import ProviderCapability, ToolDefinition
 from core.memory import MemoryStore
+from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
 
 
 class _FakeFunctionCall:
@@ -77,7 +81,7 @@ class TestLLMToolRounds(unittest.TestCase):
         store = MemoryStore(root / "budget.db")
         self.addCleanup(store.close)
         llm = GeminiLLM(settings, budget_store=store.token_budget)
-        llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
+        cast(Any, llm)._get_client = lambda: _FakeClient(models)
         return llm
 
     def test_tool_rounds_are_capped_at_two(self) -> None:
@@ -203,6 +207,74 @@ class TestLLMToolRounds(unittest.TestCase):
         self.assertIn("【回复场景】主人", rendered)
         self.assertNotIn("【当前触发消息】", rendered)
         self.assertNotIn("群友「主公", rendered)
+
+    def test_neutral_tool_definitions_flow_through_chat_prompt_and_llm(self) -> None:
+        models = _FakeModels([_FakeResponse([_FakePart(text="收到")])])
+        llm = self._llm(models)
+        neutral_decl = ToolDefinition(
+            name="search_memory",
+            description="检索记忆",
+            parameters={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        )
+        prompt_data = build_chat_prompt(
+            settings=llm.settings,
+            templates=PromptTemplateManager(
+                llm.settings.llm_prompts_path,
+                defaults=DEFAULT_LLM_TEMPLATES,
+            ),
+            recent_messages=[],
+            current_sender="甲",
+            current_content="帮我查一下",
+            current_sender_is_owner=False,
+            speaker_cards="",
+            skill_context="",
+            skill_guidance="",
+            skill_temperature=None,
+            skill_min_output_tokens=0,
+            knowledge_context="",
+            meme_context="",
+            is_knowledge_query=False,
+            images=(),
+            quoted_context="",
+            profiles=(),
+            relations=(),
+            is_direct=True,
+            is_private=False,
+            allow_pass=False,
+            available_stickers=(),
+            catchphrase_hint="",
+            attention_context_block="",
+            owner_memory_context="",
+            changelog_context="",
+            self_knowledge_context="",
+            is_question_mode=False,
+            system_instruction_override="固定前缀",
+            dynamic_tail_cue="",
+            function_declarations=[neutral_decl],
+            native_contents=None,
+        )
+        self.assertEqual(prompt_data.tools, (neutral_decl,))
+        req = prompt_data.to_llm_request()
+        self.assertEqual(req.effective_capability(), ProviderCapability.CHAT)
+        self.assertEqual(req.tools, (neutral_decl,))
+        self.assertEqual(req.system_instruction, "固定前缀")
+
+        asyncio.run(
+            llm.chat_reply_with_tools(
+                recent_messages=[],
+                current_sender="甲",
+                current_content="帮我查一下",
+                function_declarations=cast(Any, [neutral_decl]),
+                system_instruction_override="固定前缀",
+            )
+        )
+        sent_tools: Any = getattr(models.calls[0][1], "tools", None)
+        self.assertIsNotNone(sent_tools)
+        self.assertEqual(sent_tools[0].function_declarations[0].name, "search_memory")
 
 
 if __name__ == "__main__":

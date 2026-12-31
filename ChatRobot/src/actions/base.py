@@ -8,8 +8,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from google.genai import types
-
 from core.identifiers import (
     ExternalMessageId,
     SessionId,
@@ -19,6 +17,7 @@ from core.identifiers import (
     make_session_id,
     make_user_id,
 )
+from core.llm_providers.protocol import ToolDefinition
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +90,7 @@ class ActionTool:
     def reset_session(self, session_id: SessionId) -> None:
         """会话静音或清空上下文时重置内部状态。"""
 
-    def get_ai_tool_declarations(self) -> list[types.FunctionDeclaration]:
+    def get_ai_tool_declarations(self) -> list[ToolDefinition]:
         return []
 
     def supports_ai_tool(self, func_name: str) -> bool:
@@ -143,8 +142,8 @@ class ActionRegistry:
             except Exception as exc:
                 logger.warning("重置工具 %s 会话状态失败: %s", tool.name, exc)
 
-    def get_ai_tool_declarations(self) -> list[types.FunctionDeclaration]:
-        decls: list[types.FunctionDeclaration] = []
+    def get_ai_tool_declarations(self) -> list[ToolDefinition]:
+        decls: list[ToolDefinition] = []
         for tool in self._tools:
             try:
                 decls.extend(tool.get_ai_tool_declarations())

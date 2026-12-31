@@ -12,11 +12,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from google.genai import types
-
 from actions.base import ActionContext, ActionTool
 from core.identifiers import UserId, extract_platform, normalize_user_id
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
+from core.llm_providers.protocol import ToolDefinition
 from core.memory import MemoryStore, StoredMessage, UserProfile, UserRelation
 from core.protocol import (
     AdapterCapabilities,
@@ -50,8 +49,8 @@ _PUBLIC_SELF_EVENT_TYPES = frozenset(
 )
 
 
-def _schema_string(description: str) -> types.Schema:
-    return types.Schema(type=types.Type.STRING, description=description)
+def _schema_string(description: str) -> dict[str, Any]:
+    return {"type": "string", "description": description}
 
 
 @dataclass(frozen=True)
@@ -96,52 +95,52 @@ class MemoryRecallAction(ActionTool):
     def _enabled(self) -> bool:
         return True if self._is_enabled is None else bool(self._is_enabled())
 
-    def get_ai_tool_declarations(self) -> list[types.FunctionDeclaration]:
+    def get_ai_tool_declarations(self) -> list[ToolDefinition]:
         if not self._enabled():
             return []
         return [
-            types.FunctionDeclaration(
+            ToolDefinition(
                 name=RECALL_MEMBER_TOOL_NAME,
                 description=(
                     "查询本群某位成员的性格特征、长期备注及与其他群友的关系。"
                     "仅当需要确认对方背景或人际关系时调用，日常闲聊无需调用。"
                 ),
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={"nickname": _schema_string("群友昵称或关键词")},
-                    required=["nickname"],
-                ),
+                parameters={
+                    "type": "object",
+                    "properties": {"nickname": _schema_string("群友昵称或关键词")},
+                    "required": ["nickname"],
+                },
             ),
-            types.FunctionDeclaration(
+            ToolDefinition(
                 name=SEARCH_MEMORY_TOOL_NAME,
                 description=(
                     "按关键词检索本群历史记忆、近期视频/笔记或主人相关记忆。"
                     "自动遵守群聊隐私隔离，绝不返回不该公开的私密条目。日常闲聊与接梗无需调用。"
                 ),
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={
+                parameters={
+                    "type": "object",
+                    "properties": {
                         "query": _schema_string("检索关键词"),
-                        "scope": types.Schema(
-                            type=types.Type.STRING,
-                            enum=["group", "owner", "self"],
-                            description="检索范围：group=本群记忆，owner=主人公开记忆，self=暮暮自己的笔记/视频记录",
-                        ),
+                        "scope": {
+                            "type": "string",
+                            "enum": ["group", "owner", "self"],
+                            "description": "检索范围：group=本群记忆，owner=主人公开记忆，self=暮暮自己的笔记/视频记录",
+                        },
                     },
-                    required=["query"],
-                ),
+                    "required": ["query"],
+                },
             ),
-            types.FunctionDeclaration(
+            ToolDefinition(
                 name=SEARCH_KNOWLEDGE_TOOL_NAME,
                 description=(
                     "检索本地攻略知识库或暮暮自身的知识笔记。"
                     "仅当群友询问具体攻略、机制或更新内容时调用。"
                 ),
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={"query": _schema_string("问题或攻略关键词")},
-                    required=["query"],
-                ),
+                parameters={
+                    "type": "object",
+                    "properties": {"query": _schema_string("问题或攻略关键词")},
+                    "required": ["query"],
+                },
             ),
         ]
 

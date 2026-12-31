@@ -1,33 +1,68 @@
-"""供应商无关的 LLM Provider 协议与实现。"""
+"""供应商无关的 LLM Provider 协议、实现与熔断路由器。"""
 
-from core.llm_providers.factory import create_llm_provider
+from core.llm_providers.factory import create_llm_provider, create_llm_router
 from core.llm_providers.gemini import GeminiProvider
 from core.llm_providers.openai_compat import OpenAICompatProvider
 from core.llm_providers.protocol import (
+    ALL_PROVIDER_CAPABILITIES,
+    CAPABILITY_FAILOVER_ERROR_CATEGORIES,
+    NON_RETRYABLE_ERROR_CATEGORIES,
+    RETRYABLE_CIRCUIT_ERROR_CATEGORIES,
     EmbeddingResponse,
     LLMProvider,
     LLMRequest,
     LLMResponse,
+    ModelSlot,
     ProviderCapabilities,
+    ProviderCapability,
     ProviderError,
     ProviderMessage,
     ProviderPart,
     ToolCall,
     ToolDefinition,
+    normalize_capability,
+    normalize_model_slot,
+    sanitize_provider_error_message,
+)
+from core.llm_providers.router import (
+    CircuitSnapshot,
+    CircuitState,
+    ProviderAttempt,
+    ProviderRouter,
+    RoutedEmbedResult,
+    RoutedGenerateResult,
+    RoutedProviderError,
 )
 
 __all__ = [
+    "ALL_PROVIDER_CAPABILITIES",
+    "CAPABILITY_FAILOVER_ERROR_CATEGORIES",
+    "CircuitSnapshot",
+    "CircuitState",
     "EmbeddingResponse",
     "GeminiProvider",
     "LLMProvider",
     "LLMRequest",
     "LLMResponse",
+    "ModelSlot",
+    "NON_RETRYABLE_ERROR_CATEGORIES",
     "OpenAICompatProvider",
+    "ProviderAttempt",
     "ProviderCapabilities",
+    "ProviderCapability",
     "ProviderError",
     "ProviderMessage",
     "ProviderPart",
+    "ProviderRouter",
+    "RETRYABLE_CIRCUIT_ERROR_CATEGORIES",
+    "RoutedEmbedResult",
+    "RoutedGenerateResult",
+    "RoutedProviderError",
     "ToolCall",
     "ToolDefinition",
     "create_llm_provider",
+    "create_llm_router",
+    "normalize_capability",
+    "normalize_model_slot",
+    "sanitize_provider_error_message",
 ]
