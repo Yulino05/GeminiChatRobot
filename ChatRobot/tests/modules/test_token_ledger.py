@@ -14,6 +14,7 @@ from typing import Any
 import tests  # noqa: F401
 from core.config import Settings
 from core.llm import GeminiLLM
+from core.memory import MemoryStore
 from core.token_ledger import TokenLedger, TokenUsageRecord
 
 
@@ -101,32 +102,44 @@ class TestTokenLedger(unittest.TestCase):
                 ledger_path = root / "usage.jsonl"
                 ledger = TokenLedger(path=ledger_path)
                 settings = Settings(env_path=env, logs_dir=root / "logs")
-                success_response = SimpleNamespace(
-                    usage_metadata=SimpleNamespace(
-                        prompt_token_count=11,
-                        cached_content_token_count=5,
-                        candidates_token_count=9,
+                store = MemoryStore(root / "budget.db")
+                try:
+                    success_response = SimpleNamespace(
+                        usage_metadata=SimpleNamespace(
+                            prompt_token_count=11,
+                            cached_content_token_count=5,
+                            candidates_token_count=9,
+                        )
                     )
-                )
-                llm = GeminiLLM(settings, token_ledger=ledger)
-                llm._get_client = lambda: _FakeClient(_FakeModels(success_response))  # type: ignore[method-assign]
-                await llm._generate_content(
-                    model="test-model",
-                    contents="hello",
-                    config=None,
-                    task_type="chat",
-                )
-                failed = GeminiLLM(settings, token_ledger=ledger)
-                failed._get_client = lambda: _FakeClient(  # type: ignore[method-assign]
-                    _FakeModels(error=TimeoutError("private response must not be logged"))
-                )
-                with self.assertRaises(TimeoutError):
-                    await failed._generate_content(
+                    llm = GeminiLLM(
+                        settings,
+                        token_ledger=ledger,
+                        budget_store=store.token_budget,
+                    )
+                    llm._get_client = lambda: _FakeClient(_FakeModels(success_response))  # type: ignore[method-assign]
+                    await llm._generate_content(
                         model="test-model",
                         contents="hello",
                         config=None,
-                        task_type="summary",
+                        task_type="chat",
                     )
+                    failed = GeminiLLM(
+                        settings,
+                        token_ledger=ledger,
+                        budget_store=store.token_budget,
+                    )
+                    failed._get_client = lambda: _FakeClient(  # type: ignore[method-assign]
+                        _FakeModels(error=TimeoutError("private response must not be logged"))
+                    )
+                    with self.assertRaises(TimeoutError):
+                        await failed._generate_content(
+                            model="test-model",
+                            contents="hello",
+                            config=None,
+                            task_type="summary",
+                        )
+                finally:
+                    store.close()
                 return [
                     json.loads(line)
                     for line in ledger_path.read_text(encoding="utf-8").splitlines()

@@ -248,6 +248,41 @@ def _safe_int(
         return fallback
 
 
+def _parse_strict_int(
+    raw: str,
+    fallback: int,
+    field_name: str,
+    *,
+    min_val: int,
+    max_val: int,
+) -> int:
+    """严格校验整数范围；非法或越界时记录脱敏 WARNING 并回退至上一次有效值。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        return fallback
+    try:
+        value = int(cleaned)
+    except ValueError:
+        logger.warning(
+            ".env 中 %s 不是有效整数（允许范围 %d..%d），回退保留上一次有效值 %d",
+            field_name,
+            min_val,
+            max_val,
+            fallback,
+        )
+        return fallback
+    if value < min_val or value > max_val:
+        logger.warning(
+            ".env 中 %s 超出允许范围（%d..%d），回退保留上一次有效值 %d",
+            field_name,
+            min_val,
+            max_val,
+            fallback,
+        )
+        return fallback
+    return value
+
+
 def _safe_float(
     raw: str,
     fallback: float,
@@ -391,3 +426,26 @@ class TelemetryConfig:
     telemetry_ttl_days: int = 14
     enable_bili_hot_comment_collection: bool = False
     bili_hot_comment_ttl_days: int = 30
+
+
+TOKEN_BUDGET_DAILY_LIMIT_DEFAULT: int = 100_000
+TOKEN_BUDGET_DAILY_LIMIT_MIN: int = 1
+TOKEN_BUDGET_DAILY_LIMIT_MAX: int = 1_000_000_000
+TOKEN_BUDGET_OWNER_RESERVE_DEFAULT: int = 20_000
+TOKEN_BUDGET_OWNER_RESERVE_MIN: int = 0
+TOKEN_BUDGET_INPUT_RESERVE_DEFAULT: int = 2_048
+TOKEN_BUDGET_INPUT_RESERVE_MIN: int = 0
+TOKEN_BUDGET_MAX_CALL_RESERVATION_DEFAULT: int = 8_192
+TOKEN_BUDGET_MAX_CALL_RESERVATION_MIN: int = 1
+TOKEN_BUDGET_MAX_CALL_RESERVATION_MAX: int = 1_000_000
+
+
+@dataclass(frozen=True)
+class TokenBudgetConfig:
+    """独立本地 Token 预算门禁配置快照（支持热重载）。"""
+
+    daily_limit: int = TOKEN_BUDGET_DAILY_LIMIT_DEFAULT
+    owner_reserve: int = TOKEN_BUDGET_OWNER_RESERVE_DEFAULT
+    input_reserve: int = TOKEN_BUDGET_INPUT_RESERVE_DEFAULT
+    max_call_reservation: int = TOKEN_BUDGET_MAX_CALL_RESERVATION_DEFAULT
+    config_valid: bool = True

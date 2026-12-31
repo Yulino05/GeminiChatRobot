@@ -63,58 +63,76 @@ def _message(session_id: str, message_id: int = 1) -> StoredMessage:
 
 
 class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
-    def _llm(self, tmp: Path, response: _FakeResponse) -> tuple[GeminiLLM, _FakeModels]:
+    def _llm(
+        self, tmp: Path, response: _FakeResponse
+    ) -> tuple[GeminiLLM, _FakeModels, MemoryStore]:
         env = tmp / ".env"
         env.write_text(
             "GEMINI_API_KEY=test-key\nGEMINI_MODEL=main-model\nGEMINI_BG_MODEL=bg-model\n",
             encoding="utf-8",
         )
         settings = Settings(env_path=env, logs_dir=tmp / "logs")
+        store = MemoryStore(tmp / "budget.db")
         models = _FakeModels(response)
         reporter = LLMErrorReporter(logs_dir=tmp / "logs", get_api_key=lambda: "test-key")
-        llm = GeminiLLM(settings, error_reporter=reporter)
-        llm._get_client = lambda: _FakeClient(models)
-        return llm, models
+        llm = GeminiLLM(settings, error_reporter=reporter, budget_store=store.token_budget)
+        llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
+        return llm, models, store
 
     async def test_profile_empty_result_is_success_and_uses_native_schema(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            llm, models = self._llm(Path(td), _FakeResponse('{"profiles": [], "relations": []}'))
-            result = await llm.extract_profiles_and_relations(
-                messages=[_message("qq:group:1")],
-                existing_profiles=[],
-                existing_relations=[],
+            llm, models, store = self._llm(
+                Path(td), _FakeResponse('{"profiles": [], "relations": []}')
             )
-            self.assertEqual(result, {"profiles": [], "relations": []})
-            config = models.calls[0][2]
-            schema = config.response_schema
-            self.assertEqual(schema["required"], ["profiles", "relations"])
-            self.assertEqual(models.calls[0][0], "bg-model")
+            try:
+                result = await llm.extract_profiles_and_relations(
+                    messages=[_message("qq:group:1")],
+                    existing_profiles=[],
+                    existing_relations=[],
+                )
+                self.assertEqual(result, {"profiles": [], "relations": []})
+                config = models.calls[0][2]
+                schema = config.response_schema
+                self.assertEqual(schema["required"], ["profiles", "relations"])
+                self.assertEqual(models.calls[0][0], "bg-model")
+            finally:
+                store.close()
 
     async def test_owner_max_tokens_failure_is_retryable_and_reports_bg_model(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            llm, _ = self._llm(root, _FakeResponse('{"memories": [{"category":', "MAX_TOKENS"))
-            result = await llm.extract_owner_memories(
-                messages=[_message("qq:dm:10001")],
-                existing_memories=[],
-                current_time_str="2026-12-27 12:00",
+            llm, _, store = self._llm(
+                root, _FakeResponse('{"memories": [{"category":', "MAX_TOKENS")
             )
-            self.assertIsNone(result)
-            rows = (root / "logs" / "llm_errors.jsonl").read_text(encoding="utf-8").splitlines()
-            self.assertTrue(rows)
-            event = json.loads(rows[-1])
-            self.assertEqual(event["model"], "bg-model")
-            self.assertIn("MAX_TOKENS", event["summary"])
+            try:
+                result = await llm.extract_owner_memories(
+                    messages=[_message("qq:dm:10001")],
+                    existing_memories=[],
+                    current_time_str="2026-12-27 12:00",
+                )
+                self.assertIsNone(result)
+                rows = (root / "logs" / "llm_errors.jsonl").read_text(encoding="utf-8").splitlines()
+                self.assertTrue(rows)
+                event = json.loads(rows[-1])
+                self.assertEqual(event["model"], "bg-model")
+                self.assertIn("MAX_TOKENS", event["summary"])
+            finally:
+                store.close()
 
     async def test_missing_required_fields_are_local_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            llm, _ = self._llm(Path(td), _FakeResponse('{"memories": [{"category": "偏好"}]}'))
-            result = await llm.extract_owner_memories(
-                messages=[_message("qq:dm:10001")],
-                existing_memories=[],
-                current_time_str="2026-12-27 12:00",
+            llm, _, store = self._llm(
+                Path(td), _FakeResponse('{"memories": [{"category": "偏好"}]}')
             )
-            self.assertIsNone(result)
+            try:
+                result = await llm.extract_owner_memories(
+                    messages=[_message("qq:dm:10001")],
+                    existing_memories=[],
+                    current_time_str="2026-12-27 12:00",
+                )
+                self.assertIsNone(result)
+            finally:
+                store.close()
 
     async def test_owner_and_profile_failures_preserve_message_waterlines(self) -> None:
         with tempfile.TemporaryDirectory() as td:

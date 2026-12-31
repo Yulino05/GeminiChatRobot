@@ -23,6 +23,7 @@ from core.llm_providers import (
     ProviderPart,
     ToolDefinition,
 )
+from core.memory import MemoryStore
 
 
 def _response(payload: dict[str, Any], status_code: int = 200) -> httpx.Response:
@@ -280,15 +281,19 @@ class TestGeminiLLMOpenAICompatFacade(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8",
             )
             settings = Settings(env_path=env, logs_dir=root / "logs")
-            llm = GeminiLLM(settings)
-            provider = llm.provider
-            self.assertIsInstance(provider, OpenAICompatProvider)
-            cast(OpenAICompatProvider, provider)._transport = httpx.MockTransport(handler)
-            result = await llm.chat_reply_with_tools(
-                recent_messages=[],
-                current_sender="甲",
-                current_content="你好",
-            )
-            self.assertEqual(result.text, "兼容回复")
-            await llm.aclose()
-            await llm.aclose()
+            store = MemoryStore(root / "memory.db")
+            try:
+                llm = GeminiLLM(settings, budget_store=store.token_budget)
+                provider = llm.provider
+                self.assertIsInstance(provider, OpenAICompatProvider)
+                cast(OpenAICompatProvider, provider)._transport = httpx.MockTransport(handler)
+                result = await llm.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="甲",
+                    current_content="你好",
+                )
+                self.assertEqual(result.text, "兼容回复")
+                await llm.aclose()
+                await llm.aclose()
+            finally:
+                store.close()

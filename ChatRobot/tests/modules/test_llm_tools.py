@@ -10,6 +10,7 @@ from pathlib import Path
 import tests  # noqa: F401
 from core.config import Settings
 from core.llm import GeminiLLM, ToolCallRequest
+from core.memory import MemoryStore
 
 
 class _FakeFunctionCall:
@@ -46,7 +47,9 @@ class _FakeModels:
         self.responses = responses
         self.calls: list[tuple[object, object]] = []
 
-    async def generate_content(self, *, model: str, contents: object, config: object) -> _FakeResponse:
+    async def generate_content(
+        self, *, model: str, contents: object, config: object
+    ) -> _FakeResponse:
         self.calls.append((contents, config))
         if not self.responses:
             return _FakeResponse([_FakePart(text="兜底回复")])
@@ -65,11 +68,15 @@ class _FakeClient:
 
 class TestLLMToolRounds(unittest.TestCase):
     def _llm(self, models: _FakeModels) -> GeminiLLM:
-        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as fh:
-            fh.write("GEMINI_API_KEY=test-key\n")
-            env_path = Path(fh.name)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        env_path = root / ".env"
+        env_path.write_text("GEMINI_API_KEY=test-key\n", encoding="utf-8")
         settings = Settings(env_path=env_path)
-        llm = GeminiLLM(settings)
+        store = MemoryStore(root / "budget.db")
+        self.addCleanup(store.close)
+        llm = GeminiLLM(settings, budget_store=store.token_budget)
         llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
         return llm
 
@@ -200,4 +207,3 @@ class TestLLMToolRounds(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -17,6 +17,7 @@ from core.config_values import (
     PlatformConfig,
     SafetyConfig,
     TelemetryConfig,
+    TokenBudgetConfig,
     read_env_file,
 )
 
@@ -385,6 +386,98 @@ class TestConfigHotReload(unittest.TestCase):
             env_path.write_text("QQ_ADAPTER_IMPL=legacy\n", encoding="utf-8")
             settings = Settings(env_path=env_path)
             self.assertEqual(settings.qq_adapter_impl, "modular")
+
+    def test_token_budget_config_defaults_hot_reload_fallback_and_fail_closed_flag(self) -> None:
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("TOKEN_BUDGET_DAILY_LIMIT=100000", example)
+        self.assertIn("TOKEN_BUDGET_OWNER_RESERVE=20000", example)
+        self.assertIn("TOKEN_BUDGET_INPUT_RESERVE=2048", example)
+        self.assertIn("TOKEN_BUDGET_MAX_CALL_RESERVATION=8192", example)
+
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("", encoding="utf-8")
+            cfg = Settings(env_path=env_path)
+            self.assertEqual(cfg.token_budget_daily_limit, 100_000)
+            self.assertEqual(cfg.token_budget_owner_reserve, 20_000)
+            self.assertEqual(cfg.token_budget_input_reserve, 2_048)
+            self.assertEqual(cfg.token_budget_max_call_reservation, 8_192)
+            self.assertTrue(cfg.token_budget_config_valid)
+            self.assertEqual(
+                cfg.token_budget_config,
+                TokenBudgetConfig(
+                    daily_limit=100_000,
+                    owner_reserve=20_000,
+                    input_reserve=2_048,
+                    max_call_reservation=8_192,
+                    config_valid=True,
+                ),
+            )
+
+            # 合法热重载
+            time.sleep(0.03)
+            env_path.write_text(
+                "TOKEN_BUDGET_DAILY_LIMIT=50000\n"
+                "TOKEN_BUDGET_OWNER_RESERVE=10000\n"
+                "TOKEN_BUDGET_MAX_CALL_RESERVATION=4096\n"
+                "TOKEN_BUDGET_INPUT_RESERVE=1024\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.token_budget_daily_limit, 50_000)
+            self.assertEqual(cfg.token_budget_owner_reserve, 10_000)
+            self.assertEqual(cfg.token_budget_max_call_reservation, 4_096)
+            self.assertEqual(cfg.token_budget_input_reserve, 1_024)
+            self.assertTrue(cfg.token_budget_config_valid)
+
+            # 非法或越界值回退至上一次有效配置，且 WARNING 日志脱敏不回显原始值
+            time.sleep(0.03)
+            env_path.write_text(
+                "TOKEN_BUDGET_DAILY_LIMIT=sk-secret-bad-token\n"
+                "TOKEN_BUDGET_OWNER_RESERVE=-5\n"
+                "TOKEN_BUDGET_MAX_CALL_RESERVATION=2000000\n"
+                "TOKEN_BUDGET_INPUT_RESERVE=9999\n",
+                encoding="utf-8",
+            )
+            with self.assertLogs("core.config_values", level="WARNING") as captured:
+                self.assertTrue(cfg.reload_if_changed())
+            joined_logs = "\n".join(captured.output)
+            self.assertNotIn("sk-secret-bad-token", joined_logs)
+            self.assertEqual(cfg.token_budget_daily_limit, 50_000)
+            self.assertEqual(cfg.token_budget_owner_reserve, 10_000)
+            self.assertEqual(cfg.token_budget_max_call_reservation, 4_096)
+            self.assertEqual(cfg.token_budget_input_reserve, 1_024)
+            self.assertTrue(cfg.token_budget_config_valid)
+
+            # 日上限 < 主人保留额：标记预算配置无效（供 TokenBudget fail-closed）
+            time.sleep(0.03)
+            env_path.write_text(
+                "TOKEN_BUDGET_DAILY_LIMIT=5000\n"
+                "TOKEN_BUDGET_OWNER_RESERVE=10000\n"
+                "TOKEN_BUDGET_MAX_CALL_RESERVATION=4096\n"
+                "TOKEN_BUDGET_INPUT_RESERVE=1024\n",
+                encoding="utf-8",
+            )
+            with self.assertLogs("core.config", level="WARNING") as captured_invalid:
+                self.assertTrue(cfg.reload_if_changed())
+            self.assertFalse(cfg.token_budget_config_valid)
+            self.assertFalse(cfg.token_budget_config.config_valid)
+            self.assertTrue(any("fail-closed" in line for line in captured_invalid.output))
+            self.assertTrue(any("TOKEN_BUDGET_DAILY_LIMIT" in w for w in cfg.validate()))
+
+            # 修复后热重载恢复有效
+            time.sleep(0.03)
+            env_path.write_text(
+                "TOKEN_BUDGET_DAILY_LIMIT=20000\n"
+                "TOKEN_BUDGET_OWNER_RESERVE=5000\n"
+                "TOKEN_BUDGET_MAX_CALL_RESERVATION=4096\n"
+                "TOKEN_BUDGET_INPUT_RESERVE=1024\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertTrue(cfg.token_budget_config_valid)
+            self.assertEqual(cfg.token_budget_daily_limit, 20_000)
+            self.assertEqual(cfg.token_budget_owner_reserve, 5_000)
 
 
 if __name__ == "__main__":

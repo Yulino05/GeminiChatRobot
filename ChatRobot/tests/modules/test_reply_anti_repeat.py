@@ -20,7 +20,7 @@ from core.content_assets import StickerManager, extract_sticker_tag
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.llm import ChatReplyResult, GeminiLLM
 from core.media import PreparedImage
-from core.memory import StoredMessage
+from core.memory import MemoryStore, StoredMessage
 from core.persona import DEFAULT_CUE_POOL, InstanceManager
 from core.protocol import AdapterCapabilities, IncomingMessage, PlatformAdapter
 from core.reply_context import extract_reply_opener
@@ -224,31 +224,37 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
             cfg.gemini_model = "gemini-helium"
             cfg.gemini_bg_thinking_level = "medium"
 
-            llm = GeminiLLM(cfg)
-            captured_configs: list[Any] = []
+            store = MemoryStore(tmp_root / "budget.db")
+            try:
+                llm = GeminiLLM(cfg, budget_store=store.token_budget)
+                captured_configs: list[Any] = []
 
-            async def _fake_generate_content(*, model: str, contents: Any, config: Any) -> Any:
-                captured_configs.append((model, config))
-                return SimpleNamespace(text="一只猫猫表情包")
+                async def _fake_generate_content(*, model: str, contents: Any, config: Any) -> Any:
+                    captured_configs.append((model, config))
+                    return SimpleNamespace(text="一只猫猫表情包")
 
-            fake_client = SimpleNamespace(
-                aio=SimpleNamespace(models=SimpleNamespace(generate_content=_fake_generate_content))
-            )
-            object.__setattr__(llm, "_get_client", lambda: fake_client)
+                fake_client = SimpleNamespace(
+                    aio=SimpleNamespace(
+                        models=SimpleNamespace(generate_content=_fake_generate_content)
+                    )
+                )
+                object.__setattr__(llm, "_get_client", lambda: fake_client)
 
-            img = PreparedImage(
-                data=b"\xff\xd8\xff\xd9",
-                mime_type="image/jpeg",
-                source_url="https://example.com/a.jpg",
-                sha256="abc123",
-            )
-            desc = asyncio.run(llm.describe_images([img], session_id="qq:group:100001"))
-            self.assertEqual(desc, "一只猫猫表情包")
-            self.assertEqual(len(captured_configs), 1)
-            _model, gen_cfg = captured_configs[0]
-            self.assertIsNotNone(gen_cfg.thinking_config)
-            level_val = str(gen_cfg.thinking_config.thinking_level).lower()
-            self.assertIn("minimal", level_val)
+                img = PreparedImage(
+                    data=b"\xff\xd8\xff\xd9",
+                    mime_type="image/jpeg",
+                    source_url="https://example.com/a.jpg",
+                    sha256="abc123",
+                )
+                desc = asyncio.run(llm.describe_images([img], session_id="qq:group:100001"))
+                self.assertEqual(desc, "一只猫猫表情包")
+                self.assertEqual(len(captured_configs), 1)
+                _model, gen_cfg = captured_configs[0]
+                self.assertIsNotNone(gen_cfg.thinking_config)
+                level_val = str(gen_cfg.thinking_config.thinking_level).lower()
+                self.assertIn("minimal", level_val)
+            finally:
+                store.close()
 
     def test_real_sqlite_pipeline_fixed_prefix_byte_identical_and_dynamic_tail_anti_repeat(
         self,

@@ -10,12 +10,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.config_values import (
+    TOKEN_BUDGET_DAILY_LIMIT_DEFAULT,
+    TOKEN_BUDGET_DAILY_LIMIT_MAX,
+    TOKEN_BUDGET_DAILY_LIMIT_MIN,
+    TOKEN_BUDGET_INPUT_RESERVE_DEFAULT,
+    TOKEN_BUDGET_INPUT_RESERVE_MIN,
+    TOKEN_BUDGET_MAX_CALL_RESERVATION_DEFAULT,
+    TOKEN_BUDGET_MAX_CALL_RESERVATION_MAX,
+    TOKEN_BUDGET_MAX_CALL_RESERVATION_MIN,
+    TOKEN_BUDGET_OWNER_RESERVE_DEFAULT,
+    TOKEN_BUDGET_OWNER_RESERVE_MIN,
     LLMConfig,
     MemoryConfig,
     PathConfig,
     PlatformConfig,
     SafetyConfig,
     TelemetryConfig,
+    TokenBudgetConfig,
     _parse_bool,
     _parse_float_range,
     _parse_group_float_map,
@@ -24,6 +35,7 @@ from core.config_values import (
     _parse_qq_adapter_impl,
     _parse_reply_verbosity,
     _parse_str_list,
+    _parse_strict_int,
     _parse_thinking_level,
     _parse_user_id_set,
     _safe_float,
@@ -298,6 +310,11 @@ class Settings:
     max_images_per_request: int = 3
     auto_caption_images: bool = False
     enable_token_ledger: bool = False
+    token_budget_daily_limit: int = TOKEN_BUDGET_DAILY_LIMIT_DEFAULT
+    token_budget_owner_reserve: int = TOKEN_BUDGET_OWNER_RESERVE_DEFAULT
+    token_budget_input_reserve: int = TOKEN_BUDGET_INPUT_RESERVE_DEFAULT
+    token_budget_max_call_reservation: int = TOKEN_BUDGET_MAX_CALL_RESERVATION_DEFAULT
+    token_budget_config_valid: bool = True
     enable_interaction_telemetry: bool = False
     telemetry_ttl_days: int = 14
     enable_bili_hot_comment_collection: bool = False
@@ -435,6 +452,17 @@ class Settings:
             telemetry_ttl_days=self.telemetry_ttl_days,
             enable_bili_hot_comment_collection=self.enable_bili_hot_comment_collection,
             bili_hot_comment_ttl_days=self.bili_hot_comment_ttl_days,
+        )
+
+    @property
+    def token_budget_config(self) -> TokenBudgetConfig:
+        """返回独立本地 Token 预算门禁的只读配置快照。"""
+        return TokenBudgetConfig(
+            daily_limit=self.token_budget_daily_limit,
+            owner_reserve=self.token_budget_owner_reserve,
+            input_reserve=self.token_budget_input_reserve,
+            max_call_reservation=self.token_budget_max_call_reservation,
+            config_valid=self.token_budget_config_valid,
         )
 
     def _get_env_mtime_ns(self) -> int:
@@ -1011,6 +1039,56 @@ class Settings:
             env.get("ENABLE_TOKEN_LEDGER", ""),
             default=False,
         )
+        self.token_budget_daily_limit = _parse_strict_int(
+            env.get("TOKEN_BUDGET_DAILY_LIMIT", ""),
+            fallback=self.token_budget_daily_limit,
+            field_name="TOKEN_BUDGET_DAILY_LIMIT",
+            min_val=TOKEN_BUDGET_DAILY_LIMIT_MIN,
+            max_val=TOKEN_BUDGET_DAILY_LIMIT_MAX,
+        )
+        self.token_budget_owner_reserve = _parse_strict_int(
+            env.get("TOKEN_BUDGET_OWNER_RESERVE", ""),
+            fallback=self.token_budget_owner_reserve,
+            field_name="TOKEN_BUDGET_OWNER_RESERVE",
+            min_val=TOKEN_BUDGET_OWNER_RESERVE_MIN,
+            max_val=TOKEN_BUDGET_DAILY_LIMIT_MAX,
+        )
+        self.token_budget_max_call_reservation = _parse_strict_int(
+            env.get("TOKEN_BUDGET_MAX_CALL_RESERVATION", ""),
+            fallback=self.token_budget_max_call_reservation,
+            field_name="TOKEN_BUDGET_MAX_CALL_RESERVATION",
+            min_val=TOKEN_BUDGET_MAX_CALL_RESERVATION_MIN,
+            max_val=TOKEN_BUDGET_MAX_CALL_RESERVATION_MAX,
+        )
+        input_reserve_fallback = min(
+            self.token_budget_input_reserve,
+            self.token_budget_max_call_reservation,
+        )
+        raw_input_reserve = env.get("TOKEN_BUDGET_INPUT_RESERVE", "")
+        if (
+            not raw_input_reserve.strip()
+            and self.token_budget_input_reserve > self.token_budget_max_call_reservation
+        ):
+            logger.warning(
+                ".env 中 TOKEN_BUDGET_INPUT_RESERVE 超过当前 TOKEN_BUDGET_MAX_CALL_RESERVATION，已下调至 %d",
+                input_reserve_fallback,
+            )
+        self.token_budget_input_reserve = _parse_strict_int(
+            raw_input_reserve,
+            fallback=input_reserve_fallback,
+            field_name="TOKEN_BUDGET_INPUT_RESERVE",
+            min_val=TOKEN_BUDGET_INPUT_RESERVE_MIN,
+            max_val=self.token_budget_max_call_reservation,
+        )
+        if self.token_budget_daily_limit < self.token_budget_owner_reserve:
+            self.token_budget_config_valid = False
+            logger.warning(
+                "TOKEN_BUDGET_DAILY_LIMIT (%d) 小于 TOKEN_BUDGET_OWNER_RESERVE (%d)，Token 预算配置已标记为无效并将 fail-closed 拒绝模型调用",
+                self.token_budget_daily_limit,
+                self.token_budget_owner_reserve,
+            )
+        else:
+            self.token_budget_config_valid = True
         self.enable_interaction_telemetry = _parse_bool(
             env.get("ENABLE_INTERACTION_TELEMETRY", ""),
             default=False,
@@ -1207,6 +1285,10 @@ class Settings:
         if not self.allowed_groups:
             warnings.append(
                 "ALLOWED_GROUPS 为空：当前不会主动回复任何群消息，收到消息时会在控制台打印群号供你添加到白名单。"
+            )
+        if not self.token_budget_config_valid:
+            warnings.append(
+                "TOKEN_BUDGET_DAILY_LIMIT 小于 TOKEN_BUDGET_OWNER_RESERVE，Token 预算配置无效，模型调用将处于 fail-closed 拒绝状态。"
             )
         return warnings
 

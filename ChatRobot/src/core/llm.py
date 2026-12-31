@@ -47,9 +47,22 @@ from core.llm_providers import (
     OpenAICompatProvider,
     create_llm_provider,
 )
-from core.memory import OwnerMemory, StoredMessage, UserProfile, UserRelation
+from core.memory import (
+    OwnerMemory,
+    StoredMessage,
+    TokenBudgetRepository,
+    UserProfile,
+    UserRelation,
+)
 from core.pacing import PreparedImage, format_current_time
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
+from core.token_budget import (
+    BudgetDecision,
+    BudgetPriority,
+    BudgetUsage,
+    TokenBudget,
+    TokenBudgetExceeded,
+)
 from core.token_ledger import TokenLedger, TokenUsageRecord
 
 logger = logging.getLogger(__name__)
@@ -126,6 +139,7 @@ class ChatReplyResult:
     thinking_level: str = ""
     latency_sec: float = 0.0
     thinking_tokens: int | None = None
+    budget_blocked_reason: str = ""
 
 
 ToolExecutor = Callable[[ToolCallRequest], Awaitable[dict[str, Any] | None]]
@@ -137,6 +151,9 @@ class GeminiLLM:
         settings: Settings,
         error_reporter: LLMErrorReporter | None = None,
         token_ledger: TokenLedger | None = None,
+        *,
+        token_budget: TokenBudget | None = None,
+        budget_store: TokenBudgetRepository | None = None,
     ) -> None:
         self.settings = settings
         self.templates = PromptTemplateManager(
@@ -154,6 +171,14 @@ class GeminiLLM:
             logs_dir=settings.logs_dir,
             enabled=bool(getattr(settings, "enable_token_ledger", False)),
         )
+        if token_budget is not None:
+            self.token_budget = token_budget
+        elif budget_store is not None:
+            self.token_budget = TokenBudget(budget_store, settings)
+            self.token_budget.recover_stale_claims()
+        else:
+            self.token_budget = TokenBudget(None, settings)
+        self.last_budget_decision: BudgetDecision | None = None
         self.provider = create_llm_provider(settings, client_getter=lambda: self._get_client())
         self._closed = False
         self._client: genai.Client | None = None
@@ -180,13 +205,101 @@ class GeminiLLM:
             return 0
         for name in names:
             value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
-            if value is None:
+            if value is None or isinstance(value, bool):
                 continue
             try:
                 return max(0, int(value))
             except (TypeError, ValueError):
                 continue
         return 0
+
+    @staticmethod
+    def _optional_non_negative_int(usage: Any, *names: str) -> int | None:
+        if usage is None:
+            return None
+        for name in names:
+            value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                continue
+            if parsed < 0:
+                continue
+            return parsed
+        return None
+
+    @classmethod
+    def _extract_budget_usage(cls, response: Any) -> BudgetUsage:
+        """将具体 Provider 响应归一化为供应商无关的 `BudgetUsage` DTO。"""
+        if response is None:
+            return BudgetUsage(usage_missing=True)
+        if isinstance(response, (LLMResponse, EmbeddingResponse)):
+            raw_usage: Any = response.usage
+        else:
+            raw_usage = getattr(response, "usage_metadata", None)
+            if raw_usage is None:
+                raw_usage = getattr(response, "usage", None)
+        if raw_usage is None:
+            return BudgetUsage(usage_missing=True)
+
+        raw_in = cls._optional_non_negative_int(
+            raw_usage,
+            "prompt_token_count",
+            "input_token_count",
+            "prompt_tokens",
+            "input_tokens",
+        )
+        raw_out = cls._optional_non_negative_int(
+            raw_usage,
+            "candidates_token_count",
+            "output_token_count",
+            "completion_tokens",
+            "output_tokens",
+        )
+        raw_cached = cls._optional_non_negative_int(
+            raw_usage,
+            "cached_content_token_count",
+            "cachedContentTokenCount",
+            "cached_tokens",
+        )
+        cached_tokens = raw_cached or 0
+        if raw_in is None and raw_out is None:
+            return BudgetUsage(
+                input_tokens=0,
+                output_tokens=0,
+                cached_tokens=cached_tokens,
+                usage_missing=True,
+            )
+        input_tokens = raw_in or 0
+        output_tokens = raw_out or 0
+        if input_tokens == 0 and output_tokens == 0:
+            return BudgetUsage(
+                input_tokens=0,
+                output_tokens=0,
+                cached_tokens=cached_tokens,
+                usage_missing=True,
+            )
+        return BudgetUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            usage_missing=False,
+        )
+
+    @staticmethod
+    def _resolve_chat_priority(
+        *,
+        is_private: bool,
+        current_sender_is_owner: bool,
+        budget_priority: BudgetPriority | None = None,
+    ) -> BudgetPriority:
+        if budget_priority is not None:
+            return BudgetPriority(budget_priority)
+        if is_private and current_sender_is_owner:
+            return BudgetPriority.OWNER_DM
+        return BudgetPriority.GROUP
 
     @staticmethod
     def _task_type_for_operation(operation: str) -> str:
@@ -258,7 +371,24 @@ class GeminiLLM:
         contents: Any,
         config: Any,
         task_type: str,
+        priority: BudgetPriority = BudgetPriority.BACKGROUND,
+        max_output_tokens: int | None = None,
     ) -> Any:
+        effective_max_output = (
+            max_output_tokens
+            if max_output_tokens is not None
+            else (getattr(config, "max_output_tokens", None) if config is not None else None)
+        )
+        budget_request = self.token_budget.build_request(
+            task_type=task_type,
+            priority=priority,
+            max_output_tokens=effective_max_output,
+        )
+        decision = self.token_budget.reserve(budget_request)
+        self.last_budget_decision = decision
+        if not decision.allowed:
+            raise TokenBudgetExceeded(decision)
+
         started = time.monotonic()
         effective_model = model
         if isinstance(self.provider, OpenAICompatProvider):
@@ -282,6 +412,7 @@ class GeminiLLM:
                     config=config,
                 )
         except Exception as exc:
+            self.token_budget.release(decision.claim_id)
             self._record_usage(
                 task_type=task_type,
                 model=effective_model,
@@ -290,6 +421,12 @@ class GeminiLLM:
                 error_category=str(getattr(exc, "category", "") or type(exc).__name__),
             )
             raise
+        budget_usage = self._extract_budget_usage(response)
+        self.token_budget.settle(
+            decision.claim_id,
+            budget_usage,
+            reserved_tokens=decision.reserved_tokens,
+        )
         self._record_usage(
             task_type=task_type,
             model=effective_model,
@@ -305,7 +442,18 @@ class GeminiLLM:
         model: str,
         contents: Any,
         config: Any,
+        priority: BudgetPriority = BudgetPriority.BACKGROUND,
     ) -> Any:
+        budget_request = self.token_budget.build_request(
+            task_type="embed",
+            priority=priority,
+            max_output_tokens=0,
+        )
+        decision = self.token_budget.reserve(budget_request)
+        self.last_budget_decision = decision
+        if not decision.allowed:
+            raise TokenBudgetExceeded(decision)
+
         started = time.monotonic()
         effective_model = model
         if isinstance(self.provider, OpenAICompatProvider):
@@ -326,6 +474,7 @@ class GeminiLLM:
                     config=config,
                 )
         except Exception as exc:
+            self.token_budget.release(decision.claim_id)
             self._record_usage(
                 task_type="interest",
                 model=effective_model,
@@ -334,6 +483,12 @@ class GeminiLLM:
                 error_category=str(getattr(exc, "category", "") or type(exc).__name__),
             )
             raise
+        budget_usage = self._extract_budget_usage(response)
+        self.token_budget.settle(
+            decision.claim_id,
+            budget_usage,
+            reserved_tokens=decision.reserved_tokens,
+        )
         self._record_usage(
             task_type="interest",
             model=effective_model,
@@ -501,6 +656,7 @@ class GeminiLLM:
         tool_executor: ToolExecutor | None = None,
         max_tool_rounds: int = 2,
         session_id: str = "",
+        budget_priority: BudgetPriority | None = None,
     ) -> ChatReplyResult:
         """结合上下文、身份卡片、成员档案、技能注入上下文与多模态图片生成回复。"""
         tpl = self._templates()
@@ -541,6 +697,11 @@ class GeminiLLM:
         contents = prompt_data.contents
         config_kwargs = prompt_data.config_kwargs
         chat_thinking_level = prompt_data.thinking_level
+        call_priority = self._resolve_chat_priority(
+            is_private=is_private,
+            current_sender_is_owner=current_sender_is_owner,
+            budget_priority=budget_priority,
+        )
 
         t0 = time.monotonic()
         try:
@@ -549,6 +710,7 @@ class GeminiLLM:
                 contents=cast(Any, contents),
                 config=types.GenerateContentConfig(**config_kwargs),
                 task_type="chat",
+                priority=call_priority,
             )
             latency_sec = max(0.0, time.monotonic() - t0)
             tool_calls = self._extract_function_calls(response)
@@ -615,6 +777,7 @@ class GeminiLLM:
                     contents=contents,
                     config=types.GenerateContentConfig(**config_kwargs),
                     task_type="chat",
+                    priority=call_priority,
                 )
                 rounds += 1
                 tool_calls = self._extract_function_calls(response)
@@ -652,6 +815,19 @@ class GeminiLLM:
                 thinking_level=chat_thinking_level,
                 latency_sec=latency_sec,
                 thinking_tokens=thinking_tokens,
+            )
+        except TokenBudgetExceeded as exc:
+            self.last_budget_decision = exc.decision
+            logger.info(
+                "对话回复触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
+                exc.reason,
+                call_priority.value,
+                exc.decision.local_date,
+                exc.decision.remaining_tokens,
+            )
+            return ChatReplyResult(
+                text="",
+                budget_blocked_reason=exc.reason,
             )
         except Exception as exc:
             ev = self._report_error(
@@ -700,8 +876,18 @@ class GeminiLLM:
                 contents=cast(Any, contents),
                 config=types.GenerateContentConfig(**cfg_kwargs),
                 task_type="image_caption",
+                priority=BudgetPriority.BACKGROUND,
             )
             return self._extract_text(response)
+        except TokenBudgetExceeded as exc:
+            self.last_budget_decision = exc.decision
+            logger.info(
+                "后台图片描述触发 Token 预算门禁（reason=%s, local_date=%s, remaining=%d）",
+                exc.reason,
+                exc.decision.local_date,
+                exc.decision.remaining_tokens,
+            )
+            return ""
         except Exception as exc:
             ev = self._report_error(
                 operation="后台图片描述",
@@ -719,6 +905,8 @@ class GeminiLLM:
         scope_label: str,
         is_private: bool = False,
         session_id: str = "",
+        current_sender_is_owner: bool = False,
+        budget_priority: BudgetPriority | None = None,
     ) -> str:
         """分析并总结指定区间的群聊或私聊记录。"""
         tpl = self._templates()
@@ -738,6 +926,11 @@ class GeminiLLM:
             "请按要求生成聊天分析与总结："
         )
 
+        call_priority = self._resolve_chat_priority(
+            is_private=is_private,
+            current_sender_is_owner=current_sender_is_owner,
+            budget_priority=budget_priority,
+        )
         try:
             bg_thinking_level = (
                 getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
@@ -758,9 +951,20 @@ class GeminiLLM:
                 contents=prompt,
                 config=types.GenerateContentConfig(**cfg_kwargs),
                 task_type="summary",
+                priority=call_priority,
             )
             result = self._extract_text(response)
             return result or tpl.render("summary_fallback", bot_name=self.settings.bot_name)
+        except TokenBudgetExceeded as exc:
+            self.last_budget_decision = exc.decision
+            logger.info(
+                "聊天记录总结触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
+                exc.reason,
+                call_priority.value,
+                exc.decision.local_date,
+                exc.decision.remaining_tokens,
+            )
+            return tpl.render("summary_fallback", bot_name=self.settings.bot_name)
         except Exception as exc:
             ev = self._report_error(
                 operation="聊天记录总结",
@@ -791,6 +995,7 @@ class GeminiLLM:
                     task_type=task_type,
                     output_dimensionality=output_dim,
                 ),
+                priority=BudgetPriority.BACKGROUND,
             )
             if isinstance(resp, EmbeddingResponse):
                 vectors = [list(vector) for vector in resp.vectors]
@@ -798,6 +1003,15 @@ class GeminiLLM:
                 embeddings = getattr(resp, "embeddings", None) or []
                 vectors = [list(emb.values) for emb in embeddings if getattr(emb, "values", None)]
             return vectors if len(vectors) == len(texts) else None
+        except TokenBudgetExceeded as exc:
+            self.last_budget_decision = exc.decision
+            logger.info(
+                "知识库向量化触发 Token 预算门禁（reason=%s, local_date=%s, remaining=%d）",
+                exc.reason,
+                exc.decision.local_date,
+                exc.decision.remaining_tokens,
+            )
+            return None
         except Exception as exc:
             ev = self._report_error(
                 operation="知识库向量化(Embedding)",
@@ -932,6 +1146,8 @@ class GeminiLLM:
         speaker_card: str = "",
         is_private: bool = False,
         session_id: str = "",
+        current_sender_is_owner: bool = False,
+        budget_priority: BudgetPriority | None = None,
     ) -> str:
         """使用 Gemini 原生 Google Search 联网搜索通用信息、热点或热梗。"""
         tpl = self._templates()
@@ -946,6 +1162,11 @@ class GeminiLLM:
                 query=query,
                 bot_name=self.settings.bot_name,
             )
+        )
+        call_priority = self._resolve_chat_priority(
+            is_private=is_private,
+            current_sender_is_owner=current_sender_is_owner,
+            budget_priority=budget_priority,
         )
         try:
             chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
@@ -966,11 +1187,22 @@ class GeminiLLM:
                 contents="\n\n".join(sections),
                 config=types.GenerateContentConfig(**cfg_kwargs),
                 task_type="chat",
+                priority=call_priority,
             )
             text = self._extract_text(response)
             return text or tpl.render(
                 "online_lookup_empty", query=query, bot_name=self.settings.bot_name
             )
+        except TokenBudgetExceeded as exc:
+            self.last_budget_decision = exc.decision
+            logger.info(
+                "联网搜索触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
+                exc.reason,
+                call_priority.value,
+                exc.decision.local_date,
+                exc.decision.remaining_tokens,
+            )
+            return tpl.render("online_lookup_empty", query=query, bot_name=self.settings.bot_name)
         except Exception as exc:
             ev = self._report_error(
                 operation=f"联网搜索({query[:24]})",
@@ -993,6 +1225,7 @@ class GeminiLLM:
         model_override: str | None = None,
         images: Sequence[PreparedImage] = (),
         session_id: str = "",
+        budget_priority: BudgetPriority = BudgetPriority.BACKGROUND,
     ) -> Any:
         """通用后台原生 Structured Outputs 调用（默认使用 bg_model，支持 model_override 与多模态图片）。"""
         model_id = (model_override or "").strip() or self.settings.bg_model
@@ -1021,18 +1254,30 @@ class GeminiLLM:
                 *(types.Part.from_bytes(data=img.data, mime_type=img.mime_type) for img in images),
             ]
 
+        call_priority = BudgetPriority(budget_priority)
         try:
             response = await self._generate_content(
                 model=model_id,
                 contents=contents,
                 config=types.GenerateContentConfig(**config_kwargs),
                 task_type=self._task_type_for_operation(operation),
+                priority=call_priority,
             )
             self._ensure_structured_response_completed(response)
             raw = self._extract_text(response)
             if not raw:
                 raise ValueError("结构化输出为空")
             return json.loads(raw)
+        except TokenBudgetExceeded as exc:
+            self.last_budget_decision = exc.decision
+            logger.info(
+                "后台结构化任务触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
+                exc.reason,
+                call_priority.value,
+                exc.decision.local_date,
+                exc.decision.remaining_tokens,
+            )
+            return None
         except Exception as exc:
             ev = self._report_error(
                 operation=operation,

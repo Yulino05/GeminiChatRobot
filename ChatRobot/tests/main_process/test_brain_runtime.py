@@ -26,6 +26,7 @@ from core.config import Settings
 from core.context_attention import AttentionKeywordRule
 from core.llm import ChatReplyResult, GeminiLLM
 from core.llm_providers.openai_compat import OpenAICompatProvider
+from core.memory import MemoryStore
 from core.pacing import BotPeerBreaker
 from core.persona import (
     PROACTIVE_SCHEMA,
@@ -850,71 +851,83 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg.gemini_thinking_level, "low")
             self.assertEqual(cfg.gemini_bg_thinking_level, "medium")
 
-            llm = GeminiLLM(cfg)
-            recorded_configs: list[tuple[str, Any]] = []
+            store = MemoryStore(tmp / "budget.db")
+            try:
+                llm = GeminiLLM(cfg, budget_store=store.token_budget)
+                recorded_configs: list[tuple[str, Any]] = []
 
-            class _FakePart:
-                thought = False
-                text = '{"ok": true}'
-                function_call = None
+                class _FakePart:
+                    thought = False
+                    text = '{"ok": true}'
+                    function_call = None
 
-            class _FakeContent:
-                parts = [_FakePart()]
+                class _FakeContent:
+                    parts = [_FakePart()]
 
-            class _FakeCandidate:
-                content = _FakeContent()
+                class _FakeCandidate:
+                    content = _FakeContent()
 
-            class _FakeResp:
-                candidates = [_FakeCandidate()]
-                text = '{"ok": true}'
+                class _FakeResp:
+                    candidates = [_FakeCandidate()]
+                    text = '{"ok": true}'
 
-            class _FakeModels:
-                async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
-                    del contents
-                    recorded_configs.append((model, config))
-                    return _FakeResp()
+                class _FakeModels:
+                    async def generate_content(
+                        self, *, model: str, contents: Any, config: Any
+                    ) -> Any:
+                        del contents
+                        recorded_configs.append((model, config))
+                        return _FakeResp()
 
-            class _FakeAio:
-                models = _FakeModels()
+                class _FakeAio:
+                    models = _FakeModels()
 
-            class _FakeClient:
-                aio = _FakeAio()
+                class _FakeClient:
+                    aio = _FakeAio()
 
-            llm._get_client = lambda: _FakeClient()
+                llm._get_client = lambda: _FakeClient()
 
-            await llm.chat_reply_with_tools(
-                recent_messages=[],
-                current_sender="小明",
-                current_content="你好呀",
-            )
-            await llm.generate_structured_json(
-                prompt="请整理今日反思",
-                response_schema={"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
-                operation="夜间反思与漂移检查",
-            )
-            await llm.generate_structured_json(
-                prompt="主动分享路由",
-                response_schema={"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
-                operation="主动分享评估",
-                thinking_level="low",
-            )
+                await llm.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="小明",
+                    current_content="你好呀",
+                )
+                await llm.generate_structured_json(
+                    prompt="请整理今日反思",
+                    response_schema={"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
+                    operation="夜间反思与漂移检查",
+                )
+                await llm.generate_structured_json(
+                    prompt="主动分享路由",
+                    response_schema={"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}},
+                    operation="主动分享评估",
+                    thinking_level="low",
+                )
 
-            self.assertEqual(len(recorded_configs), 3)
-            self.assertEqual(recorded_configs[0][0], "gemini-helium")
-            self.assertEqual(
-                str(recorded_configs[0][1].thinking_config.thinking_level).lower().split(".")[-1],
-                "low",
-            )
-            self.assertEqual(
-                str(recorded_configs[1][1].thinking_config.thinking_level).lower().split(".")[-1],
-                "medium",
-            )
-            self.assertEqual(
-                str(recorded_configs[2][1].thinking_config.thinking_level).lower().split(".")[-1],
-                "low",
-            )
-            self.assertGreaterEqual(recorded_configs[0][1].max_output_tokens, 1024)
-            self.assertGreaterEqual(recorded_configs[1][1].max_output_tokens, 2048)
+                self.assertEqual(len(recorded_configs), 3)
+                self.assertEqual(recorded_configs[0][0], "gemini-helium")
+                self.assertEqual(
+                    str(recorded_configs[0][1].thinking_config.thinking_level)
+                    .lower()
+                    .split(".")[-1],
+                    "low",
+                )
+                self.assertEqual(
+                    str(recorded_configs[1][1].thinking_config.thinking_level)
+                    .lower()
+                    .split(".")[-1],
+                    "medium",
+                )
+                self.assertEqual(
+                    str(recorded_configs[2][1].thinking_config.thinking_level)
+                    .lower()
+                    .split(".")[-1],
+                    "low",
+                )
+                self.assertGreaterEqual(recorded_configs[0][1].max_output_tokens, 1024)
+                self.assertGreaterEqual(recorded_configs[1][1].max_output_tokens, 2048)
+            finally:
+                store.close()
 
     def test_bot_peer_breaker_unit_limits_rounds_cooldown_and_recovery(self) -> None:
         breaker = BotPeerBreaker()

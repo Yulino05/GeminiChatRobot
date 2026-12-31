@@ -25,7 +25,9 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8",
             )
             mgr = PromptTemplateManager(tpl_file, defaults=DEFAULT_LLM_TEMPLATES)
-            self.assertEqual(mgr.render("reply_empty_fallback", bot_name="测试机"), "自定义人设兜底一：测试机")
+            self.assertEqual(
+                mgr.render("reply_empty_fallback", bot_name="测试机"), "自定义人设兜底一：测试机"
+            )
             # 未覆写字段自动使用默认模板
             self.assertTrue(len(mgr.get("image_caption_prompt")) > 5)
 
@@ -34,7 +36,10 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
                 "## [reply_empty_fallback]\n热修改后的人设兜底二：{bot_name}\n",
                 encoding="utf-8",
             )
-            self.assertEqual(mgr.render("reply_empty_fallback", bot_name="测试机"), "热修改后的人设兜底二：测试机")
+            self.assertEqual(
+                mgr.render("reply_empty_fallback", bot_name="测试机"),
+                "热修改后的人设兜底二：测试机",
+            )
 
     async def test_star_citizen_guide_skill_commands_and_chat_enrichment(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -58,7 +63,9 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
                 encoding="utf-8",
             )
             env_file = root / ".env"
-            env_file.write_text("BOT_NAME=极其猫\nKB_AUTO_SEARCH=true\nKB_MIN_SCORE=0.2\n", encoding="utf-8")
+            env_file.write_text(
+                "BOT_NAME=极其猫\nKB_AUTO_SEARCH=true\nKB_MIN_SCORE=0.2\n", encoding="utf-8"
+            )
 
             cfg = Settings(
                 env_path=env_file,
@@ -68,7 +75,7 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
                 stickers_dir=root / "stickers",
             )
             memory = MemoryStore(root / "memory.db")
-            llm = GeminiLLM(cfg)
+            llm = GeminiLLM(cfg, budget_store=memory.token_budget)
 
             captured_llm_kwargs: list[dict] = []
 
@@ -93,7 +100,9 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
             try:
                 await registry.startup_all()
                 status_lines = registry.collect_status_lines()
-                self.assertTrue(any("星际公民攻略" in ln and "1 个文档" in ln for ln in status_lines))
+                self.assertTrue(
+                    any("星际公民攻略" in ln and "1 个文档" in ln for ln in status_lines)
+                )
 
                 # 1) 日常直呼自动检索注入
                 inj = await registry.enrich_chat(
@@ -145,4 +154,3 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
