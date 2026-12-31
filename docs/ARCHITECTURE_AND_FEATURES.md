@@ -86,7 +86,7 @@ flowchart TB
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.4 待签收）
+## 三、当前全部功能全景汇报（截至 v0.7.4 已发布）
 
 ### 1. 核心大脑、四段认知管线、四源上下文减法与组合根解耦
 - **四段单向认知管线（`core/cognition/` + `core/reply_pipeline.py`）**：`ReplyPipeline.flush_burst()` 固定按「① 感知（产出深层只读 `PerceptionFrame`，冻结 `PreparedImage`、`MappingProxyType` 包装 `sensor_signals`、只读包装 `ScopedMemoryContext` 且公域物理强制空）→ ② 认知演化（产出不可变 `CognitionSnapshot`，公域前置短路，私域执行四源上下文减法）→ ③ 表达规划（无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`，不持有任何可变服务/DB/LLM，并对 `dynamic_tail_cue` 施加 `MAX_DYNAMIC_TAIL_CHARS = 2048` 句/换行边界硬裁剪，未超限字节零变化）→ ④ 模型与执行（执行期二次公域门禁 Gate 2 + `ProviderRouter` + 工具回合 + 私域实际注入后 `record_deep_memory_recall()` + `PublishGate` + 发送落库）」单向推进。
@@ -173,5 +173,5 @@ flowchart TB
 1. **长跑底座与运行态解耦已发布（v0.7.1，schema v9）**：独立日历日 Token 预算、`RuntimeContext` 与跨重启调度恢复、只读 `tools/doctor.py`、B 站 429 分类告警及统一 `path_policy` 已完成归档与发布留证。
 2. **内核四段认知管线与模型无关 Provider 组合层已发布（v0.7.2，schema 维持 v9）**：已落地 `core/cognition/` 四段不可变认知插槽与双道公域门禁、`core/protocol.py` 适配器窄接口、`core/wiring.py` 组合根、`core/llm_providers/router.py` 8 能力矩阵与显式主备故障切换、单 claim 预算语义，并彻底清理废弃 D2（留证见 [v0.7.2_release_report.md](release/v0.7.2_release_report.md)）。
 3. **活体记忆闭环与跨来源上下文减法已发布（v0.7.3，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）。
-4. **本地轻量感知两件套可选插件待签收（v0.7.4，schema 维持 v9）**：已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-small-zh` INT8 Embedding、`RapidOCR` PP-OCRv4 Mobile INT8（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（详见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)，待维护者签收）；后续 v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
+4. **本地轻量感知两件套可选插件已发布（v0.7.4，schema 维持 v9）**：已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-small-zh` INT8 Embedding、`RapidOCR` PP-OCRv4 Mobile INT8（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（归档施工书见 [v0.7.4_local_perception_plugins_plan.md](archive/v0.7.4_local_perception_plugins_plan.md)，留证见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)）；后续 v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 5. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩（直接复用 `v0.7.4` 冻结的 `CropRegion` / `recognize_region()` 与 `similarity.py`）；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。

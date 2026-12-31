@@ -1,13 +1,13 @@
-# MUAI 主路线图（v0.7.3 基线 → v1.0.0）
+# MUAI 主路线图（v0.7.4 基线 → v1.0.0）
 
-> **文档定位**：v0.7.3 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.7.3（活体记忆完整闭环、主人私聊审批与跨来源上下文减法，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
+> **文档定位**：v0.7.4 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
+> **当前基线**：**v0.7.4（本地轻量感知两件套可选插件与受控 ONNX 运行时，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.7.3）
+## 一、已完成基线（✅ v0.6.1 – v0.7.4）
 
 实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
@@ -22,6 +22,7 @@
 | v0.7.1 | 长跑底座与运行态解耦：独立本地日历日 Token 预算门禁、`RuntimeContext` 协作者运行态收口与跨重启调度恢复、只读全仓自检 `tools/doctor.py`、B 站 429 分类告警与跨平台 `path_policy` | v9 | `docs/archive/v0.7.1_long_run_budget_plan.md` / `docs/release/v0.7.1_release_report.md` |
 | v0.7.2 | 内核四段认知管线、适配器窄接口与模型无关 Provider 组合层：深层只读 `PerceptionFrame` + 纯函数 `ExpressionPlanner` + 双道公域硬门禁、`AdapterHostPort` 与 `core/wiring.py` 组合根、8 能力 `ProviderRouter` 与单 claim 预算语义、清零非 Gemini SDK 泄漏与废弃 D2 | v9（不变） | `docs/archive/v0.7.2_provider_failover_plan.md` / `docs/release/v0.7.2_release_report.md` |
 | v0.7.3 | 活体记忆完整闭环与跨来源上下文减法：纯规则确定性生产与小纸条核销、单轨有界 `needs_approval`（20/7d）、主人私聊 `/记忆 待审\|通过\|拒绝` 前置零 SQL 审批、6 类记忆资产墓碑删除传播（解耦 `/总结`）、主回复四源去重与 2048 字符硬边界、`inspect-prompt` 升级 | v9（不变） | `docs/archive/v0.7.3_context_reduction_memory_plan.md` / `docs/release/v0.7.3_release_report.md` |
+| v0.7.4 | 本地轻量感知两件套可选插件（默认关闭）：`local-perception` 可选依赖组、`muai-local-onnx` 单 worker 受控 ONNX 执行器与 `manifest.py` SHA-256 校验、`similarity.py` 向量+词面回退、`bge-small-zh` INT8 Embedding、`RapidOCR` PP-OCRv4 Mobile INT8（含 `CropRegion`）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 第 18 项检查与 `dev_cli.py verify-models` | v9（不变） | `docs/archive/v0.7.4_local_perception_plugins_plan.md` / `docs/release/v0.7.4_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -165,8 +166,10 @@ flowchart LR
   2. 撤回正式记忆（`deep_memories` / `owner_memories`）单事务级联失效依赖深层记忆、关联候选与关联小纸条，全路径零触碰 `summaries`（仅 `/清空上下文` 同步清理该会话旧 `summaries`，无墓碑阻断重跑 `/总结`）；
   3. 验收「删除/撤回 → 级联失效 → `Connection.backup()` 备份恢复 → 全记忆入口零召回」全链路离线用例。
 
-### v0.7.4　本地轻量感知两件套（可选插件，schema v9）
+### v0.7.4　本地轻量感知两件套（可选插件，schema v9，✅ 已发布）
 
+> 施工计划书已归档至 [docs/archive/v0.7.4_local_perception_plugins_plan.md](archive/v0.7.4_local_perception_plugins_plan.md)，完整离线发布留证见 [docs/release/v0.7.4_release_report.md](release/v0.7.4_release_report.md)。
+>
 > 目标：挂载到 v0.7.2 定型的 `PerceptionFrame` 感知插槽上，以极低硬件开销大幅提升语义记忆、表情包理解与图片省费能力；无 ONNX / 禁用时 100% 静默回退 v0.7.3 纯规则基线。
 
 - **统一本地 ONNX 轻量运行时**：
