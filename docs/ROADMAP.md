@@ -187,7 +187,7 @@ flowchart LR
 ### v0.7.5　拟真人类情绪味道层 + 安全治理（schema v10）
 
 - **8 维正负双极拟真人类情绪味道层**（详见 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)）：
-  - 依托 v0.7.2 `PerceptionFrame` / `ExpressionPlanner` 与 v0.7.4 `bge-small-zh` 原型向量匹配（无 ONNX 自动回退规则），**仅面向主人私聊**叠加 8 种人类标准情绪（4 积极 + 4 消极，含轻重两档原则生气、对外共情气愤、不安/担心与 `18 h` 委屈链）；
+  - 依托 v0.7.2 `PerceptionFrame` / `ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位 + `LocalTextMatcher` 原型向量匹配（无 ONNX 自动回退词面规则），**仅面向主人私聊**叠加 8 种人类标准情绪（4 积极 + 4 消极，含 **3 条通用表驱动阶段链**：`18 h` 委屈链、`4 h` 正向余温链与 `3 h` 中度原则生气退烧链，且任意时刻严格单链互斥 ≤ 1）；
   - `tanh` 软饱和、指数衰减、硬 TTL 兜底、≤70 字 Top-2 复合短句与 1–6 句私聊弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`；群聊与公域物理隔离）；读取上游置信度，**低置信度信号只作用于短暂表达，不推动长期情绪链**；
   - **schema v10**：在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（窄字段原子更新，不覆写实时水位），并暴露不可变只读情绪快照（含极性与中度负情绪判定）供 v0.7.6 负情绪期降权防振荡。
 - **工具能力门禁、`ExecutionRequest` 副作用边界与防注入**：
@@ -256,7 +256,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | B 站视频能力 | [docs/updatePlans/bili_video_capabilities_plan.md](updatePlans/bili_video_capabilities_plan.md) | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、按接口熔断、稀疏关键帧看视频、**顺路拆分 `adapters/bilibili/adapter.py`** | B 站 `doctor` 检查归 v0.7.1；不卡主线版本，按需在 v0.7.2 后任意窗口立项施工 |
 | 运行时治理 | [docs/updatePlans/runtime_architecture_governance_plan.md](updatePlans/runtime_architecture_governance_plan.md) | G1 同会话入站序号顺序提交、G2 阶段性能观测与等待预算、G3 增量持久化、G4 扩展边界 | `doctor` 归 v0.7.1；能力门禁/SSRF 归 v0.7.5；G4 归 v0.8.0；G1/G2/G3 按实测瓶颈择机合入 |
-| 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（7 潮汐 + `18 h` 委屈链）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 轻量中文 Embedding（无 ONNX 回退规则），**主线归属 v0.7.5（schema v10）** |
+| 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（5 潮汐 + 3 条表驱动阶段链：`18 h` 委屈链 / `4 h` 正向余温链 / `3 h` 中度生气退烧链，单链互斥 ≤ 1）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位（无 ONNX 回退规则），**主线归属 v0.7.5（schema v10）** |
 | 人类认知回路远景 | [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) | 九大类人认知子系统（含远期 ToM / SN）、「单轮单向 × 跨轮闭环」原则与六条理智安全护栏 | 长期演化蓝图；泛化预期与 DMN 落地于 **v0.7.6**，快通路 SN 与轻量 ToM 雏形于 **v0.8.0** 起渐进接入 |
 | 日常陪伴与灵魂远景 | [docs/futureVision/DIGITAL_LIFE_COMPANION_VISION.md](futureVision/DIGITAL_LIFE_COMPANION_VISION.md) | 并行生活感、沉默共在、反完美主见、独立存续、时间纵深与八颗生命种子（纯文本愿景） | 项目底层精神与体验锚点，不直接对应单版排期 |
 
