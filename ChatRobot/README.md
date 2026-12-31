@@ -54,7 +54,7 @@ ChatRobot/
 ├── runtime/                    # 运行锁、凭证、共享向量库、遥测/数据集（默认关闭）
 ├── logs/                       # 三分流按天轮转日志（bot.log / error.log / http.log / llm_errors.log）
 ├── tools/                      # 常驻运维（muai_supervisor / alpha_panel / muai_ctl / muai_mcp_bridge）、doctor 自检与开发工具
-├── tests/                      # 模块化离线测试套件（607 项，100% 离线，支持 unittest / pytest）
+├── tests/                      # 模块化离线测试套件（675 项，含 v0.7.3 待签收增量，100% 离线，支持 unittest / pytest）
 └── src/                        # 四层单向解耦源码
     ├── main.py                 # 入口：三分流日志 + 单实例锁 + --control-stdio + 组合根装配启动
     ├── core/                   # 【大脑】brain / wiring / protocol(AdapterHostPort) / cognition(四段认知插槽) / runtime_context / token_budget / doctor / path_policy / reply_pipeline / persona / memory(v9) / simulation / llm_providers(router + 8能力协议) / commands / knowledge
@@ -136,10 +136,11 @@ python tools/reseal_persona.py
 | `暮暮 /b站 [状态\|待审\|通过 <ID>\|拒绝 <ID>\|只读\|恢复\|演练 <开\|关>\|刷]` | 查看 B 站风控状态、审批待发评论队列（幂等 + TTL + 熔断复核）、切换演练模式、手动熔断/恢复或触发自主只读浏览 |
 | `暮暮 /更新知识库` | 增量更新攻略向量索引 |
 
-### 主人深层记忆指令（仅 `OWNER_QQ`）
+### 主人深层记忆与审批指令（仅 `OWNER_QQ`）
 | 指令 | 说明 |
 | :--- | :--- |
 | `暮暮 /主人记忆 [看\|记 [私密] <内容>\|忘 <ID或词>\|同步]` | 查看（群内自动隐藏 `[仅私聊]`）、写入（加 `私密` 严格仅限私聊）、删除或立即提炼主人全局深层记忆 |
+| `/记忆 [待审\|通过 <ID>\|拒绝 <ID>]` | **仅限主人私聊**（v0.7.3 待签收）：查看、晋升或拒绝待审活体记忆候选（拒绝原子落墓碑防复活；兼容快捷别名 `/记忆待审`、`/记忆通过 <ID>`、`/记忆拒绝 <ID>`；非主人/群聊/公域零 SQL 拦截） |
 
 ---
 
@@ -148,7 +149,7 @@ python tools/reseal_persona.py
 在 `ChatRobot/` 目录下运行（全部 100% 离线，不访问真实网络/LLM/生产库）：
 
 ```bash
-# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 607 项单测）
+# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 675 项单测）
 python tools/verify_offline.py
 # 版本封板或推送前对齐远端 CI 检查范围：
 python tools/verify_offline.py --base origin/main
