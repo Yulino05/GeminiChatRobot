@@ -270,7 +270,7 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
             st.owner_signal_expires_ts = int(datetime(2027, 1, 1).timestamp())
             h.brain.state_engine.save_state(st)
 
-            for cmd_text in ("暮暮 /帮助", "暮暮 /状态", "暮暮 /详细状态", "暮暮 /静音"):
+            for cmd_text in ("暮暮 /帮助", "暮暮 /状态", "暮暮 /状态 详细", "暮暮 /静音"):
                 await h.brain.handle_incoming(
                     IncomingMessage(
                         platform="qq",

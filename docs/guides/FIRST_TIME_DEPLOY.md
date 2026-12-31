@@ -87,7 +87,7 @@ python tools/reseal_persona.py
      ```bash
      python tools/bili_login.py
      ```
-   - 默认只开启视频链接阅读（`ENABLE_VIDEO_WATCHER=true`），评论区外设默认关闭且锁定演练模式（`ENABLE_BILIBILI_ADAPTER=false`、`BILI_DRY_RUN=true`）；实弹模式下所有发评仍强制经 QQ 侧人工审批（`/B站待审`、`/B站通过 <ID>`）。
+   - 默认只开启视频链接阅读（`ENABLE_VIDEO_WATCHER=true`），评论区外设默认关闭且锁定演练模式（`ENABLE_BILIBILI_ADAPTER=false`、`BILI_DRY_RUN=true`）；实弹模式下所有发评仍强制经 QQ 侧人工审批（`/b站 待审`、`/b站 通过 <ID>`）。
 3. **导入本地攻略知识库**：将 `.md` / `.txt` / `.pdf` 攻略放入 `ChatRobot/knowledge/`，在 QQ 发 `暮暮 /更新知识库` 即可增量建立向量索引。
 
 ---

@@ -192,7 +192,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
             return True
         if await self._handle_bili_user_commands(ctx, cmd, pfx):
             return True
-        if await self._handle_profile_commands(ctx, cmd, is_admin):
+        if await self._handle_profile_commands(ctx, cmd, pfx, is_admin):
             return True
         if await self._handle_meme_commands(ctx, cmd, pfx, is_admin):
             return True
@@ -202,9 +202,39 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
             return True
         return False
 
+    @staticmethod
+    def _split_cmd(cmd: str) -> tuple[str, str]:
+        """将斜杠指令拆分为 (小写命令头, 保留原大小写的剩余参数)。"""
+        parts = cmd.strip().split(maxsplit=1)
+        head = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        return head, rest
+
     async def _handle_help(self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool) -> bool:
-        if cmd not in {"/帮助", "/help", "/菜单"}:
+        head, rest = self._split_cmd(cmd)
+        if head not in {"/帮助", "/help"}:
             return False
+
+        if rest.lower() in {"管理", "admin"}:
+            if not is_admin:
+                await self._reply(ctx, "呜喵，这个管理指令只有管理员才能用哦~")
+                return True
+            skill_admin = self.skills.collect_admin_commands(pfx)
+            lines = [
+                f"【{self.cfg.bot_name} 管理员运维指令】",
+                f"- 会话控制：{pfx}/静音 | {pfx}/恢复 | {pfx}/清空上下文",
+                f"- 状态与精力：{pfx}/状态 [详细] | {pfx}/猫薄荷",
+                f"- 档案与热梗：{pfx}/档案 [记/忘/关系/忘关系/提炼]（快捷：{pfx}/记住） | {pfx}/梗 [学/忘]",
+                f"- 白名单管理：{pfx}/白名单 [加群/删群/加私聊/删私聊/加友军/删友军 <ID>]",
+                f"- B 站运维：{pfx}/b站 [状态/待审/通过/拒绝/只读/恢复/演练/刷]",
+            ]
+            if skill_admin:
+                lines.append(f"- 技能运维：{' | '.join(skill_admin)}")
+            if self._is_owner(ctx.user_id):
+                lines.append(f"- 主人深层记忆：{pfx}/主人记忆 [看/记 [私密]/忘 <ID或词>/同步]")
+            lines.append("（发送任意主指令或带错子命令可查看具体用法）")
+            await self._reply(ctx, "\n".join(lines))
+            return True
 
         skill_hints = self.skills.collect_help_hints(pfx)
         skill_part = f"{' | '.join(skill_hints)} | " if skill_hints else ""
@@ -215,7 +245,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
                 "1. 直接文字、发图片/表情包，或引用消息和咱聊",
                 f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 投喂 | {pfx}/看视频 <BV/链接> | {pfx}/搜B站 <词>",
                 f"3. {pfx}/总结 [数量/时间] — 总结私聊记录（如 {pfx}/总结、{pfx}/总结 今天）",
-                f"4. {pfx}/看梗 | {pfx}/更新日志",
+                f"4. {pfx}/梗 — 查看热梗词典 | {pfx}/更新日志",
             ]
         else:
             lines = [
@@ -223,61 +253,18 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
                 "1. 直接 @咱 或叫名字，就能陪你聊天、看图、接热梗、使用已装技能、自然语言点名互动",
                 f"2. {skill_part}{pfx}/搜索 <问题> — 联网搜索 | {pfx}/投喂 <食物> — 投喂 | {pfx}/看视频 <BV/链接> | {pfx}/搜B站 <词>",
                 f"3. {pfx}/总结 [数量/时间] — 总结群聊内容（如 {pfx}/总结、{pfx}/总结 100、{pfx}/总结 今天）",
-                f"4. {pfx}/看梗 | {pfx}/更新日志",
+                f"4. {pfx}/梗 — 查看热梗词典 | {pfx}/更新日志",
             ]
         if is_admin:
-            admin_cmds = [
-                f"{pfx}/静音",
-                f"{pfx}/恢复",
-                f"{pfx}/状态",
-                f"{pfx}/详细状态",
-                f"{pfx}/猫薄荷",
-                f"{pfx}/清空上下文",
-                f"{pfx}/学梗",
-                f"{pfx}/记住",
-                f"{pfx}/关系",
-                f"{pfx}/看档案",
-                f"{pfx}/忘记",
-                f"{pfx}/忘关系",
-                f"{pfx}/忘梗",
-                f"{pfx}/提炼档案",
-                f"{pfx}/加群",
-                f"{pfx}/删群",
-                f"{pfx}/加私聊",
-                f"{pfx}/删私聊",
-                f"{pfx}/加友军",
-                f"{pfx}/删友军",
-                f"{pfx}/看白名单",
-                f"{pfx}/B站状态",
-                f"{pfx}/B站演练模式",
-                f"{pfx}/B站只读",
-                f"{pfx}/B站恢复",
-                f"{pfx}/B站刷一下",
-                f"{pfx}/加演练模式B站视频",
-                f"{pfx}/删演练模式B站视频",
-                f"{pfx}/加B站用户",
-                f"{pfx}/删B站用户",
-                *self.skills.collect_admin_commands(pfx),
-                f"{pfx}/记更新",
-            ]
-            lines.append(f"【管理员指令】{'、'.join(admin_cmds)}")
-        if self._is_owner(ctx.user_id):
-            lines.append(
-                f"【主人深层记忆】{pfx}/记主人 [私密] <内容>、{pfx}/看主人记忆、{pfx}/忘主人记忆 <ID/词>、{pfx}/同步主人记忆"
-            )
+            lines.append(f"（管理员发 {pfx}/帮助 管理 查看运维指令）")
         await self._reply(ctx, "\n".join(lines))
         return True
 
     async def _handle_changelog_query(self, ctx: CommandContext, cmd: str) -> bool:
-        matched_prefix = ""
-        for prefix in ("/更新日志", "/更新", "/版本", "/changelog"):
-            if cmd == prefix or cmd.startswith(prefix + " "):
-                matched_prefix = prefix
-                break
-        if not matched_prefix:
+        head, arg = self._split_cmd(cmd)
+        if head != "/更新日志":
             return False
 
-        arg = cmd[len(matched_prefix) :].strip()
         limit = 5
         if arg.isdigit():
             limit = max(1, min(12, int(arg)))
@@ -285,19 +272,14 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
         return True
 
     async def _handle_feed_command(self, ctx: CommandContext, cmd: str, pfx: str) -> bool:
-        matched_prefix = ""
-        for prefix in ("/投喂", "/喂食", "/feed"):
-            if cmd == prefix or cmd.startswith(prefix + " "):
-                matched_prefix = prefix
-                break
-        if not matched_prefix:
+        head, food_arg = self._split_cmd(cmd)
+        if head not in {"/投喂", "/feed"}:
             return False
 
         if not self.cfg.enable_satiety or self._state_engine is None:
             await self._reply(ctx, "饱食度模块暂时关闭中呢喵~")
             return True
 
-        food_arg = cmd[len(matched_prefix) :].strip()
         now_ts = int(time.time())
         if not food_arg:
             st = self._state_engine.advance_time(now_ts, update_last_active=False)
@@ -357,9 +339,9 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
         return True
 
     async def _handle_summary(self, ctx: CommandContext, cmd: str) -> bool:
-        if not (cmd.startswith("/总结") or cmd.startswith("/summary")):
+        head, arg = self._split_cmd(cmd)
+        if head not in {"/总结", "/summary"}:
             return False
-        arg = cmd.split(maxsplit=1)[1].strip() if " " in cmd else ""
         now = int(time.time())
         if arg in {"今天", "今日", "today"}:
             today_start = int(

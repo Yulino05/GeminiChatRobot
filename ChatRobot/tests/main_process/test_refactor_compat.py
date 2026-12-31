@@ -118,7 +118,7 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
         self.assertIsNotNone(CommandContext)
         self.assertTrue(callable(extract_command_text))
         self.assertIn("/状态", _ADMIN_CMDS)
-        self.assertIn("/记主人", _OWNER_MEMORY_CMDS)
+        self.assertIn("/主人记忆", _OWNER_MEMORY_CMDS)
 
         # 2. core.brain 与三大平级协作器导出兼容
         self.assertIsNotNone(BotBrain)

@@ -217,10 +217,15 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
     async def test_restricted_commands_require_admin_and_succeed_for_owner(self) -> None:
         async with self._commands_harness() as harness:
             for restricted in (
-                "暮暮 /学梗 新梗 含义",
+                "暮暮 /帮助 管理",
+                "暮暮 /梗 学 新梗 含义",
+                "暮暮 /梗 忘 新梗",
                 "暮暮 /记住 备注内容",
-                "暮暮 /关系 @A @B 搭档",
-                "暮暮 /看档案",
+                "暮暮 /档案",
+                "暮暮 /档案 记 备注内容",
+                "暮暮 /档案 关系 @A @B 搭档",
+                "暮暮 /白名单",
+                "暮暮 /b站",
             ):
                 self.assertTrue(
                     await harness.brain.commands.handle(
@@ -229,12 +234,54 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIn("管理员", harness.replies[-1])
 
+            # 普通用户可直接 /梗 查看词典，以及使用精简 /帮助（不含管理员指令全量列表）
+            self.assertTrue(
+                await harness.brain.commands.handle(harness.ctx("暮暮 /帮助", uid="qq:user:20001"))
+            )
+            self.assertIn("/梗", harness.replies[-1])
+            self.assertNotIn("/白名单", harness.replies[-1])
+            self.assertNotIn("/帮助 管理", harness.replies[-1])
+
+            # 管理员 /帮助 仅附一行入口提示，/帮助 管理 才展开分级运维菜单
+            self.assertTrue(
+                await harness.brain.commands.handle(harness.ctx("暮暮 /帮助", uid="qq:user:10001"))
+            )
+            self.assertIn("/帮助 管理", harness.replies[-1])
+            self.assertNotIn("/白名单", harness.replies[-1])
             self.assertTrue(
                 await harness.brain.commands.handle(
-                    harness.ctx("暮暮 /学梗 梗A 意思A", uid="qq:user:10001")
+                    harness.ctx("暮暮 /帮助 管理", uid="qq:user:10001")
+                )
+            )
+            for expected_entry in (
+                "/静音",
+                "/状态",
+                "/档案",
+                "/记住",
+                "/白名单",
+                "/b站",
+                "/主人记忆",
+            ):
+                self.assertIn(expected_entry, harness.replies[-1])
+
+            # 管理员操作 /梗 学 & /梗 忘 & /记住 & /档案
+            self.assertTrue(
+                await harness.brain.commands.handle(
+                    harness.ctx("暮暮 /梗 学 梗A 意思A", uid="qq:user:10001")
                 )
             )
             self.assertIn("学会新梗", harness.replies[-1])
+            self.assertTrue(
+                await harness.brain.commands.handle(harness.ctx("暮暮 /梗", uid="qq:user:20001"))
+            )
+            self.assertIn("梗A", harness.replies[-1])
+            self.assertTrue(
+                await harness.brain.commands.handle(
+                    harness.ctx("暮暮 /梗 忘 梗A", uid="qq:user:10001")
+                )
+            )
+            self.assertIn("已忘记本会话的热梗", harness.replies[-1])
+
             self.assertTrue(
                 await harness.brain.commands.handle(
                     harness.ctx("暮暮 /记住 好人", uid="qq:user:10001")
@@ -242,11 +289,37 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("记在小本本", harness.replies[-1])
             self.assertTrue(
-                await harness.brain.commands.handle(
-                    harness.ctx("暮暮 /看档案", uid="qq:user:10001")
-                )
+                await harness.brain.commands.handle(harness.ctx("暮暮 /档案", uid="qq:user:10001"))
             )
             self.assertIn("好人", harness.replies[-1])
+            self.assertTrue(
+                await harness.brain.commands.handle(
+                    harness.ctx("暮暮 /档案 忘", uid="qq:user:10001")
+                )
+            )
+            self.assertIn("已忘记", harness.replies[-1])
+
+            # 已砍掉的旧命令与冗余别名不再被路由命中
+            for removed_cmd in (
+                "暮暮 /记更新 主题 | 要点",
+                "暮暮 /查梗 关键词",
+                "暮暮 /喂食 小鱼干",
+                "暮暮 /详细状态",
+                "暮暮 /看档案",
+                "暮暮 /看梗",
+                "暮暮 /看白名单",
+                "暮暮 /B站状态",
+                "暮暮 /加演练模式B站视频 BV1TEST00001",
+                "暮暮 /加B站用户 100000001",
+                "暮暮 /记主人 测试",
+                "暮暮 /看主人记忆",
+            ):
+                self.assertFalse(
+                    await harness.brain.commands.handle(
+                        harness.ctx(removed_cmd, uid="qq:user:10001")
+                    ),
+                    f"已移除旧指令不应再命中: {removed_cmd}",
+                )
 
     async def test_dynamic_whitelist_and_peer_commands_preserve_env_comments_and_secrets(
         self,
@@ -256,36 +329,42 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
             cfg = harness.cfg
 
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /加群 200002", uid="qq:user:10001"))
+                await commands.handle(harness.ctx("暮暮 /白名单 加群 200002", uid="qq:user:10001"))
             )
             self.assertIn("qq:group:200002", cfg.allowed_groups)
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /删群 200002", uid="qq:user:10001"))
+                await commands.handle(harness.ctx("暮暮 /白名单 删群 200002", uid="qq:user:10001"))
             )
             self.assertNotIn("qq:group:200002", cfg.allowed_groups)
 
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /加私聊 300003", uid="qq:user:10001"))
+                await commands.handle(
+                    harness.ctx("暮暮 /白名单 加私聊 300003", uid="qq:user:10001")
+                )
             )
             self.assertIn("qq:user:300003", cfg.allowed_private_users)
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /删私聊 300003", uid="qq:user:10001"))
+                await commands.handle(
+                    harness.ctx("暮暮 /白名单 删私聊 300003", uid="qq:user:10001")
+                )
             )
             self.assertNotIn("qq:user:300003", cfg.allowed_private_users)
 
             self.assertTrue(
                 await commands.handle(
-                    harness.ctx("暮暮 /加友军", uid="qq:user:10001", at_uids=["qq:user:888888"])
+                    harness.ctx(
+                        "暮暮 /白名单 加友军", uid="qq:user:10001", at_uids=["qq:user:888888"]
+                    )
                 )
             )
             self.assertIn("qq:user:888888", cfg.bot_peer_users)
-            self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /看白名单", uid="qq:user:10001"))
-            )
+            self.assertTrue(await commands.handle(harness.ctx("暮暮 /白名单", uid="qq:user:10001")))
             self.assertIn("888888", harness.replies[-1])
             self.assertNotIn("SECRET_KEY_MUST_NOT_LEAK", harness.replies[-1])
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /删友军 888888", uid="qq:user:10001"))
+                await commands.handle(
+                    harness.ctx("暮暮 /白名单 删友军 888888", uid="qq:user:10001")
+                )
             )
             self.assertNotIn("qq:user:888888", cfg.bot_peer_users)
 
@@ -312,37 +391,38 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
                 "暮暮 /搜B站 星际",
                 "暮暮 /投喂 小鱼干",
                 "暮暮 /更新日志",
+                "暮暮 /b站 状态",
+                "暮暮 /白名单",
             ):
                 self.assertFalse(
                     await commands.handle(harness.ctx(pub_cmd, uid="qq:user:20001", is_public=True))
                 )
 
-    async def test_bili_admin_commands_manage_status_readonly_whitelists_and_manual_browse(
+    async def test_bili_admin_commands_manage_status_readonly_and_manual_browse(
         self,
     ) -> None:
         async with self._commands_harness() as harness:
             commands = harness.brain.commands
             cfg = harness.cfg
 
-            self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /B站状态", uid="qq:user:10001"))
-            )
+            # /B站 与 /b站 均不区分大小写，无参默认看状态
+            self.assertTrue(await commands.handle(harness.ctx("暮暮 /B站", uid="qq:user:10001")))
             self.assertIn("UID=888999", harness.replies[-1])
             self.assertIn("风控内核：核心", harness.replies[-1])
             self.assertIn("今日核心配额 已用 0/15", harness.replies[-1])
             self.assertNotIn("SECRET_SESS", harness.replies[-1])
 
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /B站演练模式 关", uid="qq:user:10001"))
+                await commands.handle(harness.ctx("暮暮 /b站 演练 关", uid="qq:user:10001"))
             )
             self.assertFalse(cfg.bili_dry_run)
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /B站演练模式 开", uid="qq:user:10001"))
+                await commands.handle(harness.ctx("暮暮 /B站 演练 开", uid="qq:user:10001"))
             )
             self.assertTrue(cfg.bili_dry_run)
 
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /B站只读", uid="qq:user:10001"))
+                await commands.handle(harness.ctx("暮暮 /b站 只读", uid="qq:user:10001"))
             )
             self.assertTrue(harness.bili_adapter.circuit_breaker.is_open())
             persisted_trip = harness.brain.memory.runtime_state.get_state(
@@ -354,13 +434,13 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(persisted_trip.last_trip_reason, "admin_manual_readonly")
 
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /B站状态", uid="qq:user:10001"))
+                await commands.handle(harness.ctx("暮暮 /b站 状态", uid="qq:user:10001"))
             )
             self.assertIn("风控内核：核心", harness.replies[-1])
             self.assertIn("熔断只读中（剩余", harness.replies[-1])
 
             self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /B站恢复", uid="qq:user:10001"))
+                await commands.handle(harness.ctx("暮暮 /b站 恢复", uid="qq:user:10001"))
             )
             self.assertFalse(harness.bili_adapter.circuit_breaker.is_open())
             persisted_reset = harness.brain.memory.runtime_state.get_state(
@@ -369,34 +449,10 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
             assert persisted_reset is not None
             self.assertEqual(persisted_reset.breaker_open_until_ts, 0)
 
-            self.assertTrue(
-                await commands.handle(
-                    harness.ctx("暮暮 /加演练模式B站视频 BV1TEST00001", uid="qq:user:10001")
-                )
-            )
-            self.assertIn("BV1TEST00001", cfg.bili_allowed_video_oids)
-            self.assertTrue(
-                await commands.handle(
-                    harness.ctx("暮暮 /删演练模式B站视频 BV1TEST00001", uid="qq:user:10001")
-                )
-            )
-            self.assertNotIn("BV1TEST00001", cfg.bili_allowed_video_oids)
-
-            self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /加B站用户 100000001", uid="qq:user:10001"))
-            )
-            self.assertIn("100000001", cfg.bili_allowed_user_mids)
-            self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /删B站用户 100000001", uid="qq:user:10001"))
-            )
-            self.assertNotIn("100000001", cfg.bili_allowed_user_mids)
-
             harness.brain.memory.interests.upsert_interest(
                 topic="测试", score=80.0, origin_type="group_chat"
             )
-            self.assertTrue(
-                await commands.handle(harness.ctx("暮暮 /B站刷一下", uid="qq:user:10001"))
-            )
+            self.assertTrue(await commands.handle(harness.ctx("暮暮 /b站 刷", uid="qq:user:10001")))
             self.assertEqual(len(harness.owner_dms), 1)
             self.assertIn("https://www.bilibili.com/video/BV1SRCH00001", harness.owner_dms[0])
 

@@ -20,73 +20,23 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("core.commands")
 
-# 仅限管理员（ADMIN_USERS 与 OWNER_QQ）使用的会话与运维指令集合
+# 仅限管理员（ADMIN_USERS 与 OWNER_QQ）使用的顶层指令入口集合（统一小写匹配）
 _ADMIN_CMDS: tuple[str, ...] = (
     "/静音",
-    "/闭嘴",
     "/恢复",
-    "/说话",
-    "/清空上下文",
-    "/清空记忆",
-    "/忘记",
-    "/忘关系",
-    "/忘梗",
-    "/学梗",
-    "/记住",
-    "/印象",
-    "/关系",
-    "/看档案",
-    "/档案",
-    "/看关系",
-    "/提炼档案",
-    "/成长",
-    "/记更新",
-    "/写更新",
-    "/记录更新",
     "/状态",
     "/status",
-    "/详细状态",
-    "/status_detail",
-    "/fullstatus",
     "/猫薄荷",
-    "/恢复精力",
-    "/回血",
-    "/加友军",
-    "/删友军",
-    "/加群",
-    "/删群",
-    "/加私聊",
-    "/删私聊",
-    "/看白名单",
-    "/B站状态",
-    "/b站状态",
-    "/B站演练模式",
-    "/b站演练模式",
-    "/B站只读",
-    "/b站只读",
-    "/B站恢复",
-    "/b站恢复",
-    "/B站刷一下",
-    "/b站刷一下",
-    "/B站待审",
-    "/b站待审",
-    "/B站通过",
-    "/b站通过",
-    "/B站拒绝",
-    "/b站拒绝",
-    "/加演练模式B站视频",
-    "/加演练模式b站视频",
-    "/删演练模式B站视频",
-    "/删演练模式b站视频",
-    "/加B站用户",
-    "/加b站用户",
-    "/删B站用户",
-    "/删b站用户",
+    "/清空上下文",
+    "/档案",
+    "/记住",
+    "/白名单",
+    "/b站",
 )
 
 
 class AdminCommandsMixin:
-    """封装 /状态、/详细状态、/猫薄荷、/静音、/恢复、/清空上下文、QQ 白名单与友军管理指令。"""
+    """封装 /状态 [详细]、/猫薄荷、/静音、/恢复、/清空上下文、/白名单 与 /b站 管理指令。"""
 
     if TYPE_CHECKING:
 
@@ -95,13 +45,14 @@ class AdminCommandsMixin:
     async def _handle_admin_commands(
         self, ctx: CommandContext, cmd: str, pfx: str, is_admin: bool
     ) -> bool:
-        if not any(cmd == c or cmd.startswith(c + " ") for c in _ADMIN_CMDS):
+        head, rest = self._split_cmd(cmd)
+        if head not in _ADMIN_CMDS:
             return False
         if not is_admin:
             await self._reply(ctx, "呜喵，这个管理指令只有管理员才能用哦~")
             return True
 
-        if cmd in {"/静音", "/闭嘴"}:
+        if head == "/静音" and not rest:
             self._muted_sessions.add(ctx.session_id)
             self.debouncer.clear_session(ctx.session_id)
             self.interjection.reset_group(ctx.session_id)
@@ -110,13 +61,13 @@ class AdminCommandsMixin:
             logger.info("管理员 %s 已静音会话 %s", ctx.user_id, ctx.session_id)
             return True
 
-        if cmd in {"/恢复", "/说话"}:
+        if head == "/恢复" and not rest:
             self._muted_sessions.discard(ctx.session_id)
             await self._reply(ctx, "咻——我回来啦！随时待命喵~")
             logger.info("管理员 %s 已恢复会话 %s", ctx.user_id, ctx.session_id)
             return True
 
-        if cmd in {"/清空上下文", "/清空记忆"}:
+        if head == "/清空上下文" and not rest:
             self.debouncer.clear_session(ctx.session_id)
             self.interjection.reset_group(ctx.session_id)
             self.actions.reset_session(ctx.session_id)
@@ -130,102 +81,17 @@ class AdminCommandsMixin:
             logger.info("管理员 %s 清空会话 %s 共 %d 条消息", ctx.user_id, ctx.session_id, deleted)
             return True
 
-        if cmd.startswith("/忘记"):
-            target_uid = (
-                ctx.at_user_ids[0] if (not ctx.is_private and ctx.at_user_ids) else ctx.user_id
-            )
-            removed = self.memory.delete_user_profile_memo(ctx.session_id, target_uid)
-            msg = (
-                f"已忘记 ({target_uid}) 的性格与备注档案啦~"
-                if removed
-                else f"小本本里本来就没有 ({target_uid}) 的档案呢~"
-            )
-            await self._reply(ctx, msg)
-            return True
-
-        if not ctx.is_private and (cmd == "/忘关系" or cmd.startswith("/忘关系 ")):
-            unique_ats = list(dict.fromkeys(ctx.at_user_ids))
-            if len(unique_ats) == 1 and unique_ats[0] != ctx.user_id:
-                ua, ub = ctx.user_id, unique_ats[0]
-            elif len(unique_ats) >= 2:
-                ua, ub = unique_ats[0], unique_ats[1]
-            else:
-                await self._reply(ctx, "用法：/忘关系 @A @B")
+        if head in {"/状态", "/status"}:
+            if not rest:
+                await self._handle_status(ctx, pfx)
                 return True
-            removed = self.memory.delete_relation(ctx.session_id, ua, ub)
-            await self._reply(
-                ctx, "已清除这两位成员的关系记录啦~" if removed else "本来就没有记过这两位的关系呢~"
-            )
-            return True
-
-        if cmd == "/忘梗" or cmd.startswith("/忘梗 "):
-            kw = cmd[len("/忘梗") :].strip()
-            if not kw:
-                await self._reply(ctx, f"用法：{pfx}/忘梗 <关键词>")
+            if rest.lower() in {"详细", "detail", "full"}:
+                await self._handle_detailed_status(ctx)
                 return True
-            removed = self.memory.delete_meme(ctx.session_id, kw)
-            await self._reply(
-                ctx,
-                f"已忘记本会话的热梗「{kw}」啦~"
-                if removed
-                else f"本会话词典里没找到「{kw}」呢（全局词典请直接编辑 prompts/lexicon/memes.txt）~",
-            )
+            await self._reply(ctx, f"用法：{pfx}/状态 [详细]")
             return True
 
-        if cmd in {"/提炼档案", "/成长"}:
-            await self._reply(ctx, "收到！正在翻看上次提炼后的新聊天记录整理大家的性格和关系...")
-            p_cnt, r_cnt, scanned = await self.growth.grow_session(
-                ctx.session_id,
-                sample_limit=max(50, self.cfg.profile_growth_interval),
-                manual=True,
-            )
-            if scanned < 3:
-                reply_msg = f"距离上次提炼只有 {scanned} 条新发言，等大家再多聊几句再来提炼吧~"
-            else:
-                reply_msg = (
-                    f"提炼完成啦喵~ 本次扫描 {scanned} 条新消息，更新了 {p_cnt} 位成员性格、{r_cnt} 条关系"
-                    f"（发 {pfx}/看档案 查看）。"
-                )
-            await self._reply(ctx, reply_msg)
-            return True
-
-        for log_prefix in ("/记更新", "/写更新", "/记录更新"):
-            if cmd == log_prefix or cmd.startswith(log_prefix + " "):
-                raw_body = cmd[len(log_prefix) :].strip()
-                if not raw_body:
-                    await self._reply(
-                        ctx,
-                        f"用法：{pfx}/记更新 <更新主题> | <要点1> ; <要点2>\n"
-                        f"示例：{pfx}/记更新 优化群聊节奏 | 缩短追问等待 ; 减少重复表情包",
-                    )
-                    return True
-                normalized = raw_body.replace("｜", "|")
-                if "|" in normalized:
-                    title_part, items_part = normalized.split("|", 1)
-                    title = title_part.strip()
-                    items = [
-                        seg.strip() for seg in re.split(r"[;；\n]+", items_part) if seg.strip()
-                    ]
-                else:
-                    title = normalized.strip()
-                    items = [title]
-                entry = self.changelog.append_entry(title=title, items=items)
-                await self._reply(
-                    ctx,
-                    f"新版本记录已写入小本本并热生效啦喵~ {entry.version} | {entry.date} | {entry.title}"
-                    f"（共 {len(entry.items)} 条要点，随时可以问我更新了什么或发 {pfx}/更新日志 查看）",
-                )
-                return True
-
-        if cmd in {"/状态", "/status"}:
-            await self._handle_status(ctx, pfx)
-            return True
-
-        if cmd in {"/详细状态", "/status_detail", "/fullstatus"}:
-            await self._handle_detailed_status(ctx)
-            return True
-
-        if cmd in {"/猫薄荷", "/恢复精力", "/回血"}:
+        if head == "/猫薄荷" and not rest:
             if self._state_engine is None:
                 await self._reply(ctx, "当前未启用状态机，已经精神满满啦喵~")
                 return True
@@ -237,11 +103,11 @@ class AdminCommandsMixin:
             )
             return True
 
-        if await self._handle_whitelist_admin_commands(ctx, cmd, pfx):
-            return True
+        if head == "/白名单":
+            return await self._handle_whitelist_admin_commands(ctx, rest, pfx)
 
-        if not ctx.is_public_channel and await self._handle_bili_admin_commands(ctx, cmd, pfx):
-            return True
+        if head == "/b站" and not ctx.is_public_channel:
+            return await self._handle_bili_admin_commands(ctx, rest, pfx)
 
         return False
 
@@ -270,9 +136,13 @@ class AdminCommandsMixin:
             self._on_config_reloaded()
 
     async def _handle_whitelist_admin_commands(
-        self, ctx: CommandContext, cmd: str, pfx: str
+        self, ctx: CommandContext, rest: str, pfx: str
     ) -> bool:
-        if cmd == "/看白名单":
+        parts = rest.split(maxsplit=1) if rest else []
+        sub = parts[0] if parts else ""
+        raw_arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if not sub or sub == "看":
             groups = sorted(self._format_id_for_env(g) for g in self.cfg.allowed_groups)
             privs = sorted(self._format_id_for_env(u) for u in self.cfg.allowed_private_users)
             peers = sorted(self._format_id_for_env(u) for u in self.cfg.bot_peer_users)
@@ -289,60 +159,64 @@ class AdminCommandsMixin:
             await self._reply(ctx, "\n".join(lines))
             return True
 
-        env_ops: tuple[tuple[str, str, bool, bool, str], ...] = (
-            ("/加友军", "BOT_PEER_USERS", True, True, "机器人友军"),
-            ("/删友军", "BOT_PEER_USERS", False, True, "机器人友军"),
-            ("/加群", "ALLOWED_GROUPS", True, False, "QQ 群白名单"),
-            ("/删群", "ALLOWED_GROUPS", False, False, "QQ 群白名单"),
-            ("/加私聊", "ALLOWED_PRIVATE_USERS", True, True, "QQ 私聊白名单"),
-            ("/删私聊", "ALLOWED_PRIVATE_USERS", False, True, "QQ 私聊白名单"),
-        )
-        for prefix, env_key, is_add, is_user, label in env_ops:
-            if cmd == prefix or cmd.startswith(prefix + " "):
-                raw_arg = cmd[len(prefix) :].strip()
-                target = self._extract_target_id_arg(raw_arg, ctx, allow_at=is_user)
-                if not target or (":" not in target and not target.isdigit()):
-                    usage = f"{pfx}{prefix} <QQ号/@人>" if is_user else f"{pfx}{prefix} <群号>"
-                    await self._reply(ctx, f"用法：{usage}")
-                    return True
+        env_ops: dict[str, tuple[str, bool, bool, str]] = {
+            "加友军": ("BOT_PEER_USERS", True, True, "机器人友军"),
+            "删友军": ("BOT_PEER_USERS", False, True, "机器人友军"),
+            "加群": ("ALLOWED_GROUPS", True, False, "QQ 群白名单"),
+            "删群": ("ALLOWED_GROUPS", False, False, "QQ 群白名单"),
+            "加私聊": ("ALLOWED_PRIVATE_USERS", True, True, "QQ 私聊白名单"),
+            "删私聊": ("ALLOWED_PRIVATE_USERS", False, True, "QQ 私聊白名单"),
+        }
+        spec = env_ops.get(sub)
+        if spec is None:
+            await self._reply(
+                ctx,
+                f"用法：{pfx}/白名单 [看 | 加群|删群 <群号> | 加私聊|删私聊|加友军|删友军 <QQ号/@人>]",
+            )
+            return True
 
-                if env_key == "ALLOWED_GROUPS":
-                    current = set(self.cfg.allowed_groups)
-                    norm_target = normalize_session_id(target, is_private=False)
-                elif env_key == "ALLOWED_PRIVATE_USERS":
-                    current = set(self.cfg.allowed_private_users)
-                    norm_target = normalize_user_id(target)
-                else:
-                    current = set(self.cfg.bot_peer_users)
-                    norm_target = normalize_user_id(target)
+        env_key, is_add, is_user, label = spec
+        target = self._extract_target_id_arg(raw_arg, ctx, allow_at=is_user)
+        if not target or (":" not in target and not target.isdigit()):
+            usage = f"{pfx}/白名单 {sub} <QQ号/@人>" if is_user else f"{pfx}/白名单 {sub} <群号>"
+            await self._reply(ctx, f"用法：{usage}")
+            return True
 
-                if is_add:
-                    if norm_target in current:
-                        await self._reply(
-                            ctx, f"「{self._format_id_for_env(norm_target)}」已经在{label}里啦~"
-                        )
-                        return True
-                    current.add(norm_target)
-                    verb = "已加入"
-                else:
-                    if norm_target not in current:
-                        await self._reply(
-                            ctx, f"{label}里本来就没有「{self._format_id_for_env(norm_target)}」呢~"
-                        )
-                        return True
-                    current.discard(norm_target)
-                    verb = "已移出"
+        if env_key == "ALLOWED_GROUPS":
+            current = set(self.cfg.allowed_groups)
+            norm_target = normalize_session_id(target, is_private=False)
+        elif env_key == "ALLOWED_PRIVATE_USERS":
+            current = set(self.cfg.allowed_private_users)
+            norm_target = normalize_user_id(target)
+        else:
+            current = set(self.cfg.bot_peer_users)
+            norm_target = normalize_user_id(target)
 
-                serialized = ",".join(sorted(self._format_id_for_env(x) for x in current))
-                self.cfg.update_env_key(env_key, serialized)
-                self._sync_after_env_update()
+        if is_add:
+            if norm_target in current:
                 await self._reply(
-                    ctx,
-                    f"{verb}{label}：{self._format_id_for_env(norm_target)}（已热写入 .env 并立即生效喵~）",
+                    ctx, f"「{self._format_id_for_env(norm_target)}」已经在{label}里啦~"
                 )
                 return True
+            current.add(norm_target)
+            verb = "已加入"
+        else:
+            if norm_target not in current:
+                await self._reply(
+                    ctx, f"{label}里本来就没有「{self._format_id_for_env(norm_target)}」呢~"
+                )
+                return True
+            current.discard(norm_target)
+            verb = "已移出"
 
-        return False
+        serialized = ",".join(sorted(self._format_id_for_env(x) for x in current))
+        self.cfg.update_env_key(env_key, serialized)
+        self._sync_after_env_update()
+        await self._reply(
+            ctx,
+            f"{verb}{label}：{self._format_id_for_env(norm_target)}（已热写入 .env 并立即生效喵~）",
+        )
+        return True
 
     def _format_interjection_line(self, ctx: CommandContext) -> str:
         if ctx.is_private:
@@ -389,7 +263,7 @@ class AdminCommandsMixin:
             f"- 本次启动累计回复：{reply_count} 次",
             f"- 识图缓存：{cache_count} 张（本次启动命中 {cache_hit_count} 次）",
             self._format_interjection_line(ctx),
-            f"（发送 {pfx}/详细状态 查看完整面板）",
+            f"（发送 {pfx}/状态 详细 查看完整面板）",
         ]
         await self._reply(ctx, "\n".join(lines))
 

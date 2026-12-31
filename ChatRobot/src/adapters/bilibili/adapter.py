@@ -158,7 +158,7 @@ class BiliApprovalActionResult:
 
 @dataclass(frozen=True)
 class BiliRiskStatusSnapshot:
-    """B 站核心风控与细粒度配额只读状态快照（供 `/b站状态` 与诊断读取）。"""
+    """B 站核心风控与细粒度配额只读状态快照（供 `/b站` 与诊断读取）。"""
 
     breaker_open: bool
     breaker_remaining_seconds: int
@@ -766,7 +766,7 @@ class BilibiliAdapter(PlatformAdapter):
             f"- 类型：{kind_label}\n"
             f"- 目标：{target_desc}\n"
             f"- 内容预览：{preview}\n"
-            f"请发送 /b站通过 {item.approval_id} 或 /b站拒绝 {item.approval_id}（发 /b站待审 查看队列）"
+            f"请发送 /b站 通过 {item.approval_id} 或 /b站 拒绝 {item.approval_id}（发 /b站 待审 查看队列）"
         )
 
     async def refresh_credentials_if_needed(

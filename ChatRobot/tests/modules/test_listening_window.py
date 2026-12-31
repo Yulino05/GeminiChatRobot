@@ -326,7 +326,7 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                 async def _run() -> None:
                     try:
                         base_ts = int(datetime(2026, 12, 25, 14, 0).timestamp())
-                        # DORMANT 态直接发斜杠指令 /详细状态 -> 100% 穿透并激活 ACTIVE_DIRECT
+                        # DORMANT 态直接发斜杠指令 /状态 详细 -> 100% 穿透并激活 ACTIVE_DIRECT
                         await brain.handle_incoming(
                             IncomingMessage(
                                 platform="qq",
@@ -336,8 +336,8 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                                 self_id="qq:user:999999",
                                 message_id=6001,
                                 nickname="主人",
-                                text="暮暮 /详细状态",
-                                display_content="暮暮 /详细状态",
+                                text="暮暮 /状态 详细",
+                                display_content="暮暮 /状态 详细",
                                 is_private=False,
                                 created_at=base_ts,
                             ),

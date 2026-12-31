@@ -468,7 +468,7 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("吃饱了", replies[-1])  # 70 + 22 = 92 -> 吃饱了
 
                 # 再次投喂火锅 -> 92 + 42 = 100（吃撑了），第三次应被吃撑拦截
-                self.assertTrue(await handler.handle(_ctx("暮暮 /喂食 火锅")))
+                self.assertTrue(await handler.handle(_ctx("暮暮 /投喂 火锅")))
                 self.assertIn("吃撑了", replies[-1])
                 self.assertTrue(await handler.handle(_ctx("暮暮 /feed 奶茶")))
                 self.assertIn("吃不下了", replies[-1])
@@ -486,8 +486,8 @@ class TestSatiety(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("社交电量", status_text)
                 self.assertNotIn("精力 ", status_text)
 
-                # /详细状态 展示当前情绪详细数值、精确饱食度、档位、上次食物与时长
-                self.assertTrue(await handler.handle(_ctx("暮暮 /详细状态", uid="qq:user:10001")))
+                # /状态 详细 展示当前情绪详细数值、精确饱食度、档位、上次食物与时长
+                self.assertTrue(await handler.handle(_ctx("暮暮 /状态 详细", uid="qq:user:10001")))
                 detail_text = replies[-1]
                 self.assertIn("- 当前情绪：", detail_text)
                 self.assertIn("社交电量", detail_text)

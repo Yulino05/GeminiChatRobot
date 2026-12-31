@@ -479,7 +479,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                         self_id="bilibili:user:888999",
                         message_id="m0",
                         nickname="主公",
-                        text=f"/b站通过 {id1}",
+                        text=f"/b站 通过 {id1}",
                         at_user_ids=[],
                         is_private=False,
                         is_at_bot=True,
@@ -489,7 +489,7 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(post_requests), 0)
 
                     # 非管理员调用三个审批指令均被拒绝
-                    for raw_cmd in ("/b站待审", f"/b站通过 {id1}", f"/b站拒绝 {id2}"):
+                    for raw_cmd in ("/b站 待审", f"/b站 通过 {id1}", f"/b站 拒绝 {id2}"):
                         replies.clear()
                         non_admin_ctx = CommandContext(
                             session_id="qq:dm:200002",
@@ -521,14 +521,14 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                         )
 
                     replies.clear()
-                    self.assertTrue(await cmd_handler.handle(_owner_ctx("/b站待审")))
+                    self.assertTrue(await cmd_handler.handle(_owner_ctx("/b站 待审")))
                     self.assertIn(id1, replies[-1])
                     self.assertIn(id2, replies[-1])
                     self.assertIn("第一条待审回复", replies[-1])
 
-                    # /b站通过 <ID1>：恰好调用 post_comment 1 次，并登记线程与限流计数
+                    # /b站 通过 <ID1>：恰好调用 post_comment 1 次，并登记线程与限流计数
                     replies.clear()
-                    self.assertTrue(await cmd_handler.handle(_owner_ctx(f"/b站通过 {id1}")))
+                    self.assertTrue(await cmd_handler.handle(_owner_ctx(f"/b站 通过 {id1}")))
                     self.assertEqual(len(post_requests), 1)
                     self.assertEqual(post_requests[0]["oid"], "654321")
                     self.assertEqual(post_requests[0]["root"], "401")
@@ -537,20 +537,22 @@ class TestBiliManualApprovalPhase5(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("成功发布", replies[-1])
                     self.assertEqual(len(adapter.thread_store.snapshot()["threads"]), 1)
 
-                    # 同一 ID 再次 /b站通过：必须拒绝重放，post_comment 调用次数仍为 1
+                    # 同一 ID 再次 /B站 通过：必须拒绝重放，post_comment 调用次数仍为 1
                     replies.clear()
-                    self.assertTrue(await cmd_handler.handle(_owner_ctx(f"/B站通过 {id1.lower()}")))
+                    self.assertTrue(
+                        await cmd_handler.handle(_owner_ctx(f"/B站 通过 {id1.lower()}"))
+                    )
                     self.assertEqual(len(post_requests), 1)
                     self.assertIn("不能重复发送", replies[-1])
 
-                    # /b站拒绝 <ID2>：丢弃且不发评，随后尝试通过亦被拒绝
+                    # /b站 拒绝 <ID2>：丢弃且不发评，随后尝试通过亦被拒绝
                     replies.clear()
-                    self.assertTrue(await cmd_handler.handle(_owner_ctx(f"/b站拒绝 {id2}")))
+                    self.assertTrue(await cmd_handler.handle(_owner_ctx(f"/b站 拒绝 {id2}")))
                     self.assertEqual(len(post_requests), 1)
                     self.assertIn("已拒绝并丢弃", replies[-1])
 
                     replies.clear()
-                    self.assertTrue(await cmd_handler.handle(_owner_ctx(f"/b站通过 {id2}")))
+                    self.assertTrue(await cmd_handler.handle(_owner_ctx(f"/b站 通过 {id2}")))
                     self.assertEqual(len(post_requests), 1)
                     self.assertIn("不能重复发送", replies[-1])
                     self.assertEqual(adapter.list_pending_approvals(), [])

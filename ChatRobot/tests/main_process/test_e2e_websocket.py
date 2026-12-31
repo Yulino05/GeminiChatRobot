@@ -273,10 +273,10 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
                         ("暮暮 /帮助", "/总结"),
                         ("暮暮 /状态", "状态"),
                         ("暮暮 /更新日志", "v0.2.1"),
-                        ("暮暮 /学梗 测试热梗 本地联调用词 触发", "测试热梗"),
-                        ("暮暮 /看梗", "测试热梗"),
+                        ("暮暮 /梗 学 测试热梗 本地联调用词 触发", "测试热梗"),
+                        ("暮暮 /梗", "测试热梗"),
                         ("暮暮 /记住 喜欢开秃鹫号", "喜欢开秃鹫号"),
-                        ("暮暮 /看档案", "喜欢开秃鹫号"),
+                        ("暮暮 /档案", "喜欢开秃鹫号"),
                     ]:
                         before = len(recorded_actions)
                         await send_group(owner_id, "主人", cmd)
@@ -377,21 +377,21 @@ class TestEndToEndWebSocket(unittest.IsolatedAsyncioTestCase):
 
                     # 7) 主人深层记忆私聊写入 + 群内隐私过滤
                     before = len(recorded_actions)
-                    await send_private(owner_id, "主人", "/记主人 私密 主人私下藏了小零食")
+                    await send_private(owner_id, "主人", "/主人记忆 记 私密 主人私下藏了小零食")
                     await wait_actions(before + 1)
                     before = len(recorded_actions)
-                    await send_private(owner_id, "主人", "/记主人 12月24日是本地测试纪念日")
+                    await send_private(owner_id, "主人", "/主人记忆 记 12月24日是本地测试纪念日")
                     await wait_actions(before + 1)
 
                     before = len(recorded_actions)
-                    await send_group(owner_id, "主人", "暮暮 /看主人记忆")
+                    await send_group(owner_id, "主人", "暮暮 /主人记忆")
                     await wait_actions(before + 1)
                     grp_mem_txt = action_text(recorded_actions[-1])
                     self.assertIn("本地测试纪念日", grp_mem_txt)
                     self.assertNotIn("小零食", grp_mem_txt)
 
                     before = len(recorded_actions)
-                    await send_private(owner_id, "主人", "/看主人记忆")
+                    await send_private(owner_id, "主人", "/主人记忆")
                     await wait_actions(before + 1)
                     priv_mem_txt = action_text(recorded_actions[-1])
                     self.assertIn("本地测试纪念日", priv_mem_txt)

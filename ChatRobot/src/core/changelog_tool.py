@@ -27,7 +27,7 @@ _DEFAULT_HEADER: str = (
     "# MUAI（暮暮）版本更新日志\n"
     "# 说明：\n"
     "# - 本文件支持热读取（修改保存后立即生效，无需重启机器人）。\n"
-    "# - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。\n"
+    "# - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 自动追加。\n"
     "# - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）\n"
 )
 # 本地 0 Token 判定「用户在询问更新/版本/新功能」的直击关键词表
@@ -64,7 +64,9 @@ _UPDATE_QUERY_KEYWORDS: tuple[str, ...] = (
 _UPDATE_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(最近|刚刚|这次|今天|上次).{0,6}(更新|升级|改动|优化|修复|新增|加了|改版)"),
     re.compile(r"(更新|升级|改版|迭代).{0,6}(什么|啥|哪些|了吗|日志|记录|内容)"),
-    re.compile(r"(你|暮暮|极其猫|及其猫|机器人).{0,6}(变了|进化|多了|新增|学会).{0,4}(什么|啥|哪些)"),
+    re.compile(
+        r"(你|暮暮|极其猫|及其猫|机器人).{0,6}(变了|进化|多了|新增|学会).{0,4}(什么|啥|哪些)"
+    ),
 )
 # 解析语义化版本号（如 `v0.1.6`）用于自动递增补丁位
 _SEMVER_RE = re.compile(r"^(v?)(\d+)\.(\d+)\.(\d+)$", re.IGNORECASE)
@@ -168,7 +170,9 @@ class ChangelogManager:
         repo_root: Path | str | None = None,
     ) -> None:
         self.changelog_path = Path(changelog_path)
-        self.repo_root = Path(repo_root) if repo_root is not None else _infer_repo_root(self.changelog_path)
+        self.repo_root = (
+            Path(repo_root) if repo_root is not None else _infer_repo_root(self.changelog_path)
+        )
         self._cached_sig: tuple[int, int] | None = None
         self._cached_entries: list[ChangelogEntry] = []
 
@@ -250,7 +254,7 @@ class ChangelogManager:
         """格式化供 `/更新日志` 直接回复的清爽版本清单（0 Token）。"""
         entries = self.get_latest(limit=limit)
         if not entries:
-            return "更新日志里还是空的呢~ 管理员可以用 `/记更新 标题 | 更新要点` 或运行 `src/core/changelog_tool.py` 记录哦！"
+            return "更新日志里还是空的呢~ 管理员可运行 `src/core/changelog_tool.py` 记录哦！"
         lines: list[str] = [f"【近期版本更新日志（最新 {len(entries)} 条）】"]
         for idx, e in enumerate(entries):
             badge = " ★最新" if idx == 0 else ""
@@ -370,7 +374,9 @@ class ChangelogManager:
     ) -> ChangelogEntry | None:
         """从 Git 提交或当前工作区改动自动生成一条更新记录并写入更新日志文件。"""
         commits, changed_files = self.capture_git_updates(max_commits=max_commits)
-        existing_raw = self.changelog_path.read_text(encoding="utf-8") if self.changelog_path.is_file() else ""
+        existing_raw = (
+            self.changelog_path.read_text(encoding="utf-8") if self.changelog_path.is_file() else ""
+        )
 
         items: list[str] = []
         if include_working_tree and changed_files:
@@ -443,7 +449,9 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     p_git.add_argument("--title", default="", help="本次更新主题（默认：Git 更新同步）")
     p_git.add_argument("--version", default="", help="手动指定版本号（留空自动 +0.0.1）")
     p_git.add_argument("--commits", type=int, default=5, help="扫描最近提交数（默认 5）")
-    p_git.add_argument("--no-working-tree", action="store_true", help="仅读取已提交 commit，不包含未提交改动")
+    p_git.add_argument(
+        "--no-working-tree", action="store_true", help="仅读取已提交 commit，不包含未提交改动"
+    )
 
     args = parser.parse_args(argv)
     mgr = ChangelogManager(Path(args.file))
@@ -466,7 +474,9 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
             version=args.version,
             date_str=args.date,
         )
-        print(f"已写入新版本：{entry.version} | {entry.date} | {entry.title}（共 {len(entry.items)} 条要点）")
+        print(
+            f"已写入新版本：{entry.version} | {entry.date} | {entry.title}（共 {len(entry.items)} 条要点）"
+        )
         return 0
 
     if args.command == "from-git":
