@@ -42,7 +42,7 @@ _WEEKDAYS_ZH: tuple[str, ...] = (
 )
 
 
-@dataclass
+@dataclass(frozen=True)
 class PreparedImage:
     data: bytes
     mime_type: str = "image/jpeg"
