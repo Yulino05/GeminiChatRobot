@@ -36,8 +36,8 @@ from core.llm import ChatReplyResult
 from core.media import PreparedImage
 from core.memory import StoredMessage
 from core.perception import (
-    PLUGIN_BGE_SMALL_ZH,
-    PLUGIN_RAPIDOCR_PPOCRV4,
+    PLUGIN_EMBEDDING,
+    PLUGIN_OCR,
     LocalPerceptionManager,
     OcrLine,
     OcrResult,
@@ -1297,8 +1297,8 @@ class TestReplyPipelineLocalPerceptionWiring(unittest.IsolatedAsyncioTestCase):
         stickers_dir: Path | None = None,
     ) -> BotBrain:
         models_dir = root / "runtime" / "models"
-        self._write_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH, dim=4)
-        self._write_plugin_manifest(models_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+        self._write_plugin_manifest(models_dir, PLUGIN_EMBEDDING, dim=4)
+        self._write_plugin_manifest(models_dir, PLUGIN_OCR)
         lore_path = root / "persona_lore.txt"
         lore_path.write_text(persona_lore_text, encoding="utf-8")
         st_dir = stickers_dir if stickers_dir is not None else (root / "stickers")

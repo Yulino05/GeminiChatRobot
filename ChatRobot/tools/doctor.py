@@ -53,8 +53,8 @@ from core.path_policy import (  # noqa: E402
     resolve_backup_dir,
 )
 from core.perception.manifest import (  # noqa: E402
-    PLUGIN_BGE_SMALL_ZH,
-    PLUGIN_RAPIDOCR_PPOCRV4,
+    PLUGIN_EMBEDDING,
+    PLUGIN_OCR,
     verify_plugin_manifest,
 )
 from core.protocol import PublishGate, SessionScope  # noqa: E402
@@ -1134,6 +1134,8 @@ def _check_local_perception(
     required_modules: list[str] = ["onnxruntime"]
     if cfg.enable_local_embedding:
         required_modules.append("tokenizers")
+    if cfg.enable_local_ocr:
+        required_modules.append("rapidocr")
 
     def _has_module(mod_name: str) -> bool:
         try:
@@ -1144,10 +1146,6 @@ def _check_local_perception(
     missing_modules: list[str] = [
         mod_name for mod_name in required_modules if not _has_module(mod_name)
     ]
-    if cfg.enable_local_ocr and not (
-        _has_module("rapidocr") or _has_module("rapidocr_onnxruntime")
-    ):
-        missing_modules.append("rapidocr")
     if missing_modules:
         return DoctorCheckResult(
             name="local_perception",
@@ -1158,9 +1156,9 @@ def _check_local_perception(
 
     enabled_plugins: list[str] = []
     if cfg.enable_local_embedding:
-        enabled_plugins.append(PLUGIN_BGE_SMALL_ZH)
+        enabled_plugins.append(PLUGIN_EMBEDDING)
     if cfg.enable_local_ocr:
-        enabled_plugins.append(PLUGIN_RAPIDOCR_PPOCRV4)
+        enabled_plugins.append(PLUGIN_OCR)
 
     failed = [
         res

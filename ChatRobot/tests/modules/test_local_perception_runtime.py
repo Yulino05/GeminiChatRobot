@@ -35,8 +35,8 @@ from core.perception.manifest import (
     MAX_MANIFEST_BYTES,
     MAX_MANIFEST_FILES,
     MAX_SINGLE_FILE_BYTES,
-    PLUGIN_BGE_SMALL_ZH,
-    PLUGIN_RAPIDOCR_PPOCRV4,
+    PLUGIN_EMBEDDING,
+    PLUGIN_OCR,
     resolve_verified_file_path,
     verify_models_directory,
     verify_plugin_manifest,
@@ -147,7 +147,7 @@ class TestManifestVerification(unittest.TestCase):
             models_dir = Path(tmp) / "models"
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model_int8.onnx": b"onnx-weights-payload", "tokenizer.json": b'{"vocab":{}}'},
                 model_version="bge-small-zh-v1.5-int8",
                 dim=512,
@@ -155,15 +155,15 @@ class TestManifestVerification(unittest.TestCase):
             )
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_RAPIDOCR_PPOCRV4,
+                PLUGIN_OCR,
                 {"det/det.onnx": b"det", "rec/rec.onnx": b"rec", "dict.txt": b"a\nb\n"},
                 model_version="ppocrv4-mobile-int8",
                 dim=None,
                 max_length=None,
             )
 
-            emb_res = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
-            ocr_res = verify_plugin_manifest(models_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+            emb_res = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
+            ocr_res = verify_plugin_manifest(models_dir, PLUGIN_OCR)
 
             self.assertTrue(emb_res.ok)
             self.assertEqual(emb_res.status, "ok")
@@ -193,7 +193,7 @@ class TestManifestVerification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             missing_models = root / "does_not_exist"
-            res_root = verify_plugin_manifest(missing_models, PLUGIN_BGE_SMALL_ZH)
+            res_root = verify_plugin_manifest(missing_models, PLUGIN_EMBEDDING)
             self.assertFalse(res_root.ok)
             self.assertEqual(res_root.error_category, ERR_MODELS_DIR_MISSING)
             self.assertEqual(res_root.status, "missing")
@@ -201,12 +201,12 @@ class TestManifestVerification(unittest.TestCase):
 
             models_dir = root / "models"
             models_dir.mkdir()
-            res_plugin = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_plugin = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_plugin.error_category, ERR_PLUGIN_DIR_MISSING)
             self._assert_no_abs_path_leak(res_plugin, root)
 
-            (models_dir / PLUGIN_BGE_SMALL_ZH).mkdir()
-            res_meta = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            (models_dir / PLUGIN_EMBEDDING).mkdir()
+            res_meta = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_meta.error_category, ERR_MANIFEST_MISSING)
             self._assert_no_abs_path_leak(res_meta, root)
 
@@ -217,23 +217,23 @@ class TestManifestVerification(unittest.TestCase):
     def test_resource_limits_rejected_with_manifest_limit_exceeded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             models_dir = Path(tmp) / "models"
-            plugin_dir = models_dir / PLUGIN_BGE_SMALL_ZH
+            plugin_dir = models_dir / PLUGIN_EMBEDDING
             plugin_dir.mkdir(parents=True)
 
             # 1) meta.json > 64 KiB
             (plugin_dir / "meta.json").write_bytes(b" " * (MAX_MANIFEST_BYTES + 1))
-            res_oversize = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_oversize = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_oversize.error_category, ERR_MANIFEST_LIMIT_EXCEEDED)
 
             # 2) JSON nesting depth > 8 (and deeply nested anti-RecursionError payload)
             deep_nested = "[" * 10 + "]" * 10
             (plugin_dir / "meta.json").write_text(deep_nested, encoding="utf-8")
-            res_depth = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_depth = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_depth.error_category, ERR_MANIFEST_LIMIT_EXCEEDED)
 
             very_deep = "[" * 2000 + "]" * 2000
             (plugin_dir / "meta.json").write_text(very_deep, encoding="utf-8")
-            res_very_deep = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_very_deep = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_very_deep.error_category, ERR_MANIFEST_LIMIT_EXCEEDED)
 
             # 3) > 32 files
@@ -250,7 +250,7 @@ class TestManifestVerification(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": 1,
-                        "plugin_id": PLUGIN_BGE_SMALL_ZH,
+                        "plugin_id": PLUGIN_EMBEDDING,
                         "model_version": "v1",
                         "dim": 512,
                         "files": too_many_files,
@@ -258,7 +258,7 @@ class TestManifestVerification(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res_many = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_many = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_many.error_category, ERR_MANIFEST_LIMIT_EXCEEDED)
 
             # 4) Single file > 128 MiB declared
@@ -266,7 +266,7 @@ class TestManifestVerification(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": 1,
-                        "plugin_id": PLUGIN_BGE_SMALL_ZH,
+                        "plugin_id": PLUGIN_EMBEDDING,
                         "model_version": "v1",
                         "dim": 512,
                         "files": [
@@ -281,7 +281,7 @@ class TestManifestVerification(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res_single = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_single = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_single.error_category, ERR_MANIFEST_LIMIT_EXCEEDED)
 
             # 5) Total declared bytes > 256 MiB across 3 files (each <= 128 MiB)
@@ -290,7 +290,7 @@ class TestManifestVerification(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": 1,
-                        "plugin_id": PLUGIN_BGE_SMALL_ZH,
+                        "plugin_id": PLUGIN_EMBEDDING,
                         "model_version": "v1",
                         "dim": 512,
                         "files": [
@@ -306,7 +306,7 @@ class TestManifestVerification(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res_total = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_total = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_total.error_category, ERR_MANIFEST_LIMIT_EXCEEDED)
 
     def test_schema_size_and_sha256_tamper_checks(self) -> None:
@@ -314,30 +314,30 @@ class TestManifestVerification(unittest.TestCase):
             models_dir = Path(tmp) / "models"
             plugin_dir = _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"abcdef123456"},
                 dim=512,
             )
 
             # Tamper byte without changing file size -> sha256 mismatch
             (plugin_dir / "model.onnx").write_bytes(b"abcdef123457")
-            res_hash = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_hash = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_hash.error_category, ERR_SHA256_MISMATCH)
 
             # Change file size -> size mismatch
             (plugin_dir / "model.onnx").write_bytes(b"short")
-            res_size = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_size = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_size.error_category, ERR_FILE_SIZE_MISMATCH)
 
             # Missing declared file
             (plugin_dir / "model.onnx").unlink()
-            res_missing = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_missing = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_missing.error_category, ERR_FILE_MISSING)
 
             # Uppercase sha256 rejected
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"ok"},
                 meta_overrides={
                     "files": [
@@ -350,64 +350,64 @@ class TestManifestVerification(unittest.TestCase):
                     ]
                 },
             )
-            res_upper = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+            res_upper = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_upper.error_category, ERR_INVALID_SHA256_FORMAT)
 
             # Unsupported schema_version (including bool True!)
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"ok"},
                 meta_overrides={"schema_version": True},
             )
             self.assertEqual(
-                verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH).error_category,
+                verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING).error_category,
                 ERR_UNSUPPORTED_SCHEMA_VERSION,
             )
 
             # plugin_id mismatch
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"ok"},
                 meta_overrides={"plugin_id": "other_plugin"},
             )
             self.assertEqual(
-                verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH).error_category,
+                verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING).error_category,
                 ERR_PLUGIN_ID_MISMATCH,
             )
 
             # Missing dim for embedding plugin & invalid model_version
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"ok"},
                 dim=None,
             )
             self.assertEqual(
-                verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH).error_category,
+                verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING).error_category,
                 ERR_INVALID_DIM,
             )
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"ok"},
                 model_version="   ",
             )
             self.assertEqual(
-                verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH).error_category,
+                verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING).error_category,
                 ERR_INVALID_MODEL_VERSION,
             )
 
             # Invalid JSON and non-object root
             (plugin_dir / "meta.json").write_text("{broken json", encoding="utf-8")
             self.assertEqual(
-                verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH).error_category,
+                verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING).error_category,
                 ERR_MANIFEST_INVALID_JSON,
             )
             (plugin_dir / "meta.json").write_text("[]", encoding="utf-8")
             self.assertEqual(
-                verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH).error_category,
+                verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING).error_category,
                 ERR_MANIFEST_INVALID_SCHEMA,
             )
 
@@ -433,7 +433,7 @@ class TestManifestVerification(unittest.TestCase):
             for bad_path in unsafe_paths:
                 _write_plugin_fixture(
                     models_dir,
-                    PLUGIN_BGE_SMALL_ZH,
+                    PLUGIN_EMBEDDING,
                     {"placeholder.onnx": b"x"},
                     meta_overrides={
                         "files": [
@@ -446,7 +446,7 @@ class TestManifestVerification(unittest.TestCase):
                         ]
                     },
                 )
-                res = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+                res = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
                 self.assertFalse(res.ok, msg=f"Should reject {bad_path!r}")
                 self.assertEqual(res.error_category, ERR_PATH_TRAVERSAL, msg=bad_path)
                 self._assert_no_abs_path_leak(res, root)
@@ -455,7 +455,7 @@ class TestManifestVerification(unittest.TestCase):
             # Symlink escape check: test real symlink when OS permits, plus deterministic mock
             plugin_dir = _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"top-secret"},
             )
             link_path = plugin_dir / "escape.onnx"
@@ -471,7 +471,7 @@ class TestManifestVerification(unittest.TestCase):
                     json.dumps(
                         {
                             "schema_version": 1,
-                            "plugin_id": PLUGIN_BGE_SMALL_ZH,
+                            "plugin_id": PLUGIN_EMBEDDING,
                             "model_version": "v1",
                             "dim": 512,
                             "files": [
@@ -486,14 +486,14 @@ class TestManifestVerification(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                res_link = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+                res_link = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
                 self.assertEqual(res_link.error_category, ERR_PATH_TRAVERSAL)
                 self._assert_no_abs_path_leak(res_link, root)
 
             # Deterministic symlink escape test even on restricted Windows privileges
             _write_plugin_fixture(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 {"model.onnx": b"top-secret"},
             )
             real_resolve = Path.resolve
@@ -504,7 +504,7 @@ class TestManifestVerification(unittest.TestCase):
                 return real_resolve(self_path, strict=strict)
 
             with patch.object(Path, "resolve", _fake_escape_resolve):
-                res_mock_escape = verify_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH)
+                res_mock_escape = verify_plugin_manifest(models_dir, PLUGIN_EMBEDDING)
             self.assertEqual(res_mock_escape.error_category, ERR_PATH_TRAVERSAL)
             self._assert_no_abs_path_leak(res_mock_escape, root)
 

@@ -12,6 +12,7 @@ import time
 import unittest
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -23,8 +24,8 @@ from core.config_values import LocalPerceptionConfig
 from core.perception.manager import LocalPerceptionManager, rerank_deep_memories
 from core.perception.manifest import (
     MANIFEST_SCHEMA_VERSION,
-    PLUGIN_BGE_SMALL_ZH,
-    PLUGIN_RAPIDOCR_PPOCRV4,
+    PLUGIN_EMBEDDING,
+    PLUGIN_OCR,
     verify_plugin_manifest,
 )
 from core.perception.ocr import (
@@ -33,8 +34,7 @@ from core.perception.ocr import (
     OcrLine,
     OcrResult,
     _load_rapidocr_backend,
-    build_rapidocr_init_kwargs,
-    build_rapidocr_v2_params,
+    build_rapidocr_params,
     format_ocr_background_caption,
     format_ocr_quote_block,
     should_intercept_cloud_vision,
@@ -96,7 +96,7 @@ def _setup_valid_ocr_models(models_dir: Path, *, include_keys: bool = True) -> P
         files.append(("rec_keys", "ppocr_keys_v1.txt", b"a\nb\nc\n"))
     return _write_plugin_manifest(
         models_dir,
-        PLUGIN_RAPIDOCR_PPOCRV4,
+        PLUGIN_OCR,
         files,
         model_version="ppocrv4-mobile-int8",
     )
@@ -105,7 +105,7 @@ def _setup_valid_ocr_models(models_dir: Path, *, include_keys: bool = True) -> P
 def _setup_valid_embedding_models(models_dir: Path, *, dim: int = 4) -> Path:
     return _write_plugin_manifest(
         models_dir,
-        PLUGIN_BGE_SMALL_ZH,
+        PLUGIN_EMBEDDING,
         [
             ("model", "model_int8.onnx", b"fake-bge-weights"),
             ("tokenizer", "tokenizer.json", b"{}"),
@@ -264,93 +264,54 @@ class TestCropRegionAndVisionPolicy(unittest.TestCase):
 
 
 class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
-    def test_rapidocr_init_kwargs_explicit_verified_paths_zero_auto_download(self) -> None:
+    def test_rapidocr_params_explicit_verified_paths_zero_auto_download(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             models_dir = Path(tmpdir) / "models"
             plugin_dir = _setup_valid_ocr_models(models_dir, include_keys=True)
-            verification = verify_plugin_manifest(
-                models_dir, PLUGIN_RAPIDOCR_PPOCRV4, require_dim=False
-            )
+            verification = verify_plugin_manifest(models_dir, PLUGIN_OCR, require_dim=False)
             self.assertTrue(verification.ok)
             assert verification.manifest is not None
 
-            kwargs = build_rapidocr_init_kwargs(models_dir, verification.manifest, 8)
+            params = build_rapidocr_params(models_dir, verification.manifest, 8)
+            self.assertNotIn("Det.engine_type", params)
             self.assertEqual(
-                kwargs["det_model_path"], str((plugin_dir / "det_int8.onnx").resolve())
+                params["Det.model_path"], str((plugin_dir / "det_int8.onnx").resolve())
             )
             self.assertEqual(
-                kwargs["rec_model_path"], str((plugin_dir / "rec_int8.onnx").resolve())
+                params["Rec.model_path"], str((plugin_dir / "rec_int8.onnx").resolve())
             )
             self.assertEqual(
-                kwargs["cls_model_path"], str((plugin_dir / "cls_int8.onnx").resolve())
+                params["Cls.model_path"], str((plugin_dir / "cls_int8.onnx").resolve())
             )
             self.assertEqual(
-                kwargs["rec_keys_path"], str((plugin_dir / "ppocr_keys_v1.txt").resolve())
+                params["Rec.rec_keys_path"], str((plugin_dir / "ppocr_keys_v1.txt").resolve())
             )
-            self.assertEqual(kwargs["intra_op_num_threads"], 2)
-            self.assertEqual(kwargs["inter_op_num_threads"], 1)
+            self.assertEqual(params["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
+            self.assertEqual(params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
 
-            v2_params = build_rapidocr_v2_params(models_dir, verification.manifest, 8)
-            self.assertNotIn("Det.engine_type", v2_params)
-            self.assertEqual(v2_params["Det.model_path"], kwargs["det_model_path"])
-            self.assertEqual(v2_params["Rec.model_path"], kwargs["rec_model_path"])
-            self.assertEqual(v2_params["Rec.rec_keys_path"], kwargs["rec_keys_path"])
-            self.assertEqual(v2_params["Cls.model_path"], kwargs["cls_model_path"])
-            self.assertEqual(v2_params["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
-            self.assertEqual(v2_params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
-
-            captured_v2_params: dict[str, Any] = {}
+            captured_params: dict[str, Any] = {}
             fake_onnx_enum = object()
 
-            class _FakeRapidOcrV2Module:
+            class _FakeRapidOcrModule:
                 class EngineType:
                     ONNXRUNTIME = fake_onnx_enum
 
                 class RapidOCR:
                     def __init__(self, *, params: dict[str, Any]) -> None:
-                        captured_v2_params.update(params)
+                        captured_params.update(params)
 
-            with (
-                patch(
-                    "core.perception.ocr.importlib.util.find_spec",
-                    side_effect=lambda name: object() if name == "rapidocr" else None,
-                ),
-                patch(
-                    "core.perception.ocr.importlib.import_module",
-                    return_value=_FakeRapidOcrV2Module,
-                ) as mock_import_v2,
-            ):
+            with patch(
+                "core.perception.ocr.importlib.import_module",
+                return_value=_FakeRapidOcrModule,
+            ) as mock_import:
                 _load_rapidocr_backend(models_dir, verification.manifest, 1)
-                mock_import_v2.assert_called_once_with("rapidocr")
-            self.assertIs(captured_v2_params["Det.engine_type"], fake_onnx_enum)
-            self.assertIs(captured_v2_params["Rec.engine_type"], fake_onnx_enum)
-            self.assertIs(captured_v2_params["Cls.engine_type"], fake_onnx_enum)
-            self.assertEqual(captured_v2_params["EngineConfig.onnxruntime.intra_op_num_threads"], 1)
-            self.assertEqual(captured_v2_params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
-            self.assertEqual(captured_v2_params["Det.model_path"], kwargs["det_model_path"])
-
-            captured_kwargs: dict[str, Any] = {}
-
-            class _FakeRapidOcrModule:
-                class RapidOCR:
-                    def __init__(self, **kw: Any) -> None:
-                        captured_kwargs.update(kw)
-
-            with (
-                patch(
-                    "core.perception.ocr.importlib.util.find_spec",
-                    return_value=None,
-                ),
-                patch(
-                    "core.perception.ocr.importlib.import_module",
-                    return_value=_FakeRapidOcrModule,
-                ) as mock_import,
-            ):
-                _load_rapidocr_backend(models_dir, verification.manifest, 1)
-                mock_import.assert_called_once_with("rapidocr_onnxruntime")
-            self.assertEqual(captured_kwargs["intra_op_num_threads"], 1)
-            self.assertEqual(captured_kwargs["inter_op_num_threads"], 1)
-            self.assertEqual(captured_kwargs["det_model_path"], kwargs["det_model_path"])
+                mock_import.assert_called_once_with("rapidocr")
+            self.assertIs(captured_params["Det.engine_type"], fake_onnx_enum)
+            self.assertIs(captured_params["Rec.engine_type"], fake_onnx_enum)
+            self.assertIs(captured_params["Cls.engine_type"], fake_onnx_enum)
+            self.assertEqual(captured_params["EngineConfig.onnxruntime.intra_op_num_threads"], 1)
+            self.assertEqual(captured_params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
+            self.assertEqual(captured_params["Det.model_path"], params["Det.model_path"])
 
     async def test_rapidocr_v2_output_object_and_empty_result_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -454,16 +415,14 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
             models_dir = Path(tmpdir) / "models"
             _write_plugin_manifest(
                 models_dir,
-                PLUGIN_RAPIDOCR_PPOCRV4,
+                PLUGIN_OCR,
                 [("det", "det.onnx", b"det-only")],
             )
-            verification = verify_plugin_manifest(
-                models_dir, PLUGIN_RAPIDOCR_PPOCRV4, require_dim=False
-            )
+            verification = verify_plugin_manifest(models_dir, PLUGIN_OCR, require_dim=False)
             self.assertTrue(verification.ok)
             assert verification.manifest is not None
             with self.assertRaises(FileNotFoundError):
-                build_rapidocr_init_kwargs(models_dir, verification.manifest, 2)
+                build_rapidocr_params(models_dir, verification.manifest, 2)
 
     async def test_missing_deps_and_bad_manifest_fallback_silently(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -475,7 +434,7 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
                 plugin_no_deps = LocalOcrPlugin(runtime=runtime, models_dir=models_dir)
                 with patch("core.perception.ocr._optional_ocr_deps_available", return_value=False):
                     self.assertIsNone(await plugin_no_deps.recognize_image(img_bytes))
-                    self.assertFalse(runtime.is_loaded(PLUGIN_RAPIDOCR_PPOCRV4))
+                    self.assertFalse(runtime.is_loaded(PLUGIN_OCR))
 
                 # Tampered SHA-256 manifest
                 plugin_dir = _setup_valid_ocr_models(models_dir)
@@ -485,7 +444,7 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
                 def _should_not_load(_dir: Path, _manifest: Any, _threads: int) -> Any:
                     nonlocal loader_called
                     loader_called = True
-                    return lambda _img: ([], [])
+                    return lambda _img: SimpleNamespace(boxes=None, txts=None, scores=None)
 
                 plugin_bad_manifest = LocalOcrPlugin(
                     runtime=runtime,
@@ -514,7 +473,7 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
             def _fake_loader(_dir: Path, _manifest: Any, threads: int) -> Any:
                 seen_threads.append(threads)
 
-                def _recognize(arr: np.ndarray[Any, Any]) -> tuple[list[Any], list[float]]:
+                def _recognize(arr: np.ndarray[Any, Any]) -> Any:
                     seen_shapes.append(tuple(arr.shape))
                     h, w = arr.shape[:2]
                     box = [
@@ -523,7 +482,11 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
                         [float(w), float(h) * 0.25],
                         [0.0, float(h) * 0.25],
                     ]
-                    return ([[box, f"size={w}x{h} hello world", 0.92]], [0.01])
+                    return SimpleNamespace(
+                        boxes=[box],
+                        txts=(f"size={w}x{h} hello world",),
+                        scores=(0.92,),
+                    )
 
                 return _recognize
 
@@ -544,11 +507,11 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(empty_res.full_text, "")
                 self.assertEqual(empty_res.char_count, 0)
                 self.assertEqual(empty_res.fallback_reason, "empty_region")
-                self.assertFalse(runtime.is_loaded(PLUGIN_RAPIDOCR_PPOCRV4))
+                self.assertFalse(runtime.is_loaded(PLUGIN_OCR))
 
                 # Corrupted image bytes return None without tripping breaker
                 self.assertIsNone(await plugin.recognize_image(b"not-an-image"))
-                self.assertFalse(runtime.is_breaker_open(PLUGIN_RAPIDOCR_PPOCRV4))
+                self.assertFalse(runtime.is_breaker_open(PLUGIN_OCR))
 
                 # Full image OCR
                 full_res = await plugin.recognize_image(img_bytes)
@@ -586,7 +549,7 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
             def _slow_loader(_dir: Path, _manifest: Any, _threads: int) -> Any:
                 def _slow_ocr(_arr: np.ndarray[Any, Any]) -> Any:
                     time.sleep(0.20)
-                    return ([], [])
+                    return SimpleNamespace(boxes=None, txts=None, scores=None)
 
                 return _slow_ocr
 
@@ -600,7 +563,7 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await plugin.recognize_image(img_bytes))
                 await asyncio.sleep(0.22)
                 self.assertIsNone(await plugin.recognize_image(img_bytes))
-                self.assertTrue(runtime.is_breaker_open(PLUGIN_RAPIDOCR_PPOCRV4))
+                self.assertTrue(runtime.is_breaker_open(PLUGIN_OCR))
                 # Subsequent call rejected immediately while breaker is open
                 self.assertIsNone(await plugin.recognize_image(img_bytes))
             finally:
@@ -631,7 +594,7 @@ class TestLocalPerceptionManagerAndRerank(unittest.IsolatedAsyncioTestCase):
                 return _encode
 
             def _ocr_loader(_dir: Path, _manifest: Any, _threads: int) -> Any:
-                def _recognize(arr: np.ndarray[Any, Any]) -> tuple[list[Any], list[float]]:
+                def _recognize(arr: np.ndarray[Any, Any]) -> Any:
                     h, w = arr.shape[:2]
                     box = [
                         [0.0, 0.0],
@@ -639,7 +602,11 @@ class TestLocalPerceptionManagerAndRerank(unittest.IsolatedAsyncioTestCase):
                         [float(w), float(h) * 0.3],
                         [0.0, float(h) * 0.3],
                     ]
-                    return ([[box, "服务器30000连接超时错误日志", 0.94]], [0.01])
+                    return SimpleNamespace(
+                        boxes=[box],
+                        txts=("服务器30000连接超时错误日志",),
+                        scores=(0.94,),
+                    )
 
                 return _recognize
 
@@ -679,21 +646,21 @@ class TestLocalPerceptionManagerAndRerank(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(hits), 1)
                 self.assertEqual(hits[0].item, "cat")
                 self.assertEqual(hits[0].match_mode, "vector")
-                self.assertTrue(manager.runtime.is_loaded(PLUGIN_BGE_SMALL_ZH))
+                self.assertTrue(manager.runtime.is_loaded(PLUGIN_EMBEDDING))
 
                 # OCR + manager interception policy
                 ocr_res = await manager.recognize_image(_make_png_bytes(160, 80))
                 self.assertIsNotNone(ocr_res)
                 self.assertTrue(manager.should_intercept_cloud_vision(ocr_res))
                 self.assertFalse(manager.should_intercept_cloud_vision(ocr_res, is_animated=True))
-                self.assertTrue(manager.runtime.is_loaded(PLUGIN_RAPIDOCR_PPOCRV4))
+                self.assertTrue(manager.runtime.is_loaded(PLUGIN_OCR))
 
                 # Idle unload frees both plugins after idle threshold
                 fake_now[0] = 200.0
                 unloaded = manager.unload_if_idle()
-                self.assertEqual(set(unloaded), {PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4})
-                self.assertFalse(manager.runtime.is_loaded(PLUGIN_BGE_SMALL_ZH))
-                self.assertFalse(manager.runtime.is_loaded(PLUGIN_RAPIDOCR_PPOCRV4))
+                self.assertEqual(set(unloaded), {PLUGIN_EMBEDDING, PLUGIN_OCR})
+                self.assertFalse(manager.runtime.is_loaded(PLUGIN_EMBEDDING))
+                self.assertFalse(manager.runtime.is_loaded(PLUGIN_OCR))
                 self.assertEqual(len(emb_unloaded), 1)
                 self.assertEqual(len(ocr_unloaded), 1)
 
@@ -714,8 +681,8 @@ class TestLocalPerceptionManagerAndRerank(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(manager.ocr_enabled)
                 self.assertEqual(manager.embedding_signature, "")
                 self.assertEqual(manager.embedding.cache_size, 0)
-                self.assertFalse(manager.runtime.is_loaded(PLUGIN_BGE_SMALL_ZH))
-                self.assertFalse(manager.runtime.is_loaded(PLUGIN_RAPIDOCR_PPOCRV4))
+                self.assertFalse(manager.runtime.is_loaded(PLUGIN_EMBEDDING))
+                self.assertFalse(manager.runtime.is_loaded(PLUGIN_OCR))
                 self.assertIsNone(await manager.embed_texts(["禁用期间"]))
                 self.assertIsNone(await manager.recognize_image(_make_png_bytes(64, 64)))
 

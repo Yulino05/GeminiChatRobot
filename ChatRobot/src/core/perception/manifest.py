@@ -40,11 +40,11 @@ MAX_TEXT_FIELD_LEN: int = 128
 
 _HASH_CHUNK_BYTES: int = 65536
 
-# === Known plugin identifiers ===
-PLUGIN_BGE_SMALL_ZH: str = "bge_small_zh"
-PLUGIN_RAPIDOCR_PPOCRV4: str = "rapidocr_ppocrv4"
-KNOWN_PLUGIN_IDS: tuple[str, ...] = (PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4)
-EMBEDDING_PLUGIN_IDS: frozenset[str] = frozenset({PLUGIN_BGE_SMALL_ZH})
+# === Known model-agnostic plugin slot identifiers ===
+PLUGIN_EMBEDDING: str = "embedding"
+PLUGIN_OCR: str = "ocr"
+KNOWN_PLUGIN_IDS: tuple[str, ...] = (PLUGIN_EMBEDDING, PLUGIN_OCR)
+EMBEDDING_PLUGIN_IDS: frozenset[str] = frozenset({PLUGIN_EMBEDDING})
 
 # === Sanitized error categories ===
 ERR_INVALID_PLUGIN_ID: str = "invalid_plugin_id"

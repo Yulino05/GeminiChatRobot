@@ -17,7 +17,7 @@ import tests  # noqa: F401
 from core.cognition.expression import MAX_DYNAMIC_TAIL_CHARS
 from core.context_dedup import DEDUP_SOURCE_PRIORITY
 from core.doctor import assert_no_sensitive_leaks
-from core.perception.manifest import PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4
+from core.perception.manifest import PLUGIN_EMBEDDING, PLUGIN_OCR
 
 _BASELINE_FIXED_PREFIX_SHA256 = "662f619605f5819a3dddfd790d00c54e3f1cabc97903779499058b6545a600aa"
 
@@ -143,8 +143,8 @@ class TestVerifyModelsCli(unittest.TestCase):
     def test_verify_models_returns_0_on_valid_manifests_with_zero_path_leaks(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             models_dir = Path(tmpdir).resolve() / "models"
-            self._write_plugin(models_dir, PLUGIN_BGE_SMALL_ZH, dim=512)
-            self._write_plugin(models_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+            self._write_plugin(models_dir, PLUGIN_EMBEDDING, dim=512)
+            self._write_plugin(models_dir, PLUGIN_OCR)
 
             json_out = io.StringIO()
             with redirect_stdout(json_out):
@@ -155,11 +155,11 @@ class TestVerifyModelsCli(unittest.TestCase):
             payload = json.loads(raw_json)
             self.assertTrue(payload["overall_ok"])
             by_plugin = {item["plugin_id"]: item for item in payload["plugins"]}
-            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["status"], "ok")
-            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["dim"], 512)
-            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["file_count"], 1)
-            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["error_category"], "")
-            self.assertEqual(by_plugin[PLUGIN_RAPIDOCR_PPOCRV4]["status"], "ok")
+            self.assertEqual(by_plugin[PLUGIN_EMBEDDING]["status"], "ok")
+            self.assertEqual(by_plugin[PLUGIN_EMBEDDING]["dim"], 512)
+            self.assertEqual(by_plugin[PLUGIN_EMBEDDING]["file_count"], 1)
+            self.assertEqual(by_plugin[PLUGIN_EMBEDDING]["error_category"], "")
+            self.assertEqual(by_plugin[PLUGIN_OCR]["status"], "ok")
 
             text_out = io.StringIO()
             with redirect_stdout(text_out):
@@ -183,8 +183,8 @@ class TestVerifyModelsCli(unittest.TestCase):
             self.assertTrue(all(item["status"] == "missing" for item in payload_missing["plugins"]))
 
             tampered_dir = Path(tmpdir).resolve() / "tampered_models"
-            self._write_plugin(tampered_dir, PLUGIN_BGE_SMALL_ZH, dim=512, tamper=True)
-            self._write_plugin(tampered_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+            self._write_plugin(tampered_dir, PLUGIN_EMBEDDING, dim=512, tamper=True)
+            self._write_plugin(tampered_dir, PLUGIN_OCR)
             out_tampered = io.StringIO()
             with redirect_stdout(out_tampered):
                 code_tampered = run_verify_models(["--models-dir", str(tampered_dir), "--json"])
@@ -194,9 +194,9 @@ class TestVerifyModelsCli(unittest.TestCase):
             payload_tampered = json.loads(raw_tampered)
             self.assertFalse(payload_tampered["overall_ok"])
             by_plugin = {item["plugin_id"]: item for item in payload_tampered["plugins"]}
-            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["status"], "invalid")
-            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["error_category"], "sha256_mismatch")
-            self.assertEqual(by_plugin[PLUGIN_RAPIDOCR_PPOCRV4]["status"], "ok")
+            self.assertEqual(by_plugin[PLUGIN_EMBEDDING]["status"], "invalid")
+            self.assertEqual(by_plugin[PLUGIN_EMBEDDING]["error_category"], "sha256_mismatch")
+            self.assertEqual(by_plugin[PLUGIN_OCR]["status"], "ok")
 
     def test_verify_models_returns_2_on_cli_argument_errors(self) -> None:
         err_buf = io.StringIO()

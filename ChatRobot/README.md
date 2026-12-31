@@ -26,7 +26,7 @@
 ### 3. 主动陪伴、长期学习与多模态能力
 - **主动日常分享（`core/persona/lifecycle.py`）**：7 项本地 0 Token 硬门禁 + 代码层 `hook_quality == "strong"` 二次复核 + 被忽略指数退避 + 低饱食度不限饭点饥饿素材；已接入 `outbound_intents` 发送前原子预占与启动 `pending -> aborted` 崩溃恢复（明确失败保留 P0-1 重试能力，发送后崩溃绝不重发）。
 - **四大后台演化循环（`core/learning_scheduler.py`）**：兴趣演化与 7 天衰减（高分兴趣并入 0 Token 唤醒词）、每日夜间反思（慢语义校准）、7 天周度人设漂移检查（只读告警）、自我知识库维护（`prepare → validate → commit` 原子写入 + zip 快照回滚）。
-- **多模态、本地轻量感知两件套（可选）与知识检索**：透明底图转码、动图首/中/尾 3 帧拼接、`thinking_level="minimal"` 静默识图与哈希缓存；可选挂载本地轻量 ONNX 两件套（`bge-small-zh` INT8 Embedding + `RapidOCR` PP-OCRv4 Mobile INT8，默认 `ENABLE_LOCAL_PERCEPTION=false` 零依赖零内存，开启后提供深层记忆/设定语义召回、四源语义近义去重、纯文字截图本地 OCR 省费截流与表情包侧车配文语义选图，无模型/异常 100% 静默回退 `v0.7.3` 规则基线）；实时 Google Search 联网搜索；`runtime/knowledge.db` 本地攻略 RAG 向量检索（支持本地 512 维 / 云端 768 维 staging 原子切换）。
+- **多模态、本地轻量感知两件套（可选）与知识检索**：透明底图转码、动图首/中/尾 3 帧拼接、`thinking_level="minimal"` 静默识图与哈希缓存；可选挂载本地轻量 ONNX 两件套（通用槽位 `embedding` + `ocr`，当前使用 `bge-base-zh-v1.5-int8` 768 维 + `rapidocr-ppocrv6-small-onnx`，默认 `ENABLE_LOCAL_PERCEPTION=false` 零依赖零内存，开启后提供深层记忆/设定语义召回、四源语义近义去重、纯文字截图本地 OCR 省费截流与表情包侧车配文语义选图，无模型/异常 100% 静默回退 `v0.7.3` 规则基线）；实时 Google Search 联网搜索；`runtime/knowledge.db` 本地攻略 RAG 向量检索（支持本地/云端维度切换 staging 原子重建）。
 
 ### 4. 模型无关 Provider 组合层、独立 Token 预算、B 站 429 分类与本地常驻运维
 - **模型无关 `ProviderRouter` 与 8 能力矩阵（`core/llm_providers/router.py`）**：全仓 `src/core/` 与 `src/actions/` 仅 `core/llm_providers/gemini.py` 允许导入 `google.genai`；统一 8 项稳定能力（`chat`、`background_structured`、`vision`、`web_search`、`embedding`、`thinking`、`prefix_cache`、`tools`）与 `ModelSlot` 槽位解析；支持通过 `LLM_FALLBACK_PROVIDER`（默认空值关闭）显式开启主备故障切换，按 `(provider, capability)` 维护内存熔断与单并发半开回切探针；后台结构化失败一律 fail-closed 返回 `None` 且零业务脏写，绝不退回自由文本解析。
@@ -77,13 +77,16 @@ ChatRobot/
 # 基础轻量安装（默认不含 ONNX，零额外体积，100% 可运行）
 pip install -r requirements.txt
 
-# 可选：启用本地轻量感知两件套（bge-small-zh Embedding + RapidOCR）时额外安装
+# 可选：启用本地轻量感知两件套（onnxruntime + tokenizers 1.x + rapidocr 3.x）时额外安装
 pip install -e ".[local-perception]"
 ```
 
 > **本地轻量感知可选插件说明（默认 `ENABLE_LOCAL_PERCEPTION=false` 关闭）**：
 > - 未安装可选依赖或保持默认关闭时，零 ONNX 导入、零额外内存，100% 走 `v0.7.3` 纯规则基线；
-> - 如需启用，安装 `.[local-perception]` 后将经 SHA-256 清单封装的权重放置于 `ChatRobot/runtime/models/<plugin_id>/`（含 `meta.json`，系统绝不自动联网下载），先运行 `python tools/dev_cli.py verify-models` 离线核验通过，再在 `.env` 配置以下 15 项可选键（详见 `.env.example`）：
+> - 通用模型槽位与当前使用权重：
+>   - `ChatRobot/runtime/models/embedding/`（槽位 ID：`embedding`）：当前使用 **`bge-base-zh-v1.5-int8`**（768 维，`BAAI/bge-base-zh-v1.5` INT8 ONNX，MIT；亦可按需替换为 `bge-small-zh-v1.5-int8` 512 维等轻量化权重）；
+>   - `ChatRobot/runtime/models/ocr/`（槽位 ID：`ocr`）：当前使用 **`rapidocr-ppocrv6-small-onnx`**（`PP-OCRv6 small` ONNX，Apache-2.0，可直接取自 `rapidocr>=3.0.0` 内置权重）；
+> - 如需启用，安装 `.[local-perception]` 后将经 SHA-256 清单封装的权重放置于上述目录（含 `meta.json`，系统绝不自动联网下载），先运行 `python tools/dev_cli.py verify-models` 离线核验通过，再在 `.env` 配置以下 15 项可选键（详见 `.env.example`）：
 >   - 总开关与模型目录：`ENABLE_LOCAL_PERCEPTION`（默认 `false`）、`LOCAL_MODELS_DIR`（默认 `runtime/models`）
 >   - 受控 ONNX 执行器（6 项）：`LOCAL_ONNX_THREADS`（`1..2`，默认 `2`）、`LOCAL_ONNX_MAX_IN_FLIGHT`（默认 `4`）、`LOCAL_ONNX_TIMEOUT_SECONDS`（默认 `3.0`）、`LOCAL_ONNX_IDLE_UNLOAD_SECONDS`（默认 `600`）、`LOCAL_ONNX_FAILURE_THRESHOLD`（默认 `3`）、`LOCAL_ONNX_COOLDOWN_SECONDS`（默认 `300`）
 >   - Embedding 插件 ①（3 项）：`ENABLE_LOCAL_EMBEDDING`（默认 `true`）、`LOCAL_EMBEDDING_DEDUP_THRESHOLD`（默认 `0.86`）、`LOCAL_EMBEDDING_LORE_MIN_SCORE`（默认 `0.72`）

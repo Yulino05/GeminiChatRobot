@@ -1,9 +1,8 @@
-"""Local lightweight OCR plugin (`RapidOCR` PP-OCRv4/v6 Mobile ONNX) with region cropping.
+"""Local lightweight OCR plugin (`rapidocr` 3.x ONNX, generic `ocr` slot) with region cropping.
 
 Boundaries:
-- ZERO top-level imports of optional third-party libraries (`rapidocr`,
-  `rapidocr_onnxruntime`, `onnxruntime`). They are imported lazily inside
-  `_load_rapidocr_backend()` only.
+- ZERO top-level imports of optional third-party libraries (`rapidocr`, `onnxruntime`).
+  They are imported lazily inside `_load_rapidocr_backend()` only.
 - ZERO remote model download: RapidOCR is always initialized with explicit, SHA-256
   verified local model paths resolved via `manifest.py`, plus `intra_op_num_threads`
   clamped to `1..2` and `inter_op_num_threads=1`.
@@ -30,7 +29,7 @@ import numpy as np
 from PIL import Image, UnidentifiedImageError
 
 from core.perception.manifest import (
-    PLUGIN_RAPIDOCR_PPOCRV4,
+    PLUGIN_OCR,
     ManifestVerificationResult,
     ModelManifest,
     resolve_verified_file_path,
@@ -59,12 +58,11 @@ OcrBackendLoader = Callable[[Path, ModelManifest, int], Any]
 
 
 def _optional_ocr_deps_available() -> bool:
-    """Check optional OCR runtime packages without importing them."""
-    has_rapidocr = (
+    """Check optional OCR runtime packages (`rapidocr` + `onnxruntime`) without importing them."""
+    return (
         importlib.util.find_spec("rapidocr") is not None
-        or importlib.util.find_spec("rapidocr_onnxruntime") is not None
+        and importlib.util.find_spec("onnxruntime") is not None
     )
-    return has_rapidocr and importlib.util.find_spec("onnxruntime") is not None
 
 
 def _sanitize_ocr_text(text: str) -> str:
@@ -366,14 +364,6 @@ def _unwrap_raw_ocr_output(raw_output: Any) -> Sequence[Any]:
             box = boxes[idx] if (boxes is not None and idx < boxes_len) else ()
             unwrapped.append((box, txts[idx], scores[idx]))
         return unwrapped
-    if isinstance(raw_output, tuple) and len(raw_output) == 2:
-        first, second = raw_output
-        # Legacy rapidocr_onnxruntime returns `(result_list_or_none, elapse_list_or_float)`
-        if first is None:
-            return ()
-        if isinstance(first, Sequence) and not isinstance(first, (str, bytes)):
-            if not isinstance(second, str):
-                return first
     if isinstance(raw_output, Sequence) and not isinstance(raw_output, (str, bytes)):
         return raw_output
     raise TypeError(f"Unsupported OCR backend output type: {type(raw_output).__name__}")
@@ -461,12 +451,14 @@ def _resolve_manifest_role_path(
     return False, None
 
 
-def build_rapidocr_init_kwargs(
+def build_rapidocr_params(
     models_dir: Path,
     manifest: ModelManifest,
     intra_op_threads: int,
+    *,
+    engine_type: Any | None = None,
 ) -> dict[str, Any]:
-    """Build explicit local-only RapidOCR constructor kwargs (ZERO remote auto-download)."""
+    """Build explicit local-only `rapidocr` 3.x `params` dict (ZERO remote auto-download)."""
     det_declared, det_path = _resolve_manifest_role_path(models_dir, manifest, ("det", "det_model"))
     rec_declared, rec_path = _resolve_manifest_role_path(models_dir, manifest, ("rec", "rec_model"))
     cls_declared, cls_path = _resolve_manifest_role_path(models_dir, manifest, ("cls", "cls_model"))
@@ -478,13 +470,18 @@ def build_rapidocr_init_kwargs(
     if det_path is None or rec_path is None or cls_path is None:
         raise FileNotFoundError("Failed to resolve verified local RapidOCR model paths")
 
-    kwargs: dict[str, Any] = {
-        "det_model_path": str(det_path),
-        "rec_model_path": str(rec_path),
-        "cls_model_path": str(cls_path),
-        "intra_op_num_threads": clamp_onnx_threads(intra_op_threads),
-        "inter_op_num_threads": INTER_OP_THREADS,
+    params: dict[str, Any] = {
+        "Global.log_level": "warning",
+        "Det.model_path": str(det_path),
+        "Rec.model_path": str(rec_path),
+        "Cls.model_path": str(cls_path),
+        "EngineConfig.onnxruntime.intra_op_num_threads": clamp_onnx_threads(intra_op_threads),
+        "EngineConfig.onnxruntime.inter_op_num_threads": INTER_OP_THREADS,
     }
+    if engine_type is not None:
+        params["Det.engine_type"] = engine_type
+        params["Rec.engine_type"] = engine_type
+        params["Cls.engine_type"] = engine_type
 
     keys_declared, keys_path = _resolve_manifest_role_path(
         models_dir,
@@ -494,34 +491,8 @@ def build_rapidocr_init_kwargs(
     if keys_declared:
         if keys_path is None:
             raise FileNotFoundError("Failed to resolve verified local RapidOCR rec_keys path")
-        kwargs["rec_keys_path"] = str(keys_path)
+        params["Rec.rec_keys_path"] = str(keys_path)
 
-    return kwargs
-
-
-def build_rapidocr_v2_params(
-    models_dir: Path,
-    manifest: ModelManifest,
-    intra_op_threads: int,
-    *,
-    engine_type: Any | None = None,
-) -> dict[str, Any]:
-    """Build explicit local-only `rapidocr` v2/v3+ `params` dict (ZERO remote auto-download)."""
-    legacy_kwargs = build_rapidocr_init_kwargs(models_dir, manifest, intra_op_threads)
-    params: dict[str, Any] = {
-        "Global.log_level": "warning",
-        "Det.model_path": legacy_kwargs["det_model_path"],
-        "Rec.model_path": legacy_kwargs["rec_model_path"],
-        "Cls.model_path": legacy_kwargs["cls_model_path"],
-        "EngineConfig.onnxruntime.intra_op_num_threads": legacy_kwargs["intra_op_num_threads"],
-        "EngineConfig.onnxruntime.inter_op_num_threads": legacy_kwargs["inter_op_num_threads"],
-    }
-    if engine_type is not None:
-        params["Det.engine_type"] = engine_type
-        params["Rec.engine_type"] = engine_type
-        params["Cls.engine_type"] = engine_type
-    if "rec_keys_path" in legacy_kwargs:
-        params["Rec.rec_keys_path"] = legacy_kwargs["rec_keys_path"]
     return params
 
 
@@ -530,22 +501,17 @@ def _load_rapidocr_backend(
     manifest: ModelManifest,
     intra_op_threads: int,
 ) -> Any:
-    """Lazily import `rapidocr` (Python 3.13+) or legacy `rapidocr_onnxruntime` strictly from verified local files."""
-    if importlib.util.find_spec("rapidocr") is not None:
-        rapidocr_mod: Any = importlib.import_module("rapidocr")
-        onnx_enum = getattr(getattr(rapidocr_mod, "EngineType", None), "ONNXRUNTIME", None)
-        params = build_rapidocr_v2_params(
-            models_dir,
-            manifest,
-            intra_op_threads,
-            engine_type=onnx_enum,
-        )
-        rapidocr_cls: Any = rapidocr_mod.RapidOCR
-        return rapidocr_cls(params=params)
-    init_kwargs = build_rapidocr_init_kwargs(models_dir, manifest, intra_op_threads)
-    legacy_mod: Any = importlib.import_module("rapidocr_onnxruntime")
-    legacy_cls: Any = legacy_mod.RapidOCR
-    return legacy_cls(**init_kwargs)
+    """Lazily import `rapidocr` 3.x and initialize strictly from verified local files."""
+    rapidocr_mod: Any = importlib.import_module("rapidocr")
+    onnx_enum = getattr(getattr(rapidocr_mod, "EngineType", None), "ONNXRUNTIME", None)
+    params = build_rapidocr_params(
+        models_dir,
+        manifest,
+        intra_op_threads,
+        engine_type=onnx_enum,
+    )
+    rapidocr_cls: Any = rapidocr_mod.RapidOCR
+    return rapidocr_cls(params=params)
 
 
 def _invoke_ocr_backend(backend: Any, image_array: np.ndarray[Any, Any]) -> Any:
@@ -604,7 +570,7 @@ def _decode_rgb_array(
 
 
 class LocalOcrPlugin:
-    """Controlled local OCR plugin (`RapidOCR` PP-OCRv4 Mobile INT8 ONNX).
+    """Controlled local OCR plugin (generic `ocr` slot, e.g. `rapidocr-ppocrv6-small-onnx`).
 
     All loading and inference run exclusively through `LocalOnnxRuntime.run(plugin_id, ...)`
     with fail-closed manifest verification and explicit verified local model paths.
@@ -616,7 +582,7 @@ class LocalOcrPlugin:
         runtime: LocalOnnxRuntime,
         models_dir: Path | str,
         enabled: bool = True,
-        plugin_id: str = PLUGIN_RAPIDOCR_PPOCRV4,
+        plugin_id: str = PLUGIN_OCR,
         max_text_chars: int = DEFAULT_OCR_MAX_TEXT_CHARS,
         backend_loader: OcrBackendLoader | None = None,
         unloader: Callable[[Any], None] | None = None,
@@ -825,8 +791,7 @@ __all__ = [
     "OcrBackendLoader",
     "OcrLine",
     "OcrResult",
-    "build_rapidocr_init_kwargs",
-    "build_rapidocr_v2_params",
+    "build_rapidocr_params",
     "format_ocr_background_caption",
     "format_ocr_quote_block",
     "should_intercept_cloud_vision",

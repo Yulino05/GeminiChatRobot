@@ -21,7 +21,7 @@ from core.perception import (
     ERR_MANIFEST_MISSING,
     ERR_PLUGIN_DIR_MISSING,
     ERR_SHA256_MISMATCH,
-    PLUGIN_BGE_SMALL_ZH,
+    PLUGIN_EMBEDDING,
     WORKER_THREAD_NAME_PREFIX,
     LocalEmbeddingPlugin,
     LocalOnnxRuntime,
@@ -40,7 +40,7 @@ def _create_valid_bge_manifest(
     model_version: str = "bge-small-zh-test-v1",
     dim: int = 4,
 ) -> Path:
-    plugin_dir = models_dir / PLUGIN_BGE_SMALL_ZH
+    plugin_dir = models_dir / PLUGIN_EMBEDDING
     plugin_dir.mkdir(parents=True, exist_ok=True)
     model_bytes = b"fake-onnx-bge-model-bytes"
     tok_bytes = b'{"version": "1.0"}'
@@ -51,7 +51,7 @@ def _create_valid_bge_manifest(
 
     manifest_data = {
         "schema_version": 1,
-        "plugin_id": PLUGIN_BGE_SMALL_ZH,
+        "plugin_id": PLUGIN_EMBEDDING,
         "model_version": model_version,
         "dim": dim,
         "max_length": 128,
@@ -164,7 +164,7 @@ class TestLocalEmbeddingPlugin(unittest.IsolatedAsyncioTestCase):
                 assert plugin.last_verification is not None
                 self.assertEqual(plugin.last_verification.error_category, ERR_PLUGIN_DIR_MISSING)
 
-                (models_dir / PLUGIN_BGE_SMALL_ZH).mkdir(parents=True, exist_ok=True)
+                (models_dir / PLUGIN_EMBEDDING).mkdir(parents=True, exist_ok=True)
                 self.assertIsNone(await plugin.embed_texts(["测试"]))
                 self.assertEqual(loader_calls, 0)
                 assert plugin.last_verification is not None
@@ -351,7 +351,7 @@ class TestLocalEmbeddingPlugin(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.10)
                 self.assertIsNone(await plugin.embed_texts(["t2"]))
                 await asyncio.sleep(0.10)
-                self.assertTrue(runtime.is_breaker_open(PLUGIN_BGE_SMALL_ZH, now_mono=now_val))
+                self.assertTrue(runtime.is_breaker_open(PLUGIN_EMBEDDING, now_mono=now_val))
 
                 # While breaker is open, returns None immediately without calling backend
                 before_open = call_count
@@ -363,7 +363,7 @@ class TestLocalEmbeddingPlugin(unittest.IsolatedAsyncioTestCase):
                 now_val += 61.0
                 recovered = await plugin.embed_texts(["t4"])
                 self.assertIsNotNone(recovered)
-                self.assertFalse(runtime.is_breaker_open(PLUGIN_BGE_SMALL_ZH, now_mono=now_val))
+                self.assertFalse(runtime.is_breaker_open(PLUGIN_EMBEDDING, now_mono=now_val))
             finally:
                 await runtime.aclose()
 
@@ -428,27 +428,11 @@ class TestLocalEmbeddingPlugin(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime_ok.aclose()
 
-    def test_configure_tokenizer_supports_both_v0_and_v1_apis(self) -> None:
+    def test_configure_tokenizer_uses_v1_compile_api(self) -> None:
         from types import SimpleNamespace
 
         from core.perception.embedding import _configure_tokenizer
 
-        # 1) tokenizers 0.x style (enable_truncation / enable_padding)
-        v0_calls: list[tuple[str, Any]] = []
-
-        class _V0Tok:
-            def enable_truncation(self, *, max_length: int) -> None:
-                v0_calls.append(("trunc", max_length))
-
-            def enable_padding(self, *, length: int | None) -> None:
-                v0_calls.append(("pad", length))
-
-        v0 = _V0Tok()
-        res_v0 = _configure_tokenizer(SimpleNamespace(), v0, 512)
-        self.assertIs(res_v0, v0)
-        self.assertEqual(v0_calls, [("trunc", 512), ("pad", None)])
-
-        # 2) tokenizers 1.x style (Truncation / Padding + compile())
         compiled_sentinel = object()
 
         class _V1Tok:

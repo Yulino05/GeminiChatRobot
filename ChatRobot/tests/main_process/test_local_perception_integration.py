@@ -56,8 +56,8 @@ from core.perception.manifest import (
     ERR_MANIFEST_MISSING,
     ERR_PATH_TRAVERSAL,
     ERR_SHA256_MISMATCH,
-    PLUGIN_BGE_SMALL_ZH,
-    PLUGIN_RAPIDOCR_PPOCRV4,
+    PLUGIN_EMBEDDING,
+    PLUGIN_OCR,
     verify_plugin_manifest,
 )
 from core.perception.ocr import OcrLine, OcrResult
@@ -205,13 +205,13 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
         if write_valid_models:
             _write_valid_manifest(
                 models_dir,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 model_version="bge-small-zh-v1.5-int8",
                 dim=512,
             )
             _write_valid_manifest(
                 models_dir,
-                PLUGIN_RAPIDOCR_PPOCRV4,
+                PLUGIN_OCR,
                 model_version="rapidocr-ppocrv4-int8",
             )
 
@@ -469,8 +469,8 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
                 brain.cfg,
                 embedding_backend_loader=_fake_embed_backend,
                 ocr_backend_loader=_fake_ocr_backend,
-                embedding_unloader=lambda _s: unloaded_sessions.append(PLUGIN_BGE_SMALL_ZH),
-                ocr_unloader=lambda _s: unloaded_sessions.append(PLUGIN_RAPIDOCR_PPOCRV4),
+                embedding_unloader=lambda _s: unloaded_sessions.append(PLUGIN_EMBEDDING),
+                ocr_unloader=lambda _s: unloaded_sessions.append(PLUGIN_OCR),
                 clock=clock,
             )
 
@@ -884,8 +884,8 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
 
             # 5) Heartbeat idle unload cleanly releases loaded ONNX sessions after idle threshold
             stats_loaded = brain.local_perception.runtime.get_stats()
-            self.assertIn(PLUGIN_BGE_SMALL_ZH, stats_loaded.loaded_plugins)
-            self.assertIn(PLUGIN_RAPIDOCR_PPOCRV4, stats_loaded.loaded_plugins)
+            self.assertIn(PLUGIN_EMBEDDING, stats_loaded.loaded_plugins)
+            self.assertIn(PLUGIN_OCR, stats_loaded.loaded_plugins)
 
             clock.advance(120.0)
             maint_idle = await brain._learning_scheduler.run_local_perception_maintenance_tick(
@@ -894,12 +894,12 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 set(maint_idle["unloaded_plugins"]),
-                {PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4},
+                {PLUGIN_EMBEDDING, PLUGIN_OCR},
             )
             self.assertEqual(brain.local_perception.runtime.get_stats().loaded_plugins, ())
             self.assertEqual(
                 set(unloaded_sessions),
-                {PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4},
+                {PLUGIN_EMBEDDING, PLUGIN_OCR},
             )
         finally:
             if brain is not None:
@@ -923,22 +923,22 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
             fault_models.mkdir(parents=True, exist_ok=True)
 
             # 1a) Missing meta.json
-            (fault_models / PLUGIN_BGE_SMALL_ZH).mkdir(parents=True, exist_ok=True)
-            res_missing = verify_plugin_manifest(fault_models, PLUGIN_BGE_SMALL_ZH)
+            (fault_models / PLUGIN_EMBEDDING).mkdir(parents=True, exist_ok=True)
+            res_missing = verify_plugin_manifest(fault_models, PLUGIN_EMBEDDING)
             self.assertFalse(res_missing.ok)
             self.assertEqual(res_missing.error_category, ERR_MANIFEST_MISSING)
             assert_no_sensitive_leaks(json.dumps(res_missing.to_public_dict()), secrets=[str(root)])
 
             # 1b) Manifest limit exceeded (> 64 KiB)
-            (fault_models / PLUGIN_BGE_SMALL_ZH / "meta.json").write_bytes(b" " * (65 * 1024))
-            res_limit = verify_plugin_manifest(fault_models, PLUGIN_BGE_SMALL_ZH)
+            (fault_models / PLUGIN_EMBEDDING / "meta.json").write_bytes(b" " * (65 * 1024))
+            res_limit = verify_plugin_manifest(fault_models, PLUGIN_EMBEDDING)
             self.assertFalse(res_limit.ok)
             self.assertEqual(res_limit.error_category, ERR_MANIFEST_LIMIT_EXCEEDED)
 
             # 1c) Path traversal manifest
             traversal_meta = {
                 "schema_version": 1,
-                "plugin_id": PLUGIN_BGE_SMALL_ZH,
+                "plugin_id": PLUGIN_EMBEDDING,
                 "model_version": "bge-v1",
                 "dim": 512,
                 "files": [
@@ -950,34 +950,30 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
             }
-            (fault_models / PLUGIN_BGE_SMALL_ZH / "meta.json").write_text(
+            (fault_models / PLUGIN_EMBEDDING / "meta.json").write_text(
                 json.dumps(traversal_meta),
                 encoding="utf-8",
             )
-            res_traversal = verify_plugin_manifest(fault_models, PLUGIN_BGE_SMALL_ZH)
+            res_traversal = verify_plugin_manifest(fault_models, PLUGIN_EMBEDDING)
             self.assertFalse(res_traversal.ok)
             self.assertEqual(res_traversal.error_category, ERR_PATH_TRAVERSAL)
 
             # 1d) SHA-256 tamper
             _write_valid_manifest(
                 fault_models,
-                PLUGIN_BGE_SMALL_ZH,
+                PLUGIN_EMBEDDING,
                 model_version="bge-tampered",
                 dim=512,
                 tamper=True,
             )
-            res_tamper = verify_plugin_manifest(fault_models, PLUGIN_BGE_SMALL_ZH)
+            res_tamper = verify_plugin_manifest(fault_models, PLUGIN_EMBEDDING)
             self.assertFalse(res_tamper.ok)
             self.assertEqual(res_tamper.error_category, ERR_SHA256_MISMATCH)
 
             # 2) Missing optional dependency (`onnxruntime` not installed) -> silent None fallback
             valid_models = root / "valid_models"
-            _write_valid_manifest(
-                valid_models, PLUGIN_BGE_SMALL_ZH, model_version="bge-v1", dim=512
-            )
-            _write_valid_manifest(
-                valid_models, PLUGIN_RAPIDOCR_PPOCRV4, model_version="rapidocr-v1"
-            )
+            _write_valid_manifest(valid_models, PLUGIN_EMBEDDING, model_version="bge-v1", dim=512)
+            _write_valid_manifest(valid_models, PLUGIN_OCR, model_version="rapidocr-v1")
             mgr_missing_deps = LocalPerceptionManager(
                 SimpleNamespace(
                     enable_local_perception=True,
@@ -1086,7 +1082,7 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await asyncio.to_thread(worker_exited.wait, 10.0))
                 await _wait_in_flight(0)
 
-                snap = mgr_fault.runtime.get_plugin_snapshot(PLUGIN_BGE_SMALL_ZH)
+                snap = mgr_fault.runtime.get_plugin_snapshot(PLUGIN_EMBEDDING)
                 self.assertTrue(snap.breaker_open)
                 self.assertGreaterEqual(snap.consecutive_failures, 3)
 
@@ -1679,8 +1675,8 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
             (doc_root / "runtime").mkdir(parents=True, exist_ok=True)
             (doc_root / "logs").mkdir(parents=True, exist_ok=True)
             (doc_root / "instances" / "mumu_main" / "backups").mkdir(parents=True, exist_ok=True)
-            _write_valid_manifest(doc_models, PLUGIN_BGE_SMALL_ZH, model_version="bge-v1", dim=512)
-            _write_valid_manifest(doc_models, PLUGIN_RAPIDOCR_PPOCRV4, model_version="rapidocr-v1")
+            _write_valid_manifest(doc_models, PLUGIN_EMBEDDING, model_version="bge-v1", dim=512)
+            _write_valid_manifest(doc_models, PLUGIN_OCR, model_version="rapidocr-v1")
 
             base_doc_env = (
                 "GEMINI_API_KEY=synthetic_key_placeholder\n"
@@ -1736,7 +1732,7 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
 
             # 3d) Enabled + tampered model -> WARN
             _write_valid_manifest(
-                doc_models, PLUGIN_BGE_SMALL_ZH, model_version="bge-v1", dim=512, tamper=True
+                doc_models, PLUGIN_EMBEDDING, model_version="bge-v1", dim=512, tamper=True
             )
             checks_warn = await _run_doc("ENABLE_LOCAL_PERCEPTION=true\n")
             self.assertEqual(checks_warn["local_perception"].status, DoctorStatus.WARN)

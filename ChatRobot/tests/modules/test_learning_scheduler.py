@@ -351,7 +351,7 @@ class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
 
                 def unload_if_idle(self, now_mono: float | None = None) -> tuple[str, ...]:
                     unload_calls.append(now_mono)
-                    return ("bge_small_zh",) if now_mono and now_mono >= 1000.0 else ()
+                    return ("embedding",) if now_mono and now_mono >= 1000.0 else ()
 
                 async def recognize_image(self, image_bytes: bytes) -> OcrResult:
                     nonlocal recognize_calls
@@ -379,7 +379,7 @@ class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
                 max_stickers=10,
             )
             self.assertEqual(unload_calls, [1200.0])
-            self.assertEqual(res1["unloaded_plugins"], ("bge_small_zh",))
+            self.assertEqual(res1["unloaded_plugins"], ("embedding",))
             self.assertEqual(res1["stickers_scanned"], 10)
             self.assertEqual(res1["stickers_updated"], 10)
             self.assertEqual(res1["stickers_pruned"], 0)

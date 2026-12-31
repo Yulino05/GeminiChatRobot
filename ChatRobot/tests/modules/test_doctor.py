@@ -26,7 +26,7 @@ from core.doctor import (
     sanitize_error_category,
     sanitize_text,
 )
-from core.perception.manifest import PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4
+from core.perception.manifest import PLUGIN_EMBEDDING, PLUGIN_OCR
 
 
 def _make_offline_settings(root: Path, *, env_text: str) -> Settings:
@@ -480,9 +480,9 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
 
             # 5. Tampered manifest -> WARN (manifest_invalid)
             self._write_valid_plugin_manifest(
-                models_dir, PLUGIN_BGE_SMALL_ZH, dim=512, tamper_file=True
+                models_dir, PLUGIN_EMBEDDING, dim=512, tamper_file=True
             )
-            self._write_valid_plugin_manifest(models_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+            self._write_valid_plugin_manifest(models_dir, PLUGIN_OCR)
             before_tampered = self._snapshot_tree(root)
             report_tampered = doctor_cli.run_doctor(
                 doctor_cli.DoctorOptions(),
@@ -503,7 +503,7 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
             assert_no_sensitive_leaks(report_tampered.to_json(), secrets=[str(root)])
 
             # 6. Both manifests valid -> PASS (accepting Python 3.13+ `rapidocr` without legacy `rapidocr_onnxruntime`)
-            self._write_valid_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH, dim=512)
+            self._write_valid_plugin_manifest(models_dir, PLUGIN_EMBEDDING, dim=512)
             before_pass = self._snapshot_tree(root)
             report_pass = doctor_cli.run_doctor(
                 doctor_cli.DoctorOptions(),
@@ -523,8 +523,8 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
             assert_no_sensitive_leaks(report_pass.to_json(), secrets=[str(root)])
             assert_no_sensitive_leaks(report_pass.format_text(), secrets=[str(root)])
 
-            # 6b. Legacy `rapidocr_onnxruntime` also remains accepted
-            report_legacy = doctor_cli.run_doctor(
+            # 6b. Legacy `rapidocr_onnxruntime` alone is no longer accepted
+            report_legacy_only = doctor_cli.run_doctor(
                 doctor_cli.DoctorOptions(),
                 env=doctor_cli.DoctorEnvironment(
                     settings=cfg_on,
@@ -537,8 +537,12 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
                     ),
                 ),
             )
-            by_name_legacy = {c.name: c for c in report_legacy.checks}
-            self.assertEqual(by_name_legacy["local_perception"].status, DoctorStatus.PASS)
+            by_name_legacy = {c.name: c for c in report_legacy_only.checks}
+            self.assertEqual(by_name_legacy["local_perception"].status, DoctorStatus.WARN)
+            self.assertEqual(
+                by_name_legacy["local_perception"].error_category,
+                "local_perception_deps_missing",
+            )
 
 
 if __name__ == "__main__":

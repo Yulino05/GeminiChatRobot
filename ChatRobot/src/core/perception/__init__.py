@@ -1,7 +1,7 @@
 """Core local perception package (manifest verification, similarity math, ONNX runtime).
 
 All modules in this package are strictly offline-safe and contain ZERO top-level imports
-of optional third-party libraries (`onnxruntime`, `tokenizers`, `rapidocr_onnxruntime`).
+of optional third-party libraries (`onnxruntime`, `tokenizers`, `rapidocr`).
 """
 
 from __future__ import annotations
@@ -51,8 +51,8 @@ from core.perception.manifest import (
     MAX_SINGLE_FILE_BYTES,
     MAX_TOTAL_FILES_BYTES,
     MIN_EMBEDDING_DIM,
-    PLUGIN_BGE_SMALL_ZH,
-    PLUGIN_RAPIDOCR_PPOCRV4,
+    PLUGIN_EMBEDDING,
+    PLUGIN_OCR,
     ManifestFileEntry,
     ManifestVerificationResult,
     ModelManifest,
@@ -73,7 +73,7 @@ from core.perception.ocr import (
     OcrBackendLoader,
     OcrLine,
     OcrResult,
-    build_rapidocr_init_kwargs,
+    build_rapidocr_params,
     format_ocr_background_caption,
     format_ocr_quote_block,
     should_intercept_cloud_vision,
@@ -164,8 +164,8 @@ __all__ = [
     "MAX_SINGLE_FILE_BYTES",
     "MAX_TOTAL_FILES_BYTES",
     "MIN_EMBEDDING_DIM",
-    "PLUGIN_BGE_SMALL_ZH",
-    "PLUGIN_RAPIDOCR_PPOCRV4",
+    "PLUGIN_EMBEDDING",
+    "PLUGIN_OCR",
     "ManifestFileEntry",
     "ManifestVerificationResult",
     "ModelManifest",
@@ -185,7 +185,7 @@ __all__ = [
     "OcrBackendLoader",
     "OcrLine",
     "OcrResult",
-    "build_rapidocr_init_kwargs",
+    "build_rapidocr_params",
     "format_ocr_background_caption",
     "format_ocr_quote_block",
     "should_intercept_cloud_vision",

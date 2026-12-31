@@ -1,4 +1,4 @@
-"""Local Chinese embedding plugin (`bge-small-zh` INT8 ONNX) with bounded memory LRU cache.
+"""Local Chinese embedding plugin (ONNX Runtime + tokenizers 1.x) with bounded memory LRU cache.
 
 Boundaries:
 - ZERO top-level imports of optional third-party libraries (`onnxruntime`, `tokenizers`).
@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 
 from core.perception.manifest import (
-    PLUGIN_BGE_SMALL_ZH,
+    PLUGIN_EMBEDDING,
     ManifestVerificationResult,
     ModelManifest,
     resolve_verified_file_path,
@@ -147,25 +147,10 @@ class _OnnxBgeBackend:
 
 
 def _configure_tokenizer(tokenizers_mod: Any, tokenizer: Any, max_len: int) -> Any:
-    """Configure truncation & padding compatibly across `tokenizers` 0.x and 1.x."""
-    enable_trunc = getattr(tokenizer, "enable_truncation", None)
-    if callable(enable_trunc):
-        enable_trunc(max_length=max_len)
-        enable_pad = getattr(tokenizer, "enable_padding", None)
-        if callable(enable_pad):
-            enable_pad(length=None)
-        return tokenizer
-
-    trunc_cls = getattr(tokenizers_mod, "Truncation", None)
-    if trunc_cls is not None:
-        tokenizer.truncation = trunc_cls(max_length=max_len)
-    pad_cls = getattr(tokenizers_mod, "Padding", None)
-    if pad_cls is not None:
-        tokenizer.padding = pad_cls()
-    compile_fn = getattr(tokenizer, "compile", None)
-    if callable(compile_fn):
-        return compile_fn()
-    return tokenizer
+    """Configure truncation & padding via `tokenizers` 1.x API (`Truncation`, `Padding`, `compile`)."""
+    tokenizer.truncation = tokenizers_mod.Truncation(max_length=max_len)
+    tokenizer.padding = tokenizers_mod.Padding()
+    return tokenizer.compile()
 
 
 def _load_onnx_embedding_backend(
@@ -215,7 +200,7 @@ def _load_onnx_embedding_backend(
 
 
 class LocalEmbeddingPlugin:
-    """Controlled local Chinese embedding plugin (`bge-small-zh` INT8 ONNX).
+    """Controlled local Chinese embedding plugin (generic `embedding` slot, e.g. `bge-base-zh-v1.5-int8`).
 
     All loading and inference run through `LocalOnnxRuntime.run(plugin_id, ...)` with
     fail-closed manifest verification and an in-process bounded memory-only LRU cache.
@@ -230,7 +215,7 @@ class LocalEmbeddingPlugin:
         use_query_prefix: bool = True,
         query_prefix: str = BGE_ZH_QUERY_PREFIX,
         cache_max_size: int = DEFAULT_EMBEDDING_CACHE_SIZE,
-        plugin_id: str = PLUGIN_BGE_SMALL_ZH,
+        plugin_id: str = PLUGIN_EMBEDDING,
         backend_loader: EmbeddingBackendLoader | None = None,
         unloader: Callable[[Any], None] | None = None,
     ) -> None:
