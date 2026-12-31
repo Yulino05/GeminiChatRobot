@@ -5,8 +5,10 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,29 @@ _FAKE_MUAI = (
 )
 
 _CRASHING_MUAI = "import sys; sys.exit(2)"
+
+
+def _close_supervisor(supervisor: Supervisor | None) -> None:
+    """确定性关闭 Supervisor 本机 RPC HTTP 测试服：shutdown -> server_close -> thread.join。"""
+    if supervisor is None:
+        return
+    try:
+        supervisor.close()
+    finally:
+        rpc_thread = getattr(supervisor, "_rpc_thread", None)
+        rpc_server = getattr(supervisor, "_rpc_server", None)
+        rpc_started = bool(getattr(supervisor, "_rpc_started", False))
+        if rpc_server is not None:
+            if rpc_started and isinstance(rpc_thread, threading.Thread) and rpc_thread.is_alive():
+                with suppress(OSError):
+                    rpc_server.shutdown()
+            with suppress(OSError):
+                rpc_server.server_close()
+        if isinstance(rpc_thread, threading.Thread) and rpc_thread.is_alive():
+            rpc_thread.join(timeout=3.0)
+        monitor_thread = getattr(supervisor, "_monitor_thread", None)
+        if isinstance(monitor_thread, threading.Thread) and monitor_thread.is_alive():
+            monitor_thread.join(timeout=2.0)
 
 
 def _run_mcp_messages(
@@ -169,7 +194,7 @@ class TestMuaiThinClientsE2E(unittest.TestCase):
                     child_pid,
                 )
             finally:
-                supervisor.close()
+                _close_supervisor(supervisor)
 
     def test_config_update_pending_restart_logs_health_and_graceful_stop(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -306,7 +331,7 @@ class TestMuaiThinClientsE2E(unittest.TestCase):
                 self.assertEqual(stop_payload["result"]["state"], SupervisorState.STOPPED.value)
                 self.assertIsNone(stop_payload["result"]["child_pid"])
             finally:
-                supervisor.close()
+                _close_supervisor(supervisor)
 
     def test_deterministic_errors_on_missing_stale_and_failed_child(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -358,9 +383,11 @@ class TestMuaiThinClientsE2E(unittest.TestCase):
                 auto_restart=False,
             )
             temp_sup.start_service()
-            stale_token = temp_sup.token
-            stale_copy.write_text(discovery.read_text(encoding="utf-8"), encoding="utf-8")
-            temp_sup.close()
+            try:
+                stale_token = temp_sup.token
+                stale_copy.write_text(discovery.read_text(encoding="utf-8"), encoding="utf-8")
+            finally:
+                _close_supervisor(temp_sup)
 
             stale_client = MuaiIpcClient(discovery_path=stale_copy, timeout_seconds=4.0)
             stale_resp = stale_client.status()
@@ -422,7 +449,7 @@ class TestMuaiThinClientsE2E(unittest.TestCase):
                 )
                 self.assertNotIn(crash_token, json.dumps(mcp_c))
             finally:
-                crash_sup.close()
+                _close_supervisor(crash_sup)
 
 
 if __name__ == "__main__":

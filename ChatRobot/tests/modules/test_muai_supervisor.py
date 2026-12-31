@@ -9,7 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from tools.muai_supervisor import (
@@ -29,6 +31,48 @@ _CHILD = (
 )
 
 _UNRESPONSIVE_CHILD = "import sys,time\nwhile True:\n    time.sleep(0.2)\n"
+
+
+def _close_supervisor(supervisor: Supervisor | None) -> None:
+    """确定性关闭 Supervisor 本机 RPC HTTP 测试服：shutdown -> server_close -> thread.join。"""
+    if supervisor is None:
+        return
+    try:
+        supervisor.close()
+    finally:
+        rpc_thread = getattr(supervisor, "_rpc_thread", None)
+        rpc_server = getattr(supervisor, "_rpc_server", None)
+        rpc_started = bool(getattr(supervisor, "_rpc_started", False))
+        if rpc_server is not None:
+            if rpc_started and isinstance(rpc_thread, threading.Thread) and rpc_thread.is_alive():
+                with suppress(OSError):
+                    rpc_server.shutdown()
+            with suppress(OSError):
+                rpc_server.server_close()
+        if isinstance(rpc_thread, threading.Thread) and rpc_thread.is_alive():
+            rpc_thread.join(timeout=3.0)
+        monitor_thread = getattr(supervisor, "_monitor_thread", None)
+        if isinstance(monitor_thread, threading.Thread) and monitor_thread.is_alive():
+            monitor_thread.join(timeout=2.0)
+
+
+def _post_rpc(
+    host: str,
+    port: int,
+    *,
+    body: str | bytes | None,
+    headers: dict[str, str],
+    timeout: float = 2.0,
+) -> tuple[int, dict[str, Any]]:
+    req_headers = {"Connection": "close", **headers}
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("POST", "/rpc", body=body, headers=req_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, json.loads(raw.decode("utf-8"))
+    finally:
+        conn.close()
 
 
 class TestMuaiSupervisor(unittest.TestCase):
@@ -52,7 +96,7 @@ class TestMuaiSupervisor(unittest.TestCase):
                 self.assertEqual(supervisor.start()["state"], SupervisorState.RUNNING.value)
                 self.assertEqual(supervisor.stop()["state"], SupervisorState.STOPPED.value)
             finally:
-                supervisor.close()
+                _close_supervisor(supervisor)
             self.assertFalse(discovery.exists())
 
     def test_rpc_auth_and_structured_dispatch(self) -> None:
@@ -67,83 +111,69 @@ class TestMuaiSupervisor(unittest.TestCase):
                 body = json.dumps(
                     {"protocol_version": 1, "request_id": "1", "method": "status", "params": {}}
                 )
-                conn = http.client.HTTPConnection(host, port, timeout=2)
-                conn.request(
-                    "POST", "/rpc", body=body, headers={"Content-Type": "application/json"}
+                unauth_status, unauth_payload = _post_rpc(
+                    host,
+                    port,
+                    body=body,
+                    headers={"Content-Type": "application/json"},
                 )
-                self.assertEqual(conn.getresponse().status, 401)
-                conn.close()
+                self.assertEqual(unauth_status, 401)
+                self.assertFalse(unauth_payload["ok"])
 
-                conn = http.client.HTTPConnection(host, port, timeout=2)
-                conn.request(
-                    "POST",
-                    "/rpc",
+                ok_status, payload = _post_rpc(
+                    host,
+                    port,
                     body=body,
                     headers={
                         "Content-Type": "application/json",
                         "Authorization": f"Bearer {supervisor.token}",
                     },
                 )
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200)
-                payload = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(ok_status, 200)
                 self.assertTrue(payload["ok"])
                 self.assertEqual(payload["result"]["state"], SupervisorState.STOPPED.value)
-                conn.close()
 
-                conn = http.client.HTTPConnection(host, port, timeout=2)
-                conn.request(
-                    "POST",
-                    "/rpc",
+                wrong_token_status, wrong_token_payload = _post_rpc(
+                    host,
+                    port,
                     body=body,
                     headers={
                         "Content-Type": "application/json",
                         "Authorization": "Bearer wrong-token",
                     },
                 )
-                wrong_token_resp = conn.getresponse()
-                self.assertEqual(wrong_token_resp.status, 401)
-                wrong_token_payload = json.loads(wrong_token_resp.read().decode("utf-8"))
+                self.assertEqual(wrong_token_status, 401)
                 self.assertFalse(wrong_token_payload["ok"])
                 self.assertEqual(wrong_token_payload["error"]["code"], "unauthorized")
-                conn.close()
 
-                conn = http.client.HTTPConnection(host, port, timeout=2)
-                conn.request(
-                    "POST",
-                    "/rpc",
+                invalid_json_status, invalid_json_payload = _post_rpc(
+                    host,
+                    port,
                     body="{not-valid-json",
                     headers={
                         "Content-Type": "application/json",
                         "Authorization": f"Bearer {supervisor.token}",
                     },
                 )
-                invalid_json_resp = conn.getresponse()
-                self.assertEqual(invalid_json_resp.status, 400)
-                invalid_json_payload = json.loads(invalid_json_resp.read().decode("utf-8"))
+                self.assertEqual(invalid_json_status, 400)
                 self.assertFalse(invalid_json_payload["ok"])
                 self.assertEqual(invalid_json_payload["error"]["code"], "invalid_request")
-                conn.close()
 
-                conn = http.client.HTTPConnection(host, port, timeout=2)
-                oversized = "x" * (64 * 1024 + 1)
-                conn.request(
-                    "POST",
-                    "/rpc",
-                    body=oversized,
+                oversized_status, oversized_payload = _post_rpc(
+                    host,
+                    port,
+                    body=None,
                     headers={
                         "Content-Type": "application/json",
+                        "Content-Length": str(64 * 1024 + 1),
                         "Authorization": f"Bearer {supervisor.token}",
                     },
                 )
-                oversized_resp = conn.getresponse()
-                self.assertEqual(oversized_resp.status, 413)
-                oversized_payload = json.loads(oversized_resp.read().decode("utf-8"))
+                self.assertEqual(oversized_status, 413)
                 self.assertFalse(oversized_payload["ok"])
                 self.assertEqual(oversized_payload["error"]["code"], "body_too_large")
-                conn.close()
             finally:
-                supervisor.close()
+                _close_supervisor(supervisor)
 
     def test_running_discovery_rejects_duplicate_supervisor(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -160,8 +190,8 @@ class TestMuaiSupervisor(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     second.start_service()
             finally:
-                second.close()
-                first.close()
+                _close_supervisor(second)
+                _close_supervisor(first)
 
     def test_crash_limit_enters_failed_without_infinite_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -182,7 +212,7 @@ class TestMuaiSupervisor(unittest.TestCase):
                         time.sleep(0.02)
                     self.assertEqual(supervisor.state, SupervisorState.FAILED)
                 finally:
-                    supervisor.close()
+                    _close_supervisor(supervisor)
 
     def test_config_update_sets_pending_restart_and_restart_clears(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -207,7 +237,7 @@ class TestMuaiSupervisor(unittest.TestCase):
                 self.assertTrue(supervisor.status()["pending_restart"])
                 self.assertFalse(supervisor.restart()["pending_restart"])
             finally:
-                supervisor.close()
+                _close_supervisor(supervisor)
 
     def test_stop_force_kills_unresponsive_child_after_grace_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -232,7 +262,7 @@ class TestMuaiSupervisor(unittest.TestCase):
                     self.assertIsNone(stopped["child_pid"])
                     kill_spy.assert_called_once()
                 finally:
-                    supervisor.close()
+                    _close_supervisor(supervisor)
 
     def test_start_sets_platform_specific_process_group_kwargs(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -292,7 +322,7 @@ class TestMuaiSupervisor(unittest.TestCase):
                 self.assertEqual(written["pid"], os.getpid())
                 self.assertEqual(written["token"], first.token)
             finally:
-                first.close()
+                _close_supervisor(first)
             self.assertFalse(discovery.exists())
 
             # 2. 指向不可达端口的旧发现文件应探活失败并被覆写
@@ -323,7 +353,7 @@ class TestMuaiSupervisor(unittest.TestCase):
                 }
                 discovery.write_text(json.dumps(foreign), encoding="utf-8")
             finally:
-                second.close()
+                _close_supervisor(second)
             self.assertTrue(discovery.is_file())
             self.assertEqual(json.loads(discovery.read_text(encoding="utf-8")), foreign)
 
@@ -424,29 +454,24 @@ class TestMuaiSupervisor(unittest.TestCase):
                     self.assertEqual(real_supervisor.state, SupervisorState.RUNNING)
 
                     info = json.loads(discovery.read_text(encoding="utf-8"))
-                    conn = http.client.HTTPConnection(info["host"], int(info["port"]), timeout=5)
-                    try:
-                        conn.request(
-                            "POST",
-                            "/rpc",
-                            body=json.dumps(
-                                {
-                                    "protocol_version": 1,
-                                    "request_id": "shutdown-1",
-                                    "method": "shutdown",
-                                    "params": {},
-                                }
-                            ),
-                            headers={
-                                "Content-Type": "application/json",
-                                "Authorization": f"Bearer {info['token']}",
-                            },
-                        )
-                        response = conn.getresponse()
-                        self.assertEqual(response.status, 200)
-                        payload = json.loads(response.read().decode("utf-8"))
-                    finally:
-                        conn.close()
+                    status_code, payload = _post_rpc(
+                        info["host"],
+                        int(info["port"]),
+                        body=json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "request_id": "shutdown-1",
+                                "method": "shutdown",
+                                "params": {},
+                            }
+                        ),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {info['token']}",
+                        },
+                        timeout=5.0,
+                    )
+                    self.assertEqual(status_code, 200)
 
                     self.assertTrue(payload["ok"])
                     self.assertTrue(payload["result"]["shutting_down"])
@@ -469,8 +494,8 @@ class TestMuaiSupervisor(unittest.TestCase):
                         finally:
                             probe.close()
                 finally:
+                    _close_supervisor(real_supervisor)
                     if thread.is_alive():
-                        real_supervisor.close()
                         thread.join(timeout=3.0)
 
     def test_shutdown_dispatch_when_stopped_signals_event(self) -> None:
@@ -494,7 +519,7 @@ class TestMuaiSupervisor(unittest.TestCase):
                 self.assertEqual(result["status"]["state"], SupervisorState.STOPPED.value)
                 self.assertTrue(supervisor.wait_for_shutdown(timeout=0.0))
             finally:
-                supervisor.close()
+                _close_supervisor(supervisor)
 
     def test_restart_while_running_does_not_race_into_failed(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -519,4 +544,4 @@ class TestMuaiSupervisor(unittest.TestCase):
                 self.assertEqual(supervisor.state, SupervisorState.RUNNING)
                 self.assertEqual(supervisor.status()["crash_count"], 0)
             finally:
-                supervisor.close()
+                _close_supervisor(supervisor)

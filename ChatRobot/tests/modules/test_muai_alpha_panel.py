@@ -5,8 +5,9 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +159,25 @@ class FakeIpcClient:
         return self.responses["health_check"]
 
 
+def _close_panel_server(server: AlphaPanelServer | None) -> None:
+    """确定性关闭本机 AlphaPanel HTTP 测试服：shutdown -> server_close -> thread.join。"""
+    if server is None:
+        return
+    try:
+        server.close()
+    finally:
+        thread = getattr(server, "_thread", None)
+        httpd = getattr(server, "_httpd", None)
+        if httpd is not None:
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                with suppress(OSError):
+                    httpd.shutdown()
+            with suppress(OSError):
+                httpd.server_close()
+        if isinstance(thread, threading.Thread) and thread.is_alive():
+            thread.join(timeout=3.0)
+
+
 class TestMuaiAlphaPanel(unittest.TestCase):
     def setUp(self) -> None:
         self.fake_client = FakeIpcClient()
@@ -165,7 +185,7 @@ class TestMuaiAlphaPanel(unittest.TestCase):
         self.server.start()
 
     def tearDown(self) -> None:
-        self.server.close()
+        _close_panel_server(self.server)
 
     def _request(
         self,
@@ -176,7 +196,7 @@ class TestMuaiAlphaPanel(unittest.TestCase):
         headers: dict[str, str] | None = None,
         include_csrf: bool = True,
     ) -> tuple[int, dict[str, str], bytes]:
-        req_headers: dict[str, str] = {}
+        req_headers: dict[str, str] = {"Connection": "close"}
         if include_csrf:
             req_headers[PANEL_CSRF_HEADER] = PANEL_CSRF_VALUE
         if headers:
@@ -481,12 +501,15 @@ class TestMuaiAlphaPanel(unittest.TestCase):
 
     def test_close_does_not_stop_supervisor_and_handles_unstarted_server(self) -> None:
         unstarted = AlphaPanelServer(client=self.fake_client, port=0)
-        unstarted.close()
-        unstarted.close()
-        self.assertEqual(self.fake_client.calls, [])
+        try:
+            unstarted.close()
+            unstarted.close()
+            self.assertEqual(self.fake_client.calls, [])
+        finally:
+            _close_panel_server(unstarted)
 
-        self.server.close()
-        self.server.close()
+        _close_panel_server(self.server)
+        _close_panel_server(self.server)
         self.assertNotIn("stop", [name for name, _ in self.fake_client.calls])
 
 

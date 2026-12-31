@@ -6,7 +6,9 @@ import http.client
 import json
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,48 @@ _FAKE_MUAI_CHILD = (
 )
 
 
+def _close_panel_server(server: AlphaPanelServer | None) -> None:
+    """确定性关闭本机 AlphaPanel HTTP 测试服：shutdown -> server_close -> thread.join。"""
+    if server is None:
+        return
+    try:
+        server.close()
+    finally:
+        thread = getattr(server, "_thread", None)
+        httpd = getattr(server, "_httpd", None)
+        if httpd is not None:
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                with suppress(OSError):
+                    httpd.shutdown()
+            with suppress(OSError):
+                httpd.server_close()
+        if isinstance(thread, threading.Thread) and thread.is_alive():
+            thread.join(timeout=3.0)
+
+
+def _close_supervisor(supervisor: Supervisor | None) -> None:
+    """确定性关闭 Supervisor 本机 RPC HTTP 测试服：shutdown -> server_close -> thread.join。"""
+    if supervisor is None:
+        return
+    try:
+        supervisor.close()
+    finally:
+        rpc_thread = getattr(supervisor, "_rpc_thread", None)
+        rpc_server = getattr(supervisor, "_rpc_server", None)
+        rpc_started = bool(getattr(supervisor, "_rpc_started", False))
+        if rpc_server is not None:
+            if rpc_started and isinstance(rpc_thread, threading.Thread) and rpc_thread.is_alive():
+                with suppress(OSError):
+                    rpc_server.shutdown()
+            with suppress(OSError):
+                rpc_server.server_close()
+        if isinstance(rpc_thread, threading.Thread) and rpc_thread.is_alive():
+            rpc_thread.join(timeout=3.0)
+        monitor_thread = getattr(supervisor, "_monitor_thread", None)
+        if isinstance(monitor_thread, threading.Thread) and monitor_thread.is_alive():
+            monitor_thread.join(timeout=2.0)
+
+
 def _http_request(
     server: AlphaPanelServer,
     method: str,
@@ -38,7 +82,7 @@ def _http_request(
     body: dict[str, Any] | None = None,
     include_csrf: bool = True,
 ) -> tuple[int, dict[str, str], bytes]:
-    headers: dict[str, str] = {}
+    headers: dict[str, str] = {"Connection": "close"}
     if include_csrf:
         headers[PANEL_CSRF_HEADER] = PANEL_CSRF_VALUE
     raw_body: bytes | None = None
@@ -212,7 +256,7 @@ class TestMuaiAlphaPanelE2E(unittest.TestCase):
                 self.assertNotEqual(second_pid, first_pid)
 
                 # 9. Close panel1 -> Supervisor & child stay RUNNING with exact same PID
-                panel1.close()
+                _close_panel_server(panel1)
                 panel1 = None
                 self.assertEqual(supervisor.state, SupervisorState.RUNNING)
                 self.assertEqual(supervisor.status()["child_pid"], second_pid)
@@ -236,11 +280,9 @@ class TestMuaiAlphaPanelE2E(unittest.TestCase):
                 self.assertEqual(stop_payload["result"]["state"], SupervisorState.STOPPED.value)
                 self.assertIsNone(stop_payload["result"]["child_pid"])
             finally:
-                if panel1 is not None:
-                    panel1.close()
-                if panel2 is not None:
-                    panel2.close()
-                supervisor.close()
+                _close_panel_server(panel1)
+                _close_panel_server(panel2)
+                _close_supervisor(supervisor)
 
     def test_panel_graceful_error_propagation_when_supervisor_absent(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -259,7 +301,7 @@ class TestMuaiAlphaPanelE2E(unittest.TestCase):
                     self.assertFalse(payload["ok"])
                     self.assertEqual(payload["error"]["code"], "discovery_missing")
             finally:
-                panel.close()
+                _close_panel_server(panel)
 
 
 if __name__ == "__main__":
