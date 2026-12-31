@@ -8,7 +8,7 @@ import logging
 import random
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -27,7 +27,7 @@ from core.cognition import (
     guard_expression_plan_for_execution,
 )
 from core.content_assets import extract_sticker_tag
-from core.context_dedup import deduplicate_context
+from core.context_dedup import compute_normalized_dedup_hash, deduplicate_context
 from core.identifiers import (
     ExternalMessageId,
     SessionId,
@@ -48,6 +48,7 @@ from core.pacing import (
     is_pass_reply,
     split_human_bubbles,
 )
+from core.perception import format_ocr_quote_block, rerank_deep_memories
 from core.protocol import (
     ChannelAdapter,
     ChannelProfile,
@@ -80,6 +81,7 @@ _GROUP_RELATIONS_LIMIT: int = 10
 _STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
 _LOG_REPLY_PREVIEW_CHARS: int = 80
 _MAX_PENDING_STAGE_TRACKING: int = 32
+_DEEP_MEMORY_SEMANTIC_CANDIDATE_LIMIT: int = 24
 _DEEP_MEMORY_SECTION_HEADER: str = "【本会话沉淀的深层记忆（仅作自然背景，切勿生硬背诵）】"
 _PROSPECTIVE_NOTE_SECTION_HEADER_PREFIX: str = "\n【本会话待自然跟进的小纸条"
 _SELF_KNOWLEDGE_NOTES_SECTION_HEADER: str = "近期学到的笔记："
@@ -200,6 +202,45 @@ def _collect_recent_dedup_inputs(frame: PerceptionFrame) -> list[Any]:
     return recent_inputs
 
 
+def _extract_query_embedding(frame: PerceptionFrame) -> tuple[float, ...] | None:
+    raw = frame.sensor_signals.get("query_embedding")
+    if isinstance(raw, tuple) and raw:
+        return cast(tuple[float, ...], raw)
+    return None
+
+
+def _collect_unique_dedup_texts(
+    *,
+    recent_inputs: Sequence[Any],
+    deep_memories: Sequence[Any],
+    timeline_events: Sequence[Any],
+    self_knowledge_lines: Sequence[str],
+) -> list[tuple[str, str]]:
+    """收集四源（严禁 summaries）待向量化去重的唯一 `(normalized_digest, raw_text)` 列表。"""
+    seen_digests: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+
+    def _add(raw_text: str) -> None:
+        text = str(raw_text or "").strip()
+        if not text:
+            return
+        digest = compute_normalized_dedup_hash(text)
+        if not digest or digest in seen_digests:
+            return
+        seen_digests.add(digest)
+        pairs.append((digest, text))
+
+    for item in recent_inputs:
+        _add(item if isinstance(item, str) else str(getattr(item, "content", "") or ""))
+    for mem in deep_memories:
+        _add(str(getattr(mem, "content", "") or ""))
+    for ev in timeline_events:
+        _add(str(getattr(ev, "first_person_summary", "") or ""))
+    for line in self_knowledge_lines:
+        _add(line)
+    return pairs
+
+
 @dataclass
 class _PendingMessageItem:
     """连发合并缓冲队列中的单条待回复消息快照。"""
@@ -257,6 +298,83 @@ class ReplyPipeline:
             int, tuple[object, tuple[DeepMemory, ...]]
         ] = {}
         self._injected_deep_memories_by_plan: dict[int, tuple[object, tuple[DeepMemory, ...]]] = {}
+        self._sticker_vectors_by_cognition: dict[
+            int,
+            tuple[
+                object,
+                dict[str, tuple[float, ...]] | None,
+                dict[str, tuple[float, ...]] | None,
+            ],
+        ] = {}
+        self._sticker_vectors_by_plan: dict[
+            int,
+            tuple[object, dict[str, tuple[float, ...]] | None],
+        ] = {}
+
+    @staticmethod
+    def _track_sticker_vectors_for_cognition(
+        store: dict[
+            int,
+            tuple[
+                object,
+                dict[str, tuple[float, ...]] | None,
+                dict[str, tuple[float, ...]] | None,
+            ],
+        ],
+        owner_obj: object,
+        bucket_embeddings: dict[str, tuple[float, ...]] | None,
+        sticker_embeddings: dict[str, tuple[float, ...]] | None,
+    ) -> None:
+        key = id(owner_obj)
+        store.pop(key, None)
+        store[key] = (owner_obj, bucket_embeddings, sticker_embeddings)
+        while len(store) > _MAX_PENDING_STAGE_TRACKING:
+            oldest_key = next(iter(store))
+            store.pop(oldest_key, None)
+
+    @staticmethod
+    def _consume_sticker_vectors_for_cognition(
+        store: dict[
+            int,
+            tuple[
+                object,
+                dict[str, tuple[float, ...]] | None,
+                dict[str, tuple[float, ...]] | None,
+            ],
+        ],
+        owner_obj: object,
+    ) -> tuple[dict[str, tuple[float, ...]] | None, dict[str, tuple[float, ...]] | None]:
+        entry = store.pop(id(owner_obj), None)
+        if entry is None:
+            return None, None
+        tracked_obj, bucket_embs, sticker_embs = entry
+        if tracked_obj is not owner_obj:
+            return None, None
+        return bucket_embs, sticker_embs
+
+    @staticmethod
+    def _track_sticker_vectors_for_plan(
+        store: dict[int, tuple[object, dict[str, tuple[float, ...]] | None]],
+        owner_obj: object,
+        sticker_embeddings: dict[str, tuple[float, ...]] | None,
+    ) -> None:
+        key = id(owner_obj)
+        store.pop(key, None)
+        store[key] = (owner_obj, sticker_embeddings)
+        while len(store) > _MAX_PENDING_STAGE_TRACKING:
+            oldest_key = next(iter(store))
+            store.pop(oldest_key, None)
+
+    @staticmethod
+    def _consume_sticker_vectors_for_plan(
+        store: dict[int, tuple[object, dict[str, tuple[float, ...]] | None]],
+        owner_obj: object,
+    ) -> dict[str, tuple[float, ...]] | None:
+        entry = store.pop(id(owner_obj), None)
+        if entry is None:
+            return None
+        tracked_obj, sticker_embs = entry
+        return sticker_embs if tracked_obj is owner_obj else None
 
     @staticmethod
     def _track_stage_deep_memories(
@@ -541,6 +659,8 @@ class ReplyPipeline:
         is_followup: bool,
         started_at: float,
         llm_tail: str = "",
+        query_embedding: Sequence[float] | None = None,
+        sticker_embeddings: Mapping[str, Sequence[float]] | None = None,
     ) -> bool:
         b = self._brain
         last_item = items[-1]
@@ -554,7 +674,15 @@ class ReplyPipeline:
         reply_text, sticker_category = extract_sticker_tag(
             raw_reply, available_stickers, sticker_manager=b.stickers
         )
-        sticker_path = b.stickers.pick_sticker(sticker_category) if sticker_category else None
+        sticker_path = (
+            b.stickers.pick_sticker(
+                sticker_category,
+                query_embedding=query_embedding,
+                sticker_embeddings=sticker_embeddings,
+            )
+            if sticker_category
+            else None
+        )
 
         if not reply_text and (sticker_path is None or not sticker_category):
             if not is_direct and not is_private:
@@ -763,6 +891,49 @@ class ReplyPipeline:
             adapter, session_id, items
         )
         query_text = f"{summary.current_content}\n{quoted_text}".strip()
+        local_perception = getattr(b, "local_perception", None)
+        sensor_signals: dict[str, Any] = {}
+        outbound_images: list[PreparedImage] = list(prepared_images)
+        if (
+            prepared_images
+            and local_perception is not None
+            and bool(getattr(local_perception, "ocr_enabled", False))
+        ):
+            ocr_records: list[dict[str, Any]] = []
+            ocr_quote_blocks: list[str] = []
+            skip_cloud = bool(getattr(b.cfg, "local_ocr_skip_cloud_vision", True))
+            outbound_images = []
+            for img in prepared_images:
+                ocr_res = await local_perception.recognize_image(img.data)
+                intercepted = (
+                    bool(
+                        local_perception.should_intercept_cloud_vision(
+                            ocr_res,
+                            is_animated=img.is_animated,
+                        )
+                    )
+                    if ocr_res is not None
+                    else False
+                )
+                if ocr_res is not None:
+                    ocr_records.append(
+                        ocr_res.to_sensor_dict(
+                            image_sha256=img.sha256,
+                            intercepted=intercepted,
+                        )
+                    )
+                if skip_cloud and intercepted and ocr_res is not None:
+                    quote_block = format_ocr_quote_block(ocr_res)
+                    if quote_block:
+                        ocr_quote_blocks.append(quote_block)
+                        continue
+                outbound_images.append(img)
+            if ocr_records:
+                sensor_signals["ocr"] = tuple(ocr_records)
+            if ocr_quote_blocks:
+                sensor_signals["ocr_outbound_appendix"] = "\n".join(ocr_quote_blocks)
+
+        has_outbound_images = bool(outbound_images)
         recent_without_current, attention_context_block = self.select_context_history(
             session_id=session_id,
             items=items,
@@ -770,7 +941,7 @@ class ReplyPipeline:
             query_text=query_text,
             is_direct=is_direct,
             is_private=is_private,
-            has_images=bool(prepared_images),
+            has_images=has_outbound_images,
         )
 
         active_uids = (
@@ -788,36 +959,80 @@ class ReplyPipeline:
             recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
             profile_uids = {it.user_id for it in items} | recent_uids
 
+        query_embedding: tuple[float, ...] | None = None
+        if (
+            not is_public_scope
+            and local_perception is not None
+            and bool(getattr(local_perception, "embedding_enabled", False))
+            and query_text.strip()
+        ):
+            emb_list = await local_perception.embed_texts([query_text], is_query=True)
+            if emb_list and len(emb_list) == 1 and emb_list[0]:
+                query_embedding = tuple(emb_list[0])
+                sensor_signals["query_embedding"] = query_embedding
+                emb_plugin = getattr(local_perception, "embedding", None)
+                sensor_signals["embedding_meta"] = {
+                    "available": True,
+                    "model_version": str(getattr(emb_plugin, "model_version", "") or ""),
+                    "dim": len(query_embedding),
+                }
+
         membrane = getattr(b, "privacy_membrane", None) or PrivacyMembrane(b.memory)
-        mem_ctx = membrane.assemble(
-            scope=scope,
-            capabilities=adapter.capabilities,
-            channel_profile=channel_profile,
-            profile_user_ids=list(profile_uids),
-            exclude_speaker_user_ids=([it.user_id for it in items] if not is_private else ()),
-            relation_user_ids=list(profile_uids),
-            state_user_ids=list(active_uids),
-            include_relations=(not is_private and effective_profiles_mode == "full"),
-            relations_limit=_GROUP_RELATIONS_LIMIT,
-            owner_memory_builder=lambda: b._build_owner_memory_context(
+        assemble_kwargs: dict[str, Any] = {
+            "scope": scope,
+            "capabilities": adapter.capabilities,
+            "channel_profile": channel_profile,
+            "profile_user_ids": list(profile_uids),
+            "exclude_speaker_user_ids": ([it.user_id for it in items] if not is_private else ()),
+            "relation_user_ids": list(profile_uids),
+            "state_user_ids": list(active_uids),
+            "include_relations": (not is_private and effective_profiles_mode == "full"),
+            "relations_limit": _GROUP_RELATIONS_LIMIT,
+            "owner_memory_builder": lambda: b._build_owner_memory_context(
                 session_id=session_id,
                 dm_peer_user_id=last_item.user_id,
                 is_private=is_private,
                 active_uids=active_uids,
                 query_text=query_text,
             ),
-            timeline_limit=4,
-        )
+            "timeline_limit": 4,
+        }
+        if not is_public_scope and query_embedding is not None:
+            assemble_kwargs["deep_memory_candidate_limit"] = _DEEP_MEMORY_SEMANTIC_CANDIDATE_LIMIT
+        mem_ctx = membrane.assemble(**assemble_kwargs)
         memory_snapshot = MemorySnapshot.from_scoped_context(
             mem_ctx,
             is_public_channel=is_public_scope,
         )
+        if not is_public_scope and memory_snapshot.deep_memories:
+            if query_embedding is not None and local_perception is not None:
+                cand_embs = await local_perception.embed_texts(
+                    [m.content for m in memory_snapshot.deep_memories],
+                    is_query=False,
+                )
+                reranked_deep = rerank_deep_memories(
+                    memory_snapshot.deep_memories,
+                    query_embedding=query_embedding,
+                    candidate_embeddings=cand_embs,
+                    limit=MAX_INJECTED_DEEP_MEMORIES,
+                )
+                memory_snapshot = replace(memory_snapshot, deep_memories=reranked_deep)
+            elif len(memory_snapshot.deep_memories) > MAX_INJECTED_DEEP_MEMORIES:
+                memory_snapshot = replace(
+                    memory_snapshot,
+                    deep_memories=memory_snapshot.deep_memories[:MAX_INJECTED_DEEP_MEMORIES],
+                )
 
         global_attn = getattr(b, "global_attention", None)
         attention_load = (
             float(global_attn.get_snapshot().attention_load) if global_attn is not None else 0.0
         )
-        if prepared_images and all(not (it.display_content or "").strip() for it in items):
+        has_external_media_payload = has_outbound_images or bool(
+            sensor_signals.get("ocr_outbound_appendix")
+        )
+        if has_external_media_payload and all(
+            not (it.display_content or "").strip() for it in items
+        ):
             evidence_source = EvidenceSource.EXTERNAL_MEDIA.value
         elif quoted_text:
             evidence_source = EvidenceSource.QUOTED.value
@@ -836,7 +1051,7 @@ class ReplyPipeline:
             quoted_text=quoted_text,
             unique_senders=tuple(summary.unique_senders),
             reply_target_msg_id=summary.reply_target_msg_id,
-            prepared_images=tuple(prepared_images),
+            prepared_images=tuple(outbound_images),
             recent_messages=tuple(
                 FrozenStoredMessage.from_message(m) for m in recent_without_current
             ),
@@ -857,7 +1072,7 @@ class ReplyPipeline:
             attention_load=attention_load,
             confidence=1.0,
             evidence_source=evidence_source,
-            sensor_signals={},
+            sensor_signals=sensor_signals,
         )
 
     async def _evolve_cognition(
@@ -886,6 +1101,14 @@ class ReplyPipeline:
         )
         skill_disables_split = bool(skill_injection and skill_injection.disable_bubble_split)
 
+        local_perception = getattr(b, "local_perception", None)
+        embedding_enabled = (
+            not is_public_scope
+            and local_perception is not None
+            and bool(getattr(local_perception, "embedding_enabled", False))
+        )
+        query_embedding = None if is_public_scope else _extract_query_embedding(frame)
+
         recent_human_texts = [
             m.content
             for m in frame.recent_messages
@@ -903,12 +1126,41 @@ class ReplyPipeline:
                 for m in frame.recent_messages[-b.cfg.persona_lore_scan_messages :]
                 if m.role == "user"
             ]
-            matched_lore = b.persona_lore.match(
-                frame.query_text,
-                recent_user_texts,
-                now_hour=datetime.now().hour,
-                max_items=b.cfg.persona_lore_max_items,
-            )
+            if query_embedding is not None and embedding_enabled and local_perception is not None:
+                lore_entries = b.persona_lore.load_entries()
+                unique_lore_contents: list[str] = []
+                seen_lore_contents: set[str] = set()
+                for entry in lore_entries:
+                    if entry.content and entry.content not in seen_lore_contents:
+                        seen_lore_contents.add(entry.content)
+                        unique_lore_contents.append(entry.content)
+                entry_embeddings: dict[str, tuple[float, ...]] | None = None
+                if unique_lore_contents:
+                    lore_embs = await local_perception.embed_texts(
+                        unique_lore_contents,
+                        is_query=False,
+                    )
+                    if lore_embs is not None and len(lore_embs) == len(unique_lore_contents):
+                        entry_embeddings = {
+                            content: tuple(vec)
+                            for content, vec in zip(unique_lore_contents, lore_embs, strict=True)
+                        }
+                matched_lore = b.persona_lore.match_with_embeddings(
+                    frame.query_text,
+                    recent_user_texts,
+                    now_hour=datetime.now().hour,
+                    max_items=b.cfg.persona_lore_max_items,
+                    query_embedding=query_embedding,
+                    entry_embeddings=entry_embeddings,
+                    min_score=b.cfg.local_embedding_lore_min_score,
+                )
+            else:
+                matched_lore = b.persona_lore.match(
+                    frame.query_text,
+                    recent_user_texts,
+                    now_hour=datetime.now().hour,
+                    max_items=b.cfg.persona_lore_max_items,
+                )
             if matched_lore:
                 lore_context = "【可自然呼应的个人小设定（仅贴合语境时使用）】\n" + "\n".join(
                     f"- {item}" for item in matched_lore
@@ -1064,11 +1316,37 @@ class ReplyPipeline:
             if (frame.is_direct and b._is_self_reflection_query(frame.query_text))
             else ""
         )
+        recent_dedup_inputs = _collect_recent_dedup_inputs(frame)
+        self_knowledge_lines = _extract_self_knowledge_lines(raw_self_knowledge)
+        semantic_vectors: dict[str, tuple[float, ...]] | None = None
+        if (
+            embedding_enabled
+            and local_perception is not None
+            and (frame.memory_snapshot.deep_memories or relevant_timeline or self_knowledge_lines)
+        ):
+            unique_dedup_pairs = _collect_unique_dedup_texts(
+                recent_inputs=recent_dedup_inputs,
+                deep_memories=frame.memory_snapshot.deep_memories,
+                timeline_events=relevant_timeline,
+                self_knowledge_lines=self_knowledge_lines,
+            )
+            if len(unique_dedup_pairs) >= 2:
+                dedup_embs = await local_perception.embed_texts(
+                    [text for _, text in unique_dedup_pairs],
+                    is_query=False,
+                )
+                if dedup_embs is not None and len(dedup_embs) == len(unique_dedup_pairs):
+                    semantic_vectors = {
+                        digest: tuple(vec)
+                        for (digest, _), vec in zip(unique_dedup_pairs, dedup_embs, strict=True)
+                    }
         dedup_result = deduplicate_context(
-            recent_messages=_collect_recent_dedup_inputs(frame),
+            recent_messages=recent_dedup_inputs,
             deep_memories=frame.memory_snapshot.deep_memories,
             timeline_events=relevant_timeline,
-            self_knowledge_lines=_extract_self_knowledge_lines(raw_self_knowledge),
+            self_knowledge_lines=self_knowledge_lines,
+            semantic_vectors=semantic_vectors,
+            semantic_threshold=b.cfg.local_embedding_dedup_threshold,
         )
         deduped_deep_memories = dedup_result.deep_memories
         relevant_timeline = dedup_result.timeline_events
@@ -1076,6 +1354,41 @@ class ReplyPipeline:
             raw_self_knowledge,
             dedup_result.self_knowledge_lines,
         )
+
+        # 私域异步预计算表情包桶与 OCR 配文向量，供阶段 ③/④ 纯同步内存余弦消费
+        bucket_embeddings: dict[str, tuple[float, ...]] | None = None
+        sticker_embeddings: dict[str, tuple[float, ...]] | None = None
+        if (
+            embedding_enabled
+            and local_perception is not None
+            and query_embedding is not None
+            and not suppress_casual_extras
+            and frame.channel_profile.supports_stickers
+            and b.cfg.sticker_reply_probability > 0
+        ):
+            bucket_labels = b.stickers.list_available_categories(include_rule_buckets=True)
+            if bucket_labels:
+                bucket_texts = [
+                    b.stickers.format_candidates_for_prompt([lbl]).lstrip("- ").strip() or lbl
+                    for lbl in bucket_labels
+                ]
+                bucket_embs = await local_perception.embed_texts(bucket_texts, is_query=False)
+                if bucket_embs is not None and len(bucket_embs) == len(bucket_labels):
+                    bucket_embeddings = {
+                        lbl: tuple(vec) for lbl, vec in zip(bucket_labels, bucket_embs, strict=True)
+                    }
+            sticker_ocr_cache = getattr(b, "sticker_ocr_cache", None)
+            if sticker_ocr_cache is not None:
+                ocr_texts_map = sticker_ocr_cache.get_all_texts()
+                if ocr_texts_map:
+                    rel_paths = list(ocr_texts_map.keys())
+                    st_texts = [ocr_texts_map[path] for path in rel_paths]
+                    st_embs = await local_perception.embed_texts(st_texts, is_query=False)
+                    if st_embs is not None and len(st_embs) == len(rel_paths):
+                        sticker_embeddings = {
+                            rel_path: tuple(vec)
+                            for rel_path, vec in zip(rel_paths, st_embs, strict=True)
+                        }
 
         is_question_mode = bool(
             frame.is_direct
@@ -1118,6 +1431,13 @@ class ReplyPipeline:
             cognition,
             deduped_deep_memories,
         )
+        if bucket_embeddings is not None or sticker_embeddings is not None:
+            self._track_sticker_vectors_for_cognition(
+                self._sticker_vectors_by_cognition,
+                cognition,
+                bucket_embeddings,
+                sticker_embeddings,
+            )
         return cognition
 
     def _plan_expression(
@@ -1182,6 +1502,10 @@ class ReplyPipeline:
             )
             living_memory_tail = render_living_memory_tail(cast(Any, deduped_memory_snapshot))
 
+        bucket_embeddings, sticker_embeddings = self._consume_sticker_vectors_for_cognition(
+            self._sticker_vectors_by_cognition,
+            cognition,
+        )
         if (
             is_public_scope
             or cognition.suppress_casual_extras
@@ -1201,6 +1525,12 @@ class ReplyPipeline:
                 cast(Any, frame.recent_messages),
                 recent_categories=self._recent_stickers.get(session_id, ()),
                 window=3,
+            )
+        if candidate_stickers and not is_public_scope and bucket_embeddings:
+            candidate_stickers = b.stickers.rank_candidates_semantically(
+                candidate_stickers,
+                query_embedding=_extract_query_embedding(frame),
+                bucket_embeddings=bucket_embeddings,
             )
 
         rolled_catchphrase = (
@@ -1230,6 +1560,12 @@ class ReplyPipeline:
                 plan,
                 actually_injected,
             )
+            if sticker_embeddings is not None:
+                self._track_sticker_vectors_for_plan(
+                    self._sticker_vectors_by_plan,
+                    plan,
+                    sticker_embeddings,
+                )
         return plan
 
     async def _execute_expression_plan(
@@ -1246,6 +1582,10 @@ class ReplyPipeline:
         session_id = frame.scope.session_id
         planned_injected_deep = self._consume_stage_deep_memories(
             self._injected_deep_memories_by_plan,
+            plan,
+        )
+        sticker_embeddings = self._consume_sticker_vectors_for_plan(
+            self._sticker_vectors_by_plan,
             plan,
         )
         is_public_scope = bool(
@@ -1307,6 +1647,12 @@ class ReplyPipeline:
             if (cognition.allow_tools and not is_public_scope)
             else []
         )
+        ocr_outbound_appendix = str(frame.sensor_signals.get("ocr_outbound_appendix") or "").strip()
+        if ocr_outbound_appendix and frame.clean_text:
+            outbound_current_content = f"{frame.clean_text}\n\n{ocr_outbound_appendix}"
+        else:
+            outbound_current_content = ocr_outbound_appendix or frame.clean_text
+
         native_contents: list[dict[str, Any]] | None = None
         if b.cfg.enable_native_multiturn:
             media_parts = [
@@ -1325,7 +1671,7 @@ class ReplyPipeline:
                     "created_at": int(time.time()),
                     "user_id": frame.primary_user_id,
                     "nickname": frame.primary_nickname,
-                    "content": frame.clean_text,
+                    "content": outbound_current_content,
                 },
                 current_time_str=datetime.now().strftime("%Y-%m-%d %H:%M"),
                 owner_qq=str(owner_qq),
@@ -1363,7 +1709,7 @@ class ReplyPipeline:
         reply_result = await b.llm.chat_reply_with_tools(
             recent_messages=cast(Any, list(frame.recent_messages)),
             current_sender=frame.burst_sender,
-            current_content=frame.clean_text,
+            current_content=outbound_current_content,
             current_sender_is_owner=frame.current_sender_is_owner,
             speaker_cards=frame.speaker_cards,
             skill_context=cognition.skill_context,
@@ -1449,6 +1795,8 @@ class ReplyPipeline:
             is_followup=frame.is_followup,
             started_at=frame.started_at,
             llm_tail=llm_tail,
+            query_embedding=(None if is_public_scope else _extract_query_embedding(frame)),
+            sticker_embeddings=(None if is_public_scope else sticker_embeddings),
         )
         self._record_flush_telemetry(
             session_id=session_id,

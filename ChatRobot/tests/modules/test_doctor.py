@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import sqlite3
@@ -25,6 +26,7 @@ from core.doctor import (
     sanitize_error_category,
     sanitize_text,
 )
+from core.perception.manifest import PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4
 
 
 def _make_offline_settings(root: Path, *, env_text: str) -> Settings:
@@ -325,6 +327,199 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
                 expired_report.to_json(),
                 secrets=["secret_s", "secret_j", "123456"],
             )
+
+    @staticmethod
+    def _write_valid_plugin_manifest(
+        models_dir: Path,
+        plugin_id: str,
+        *,
+        dim: int | None = None,
+        tamper_file: bool = False,
+    ) -> None:
+        plugin_dir = models_dir / plugin_id
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        payload = b"dummy-onnx-weights-bytes"
+        weight_path = plugin_dir / "model.onnx"
+        weight_path.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        manifest: dict[str, object] = {
+            "schema_version": 1,
+            "plugin_id": plugin_id,
+            "model_version": f"{plugin_id}-v1-int8",
+            "files": [
+                {
+                    "role": "model",
+                    "path": "model.onnx",
+                    "sha256": digest,
+                    "size_bytes": len(payload),
+                }
+            ],
+        }
+        if dim is not None:
+            manifest["dim"] = dim
+        (plugin_dir / "meta.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        if tamper_file:
+            weight_path.write_bytes(b"TAMPERED-onnx-weights-XX")
+
+    @staticmethod
+    def _snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
+        snap: dict[str, tuple[int, int]] = {}
+        for item in sorted(root.rglob("*")):
+            st = item.stat()
+            snap[item.relative_to(root).as_posix()] = (st.st_mtime_ns, st.st_size)
+        return snap
+
+    def test_local_perception_18th_check_states_readonly_and_desensitized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            models_dir = root / "runtime" / "models"
+            base_env = (
+                "GEMINI_API_KEY=dummy_valid_key\n"
+                "ALLOWED_GROUPS=10001\n"
+                "NAPCAT_WS_URL=ws://127.0.0.1:3001\n"
+                "NAPCAT_ACCESS_TOKEN=local_tok\n"
+                f"LOCAL_MODELS_DIR={models_dir}\n"
+            )
+
+            # 1. Default disabled -> SKIPPED (total 18 checks)
+            cfg_off = _make_offline_settings(root, env_text=base_env)
+            before_off = self._snapshot_tree(root)
+            report_off = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg_off,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda _name: object(),
+                ),
+            )
+            self.assertEqual(len(report_off.checks), 18)
+            self.assertEqual(self._snapshot_tree(root), before_off)
+            by_name_off = {c.name: c for c in report_off.checks}
+            self.assertEqual(by_name_off["local_perception"].status, DoctorStatus.SKIPPED)
+            self.assertEqual(
+                by_name_off["local_perception"].error_category,
+                "local_perception_disabled",
+            )
+            assert_no_sensitive_leaks(report_off.to_json(), secrets=[str(root)])
+
+            # 2. Master enabled but both sub-switches disabled -> SKIPPED
+            cfg_sub_off = _make_offline_settings(
+                root,
+                env_text=(
+                    base_env
+                    + "ENABLE_LOCAL_PERCEPTION=true\n"
+                    + "ENABLE_LOCAL_EMBEDDING=false\n"
+                    + "ENABLE_LOCAL_OCR=false\n"
+                ),
+            )
+            report_sub_off = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg_sub_off,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda _name: object(),
+                ),
+            )
+            by_name_sub_off = {c.name: c for c in report_sub_off.checks}
+            self.assertEqual(by_name_sub_off["local_perception"].status, DoctorStatus.SKIPPED)
+            self.assertEqual(
+                by_name_sub_off["local_perception"].error_category,
+                "local_perception_plugins_disabled",
+            )
+
+            # 3. Enabled with missing optional packages -> WARN (no ONNX import)
+            cfg_on = _make_offline_settings(
+                root,
+                env_text=base_env + "ENABLE_LOCAL_PERCEPTION=true\n",
+            )
+            report_missing_deps = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg_on,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda name: None if name == "onnxruntime" else object(),
+                ),
+            )
+            by_name_deps = {c.name: c for c in report_missing_deps.checks}
+            self.assertEqual(by_name_deps["local_perception"].status, DoctorStatus.WARN)
+            self.assertEqual(
+                by_name_deps["local_perception"].error_category,
+                "local_perception_deps_missing",
+            )
+            self.assertIn(".[local-perception]", by_name_deps["local_perception"].advice)
+            assert_no_sensitive_leaks(report_missing_deps.to_json(), secrets=[str(root)])
+
+            # 4. Enabled with deps present but missing models -> WARN (zero disk writes)
+            before_missing = self._snapshot_tree(root)
+            report_missing_manifest = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg_on,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda _name: object(),
+                ),
+            )
+            self.assertEqual(self._snapshot_tree(root), before_missing)
+            by_name_missing = {c.name: c for c in report_missing_manifest.checks}
+            self.assertEqual(by_name_missing["local_perception"].status, DoctorStatus.WARN)
+            self.assertEqual(
+                by_name_missing["local_perception"].error_category,
+                "local_perception_manifest_missing",
+            )
+            self.assertIn(
+                "tools/dev_cli.py verify-models", by_name_missing["local_perception"].advice
+            )
+            assert_no_sensitive_leaks(report_missing_manifest.to_json(), secrets=[str(root)])
+
+            # 5. Tampered manifest -> WARN (manifest_invalid)
+            self._write_valid_plugin_manifest(
+                models_dir, PLUGIN_BGE_SMALL_ZH, dim=512, tamper_file=True
+            )
+            self._write_valid_plugin_manifest(models_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+            before_tampered = self._snapshot_tree(root)
+            report_tampered = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg_on,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda _name: object(),
+                ),
+            )
+            self.assertEqual(self._snapshot_tree(root), before_tampered)
+            by_name_tampered = {c.name: c for c in report_tampered.checks}
+            self.assertEqual(by_name_tampered["local_perception"].status, DoctorStatus.WARN)
+            self.assertEqual(
+                by_name_tampered["local_perception"].error_category,
+                "local_perception_manifest_invalid",
+            )
+            assert_no_sensitive_leaks(report_tampered.to_json(), secrets=[str(root)])
+
+            # 6. Both manifests valid -> PASS (zero disk writes, zero path leaks)
+            self._write_valid_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH, dim=512)
+            before_pass = self._snapshot_tree(root)
+            report_pass = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg_on,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda _name: object(),
+                ),
+            )
+            self.assertEqual(self._snapshot_tree(root), before_pass)
+            by_name_pass = {c.name: c for c in report_pass.checks}
+            self.assertEqual(by_name_pass["local_perception"].status, DoctorStatus.PASS)
+            self.assertEqual(report_pass.exit_code, 0)
+            assert_no_sensitive_leaks(report_pass.to_json(), secrets=[str(root)])
+            assert_no_sensitive_leaks(report_pass.format_text(), secrets=[str(root)])
 
 
 if __name__ == "__main__":

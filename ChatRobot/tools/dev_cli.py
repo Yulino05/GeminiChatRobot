@@ -627,6 +627,78 @@ def run_inspect_prompt(argv: list[str]) -> int:
     return 0 if privacy_ok else 1
 
 
+def run_verify_models(argv: list[str]) -> int:
+    """离线只读校验本地感知 ONNX 模型清单与 SHA-256（退出码 0/1/2，严格零绝对路径输出）。"""
+    from core.config import Settings
+    from core.perception.manifest import verify_models_directory
+
+    parser = argparse.ArgumentParser(
+        prog="dev_cli.py verify-models",
+        description="离线只读校验本地 ONNX 感知插件清单与 SHA-256（零模型加载、零路径泄漏）。",
+    )
+    parser.add_argument(
+        "--models-dir",
+        default=None,
+        metavar="DIR",
+        help="本地模型根目录（默认读取 Settings().local_models_dir）",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="以脱敏 JSON 格式输出各插件校验结果",
+    )
+    try:
+        args = parser.parse_args(argv)
+        if args.models_dir is not None and not str(args.models_dir).strip():
+            parser.error("--models-dir cannot be empty")
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else 2
+
+    models_dir = (
+        Path(str(args.models_dir).strip())
+        if args.models_dir is not None
+        else Settings().local_models_dir
+    )
+    results = verify_models_directory(models_dir)
+    overall_ok = bool(results) and all(res.ok for res in results)
+    plugins_payload = [
+        {
+            "plugin_id": res.plugin_id,
+            "status": res.status,
+            "model_version": res.model_version,
+            "dim": res.dim,
+            "file_count": res.file_count,
+            "error_category": res.error_category,
+        }
+        for res in results
+    ]
+    report = {
+        "schema_version": 1,
+        "overall_ok": overall_ok,
+        "plugins": plugins_payload,
+    }
+
+    if args.json_output:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        for item in plugins_payload:
+            parts = [
+                f"[{str(item['status']).upper()}]",
+                str(item["plugin_id"]),
+                f"version={item['model_version'] or '-'}",
+                f"dim={item['dim'] if item['dim'] is not None else '-'}",
+                f"files={item['file_count']}",
+            ]
+            if item["error_category"]:
+                parts.append(f"error={item['error_category']}")
+            print(" ".join(parts))
+        print(f"[SUMMARY] overall_ok={'true' if overall_ok else 'false'}")
+
+    return 0 if overall_ok else 1
+
+
 # === 3. 本地假 NapCat OneBot v11 WebSocket 服务器（端到端测试 main.py） ===
 async def run_mock_napcat(group_id: int) -> None:
     import websockets
@@ -752,9 +824,12 @@ def main() -> None:
         asyncio.run(run_mock_napcat(gid))
     elif mode == "inspect-prompt":
         raise SystemExit(run_inspect_prompt(sys.argv[2:]))
+    elif mode == "verify-models":
+        raise SystemExit(run_verify_models(sys.argv[2:]))
     else:
         print(
-            "未知模式，请使用: unit [pattern] | chat | mock-napcat | inspect-prompt --scenario public_bili"
+            "未知模式，请使用: unit [pattern] | chat | mock-napcat | "
+            "inspect-prompt --scenario public_bili | verify-models [--models-dir <dir>] [--json]"
         )
         sys.exit(1)
 

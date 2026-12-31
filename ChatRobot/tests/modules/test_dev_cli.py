@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
-from tools.dev_cli import _inspect_prompt_report, run_inspect_prompt
+from tools.dev_cli import _inspect_prompt_report, run_inspect_prompt, run_verify_models
 
 import tests  # noqa: F401
 from core.cognition.expression import MAX_DYNAMIC_TAIL_CHARS
 from core.context_dedup import DEDUP_SOURCE_PRIORITY
+from core.doctor import assert_no_sensitive_leaks
+from core.perception.manifest import PLUGIN_BGE_SMALL_ZH, PLUGIN_RAPIDOCR_PPOCRV4
 
 _BASELINE_FIXED_PREFIX_SHA256 = "662f619605f5819a3dddfd790d00c54e3f1cabc97903779499058b6545a600aa"
 
@@ -97,3 +102,104 @@ class TestInspectPrompt(unittest.TestCase):
             self.assertEqual(payload["fixed_prefix_sha256"], _BASELINE_FIXED_PREFIX_SHA256)
             self.assertTrue(payload["dynamic_tail_within_cap"])
             self.assertTrue(payload["privacy_check"]["ok"])
+
+
+class TestVerifyModelsCli(unittest.TestCase):
+    @staticmethod
+    def _write_plugin(
+        models_dir: Path,
+        plugin_id: str,
+        *,
+        dim: int | None = None,
+        tamper: bool = False,
+    ) -> None:
+        plugin_dir = models_dir / plugin_id
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        payload = f"model-bytes-{plugin_id}".encode()
+        weight_path = plugin_dir / "model.onnx"
+        weight_path.write_bytes(payload)
+        manifest: dict[str, object] = {
+            "schema_version": 1,
+            "plugin_id": plugin_id,
+            "model_version": f"{plugin_id}-v1-int8",
+            "files": [
+                {
+                    "role": "model",
+                    "path": "model.onnx",
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "size_bytes": len(payload),
+                }
+            ],
+        }
+        if dim is not None:
+            manifest["dim"] = dim
+        (plugin_dir / "meta.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        if tamper:
+            weight_path.write_bytes(b"corrupted" + payload[9:])
+
+    def test_verify_models_returns_0_on_valid_manifests_with_zero_path_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            models_dir = Path(tmpdir).resolve() / "models"
+            self._write_plugin(models_dir, PLUGIN_BGE_SMALL_ZH, dim=512)
+            self._write_plugin(models_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+
+            json_out = io.StringIO()
+            with redirect_stdout(json_out):
+                code_json = run_verify_models(["--models-dir", str(models_dir), "--json"])
+            self.assertEqual(code_json, 0)
+            raw_json = json_out.getvalue()
+            assert_no_sensitive_leaks(raw_json, secrets=[str(models_dir), tmpdir])
+            payload = json.loads(raw_json)
+            self.assertTrue(payload["overall_ok"])
+            by_plugin = {item["plugin_id"]: item for item in payload["plugins"]}
+            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["status"], "ok")
+            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["dim"], 512)
+            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["file_count"], 1)
+            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["error_category"], "")
+            self.assertEqual(by_plugin[PLUGIN_RAPIDOCR_PPOCRV4]["status"], "ok")
+
+            text_out = io.StringIO()
+            with redirect_stdout(text_out):
+                code_text = run_verify_models(["--models-dir", str(models_dir)])
+            self.assertEqual(code_text, 0)
+            raw_text = text_out.getvalue()
+            assert_no_sensitive_leaks(raw_text, secrets=[str(models_dir), tmpdir])
+            self.assertIn("overall_ok=true", raw_text)
+
+    def test_verify_models_returns_1_on_missing_or_tampered_with_zero_path_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_dir = Path(tmpdir).resolve() / "nonexistent_models"
+            out_missing = io.StringIO()
+            with redirect_stdout(out_missing):
+                code_missing = run_verify_models(["--models-dir", str(missing_dir), "--json"])
+            self.assertEqual(code_missing, 1)
+            raw_missing = out_missing.getvalue()
+            assert_no_sensitive_leaks(raw_missing, secrets=[str(missing_dir), tmpdir])
+            payload_missing = json.loads(raw_missing)
+            self.assertFalse(payload_missing["overall_ok"])
+            self.assertTrue(all(item["status"] == "missing" for item in payload_missing["plugins"]))
+
+            tampered_dir = Path(tmpdir).resolve() / "tampered_models"
+            self._write_plugin(tampered_dir, PLUGIN_BGE_SMALL_ZH, dim=512, tamper=True)
+            self._write_plugin(tampered_dir, PLUGIN_RAPIDOCR_PPOCRV4)
+            out_tampered = io.StringIO()
+            with redirect_stdout(out_tampered):
+                code_tampered = run_verify_models(["--models-dir", str(tampered_dir), "--json"])
+            self.assertEqual(code_tampered, 1)
+            raw_tampered = out_tampered.getvalue()
+            assert_no_sensitive_leaks(raw_tampered, secrets=[str(tampered_dir), tmpdir])
+            payload_tampered = json.loads(raw_tampered)
+            self.assertFalse(payload_tampered["overall_ok"])
+            by_plugin = {item["plugin_id"]: item for item in payload_tampered["plugins"]}
+            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["status"], "invalid")
+            self.assertEqual(by_plugin[PLUGIN_BGE_SMALL_ZH]["error_category"], "sha256_mismatch")
+            self.assertEqual(by_plugin[PLUGIN_RAPIDOCR_PPOCRV4]["status"], "ok")
+
+    def test_verify_models_returns_2_on_cli_argument_errors(self) -> None:
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            self.assertEqual(run_verify_models(["--unknown-flag"]), 2)
+            self.assertEqual(run_verify_models(["--models-dir", "   "]), 2)

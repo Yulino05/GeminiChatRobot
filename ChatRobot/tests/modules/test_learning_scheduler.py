@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import io
 import unittest
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+from PIL import Image
+
 import tests  # noqa: F401
 from core.config import DRIFT_CHECK_PROMPT_PATH, REFLECTION_PROMPT_PATH, Settings
+from core.content_assets import StickerManager, StickerOcrCache
 from core.learning_scheduler import LearningScheduler
 from core.memory.living_memory_store import CandidateSourceKind
+from core.perception import OcrLine, OcrResult
 from core.persona import REFLECTION_SCHEMA, ReflectionService
 from skills.video_watcher import BrowseOutcome, BrowseStatus, VideoReport
 from tests.support import make_test_env
@@ -312,6 +318,140 @@ class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
                 assert note_cnt is not None and cand_cnt is not None
                 self.assertEqual(int(note_cnt[0]), 0)
                 self.assertEqual(int(cand_cnt[0]), 0)
+
+    async def test_local_perception_maintenance_tick_idle_unload_and_incremental_sticker_ocr(
+        self,
+    ) -> None:
+        with make_test_env(seed=33) as env:
+            stickers_dir = env.root / "stickers"
+            bucket_dir = stickers_dir / "开心"
+            bucket_dir.mkdir(parents=True, exist_ok=True)
+            cache_path = env.root / "runtime" / "cache" / "sticker_ocr_index.json"
+            ocr_cache = StickerOcrCache(cache_path)
+
+            # Create 12 tiny valid PNG stickers (distinct content so distinct sha256)
+            sticker_paths: list[Path] = []
+            original_meta: dict[str, tuple[bytes, int]] = {}
+            for idx in range(12):
+                img = Image.new("RGB", (16, 16), color=(idx * 15 % 255, 80, 160))
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                raw_bytes = buf.getvalue()
+                path = bucket_dir / f"{idx:02d}_表情.png"
+                path.write_bytes(raw_bytes)
+                sticker_paths.append(path)
+                original_meta[path.name] = (raw_bytes, path.stat().st_mtime_ns)
+
+            unload_calls: list[float | None] = []
+            recognize_calls: int = 0
+
+            class _FakeLocalPerception:
+                ocr_enabled = True
+                ocr = SimpleNamespace(model_version="rapidocr-ppocrv4-test")
+
+                def unload_if_idle(self, now_mono: float | None = None) -> tuple[str, ...]:
+                    unload_calls.append(now_mono)
+                    return ("bge_small_zh",) if now_mono and now_mono >= 1000.0 else ()
+
+                async def recognize_image(self, image_bytes: bytes) -> OcrResult:
+                    nonlocal recognize_calls
+                    recognize_calls += 1
+                    text = f"表情配文{recognize_calls}"
+                    return OcrResult(
+                        lines=(OcrLine(text=text, confidence=0.92),),
+                        full_text=text,
+                        avg_confidence=0.92,
+                        text_area_ratio=0.18,
+                        char_count=len(text),
+                    )
+
+            fake_brain = SimpleNamespace(
+                cfg=SimpleNamespace(stickers_dir=stickers_dir),
+                stickers=StickerManager(stickers_dir),
+                sticker_ocr_cache=ocr_cache,
+                local_perception=_FakeLocalPerception(),
+            )
+            scheduler = LearningScheduler(cast(Any, fake_brain))
+
+            # Tick 1: budget capped at 10 stickers + idle unload triggered
+            res1 = await scheduler.run_local_perception_maintenance_tick(
+                now_mono=1200.0,
+                max_stickers=10,
+            )
+            self.assertEqual(unload_calls, [1200.0])
+            self.assertEqual(res1["unloaded_plugins"], ("bge_small_zh",))
+            self.assertEqual(res1["stickers_scanned"], 10)
+            self.assertEqual(res1["stickers_updated"], 10)
+            self.assertEqual(res1["stickers_pruned"], 0)
+            self.assertEqual(len(ocr_cache.get_all_texts()), 10)
+
+            # Tick 2: picks up remaining 2 stickers
+            res2 = await scheduler.run_local_perception_maintenance_tick(
+                now_mono=500.0,
+                max_stickers=10,
+            )
+            self.assertEqual(res2["unloaded_plugins"], ())
+            self.assertEqual(res2["stickers_scanned"], 2)
+            self.assertEqual(res2["stickers_updated"], 2)
+            self.assertEqual(len(ocr_cache.get_all_texts()), 12)
+
+            # Tick 3: all up-to-date -> 0 scanned
+            res3 = await scheduler.run_local_perception_maintenance_tick(max_stickers=10)
+            self.assertEqual(res3["stickers_scanned"], 0)
+            self.assertEqual(res3["stickers_updated"], 0)
+            self.assertEqual(recognize_calls, 12)
+
+            # Verify original sticker images were never modified (bytes & mtime preserved)
+            for path in sticker_paths:
+                orig_bytes, orig_mtime = original_meta[path.name]
+                self.assertEqual(path.read_bytes(), orig_bytes)
+                self.assertEqual(path.stat().st_mtime_ns, orig_mtime)
+
+            # Delete 1 sticker -> pruned on next tick
+            sticker_paths[-1].unlink()
+            res4 = await scheduler.run_local_perception_maintenance_tick(max_stickers=10)
+            self.assertEqual(res4["stickers_pruned"], 1)
+            self.assertEqual(len(ocr_cache.get_all_texts()), 11)
+
+    async def test_local_perception_maintenance_tick_isolates_unload_error_and_respects_disabled_ocr(
+        self,
+    ) -> None:
+        with make_test_env(seed=34) as env:
+            stickers_dir = env.root / "stickers"
+            stickers_dir.mkdir(parents=True, exist_ok=True)
+            ocr_cache = StickerOcrCache(env.root / "runtime" / "cache" / "sticker_ocr_index.json")
+
+            called_unload = False
+            called_ocr = False
+
+            class _FlakyLocalPerception:
+                ocr_enabled = False
+                ocr = SimpleNamespace(model_version="v1")
+
+                def unload_if_idle(self, now_mono: float | None = None) -> tuple[str, ...]:
+                    nonlocal called_unload
+                    del now_mono
+                    called_unload = True
+                    raise RuntimeError("simulated unload error")
+
+                async def recognize_image(self, image_bytes: bytes) -> OcrResult | None:
+                    nonlocal called_ocr
+                    del image_bytes
+                    called_ocr = True
+                    return None
+
+            fake_brain = SimpleNamespace(
+                cfg=SimpleNamespace(stickers_dir=stickers_dir),
+                stickers=StickerManager(stickers_dir),
+                sticker_ocr_cache=ocr_cache,
+                local_perception=_FlakyLocalPerception(),
+            )
+            scheduler = LearningScheduler(cast(Any, fake_brain))
+            res = await scheduler.run_local_perception_maintenance_tick(now_mono=999.0)
+            self.assertTrue(called_unload)
+            self.assertFalse(called_ocr)
+            self.assertEqual(res["unloaded_plugins"], ())
+            self.assertEqual(res["stickers_scanned"], 0)
 
 
 if __name__ == "__main__":

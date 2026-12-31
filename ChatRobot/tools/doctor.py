@@ -52,6 +52,11 @@ from core.path_policy import (  # noqa: E402
     is_cross_platform_absolute,
     resolve_backup_dir,
 )
+from core.perception.manifest import (  # noqa: E402
+    PLUGIN_BGE_SMALL_ZH,
+    PLUGIN_RAPIDOCR_PPOCRV4,
+    verify_plugin_manifest,
+)
 from core.protocol import PublishGate, SessionScope  # noqa: E402
 from integrations.bilibili.auth import (  # noqa: E402
     DEFAULT_BILI_HEADERS,
@@ -1105,6 +1110,76 @@ def _check_media_cache_dir(cfg: Settings) -> DoctorCheckResult:
     return DoctorCheckResult(name="media_cache_dir", status=DoctorStatus.PASS)
 
 
+def _check_local_perception(
+    cfg: Settings,
+    *,
+    find_spec_fn: Callable[[str], Any],
+) -> DoctorCheckResult:
+    """只读检查可选本地 ONNX 感知插件依赖与清单（零模型加载、零写盘、零绝对路径泄漏）。"""
+    if not cfg.enable_local_perception:
+        return DoctorCheckResult(
+            name="local_perception",
+            status=DoctorStatus.SKIPPED,
+            error_category="local_perception_disabled",
+            advice="set ENABLE_LOCAL_PERCEPTION=true to enable optional local ONNX perception checks",
+        )
+    if not cfg.enable_local_embedding and not cfg.enable_local_ocr:
+        return DoctorCheckResult(
+            name="local_perception",
+            status=DoctorStatus.SKIPPED,
+            error_category="local_perception_plugins_disabled",
+            advice="enable ENABLE_LOCAL_EMBEDDING or ENABLE_LOCAL_OCR to check local ONNX plugins",
+        )
+
+    required_modules: list[str] = ["onnxruntime"]
+    if cfg.enable_local_embedding:
+        required_modules.append("tokenizers")
+    if cfg.enable_local_ocr:
+        required_modules.append("rapidocr_onnxruntime")
+
+    missing_modules: list[str] = []
+    for mod_name in required_modules:
+        try:
+            spec = find_spec_fn(mod_name)
+        except (ImportError, ValueError):
+            spec = None
+        if spec is None:
+            missing_modules.append(mod_name)
+    if missing_modules:
+        return DoctorCheckResult(
+            name="local_perception",
+            status=DoctorStatus.WARN,
+            error_category="local_perception_deps_missing",
+            advice='install optional local perception packages via pip install -e ".[local-perception]"',
+        )
+
+    enabled_plugins: list[str] = []
+    if cfg.enable_local_embedding:
+        enabled_plugins.append(PLUGIN_BGE_SMALL_ZH)
+    if cfg.enable_local_ocr:
+        enabled_plugins.append(PLUGIN_RAPIDOCR_PPOCRV4)
+
+    failed = [
+        res
+        for plugin_id in enabled_plugins
+        if not (res := verify_plugin_manifest(cfg.local_models_dir, plugin_id)).ok
+    ]
+    if failed:
+        has_invalid = any(res.status == "invalid" for res in failed)
+        category = (
+            "local_perception_manifest_invalid"
+            if has_invalid
+            else "local_perception_manifest_missing"
+        )
+        return DoctorCheckResult(
+            name="local_perception",
+            status=DoctorStatus.WARN,
+            error_category=category,
+            advice="run python tools/dev_cli.py verify-models to inspect local model manifests and SHA-256 checksums",
+        )
+    return DoctorCheckResult(name="local_perception", status=DoctorStatus.PASS)
+
+
 def _check_qq_probe_send_guard(options: DoctorOptions) -> DoctorCheckResult | None:
     if not options.probe_send:
         return DoctorCheckResult(
@@ -1247,6 +1322,7 @@ async def run_doctor_async(
             _check_media_ffmpeg(which_fn=which_fn),
             _check_media_dependencies(find_spec_fn=find_spec_fn),
             _check_media_cache_dir(cfg),
+            _check_local_perception(cfg, find_spec_fn=find_spec_fn),
         ]
     )
 

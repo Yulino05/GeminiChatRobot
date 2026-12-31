@@ -34,6 +34,7 @@ from core.content_assets import (
     MemeManager,
     PersonaLoreManager,
     StickerManager,
+    StickerOcrCache,
     extract_sticker_tag,
 )
 from core.context_attention import AttentionKeywordManager, ContextAttentionEngine
@@ -60,6 +61,7 @@ from core.pacing import (
     GroupCooldown,
     MessageDebouncer,
 )
+from core.perception import LocalPerceptionManager, format_ocr_background_caption
 from core.persona import (
     DialogueCueRenderer,
     InstanceManager,
@@ -203,6 +205,10 @@ class BotBrain:
         self.attention = ContextAttentionEngine()
         self.attention_keywords = AttentionKeywordManager(cfg.attention_keywords_path)
         self.stickers = StickerManager(cfg.stickers_dir)
+        self.sticker_ocr_cache = StickerOcrCache(
+            cfg.runtime_dir / "cache" / "sticker_ocr_index.json"
+        )
+        self.local_perception = LocalPerceptionManager(cfg)
         self.foods = FoodLexiconManager(cfg.foods_path)
         self.persona_lore = PersonaLoreManager(cfg.persona_lore_path)
         self.catchphrases = CatchphraseManager(cfg.catchphrases_path)
@@ -230,6 +236,8 @@ class BotBrain:
                     memory=self.memory,
                     stickers=self.stickers,
                     video_source_client=video_source_client,
+                    local_embed_fn=self.local_perception.embed_texts,
+                    local_embedding_signature=lambda: self.local_perception.embedding_signature,
                 )
             )
         sc_skill = self.skills.get_skill(StarCitizenGuideSkill.name)
@@ -584,6 +592,17 @@ class BotBrain:
                 self.runtime_ctx.increment_cache_hit_count()
                 captions.append(cached)
                 continue
+            if self.local_perception.ocr_enabled:
+                ocr_res = await self.local_perception.recognize_image(img.data)
+                if self.local_perception.should_intercept_cloud_vision(
+                    ocr_res,
+                    is_animated=img.is_animated,
+                ):
+                    ocr_caption = format_ocr_background_caption(ocr_res)
+                    if ocr_caption:
+                        # 仅写回当前消息行，绝不写入跨会话共享 image_cache
+                        captions.append(ocr_caption)
+                        continue
             desc = await self.llm.describe_images([img], session_id=session_id)
             if desc:
                 self.memory.save_image_caption_cache(img.sha256, desc)
@@ -609,6 +628,7 @@ class BotBrain:
             enabled=self.cfg.enable_interaction_telemetry,
             ttl_days=self.cfg.telemetry_ttl_days,
         )
+        self.local_perception.update_config(self.cfg)
         if self.cfg.enable_satiety and "feed_bot_ai" not in self.actions.list_tool_names():
             self.actions.register(
                 FeedBotAction(
@@ -907,6 +927,7 @@ class BotBrain:
         await self.debouncer.cancel_all()
         await self.llm.error_reporter.flush_pending_notifications()
         await self._runtime.cancel_background_tasks()
+        await self.local_perception.aclose()
         await self.llm.aclose()
         await self.http_client.aclose()
         await self.skills.shutdown_all()
