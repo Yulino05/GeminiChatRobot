@@ -7,6 +7,7 @@ import logging
 import random
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,12 +38,39 @@ _LEARNING_INITIAL_DELAY_SECONDS: float = 60.0
 _LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
 _BILI_BROWSE_FAILURE_BACKOFF_SECONDS: int = 15 * 60
 _LEARNING_SNIPPET_MAX_MESSAGES: int = 25
+_SLEEP_CONSOLIDATION_STATE_KEY: str = "scheduler:sleep_consolidation"
+_SLEEP_SEEN_PERSIST_INTERVAL_SECONDS: int = 3600
+_WAKE_DETECT_MIN_GAP_SECONDS: float = 1800.0
+_WAKE_NETWORK_GRACE_SECONDS: float = 180.0
 _LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
     {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
 )
 _PROACTIVE_FAILURE_REASONS: frozenset[str] = frozenset(
     {"llm_error", "malformed_llm_output", "send_error", "send_failed", "error_backoff"}
 )
+
+
+def _latest_completed_sleep_window(
+    ts: int,
+    sleep_hours: tuple[int, int],
+) -> tuple[int, int] | None:
+    """计算截止 `ts` 最近一个已结束的本地夜间 `sleep_hours` 窗口 `[start_ts, end_ts]`。
+
+    若未配置有效休眠窗口（`start == end`）或当前正处于 `sleep_hours` 内，返回 `None`。
+    """
+    start_h = int(sleep_hours[0]) % 24
+    end_h = int(sleep_hours[1]) % 24
+    if start_h == end_h:
+        return None
+    now_dt = datetime.fromtimestamp(ts)
+    if is_in_sleep_hours(now_dt.hour, (start_h, end_h)):
+        return None
+    end_dt = now_dt.replace(hour=end_h, minute=0, second=0, microsecond=0)
+    if end_dt > now_dt:
+        end_dt -= timedelta(days=1)
+    duration_h = (end_h - start_h) if start_h < end_h else ((24 - start_h) + end_h)
+    start_dt = end_dt - timedelta(hours=duration_h)
+    return int(start_dt.timestamp()), int(end_dt.timestamp())
 
 
 class LearningScheduler:
@@ -67,6 +95,8 @@ class LearningScheduler:
         self._bili_comment_callback = bili_comment_callback
         self._started_at_ts = int(started_at_ts if started_at_ts is not None else time.time())
         self._bili_interest_cooldowns: dict[str, int] = {}
+        self._last_sleep_consolidation_ts: int = 0
+        self._last_sleep_seen_ts: int = 0
 
     @property
     def _bili_empty_backoff_until_ts(self) -> int:
@@ -201,13 +231,79 @@ class LearningScheduler:
         self._record_proactive_tick_outcome(results, now_ts=ts)
         return results
 
+    def _resolve_scheduler_state_repo(self) -> Any:
+        repo = getattr(self._runtime_ctx, "scheduler_state_repo", None)
+        if repo is not None:
+            return repo
+        memory = getattr(self._brain, "memory", None)
+        return getattr(memory, "scheduler_state", None)
+
+    def _load_sleep_consolidation_state(self) -> tuple[int, int]:
+        """读取持久化与内存中的 `(last_run_ts, last_seen_ts)`（失败静默降级）。"""
+        last_run_ts = self._last_sleep_consolidation_ts
+        last_seen_ts = self._last_sleep_seen_ts
+        repo = self._resolve_scheduler_state_repo()
+        if repo is not None:
+            try:
+                payload = repo.get_payload(_SLEEP_CONSOLIDATION_STATE_KEY)
+                if isinstance(payload, dict):
+                    raw_run = payload.get("last_run_ts", 0)
+                    raw_seen = payload.get("last_seen_ts", 0)
+                    if isinstance(raw_run, int) and not isinstance(raw_run, bool) and raw_run > 0:
+                        last_run_ts = max(last_run_ts, raw_run)
+                    if (
+                        isinstance(raw_seen, int)
+                        and not isinstance(raw_seen, bool)
+                        and raw_seen > 0
+                    ):
+                        last_seen_ts = max(last_seen_ts, raw_seen)
+            except Exception as exc:
+                logger.debug("读取休眠巩固调度态失败（已静默降级）: %s", exc)
+        return last_run_ts, last_seen_ts
+
+    def _save_sleep_consolidation_state(
+        self,
+        *,
+        last_run_ts: int,
+        last_seen_ts: int,
+        now_ts: int,
+    ) -> None:
+        """原子写回 `scheduler:sleep_consolidation` 窄 JSON（失败静默降级）。"""
+        self._last_sleep_consolidation_ts = max(0, int(last_run_ts))
+        self._last_sleep_seen_ts = max(0, int(last_seen_ts))
+        repo = self._resolve_scheduler_state_repo()
+        if repo is None:
+            return
+        try:
+            repo.save_state(
+                _SLEEP_CONSOLIDATION_STATE_KEY,
+                {
+                    "last_run_ts": self._last_sleep_consolidation_ts,
+                    "last_seen_ts": self._last_sleep_seen_ts,
+                },
+                now_ts=max(0, int(now_ts)),
+            )
+        except Exception as exc:
+            logger.debug("写回休眠巩固调度态失败（已静默降级）: %s", exc)
+
+    @staticmethod
+    def _detect_system_wake(
+        last_wall_ts: float,
+        now_wall_ts: float,
+        tick_interval_seconds: float,
+    ) -> bool:
+        """检测单次心跳循环是否发生系统休眠/合盖引起的长墙钟跳跃。"""
+        gap = float(now_wall_ts) - float(last_wall_ts)
+        threshold = max(float(tick_interval_seconds) * 3.0, _WAKE_DETECT_MIN_GAP_SECONDS)
+        return gap >= threshold
+
     def run_sleep_consolidation_if_sleeping(
         self,
         ts: int,
         *,
         batch_size: int = 20,
     ) -> ConsolidationReport | None:
-        """在 P1 休眠期执行单批确定性记忆巩固（先结算自然恢复，异常静默降级）。"""
+        """在 P1 休眠期或跨夜休眠/停机唤醒后执行单批确定性记忆巩固（异常静默降级）。"""
         b = self._brain
         memory = getattr(b, "memory", None)
         living_repo = getattr(memory, "living", None)
@@ -215,6 +311,18 @@ class LearningScheduler:
         if living_repo is None or state_engine is None:
             return None
         try:
+            prev_state_ts = 0
+            get_state_fn = getattr(state_engine, "get_state", None)
+            if callable(get_state_fn):
+                prev_st = get_state_fn()
+                raw_prev = getattr(prev_st, "updated_at", 0)
+                if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) and raw_prev > 0:
+                    prev_state_ts = raw_prev
+
+            last_run_ts, last_seen_ts = self._load_sleep_consolidation_state()
+            anchor_candidates = [t for t in (last_seen_ts, prev_state_ts) if 0 < t <= ts]
+            anchor_ts = max(anchor_candidates) if anchor_candidates else 0
+
             hour = time.localtime(ts).tm_hour
             st = state_engine.advance_time(
                 ts,
@@ -226,12 +334,41 @@ class LearningScheduler:
                 if self._sleep_hours_getter is not None
                 else getattr(getattr(state_engine, "knobs", None), "sleep_hours", (0, 0))
             )
-            if st.activity_mode != "休眠" and not is_in_sleep_hours(hour, sleep_hours):
+            in_sleep_now = st.activity_mode == "休眠" or is_in_sleep_hours(hour, sleep_hours)
+            catchup_due = False
+            if not in_sleep_now:
+                completed_window = _latest_completed_sleep_window(ts, sleep_hours)
+                if completed_window is not None:
+                    window_start_ts, window_end_ts = completed_window
+                    if (
+                        anchor_ts > 0
+                        and anchor_ts < window_end_ts
+                        and last_run_ts < window_start_ts
+                    ):
+                        catchup_due = True
+
+            if not in_sleep_now and not catchup_due:
+                if ts > last_seen_ts and (
+                    last_seen_ts == 0 or (ts - last_seen_ts) >= _SLEEP_SEEN_PERSIST_INTERVAL_SECONDS
+                ):
+                    self._save_sleep_consolidation_state(
+                        last_run_ts=last_run_ts,
+                        last_seen_ts=ts,
+                        now_ts=ts,
+                    )
+                else:
+                    self._last_sleep_seen_ts = max(self._last_sleep_seen_ts, ts)
                 return None
+
             report = run_sleep_consolidation_batch(
                 living_repo,
                 now_ts=ts,
                 batch_size=batch_size,
+            )
+            self._save_sleep_consolidation_state(
+                last_run_ts=max(last_run_ts, ts),
+                last_seen_ts=max(last_seen_ts, ts),
+                now_ts=ts,
             )
             if (
                 report.promoted_ids
@@ -239,9 +376,12 @@ class LearningScheduler:
                 or report.memories_expired
                 or report.memories_revoked_by_tombstone
                 or report.notes_expired
+                or catchup_due
             ):
+                mode_tag = "休眠巩固·跨夜补跑" if catchup_due else "休眠巩固"
                 logger.info(
-                    "长期学习[休眠巩固] 晋升=%d 待审批=%d 记忆过期=%d 墓碑撤销=%d 纸条过期=%d",
+                    "长期学习[%s] 晋升=%d 待审批=%d 记忆过期=%d 墓碑撤销=%d 纸条过期=%d",
+                    mode_tag,
                     len(report.promoted_ids),
                     len(report.approval_required_ids),
                     report.memories_expired,
@@ -789,12 +929,25 @@ class LearningScheduler:
         return summary
 
     async def learning_loop(self) -> None:
-        """后台常驻长期学习、自主探索与主动分享调度循环（支持 .env 热开关与优雅取消退出）。"""
+        """后台常驻长期学习、自主探索与主动分享调度循环（支持 .env 热开关、系统休眠唤醒缓冲与优雅取消退出）。"""
         b = self._brain
         ctx = self._runtime_ctx
         try:
             await asyncio.sleep(_LEARNING_INITIAL_DELAY_SECONDS)
+            last_loop_wall_ts = time.time()
             while True:
+                tick_interval = max(60.0, float(b.cfg.learning_tick_seconds))
+                now_wall_ts = time.time()
+                if self._detect_system_wake(last_loop_wall_ts, now_wall_ts, tick_interval):
+                    logger.info(
+                        "检测到系统休眠唤醒（墙钟跨度=%ds），优先补检本地休眠巩固并启动 %ds 联网后台缓冲",
+                        int(now_wall_ts - last_loop_wall_ts),
+                        int(_WAKE_NETWORK_GRACE_SECONDS),
+                    )
+                    self.run_sleep_consolidation_if_sleeping(int(now_wall_ts))
+                    await asyncio.sleep(_WAKE_NETWORK_GRACE_SECONDS)
+                    last_loop_wall_ts = time.time()
+
                 if b.cfg.reload_if_changed():
                     b._sync_reloaded_config()
                 if b.cfg.enable_auto_learning_loop:
@@ -821,7 +974,8 @@ class LearningScheduler:
                     await self.run_local_perception_maintenance_tick()
                 except Exception as exc:
                     logger.warning("后台本地感知维护异常（已静默降级）: %s", type(exc).__name__)
-                await asyncio.sleep(max(60.0, float(b.cfg.learning_tick_seconds)))
+                last_loop_wall_ts = time.time()
+                await asyncio.sleep(tick_interval)
         except asyncio.CancelledError:
             logger.debug("MUAI 长期学习后台循环已安全停止。")
             raise
