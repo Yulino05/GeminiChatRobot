@@ -162,6 +162,9 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
             return False
 
         pfx = f"{self.cfg.command_prefix} " if self.cfg.command_prefix else ""
+        if await self._handle_memory_approval_commands(ctx, cmd, pfx):
+            return True
+
         is_admin = self._is_admin(ctx.user_id)
 
         if await self._handle_help(ctx, cmd, pfx, is_admin):
@@ -232,6 +235,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
                 lines.append(f"- 技能运维：{' | '.join(skill_admin)}")
             if self._is_owner(ctx.user_id):
                 lines.append(f"- 主人深层记忆：{pfx}/主人记忆 [看/记 [私密]/忘 <ID或词>/同步]")
+                lines.append(f"- 活体记忆审批：{pfx}/记忆 待审|通过|拒绝")
             lines.append("（发送任意主指令或带错子命令可查看具体用法）")
             await self._reply(ctx, "\n".join(lines))
             return True

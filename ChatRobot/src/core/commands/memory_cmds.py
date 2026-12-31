@@ -1,14 +1,20 @@
-"""档案、关系、热梗与主人深层记忆斜杠指令处理器。"""
+"""档案、关系、热梗、活体记忆审批与主人深层记忆斜杠指令处理器。"""
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from core.content_assets import extract_sticker_tag
-from core.identifiers import make_dm_session_id_for_user
+from core.identifiers import SessionKind, get_session_kind, make_dm_session_id_for_user
+from core.memory.living_memory_store import (
+    MAX_NEEDS_APPROVAL_CANDIDATES,
+    CandidateConflictStatus,
+    CandidateSourceKind,
+)
 from core.owner_memory import (
     extract_mmdd_from_text,
     infer_owner_memory_category,
@@ -17,12 +23,71 @@ from core.owner_memory import (
 if TYPE_CHECKING:
     from core.commands.handler import CommandContext
 
+logger = logging.getLogger(__name__)
+
 # 仅限 OWNER_QQ 本人使用的主人全局深层记忆管理指令入口集合
 _OWNER_MEMORY_CMDS: tuple[str, ...] = ("/主人记忆",)
+# 仅限 OWNER_QQ 私聊使用的活体记忆候选审批指令入口集合（主入口 + 三个快捷别名）
+_MEMORY_APPROVAL_CMDS: frozenset[str] = frozenset({"/记忆", "/记忆待审", "/记忆通过", "/记忆拒绝"})
+_SOURCE_KIND_LABELS: dict[CandidateSourceKind, str] = {
+    CandidateSourceKind.USER_EXPLICIT: "用户明说",
+    CandidateSourceKind.INFERRED: "对话推断",
+    CandidateSourceKind.SUMMARY: "反思归纳",
+    CandidateSourceKind.EXTERNAL_MEDIA: "外部素材",
+}
+_CONFLICT_STATUS_LABELS: dict[CandidateConflictStatus, str] = {
+    CandidateConflictStatus.POTENTIAL_CONFLICT: "潜在冲突",
+    CandidateConflictStatus.SUPERSEDED: "已被替代",
+}
+_PREVIEW_MAX_CHARS: int = 80
+_MAX_SQLITE_INT64: int = (1 << 63) - 1
+
+
+def _parse_positive_ascii_int(raw: str) -> int | None:
+    cleaned = raw.strip()
+    if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    val = int(cleaned)
+    return val if 0 < val <= _MAX_SQLITE_INT64 else None
+
+
+def _format_redacted_session_type(session_id: str) -> str:
+    try:
+        kind = get_session_kind(session_id)
+    except (TypeError, ValueError):
+        return "私域会话"
+    if kind == SessionKind.DM:
+        return "私聊"
+    if kind == SessionKind.GROUP:
+        return "群聊"
+    return "私域会话"
+
+
+def _format_remaining_ttl(expires_at: int | None, now_ts: int) -> str:
+    if expires_at is None:
+        return "无期限"
+    remain = max(0, int(expires_at) - int(now_ts))
+    if remain == 0:
+        return "即将过期"
+    days, rem = divmod(remain, 86400)
+    hours = rem // 3600
+    if days > 0:
+        return f"剩{days}天{hours}小时" if hours > 0 else f"剩{days}天"
+    if hours > 0:
+        return f"剩{hours}小时"
+    mins = max(1, (rem + 59) // 60)
+    return f"剩{mins}分钟"
+
+
+def _format_content_preview(content: str, *, max_chars: int = _PREVIEW_MAX_CHARS) -> str:
+    cleaned = re.sub(r"\s+", " ", str(content or "").strip())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1] + "…"
 
 
 class MemoryCommandsMixin:
-    """封装 /档案（含快捷 /记住）、/梗、/搜索 与 /主人记忆 相关指令。"""
+    """封装 /档案（含快捷 /记住）、/梗、/搜索、/记忆 审批与 /主人记忆 相关指令。"""
 
     if TYPE_CHECKING:
 
@@ -438,3 +503,382 @@ class MemoryCommandsMixin:
             f"用法：{pfx}/主人记忆 [看 | 记 [私密] <内容> | 忘 <ID或关键词> | 同步]",
         )
         return True
+
+    @staticmethod
+    def _log_memory_approval_audit(
+        *,
+        action: str,
+        candidate_id: int | None,
+        result: str,
+        prev_status: str,
+        deep_id: int | None = None,
+    ) -> None:
+        logger.info(
+            "memory_approval_audit action=%s candidate_id=%s result=%s prev_status=%s deep_id=%s",
+            action,
+            candidate_id,
+            result,
+            prev_status,
+            deep_id,
+        )
+
+    async def _handle_memory_approval_commands(
+        self, ctx: CommandContext, cmd: str, pfx: str
+    ) -> bool:
+        """处理仅主人私聊可用的活体记忆审批指令（前置零 SQL 鉴权与渠道拦截）。"""
+        if ctx.is_public_channel:
+            return False
+
+        head, rest = self._split_cmd(cmd)
+        if head not in _MEMORY_APPROVAL_CMDS:
+            return False
+
+        if not self._is_owner(ctx.user_id):
+            await self._reply(ctx, "呜喵，活体记忆审批指令只有主人本人才可以用哦~")
+            return True
+
+        if not ctx.is_private:
+            await self._reply(ctx, "为保护记忆隐私，请私聊我执行记忆审批")
+            return True
+
+        action = ""
+        arg = ""
+        if head == "/记忆待审":
+            action = "list"
+            arg = rest
+        elif head == "/记忆通过":
+            action = "approve"
+            arg = rest
+        elif head == "/记忆拒绝":
+            action = "reject"
+            arg = rest
+        else:
+            parts = rest.split(maxsplit=1) if rest else []
+            sub = parts[0] if parts else ""
+            sub_arg = parts[1].strip() if len(parts) > 1 else ""
+            if sub == "待审":
+                action = "list"
+                arg = sub_arg
+            elif sub == "通过":
+                action = "approve"
+                arg = sub_arg
+            elif sub == "拒绝":
+                action = "reject"
+                arg = sub_arg
+
+        if not action:
+            await self._reply(
+                ctx,
+                f"用法：{pfx}/记忆 待审 | {pfx}/记忆 通过 <ID> | {pfx}/记忆 拒绝 <ID>（仅限主人私聊使用）",
+            )
+            return True
+
+        if action == "list":
+            await self._handle_memory_approval_list(ctx, pfx)
+            return True
+
+        if action == "approve":
+            await self._handle_memory_approval_approve(ctx, arg, pfx)
+            return True
+
+        await self._handle_memory_approval_reject(ctx, arg, pfx)
+        return True
+
+    async def _handle_memory_approval_list(self, ctx: CommandContext, pfx: str) -> None:
+        ts = int(time.time())
+        living = self.memory.living
+        candidates = living.list_needs_approval_candidates(
+            limit=MAX_NEEDS_APPROVAL_CANDIDATES,
+            now_ts=ts,
+            lazy_expire=True,
+        )
+        if not candidates:
+            await self._reply(ctx, "当前没有待审的活体记忆候选哦~")
+            return
+
+        meta_map = living.get_candidate_meta_map([c.id for c in candidates])
+        lines = [f"【待审活体记忆候选（共 {len(candidates)}/{MAX_NEEDS_APPROVAL_CANDIDATES} 条）】"]
+        for c in candidates:
+            meta = meta_map.get(c.id)
+            src_kind = meta.source_kind if meta is not None else CandidateSourceKind.INFERRED
+            conflict = meta.conflict_status if meta is not None else CandidateConflictStatus.NONE
+            tags = [
+                _format_redacted_session_type(c.session_id),
+                f"来源:{_SOURCE_KIND_LABELS.get(src_kind, src_kind.value)}",
+                f"置信:{c.confidence:.2f}",
+                _format_remaining_ttl(c.expires_at, ts),
+            ]
+            if conflict in _CONFLICT_STATUS_LABELS:
+                tags.append(f"⚠{_CONFLICT_STATUS_LABELS[conflict]}")
+            preview = _format_content_preview(c.content)
+            lines.append(f"- #{c.id} [{c.category}] {preview}（{' | '.join(tags)}）")
+        lines.append(f"（发 {pfx}/记忆 通过 <ID> 晋升，或 {pfx}/记忆 拒绝 <ID> 拒绝并防复活）")
+        await self._reply(ctx, "\n".join(lines))
+
+    async def _handle_memory_approval_approve(
+        self, ctx: CommandContext, raw_id: str, pfx: str
+    ) -> None:
+        cid = _parse_positive_ascii_int(raw_id)
+        if cid is None:
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=None,
+                result="invalid_id",
+                prev_status="none",
+                deep_id=None,
+            )
+            await self._reply(
+                ctx,
+                f"用法：{pfx}/记忆 通过 <正整数ID>（先发 {pfx}/记忆 待审 查看候选编号）",
+            )
+            return
+
+        ts = int(time.time())
+        living = self.memory.living
+        candidate = living.get_candidate(cid)
+        if candidate is None:
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=cid,
+                result="not_found",
+                prev_status="none",
+                deep_id=None,
+            )
+            await self._reply(ctx, f"未找到编号为 #{cid} 的记忆候选哦~")
+            return
+
+        prev_status = candidate.status
+        if prev_status == "promoted":
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=cid,
+                result="already_promoted",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 已经通过并晋升为深层记忆啦，无需重复操作~")
+            return
+
+        if prev_status == "rejected":
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=cid,
+                result="already_rejected",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 此前已被拒绝，无法再通过哦~")
+            return
+
+        if prev_status == "expired":
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=cid,
+                result="already_expired",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 已过期，无法再通过哦~")
+            return
+
+        if prev_status == "pending":
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=cid,
+                result="not_ready_pending",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(
+                ctx,
+                f"候选 #{cid} 尚未进入待审队列（当前状态：pending），仅可审批待审候选哦~",
+            )
+            return
+
+        if prev_status != "needs_approval":
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=cid,
+                result="not_eligible",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 当前状态不可审批，未执行变更~")
+            return
+
+        deep_id = living.promote_candidate_to_deep_memory(cid, now_ts=ts)
+        if deep_id is not None:
+            self._log_memory_approval_audit(
+                action="approve",
+                candidate_id=cid,
+                result="approved",
+                prev_status=prev_status,
+                deep_id=deep_id,
+            )
+            await self._reply(ctx, f"已通过候选 #{cid}，并晋升为深层记忆 #{deep_id} 啦主人喵~")
+            return
+
+        refreshed = living.get_candidate(cid)
+        refreshed_status = refreshed.status if refreshed is not None else "none"
+        if refreshed_status == "expired":
+            result = "expired"
+            msg = f"候选 #{cid} 已到期失效，已自动移出待审队列~"
+        elif refreshed_status == "rejected":
+            result = "rejected_ineligible"
+            msg = f"候选 #{cid} 命中墓碑或不符合私域审批条件，已自动拒绝并移出待审队列~"
+        elif refreshed_status == "promoted":
+            result = "already_promoted"
+            msg = f"候选 #{cid} 已经通过并晋升为深层记忆啦，无需重复操作~"
+        else:
+            result = "not_eligible"
+            msg = f"候选 #{cid} 当前不满足审批通过条件，未写入深层记忆~"
+        self._log_memory_approval_audit(
+            action="approve",
+            candidate_id=cid,
+            result=result,
+            prev_status=prev_status,
+            deep_id=None,
+        )
+        await self._reply(ctx, msg)
+
+    async def _handle_memory_approval_reject(
+        self, ctx: CommandContext, raw_id: str, pfx: str
+    ) -> None:
+        cid = _parse_positive_ascii_int(raw_id)
+        if cid is None:
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=None,
+                result="invalid_id",
+                prev_status="none",
+                deep_id=None,
+            )
+            await self._reply(
+                ctx,
+                f"用法：{pfx}/记忆 拒绝 <正整数ID>（先发 {pfx}/记忆 待审 查看候选编号）",
+            )
+            return
+
+        ts = int(time.time())
+        living = self.memory.living
+        candidate = living.get_candidate(cid)
+        if candidate is None:
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=cid,
+                result="not_found",
+                prev_status="none",
+                deep_id=None,
+            )
+            await self._reply(ctx, f"未找到编号为 #{cid} 的记忆候选哦~")
+            return
+
+        prev_status = candidate.status
+        if prev_status == "rejected":
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=cid,
+                result="already_rejected",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 此前已被拒绝，无需重复操作~")
+            return
+
+        if prev_status == "promoted":
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=cid,
+                result="already_promoted",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 已晋升为深层记忆，无法再通过审批队列拒绝哦~")
+            return
+
+        if prev_status == "expired":
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=cid,
+                result="already_expired",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 已过期，无需再拒绝哦~")
+            return
+
+        if prev_status == "pending":
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=cid,
+                result="not_ready_pending",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(
+                ctx,
+                f"候选 #{cid} 尚未进入待审队列（当前状态：pending），仅可操作待审候选哦~",
+            )
+            return
+
+        if prev_status != "needs_approval":
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=cid,
+                result="not_eligible",
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, f"候选 #{cid} 当前状态不可拒绝，未执行变更~")
+            return
+
+        if candidate.expires_at is not None and candidate.expires_at <= ts:
+            living.list_needs_approval_candidates(limit=1, now_ts=ts, lazy_expire=True)
+            refreshed = living.get_candidate(cid)
+            refreshed_status = refreshed.status if refreshed is not None else "none"
+            if refreshed_status == "expired":
+                result = "expired"
+                msg = f"候选 #{cid} 已到期失效，已自动移出待审队列~"
+            elif refreshed_status == "rejected":
+                result = "already_rejected"
+                msg = f"候选 #{cid} 此前已被拒绝，无需重复操作~"
+            elif refreshed_status == "promoted":
+                result = "already_promoted"
+                msg = f"候选 #{cid} 已晋升为深层记忆，无法再通过审批队列拒绝哦~"
+            else:
+                result = "not_eligible"
+                msg = f"候选 #{cid} 当前状态不可拒绝，未执行变更~"
+            self._log_memory_approval_audit(
+                action="reject",
+                candidate_id=cid,
+                result=result,
+                prev_status=prev_status,
+                deep_id=None,
+            )
+            await self._reply(ctx, msg)
+            return
+
+        outcome = living.reject_candidate(
+            cid,
+            write_tombstone=True,
+            deleted_by="owner_command",
+            reason="owner_rejected",
+            now_ts=ts,
+        )
+        self._log_memory_approval_audit(
+            action="reject",
+            candidate_id=cid,
+            result=outcome,
+            prev_status=prev_status,
+            deep_id=None,
+        )
+        if outcome == "rejected":
+            await self._reply(ctx, f"已拒绝候选 #{cid} 并写入防复活墓碑，相同内容不会再次入队~")
+        elif outcome == "already_rejected":
+            await self._reply(ctx, f"候选 #{cid} 此前已被拒绝，无需重复操作~")
+        elif outcome == "already_promoted":
+            await self._reply(ctx, f"候选 #{cid} 已晋升为深层记忆，无法再通过审批队列拒绝哦~")
+        elif outcome == "already_expired":
+            await self._reply(ctx, f"候选 #{cid} 已过期，无需再拒绝哦~")
+        else:
+            await self._reply(ctx, f"未找到编号为 #{cid} 的记忆候选哦~")

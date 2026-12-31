@@ -261,8 +261,11 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
                 "/白名单",
                 "/b站",
                 "/主人记忆",
+                "/记忆 待审|通过|拒绝",
             ):
                 self.assertIn(expected_entry, harness.replies[-1])
+            for shortcut_alias in ("/记忆待审", "/记忆通过", "/记忆拒绝"):
+                self.assertNotIn(shortcut_alias, harness.replies[-1])
 
             # 管理员操作 /梗 学 & /梗 忘 & /记住 & /档案
             self.assertTrue(
