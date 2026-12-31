@@ -48,6 +48,7 @@ from core.identifiers import (
     UserId,
     normalize_session_id,
 )
+from core.path_policy import normalize_path
 
 logger = logging.getLogger(__name__)
 
@@ -903,10 +904,9 @@ class Settings:
         )
         raw_cred_path = env.get("BILI_CREDENTIALS_PATH", "").strip()
         if raw_cred_path:
-            p = Path(raw_cred_path)
-            self.bili_credentials_path = p if p.is_absolute() else (BASE_DIR / p)
+            self.bili_credentials_path = normalize_path(raw_cred_path, base_dir=BASE_DIR)
         else:
-            self.bili_credentials_path = self.runtime_dir / "bili_credentials.json"
+            self.bili_credentials_path = normalize_path(self.runtime_dir / "bili_credentials.json")
         self.enable_bili_auto_browse = _parse_bool(
             env.get("ENABLE_BILI_AUTO_BROWSE", ""),
             default=False,
