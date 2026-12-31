@@ -502,7 +502,7 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
             )
             assert_no_sensitive_leaks(report_tampered.to_json(), secrets=[str(root)])
 
-            # 6. Both manifests valid -> PASS (zero disk writes, zero path leaks)
+            # 6. Both manifests valid -> PASS (accepting Python 3.13+ `rapidocr` without legacy `rapidocr_onnxruntime`)
             self._write_valid_plugin_manifest(models_dir, PLUGIN_BGE_SMALL_ZH, dim=512)
             before_pass = self._snapshot_tree(root)
             report_pass = doctor_cli.run_doctor(
@@ -511,7 +511,9 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
                     settings=cfg_on,
                     disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
                     which_fn=lambda _name: "/usr/bin/ffmpeg",
-                    find_spec_fn=lambda _name: object(),
+                    find_spec_fn=lambda name: (
+                        object() if name in {"onnxruntime", "tokenizers", "rapidocr"} else None
+                    ),
                 ),
             )
             self.assertEqual(self._snapshot_tree(root), before_pass)
@@ -520,6 +522,23 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
             self.assertEqual(report_pass.exit_code, 0)
             assert_no_sensitive_leaks(report_pass.to_json(), secrets=[str(root)])
             assert_no_sensitive_leaks(report_pass.format_text(), secrets=[str(root)])
+
+            # 6b. Legacy `rapidocr_onnxruntime` also remains accepted
+            report_legacy = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg_on,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda name: (
+                        object()
+                        if name in {"onnxruntime", "tokenizers", "rapidocr_onnxruntime"}
+                        else None
+                    ),
+                ),
+            )
+            by_name_legacy = {c.name: c for c in report_legacy.checks}
+            self.assertEqual(by_name_legacy["local_perception"].status, DoctorStatus.PASS)
 
 
 if __name__ == "__main__":

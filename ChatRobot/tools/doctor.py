@@ -1134,17 +1134,20 @@ def _check_local_perception(
     required_modules: list[str] = ["onnxruntime"]
     if cfg.enable_local_embedding:
         required_modules.append("tokenizers")
-    if cfg.enable_local_ocr:
-        required_modules.append("rapidocr_onnxruntime")
 
-    missing_modules: list[str] = []
-    for mod_name in required_modules:
+    def _has_module(mod_name: str) -> bool:
         try:
-            spec = find_spec_fn(mod_name)
+            return find_spec_fn(mod_name) is not None
         except (ImportError, ValueError):
-            spec = None
-        if spec is None:
-            missing_modules.append(mod_name)
+            return False
+
+    missing_modules: list[str] = [
+        mod_name for mod_name in required_modules if not _has_module(mod_name)
+    ]
+    if cfg.enable_local_ocr and not (
+        _has_module("rapidocr") or _has_module("rapidocr_onnxruntime")
+    ):
+        missing_modules.append("rapidocr")
     if missing_modules:
         return DoctorCheckResult(
             name="local_perception",

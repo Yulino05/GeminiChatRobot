@@ -34,6 +34,7 @@ from core.perception.ocr import (
     OcrResult,
     _load_rapidocr_backend,
     build_rapidocr_init_kwargs,
+    build_rapidocr_v2_params,
     format_ocr_background_caption,
     format_ocr_quote_block,
     should_intercept_cloud_vision,
@@ -124,7 +125,7 @@ class _FakeMemory:
 class TestCropRegionAndVisionPolicy(unittest.TestCase):
     def test_zero_top_level_optional_imports_in_ocr_and_manager(self) -> None:
         perception_dir = Path(__file__).resolve().parents[2] / "src" / "core" / "perception"
-        forbidden = {"onnxruntime", "rapidocr_onnxruntime", "tokenizers"}
+        forbidden = {"onnxruntime", "rapidocr", "rapidocr_onnxruntime", "tokenizers"}
         for filename in ("ocr.py", "manager.py", "__init__.py"):
             tree = ast.parse((perception_dir / filename).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
@@ -289,6 +290,40 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs["intra_op_num_threads"], 2)
             self.assertEqual(kwargs["inter_op_num_threads"], 1)
 
+            v2_params = build_rapidocr_v2_params(models_dir, verification.manifest, 8)
+            self.assertEqual(v2_params["Det.engine_type"], "onnxruntime")
+            self.assertEqual(v2_params["Det.model_path"], kwargs["det_model_path"])
+            self.assertEqual(v2_params["Rec.engine_type"], "onnxruntime")
+            self.assertEqual(v2_params["Rec.model_path"], kwargs["rec_model_path"])
+            self.assertEqual(v2_params["Rec.rec_keys_path"], kwargs["rec_keys_path"])
+            self.assertEqual(v2_params["Cls.engine_type"], "onnxruntime")
+            self.assertEqual(v2_params["Cls.model_path"], kwargs["cls_model_path"])
+            self.assertEqual(v2_params["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
+            self.assertEqual(v2_params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
+
+            captured_v2_params: dict[str, Any] = {}
+
+            class _FakeRapidOcrV2Module:
+                class RapidOCR:
+                    def __init__(self, *, params: dict[str, Any]) -> None:
+                        captured_v2_params.update(params)
+
+            with (
+                patch(
+                    "core.perception.ocr.importlib.util.find_spec",
+                    side_effect=lambda name: object() if name == "rapidocr" else None,
+                ),
+                patch(
+                    "core.perception.ocr.importlib.import_module",
+                    return_value=_FakeRapidOcrV2Module,
+                ) as mock_import_v2,
+            ):
+                _load_rapidocr_backend(models_dir, verification.manifest, 1)
+                mock_import_v2.assert_called_once_with("rapidocr")
+            self.assertEqual(captured_v2_params["EngineConfig.onnxruntime.intra_op_num_threads"], 1)
+            self.assertEqual(captured_v2_params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
+            self.assertEqual(captured_v2_params["Det.model_path"], kwargs["det_model_path"])
+
             captured_kwargs: dict[str, Any] = {}
 
             class _FakeRapidOcrModule:
@@ -296,15 +331,118 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
                     def __init__(self, **kw: Any) -> None:
                         captured_kwargs.update(kw)
 
-            with patch(
-                "core.perception.ocr.importlib.import_module",
-                return_value=_FakeRapidOcrModule,
-            ) as mock_import:
+            with (
+                patch(
+                    "core.perception.ocr.importlib.util.find_spec",
+                    return_value=None,
+                ),
+                patch(
+                    "core.perception.ocr.importlib.import_module",
+                    return_value=_FakeRapidOcrModule,
+                ) as mock_import,
+            ):
                 _load_rapidocr_backend(models_dir, verification.manifest, 1)
                 mock_import.assert_called_once_with("rapidocr_onnxruntime")
             self.assertEqual(captured_kwargs["intra_op_num_threads"], 1)
             self.assertEqual(captured_kwargs["inter_op_num_threads"], 1)
             self.assertEqual(captured_kwargs["det_model_path"], kwargs["det_model_path"])
+
+    async def test_rapidocr_v2_output_object_and_empty_result_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            models_dir = Path(tmpdir) / "models"
+            _setup_valid_ocr_models(models_dir)
+            img_bytes = _make_png_bytes(120, 60)
+
+            class _FakeRapidOcrOutput:
+                def __init__(
+                    self,
+                    *,
+                    boxes: Any,
+                    txts: Any,
+                    scores: Any,
+                ) -> None:
+                    self.boxes = boxes
+                    self.txts = txts
+                    self.scores = scores
+
+            import numpy as np
+
+            # 1) Blank image: boxes/txts/scores are None -> clean empty OcrResult
+            rt_blank = LocalOnnxRuntime()
+            try:
+                plugin_blank = LocalOcrPlugin(
+                    runtime=rt_blank,
+                    models_dir=models_dir,
+                    backend_loader=lambda _d, _m, _t: (
+                        lambda _arr: _FakeRapidOcrOutput(
+                            boxes=None,
+                            txts=None,
+                            scores=None,
+                        )
+                    ),
+                )
+                blank_res = await plugin_blank.recognize_image(img_bytes)
+                self.assertIsNotNone(blank_res)
+                assert blank_res is not None
+                self.assertEqual(blank_res.lines, ())
+                self.assertEqual(blank_res.char_count, 0)
+                self.assertEqual(blank_res.fallback_reason, "no_text")
+            finally:
+                await rt_blank.aclose()
+
+            # 2) Populated RapidOCROutput with numpy ndarray boxes -> parsed accurately
+            rt_pop = LocalOnnxRuntime()
+            try:
+                boxes_arr = np.asarray(
+                    [
+                        [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]],
+                        [[0.0, 25.0], [60.0, 25.0], [60.0, 45.0], [0.0, 45.0]],
+                    ],
+                    dtype=np.float32,
+                )
+                plugin_pop = LocalOcrPlugin(
+                    runtime=rt_pop,
+                    models_dir=models_dir,
+                    backend_loader=lambda _d, _m, _t: (
+                        lambda _arr: _FakeRapidOcrOutput(
+                            boxes=boxes_arr,
+                            txts=("Traceback Error:", "ConnectionResetError 10054"),
+                            scores=(0.95, 0.91),
+                        )
+                    ),
+                )
+                pop_res = await plugin_pop.recognize_image(img_bytes)
+                self.assertIsNotNone(pop_res)
+                assert pop_res is not None
+                self.assertEqual(len(pop_res.lines), 2)
+                self.assertEqual(pop_res.lines[0].text, "Traceback Error:")
+                self.assertAlmostEqual(pop_res.avg_confidence, 0.93, places=4)
+                self.assertGreater(pop_res.text_area_ratio, 0.3)
+            finally:
+                await rt_pop.aclose()
+
+            # 3) boxes=None with valid txts & scores -> safely parses without ValueError
+            rt_nobox = LocalOnnxRuntime()
+            try:
+                plugin_nobox = LocalOcrPlugin(
+                    runtime=rt_nobox,
+                    models_dir=models_dir,
+                    backend_loader=lambda _d, _m, _t: (
+                        lambda _arr: _FakeRapidOcrOutput(
+                            boxes=None,
+                            txts=("仅文字无框测试",),
+                            scores=(0.88,),
+                        )
+                    ),
+                )
+                nobox_res = await plugin_nobox.recognize_image(img_bytes)
+                self.assertIsNotNone(nobox_res)
+                assert nobox_res is not None
+                self.assertEqual(len(nobox_res.lines), 1)
+                self.assertEqual(nobox_res.lines[0].text, "仅文字无框测试")
+                self.assertEqual(nobox_res.lines[0].bbox, ())
+            finally:
+                await rt_nobox.aclose()
 
     def test_rapidocr_init_kwargs_fails_closed_when_role_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
