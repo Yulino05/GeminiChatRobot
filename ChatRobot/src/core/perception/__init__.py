@@ -14,6 +14,12 @@ from core.perception.embedding import (
     EmbeddingCacheKey,
     LocalEmbeddingPlugin,
 )
+from core.perception.manager import (
+    RERANK_RETENTION_WEIGHT,
+    RERANK_SEMANTIC_WEIGHT,
+    LocalPerceptionManager,
+    rerank_deep_memories,
+)
 from core.perception.manifest import (
     EMBEDDING_PLUGIN_IDS,
     ERR_FILE_MISSING,
@@ -54,6 +60,23 @@ from core.perception.manifest import (
     resolve_verified_file_path,
     verify_models_directory,
     verify_plugin_manifest,
+)
+from core.perception.ocr import (
+    DEFAULT_OCR_BACKGROUND_CAPTION_MAX_CHARS,
+    DEFAULT_OCR_MAX_PREVIEW_CHARS,
+    DEFAULT_OCR_MAX_TEXT_CHARS,
+    DEFAULT_OCR_MIN_CHARS,
+    DEFAULT_OCR_MIN_CONFIDENCE,
+    DEFAULT_OCR_MIN_TEXT_AREA_RATIO,
+    CropRegion,
+    LocalOcrPlugin,
+    OcrBackendLoader,
+    OcrLine,
+    OcrResult,
+    build_rapidocr_init_kwargs,
+    format_ocr_background_caption,
+    format_ocr_quote_block,
+    should_intercept_cloud_vision,
 )
 from core.perception.runtime import (
     DEFAULT_CLOSE_TIMEOUT_SECONDS,
@@ -105,6 +128,11 @@ __all__ = [
     "EmbeddingBackendLoader",
     "EmbeddingCacheKey",
     "LocalEmbeddingPlugin",
+    # manager
+    "RERANK_RETENTION_WEIGHT",
+    "RERANK_SEMANTIC_WEIGHT",
+    "LocalPerceptionManager",
+    "rerank_deep_memories",
     # manifest
     "EMBEDDING_PLUGIN_IDS",
     "ERR_FILE_MISSING",
@@ -145,6 +173,22 @@ __all__ = [
     "resolve_verified_file_path",
     "verify_models_directory",
     "verify_plugin_manifest",
+    # ocr
+    "DEFAULT_OCR_BACKGROUND_CAPTION_MAX_CHARS",
+    "DEFAULT_OCR_MAX_PREVIEW_CHARS",
+    "DEFAULT_OCR_MAX_TEXT_CHARS",
+    "DEFAULT_OCR_MIN_CHARS",
+    "DEFAULT_OCR_MIN_CONFIDENCE",
+    "DEFAULT_OCR_MIN_TEXT_AREA_RATIO",
+    "CropRegion",
+    "LocalOcrPlugin",
+    "OcrBackendLoader",
+    "OcrLine",
+    "OcrResult",
+    "build_rapidocr_init_kwargs",
+    "format_ocr_background_caption",
+    "format_ocr_quote_block",
+    "should_intercept_cloud_vision",
     # runtime
     "DEFAULT_CLOSE_TIMEOUT_SECONDS",
     "DEFAULT_COOLDOWN_SECONDS",

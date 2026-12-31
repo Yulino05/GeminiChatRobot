@@ -169,7 +169,8 @@ class LocalOnnxRuntime:
 
     @property
     def intra_op_num_threads(self) -> int:
-        return self._intra_op_num_threads
+        with self._lock:
+            return self._intra_op_num_threads
 
     @property
     def inter_op_num_threads(self) -> int:
@@ -218,14 +219,17 @@ class LocalOnnxRuntime:
     def update_limits(
         self,
         *,
+        intra_op_num_threads: int | None = None,
         max_in_flight: int | None = None,
         timeout_seconds: float | None = None,
         idle_unload_seconds: float | None = None,
         failure_threshold: int | None = None,
         cooldown_seconds: float | None = None,
     ) -> None:
-        """Hot-update runtime concurrency, timeout, idle unload, and breaker thresholds."""
+        """Hot-update runtime concurrency, threads, timeout, idle unload, and breaker thresholds."""
         with self._lock:
+            if intra_op_num_threads is not None:
+                self._intra_op_num_threads = clamp_onnx_threads(intra_op_num_threads)
             if max_in_flight is not None:
                 self._max_in_flight = clamp_max_in_flight(max_in_flight)
             if timeout_seconds is not None:
