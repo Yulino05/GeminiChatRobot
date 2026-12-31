@@ -10,6 +10,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.config_values import (
+    LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT,
+    LLM_FAILOVER_COOLDOWN_SECONDS_MAX,
+    LLM_FAILOVER_COOLDOWN_SECONDS_MIN,
+    LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT,
+    LLM_FAILOVER_FAILURE_THRESHOLD_MAX,
+    LLM_FAILOVER_FAILURE_THRESHOLD_MIN,
     TOKEN_BUDGET_DAILY_LIMIT_DEFAULT,
     TOKEN_BUDGET_DAILY_LIMIT_MAX,
     TOKEN_BUDGET_DAILY_LIMIT_MIN,
@@ -28,9 +34,11 @@ from core.config_values import (
     TelemetryConfig,
     TokenBudgetConfig,
     _parse_bool,
+    _parse_failover_int,
     _parse_float_range,
     _parse_group_float_map,
     _parse_group_session_set,
+    _parse_llm_fallback_provider,
     _parse_llm_provider,
     _parse_qq_adapter_impl,
     _parse_reply_verbosity,
@@ -197,6 +205,9 @@ class Settings:
     gemini_thinking_level: str = "low"
     gemini_bg_thinking_level: str = "medium"
     llm_provider: str = "gemini"
+    llm_fallback_provider: str = ""
+    llm_failover_cooldown_seconds: int = LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT
+    llm_failover_failure_threshold: int = LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT
     openai_compat_base_url: str = ""
     openai_compat_api_key: str = ""
     openai_compat_model: str = ""
@@ -318,8 +329,6 @@ class Settings:
     token_budget_config_valid: bool = True
     enable_interaction_telemetry: bool = False
     telemetry_ttl_days: int = 14
-    enable_bili_hot_comment_collection: bool = False
-    bili_hot_comment_ttl_days: int = 30
     llm_error_notify_owner: bool = True
     llm_error_notify_cooldown_seconds: float = 60.0
 
@@ -362,6 +371,9 @@ class Settings:
             openai_compat_model=self.openai_compat_model,
             openai_compat_bg_model=self.openai_compat_bg_model,
             openai_compat_embedding_model=self.openai_compat_embedding_model,
+            fallback_provider=self.llm_fallback_provider,
+            failover_cooldown_seconds=self.llm_failover_cooldown_seconds,
+            failover_failure_threshold=self.llm_failover_failure_threshold,
         )
 
     @property
@@ -390,8 +402,6 @@ class Settings:
             bili_auto_browse_startup_grace_seconds=self.bili_auto_browse_startup_grace_seconds,
             bili_approval_ttl_seconds=self.bili_approval_ttl_seconds,
             bili_provocation_threshold=self.bili_provocation_threshold,
-            enable_bili_hot_comment_collection=self.enable_bili_hot_comment_collection,
-            bili_hot_comment_ttl_days=self.bili_hot_comment_ttl_days,
         )
 
     @property
@@ -447,12 +457,10 @@ class Settings:
 
     @property
     def telemetry_config(self) -> TelemetryConfig:
-        """返回脱敏运行遥测与数据轨 D2 采集域的只读配置快照。"""
+        """返回脱敏运行遥测域的只读配置快照。"""
         return TelemetryConfig(
             enable_interaction_telemetry=self.enable_interaction_telemetry,
             telemetry_ttl_days=self.telemetry_ttl_days,
-            enable_bili_hot_comment_collection=self.enable_bili_hot_comment_collection,
-            bili_hot_comment_ttl_days=self.bili_hot_comment_ttl_days,
         )
 
     @property
@@ -465,6 +473,24 @@ class Settings:
             max_call_reservation=self.token_budget_max_call_reservation,
             config_valid=self.token_budget_config_valid,
         )
+
+    def _validate_failover_startup_config(self) -> None:
+        """启动期 fail-fast 校验显式备用 Provider 配置完整性。"""
+        fallback = (self.llm_fallback_provider or "").strip().lower()
+        if not fallback:
+            return
+        if fallback == (self.llm_provider or "").strip().lower():
+            raise ValueError(
+                f"LLM_FALLBACK_PROVIDER ({fallback}) 不能与 LLM_PROVIDER ({self.llm_provider}) 相同"
+            )
+        if fallback == "gemini":
+            if not self.gemini_api_key or self.gemini_api_key == "your_gemini_api_key_here":
+                raise ValueError("LLM_FALLBACK_PROVIDER=gemini 时必须填写有效的 GEMINI_API_KEY")
+        elif fallback == "openai_compat":
+            if not self.openai_compat_base_url or not self.openai_compat_model:
+                raise ValueError(
+                    "LLM_FALLBACK_PROVIDER=openai_compat 时必须同时填写 OPENAI_COMPAT_BASE_URL 和 OPENAI_COMPAT_MODEL"
+                )
 
     def _get_env_mtime_ns(self) -> int:
         try:
@@ -501,13 +527,51 @@ class Settings:
                 env.get("LLM_PROVIDER", ""),
                 fallback="gemini",
             )
+            raw_fallback_provider = env.get("LLM_FALLBACK_PROVIDER", "")
+            self.llm_fallback_provider = (
+                _parse_llm_fallback_provider(raw_fallback_provider)
+                if raw_fallback_provider.strip()
+                else _parse_llm_fallback_provider(self.llm_fallback_provider)
+            )
+            raw_cooldown = env.get("LLM_FAILOVER_COOLDOWN_SECONDS", "")
+            self.llm_failover_cooldown_seconds = _parse_failover_int(
+                raw_cooldown,
+                default=_parse_failover_int(
+                    str(self.llm_failover_cooldown_seconds),
+                    default=LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT,
+                    field_name="LLM_FAILOVER_COOLDOWN_SECONDS",
+                    min_val=LLM_FAILOVER_COOLDOWN_SECONDS_MIN,
+                    max_val=LLM_FAILOVER_COOLDOWN_SECONDS_MAX,
+                ),
+                field_name="LLM_FAILOVER_COOLDOWN_SECONDS",
+                min_val=LLM_FAILOVER_COOLDOWN_SECONDS_MIN,
+                max_val=LLM_FAILOVER_COOLDOWN_SECONDS_MAX,
+            )
+            raw_threshold = env.get("LLM_FAILOVER_FAILURE_THRESHOLD", "")
+            self.llm_failover_failure_threshold = _parse_failover_int(
+                raw_threshold,
+                default=_parse_failover_int(
+                    str(self.llm_failover_failure_threshold),
+                    default=LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT,
+                    field_name="LLM_FAILOVER_FAILURE_THRESHOLD",
+                    min_val=LLM_FAILOVER_FAILURE_THRESHOLD_MIN,
+                    max_val=LLM_FAILOVER_FAILURE_THRESHOLD_MAX,
+                ),
+                field_name="LLM_FAILOVER_FAILURE_THRESHOLD",
+                min_val=LLM_FAILOVER_FAILURE_THRESHOLD_MIN,
+                max_val=LLM_FAILOVER_FAILURE_THRESHOLD_MAX,
+            )
             self.openai_compat_base_url = env.get("OPENAI_COMPAT_BASE_URL", "").strip()
             self.openai_compat_api_key = env.get("OPENAI_COMPAT_API_KEY", "").strip()
+            self.openai_compat_model = env.get(
+                "OPENAI_COMPAT_MODEL", self.openai_compat_model
+            ).strip()
             self.openai_compat_embedding_model = env.get(
                 "OPENAI_COMPAT_EMBEDDING_MODEL", ""
             ).strip()
             self.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
             self.gemini_model = env.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
+            self._validate_failover_startup_config()
             self.enable_bilibili_adapter = _parse_bool(
                 env.get("ENABLE_BILIBILI_ADAPTER", ""),
                 default=False,
@@ -1099,17 +1163,6 @@ class Settings:
             field_name="TELEMETRY_TTL_DAYS",
             min_val=1,
             max_val=90,
-        )
-        self.enable_bili_hot_comment_collection = _parse_bool(
-            env.get("ENABLE_BILI_HOT_COMMENT_COLLECTION", ""),
-            default=False,
-        )
-        self.bili_hot_comment_ttl_days = _safe_int(
-            env.get("BILI_HOT_COMMENT_TTL_DAYS", ""),
-            fallback=self.bili_hot_comment_ttl_days,
-            field_name="BILI_HOT_COMMENT_TTL_DAYS",
-            min_val=1,
-            max_val=180,
         )
         self.llm_error_notify_owner = _parse_bool(
             env.get("LLM_ERROR_NOTIFY_OWNER", ""),

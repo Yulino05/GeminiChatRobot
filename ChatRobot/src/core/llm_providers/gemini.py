@@ -1,8 +1,7 @@
 """Gemini 原生 Provider。
 
 Google SDK 对象只在本模块内出现。中性 `generate()` / `embed()` 完整覆盖多轮
-工具回合、思考档位、联网搜索、多模态图片与结构化 Schema 校验；`generate_native` /
-`embed_native` 仅作 Phase 5 迁移前的过渡兼容入口。
+工具回合、思考档位、联网搜索、多模态图片与结构化 Schema 校验。
 """
 
 from __future__ import annotations
@@ -37,7 +36,7 @@ _BLOCKED_FINISH_REASONS: frozenset[str] = frozenset(
 
 
 class GeminiProvider:
-    """惰性创建 Gemini 客户端并执行供应商无关及过渡原生请求。"""
+    """惰性创建 Gemini 客户端并执行供应商无关请求。"""
 
     def __init__(
         self,
@@ -120,10 +119,8 @@ class GeminiProvider:
             )
         return resolved
 
-    def get_client(self) -> Any:
-        if self._client_getter is not None:
-            self._client = self._client_getter()
-            return self._client
+    def get_default_client(self) -> Any:
+        """惰性创建并返回默认 Gemini SDK 客户端（不经过外部 client_getter 钩子，防止递归）。"""
         key = str(getattr(self.settings, "gemini_api_key", "") or "")
         if not key:
             raise ProviderError(
@@ -136,22 +133,11 @@ class GeminiProvider:
             self._client_api_key = key
         return self._client
 
-    async def generate_native(self, *, model: str, contents: Any, config: Any) -> Any:
-        """执行原生 Gemini 请求，供 Phase 5 迁移前的兼容外壳保留 SDK 响应。"""
-
-        normalized_contents = _normalize_native_contents(contents)
-        return await self.get_client().aio.models.generate_content(
-            model=model,
-            contents=normalized_contents,
-            config=config,
-        )
-
-    async def embed_native(self, *, model: str, contents: Any, config: Any) -> Any:
-        return await self.get_client().aio.models.embed_content(
-            model=model,
-            contents=contents,
-            config=config,
-        )
+    def get_client(self) -> Any:
+        if self._client_getter is not None:
+            self._client = self._client_getter()
+            return self._client
+        return self.get_default_client()
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         capability = request.effective_capability()
@@ -364,31 +350,6 @@ def _messages_to_gemini_contents(
     return combined_system, contents
 
 
-def _normalize_native_contents(contents: Any) -> Any:
-    """在过渡期仅将中性 DTO 转换为 Gemini SDK 对象，保持历史原生输入形态不变。"""
-    if isinstance(contents, ProviderPart):
-        return _provider_part_to_gemini_part(contents)
-    if isinstance(contents, ProviderMessage):
-        _, converted = _messages_to_gemini_contents((contents,))
-        return converted[0] if converted else contents
-    if isinstance(contents, list):
-        has_neutral = any(isinstance(item, (ProviderPart, ProviderMessage)) for item in contents)
-        if not has_neutral:
-            return contents
-        out: list[Any] = []
-        for item in contents:
-            if isinstance(item, ProviderPart):
-                out.append(_provider_part_to_gemini_part(item))
-            elif isinstance(item, ProviderMessage):
-                _, converted = _messages_to_gemini_contents((item,))
-                if converted:
-                    out.append(converted[0])
-            else:
-                out.append(item)
-        return out
-    return contents
-
-
 def _parse_gemini_response(
     response: Any,
     *,
@@ -442,7 +403,7 @@ def _parse_gemini_response(
         if reason_upper.endswith("MAX_TOKENS") or reason_upper == "LENGTH":
             raise ProviderError(
                 "truncated_output",
-                "Gemini 结构化输出因达到上限被截断",
+                "Gemini 结构化输出因 MAX_TOKENS 达到上限被截断",
                 capability=capability,
                 provider=provider,
                 model=model,

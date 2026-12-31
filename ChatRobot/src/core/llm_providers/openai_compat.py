@@ -22,7 +22,6 @@ from core.llm_providers.protocol import (
     ProviderCapability,
     ProviderError,
     ProviderMessage,
-    ProviderPart,
     ToolCall,
     ToolDefinition,
     normalize_model_slot,
@@ -242,30 +241,6 @@ class OpenAICompatProvider:
         if self._client is not None:
             await self._client.aclose()
 
-    async def generate_legacy(self, *, model: str, contents: Any, config: Any) -> LLMResponse:
-        """把既有 GeminiLLM 的内容和配置对象转换为中性请求（Phase 5 迁移后移除）。"""
-
-        messages = _legacy_contents_to_messages(contents)
-        system_instruction = str(getattr(config, "system_instruction", "") or "")
-        tools = _legacy_tools_to_definitions(getattr(config, "tools", None))
-        schema = _schema_to_mapping(getattr(config, "response_schema", None))
-        request = LLMRequest(
-            model=model,
-            messages=tuple(messages),
-            temperature=float(getattr(config, "temperature", 0.0) or 0.0),
-            max_output_tokens=getattr(config, "max_output_tokens", None),
-            response_schema=schema or None,
-            tools=tuple(tools),
-            use_web_search=_legacy_has_google_search(getattr(config, "tools", None)),
-            system_instruction=system_instruction,
-        )
-        return await self.generate(request)
-
-    async def embed_legacy(self, *, model: str, contents: Any, config: Any) -> EmbeddingResponse:
-        texts = [str(item) for item in contents] if isinstance(contents, list) else [str(contents)]
-        output_dim = int(getattr(config, "output_dimensionality", 0) or 0)
-        return await self.embed(texts, model=model, output_dim=output_dim)
-
     async def _post_json(
         self,
         path: str,
@@ -377,7 +352,7 @@ def _parse_chat_response(
     if schema is not None and finish_reason.lower() in {"length", "max_tokens"}:
         raise ProviderError(
             "truncated_output",
-            "OpenAI-compatible 结构化输出被截断",
+            "OpenAI-compatible 结构化输出因 MAX_TOKENS 被截断",
             capability=capability,
             provider=provider,
             model=model,
@@ -580,174 +555,6 @@ def _tool_to_json(tool: ToolDefinition) -> dict[str, Any]:
             "parameters": normalize_json_schema(tool.parameters),
         },
     }
-
-
-def _legacy_contents_to_messages(contents: Any) -> list[ProviderMessage]:
-    if isinstance(contents, str):
-        return [ProviderMessage("user", (ProviderPart(text=contents),))]
-    if isinstance(contents, ProviderMessage):
-        return [contents]
-    if not isinstance(contents, list):
-        return [ProviderMessage("user", (ProviderPart(text=str(contents)),))]
-    messages: list[ProviderMessage] = []
-    loose_parts: list[ProviderPart] = []
-    for item in contents:
-        if isinstance(item, ProviderMessage):
-            messages.append(item)
-            continue
-        if isinstance(item, ProviderPart):
-            loose_parts.append(item)
-            continue
-        if isinstance(item, Mapping):
-            role = str(item.get("role", "user"))
-            parts = tuple(_legacy_part_to_provider(part) for part in item.get("parts", []))
-            messages.append(ProviderMessage(role, parts))
-            continue
-        role = str(getattr(item, "role", "user"))
-        sdk_parts = getattr(item, "parts", None)
-        if sdk_parts is not None:
-            messages.append(
-                ProviderMessage(role, tuple(_legacy_part_to_provider(part) for part in sdk_parts))
-            )
-        else:
-            loose_parts.append(_legacy_part_to_provider(item))
-    if loose_parts:
-        messages.append(ProviderMessage("user", tuple(loose_parts)))
-    return messages or [ProviderMessage("user", (ProviderPart(text=""),))]
-
-
-def _legacy_part_to_provider(part: Any) -> ProviderPart:
-    if isinstance(part, ProviderPart):
-        return part
-    if isinstance(part, Mapping):
-        if "text" in part:
-            return ProviderPart(text=str(part.get("text", "")))
-        inline = part.get("inlineData") or part.get("inline_data")
-        if isinstance(inline, Mapping):
-            raw_data = inline.get("data", b"")
-            if isinstance(raw_data, str) and raw_data:
-                try:
-                    data_bytes = base64.b64decode(raw_data)
-                except Exception:
-                    data_bytes = b""
-            elif isinstance(raw_data, (bytes, bytearray)):
-                data_bytes = bytes(raw_data)
-            else:
-                data_bytes = b""
-            return ProviderPart(
-                kind="image",
-                data=data_bytes,
-                mime_type=str(inline.get("mimeType") or inline.get("mime_type") or "image/jpeg"),
-            )
-        if "function_response" in part:
-            resp = part["function_response"]
-            if isinstance(resp, Mapping):
-                name = str(resp.get("name", ""))
-                body = resp.get("response", resp)
-                return ProviderPart(
-                    kind="tool_result",
-                    name=name,
-                    response=dict(body) if isinstance(body, Mapping) else {},
-                    text=json.dumps(body, ensure_ascii=False),
-                )
-            return ProviderPart(kind="tool_result", text=json.dumps(resp, ensure_ascii=False))
-        if "function_call" in part:
-            call = part["function_call"]
-            if isinstance(call, Mapping):
-                return ProviderPart(
-                    kind="tool_call",
-                    name=str(call.get("name", "")),
-                    arguments=call.get("args", {})
-                    if isinstance(call.get("args", {}), Mapping)
-                    else {},
-                )
-        return ProviderPart(text=json.dumps(dict(part), ensure_ascii=False))
-    text = getattr(part, "text", None)
-    if text:
-        return ProviderPart(text=str(text))
-    inline = getattr(part, "inline_data", None)
-    if inline is not None:
-        return ProviderPart(
-            kind="image",
-            data=getattr(inline, "data", b"") or b"",
-            mime_type=str(getattr(inline, "mime_type", "application/octet-stream")),
-        )
-    function_call = getattr(part, "function_call", None)
-    if function_call is not None:
-        return ProviderPart(
-            kind="tool_call",
-            name=str(getattr(function_call, "name", "")),
-            arguments=getattr(function_call, "args", {}) or {},
-        )
-    function_response = getattr(part, "function_response", None)
-    if function_response is not None:
-        name = str(getattr(function_response, "name", "") or "")
-        resp_body = getattr(function_response, "response", None)
-        if isinstance(resp_body, Mapping):
-            return ProviderPart(
-                kind="tool_result",
-                name=name,
-                response=dict(resp_body),
-                text=json.dumps(dict(resp_body), ensure_ascii=False),
-            )
-        return ProviderPart(
-            kind="tool_result",
-            name=name,
-            text=json.dumps(function_response, ensure_ascii=False, default=str),
-        )
-    return ProviderPart(text=str(part))
-
-
-def _legacy_tools_to_definitions(tools: Any) -> list[ToolDefinition]:
-    definitions: list[ToolDefinition] = []
-    for tool in tools or []:
-        if isinstance(tool, ToolDefinition):
-            definitions.append(tool)
-            continue
-        if isinstance(tool, Mapping):
-            declarations = tool.get("function_declarations", ()) or ()
-        else:
-            declarations = getattr(tool, "function_declarations", None) or []
-        for declaration in declarations:
-            if isinstance(declaration, ToolDefinition):
-                definitions.append(declaration)
-            elif isinstance(declaration, Mapping):
-                definitions.append(
-                    ToolDefinition(
-                        name=str(declaration.get("name", "")),
-                        description=str(declaration.get("description", "") or ""),
-                        parameters=_schema_to_mapping(declaration.get("parameters", {})),
-                    )
-                )
-            else:
-                definitions.append(
-                    ToolDefinition(
-                        name=str(getattr(declaration, "name", "")),
-                        description=str(getattr(declaration, "description", "") or ""),
-                        parameters=_schema_to_mapping(getattr(declaration, "parameters", {})),
-                    )
-                )
-    return definitions
-
-
-def _legacy_has_google_search(tools: Any) -> bool:
-    for tool in tools or []:
-        if isinstance(tool, Mapping) and tool.get("google_search") is not None:
-            return True
-        if getattr(tool, "google_search", None) is not None:
-            return True
-    return False
-
-
-def _schema_to_mapping(value: Any) -> Mapping[str, Any]:
-    if isinstance(value, Mapping):
-        return dict(value)
-    converter = getattr(value, "to_json_dict", None)
-    if callable(converter):
-        converted = converter()
-        if isinstance(converted, Mapping):
-            return dict(converted)
-    return {}
 
 
 def _content_to_text(content: Any) -> str:

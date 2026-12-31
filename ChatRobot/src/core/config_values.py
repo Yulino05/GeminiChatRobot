@@ -183,6 +183,12 @@ def _parse_qq_adapter_impl(raw: str, fallback: str = "modular") -> str:
 
 
 _VALID_LLM_PROVIDERS: frozenset[str] = frozenset({"gemini", "openai_compat"})
+LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT: int = 60
+LLM_FAILOVER_COOLDOWN_SECONDS_MIN: int = 5
+LLM_FAILOVER_COOLDOWN_SECONDS_MAX: int = 3600
+LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT: int = 2
+LLM_FAILOVER_FAILURE_THRESHOLD_MIN: int = 1
+LLM_FAILOVER_FAILURE_THRESHOLD_MAX: int = 5
 
 
 def _parse_llm_provider(raw: str, fallback: str) -> str:
@@ -199,6 +205,37 @@ def _parse_llm_provider(raw: str, fallback: str) -> str:
         fallback,
     )
     return fallback
+
+
+def _parse_llm_fallback_provider(raw: str) -> str:
+    """严格解析显式备用模型网关（仅允许空值、gemini 或 openai_compat，非法值启动 fail-fast）。"""
+    value = (raw or "").strip().lower()
+    if not value:
+        return ""
+    if value in _VALID_LLM_PROVIDERS:
+        return value
+    raise ValueError(f"LLM_FALLBACK_PROVIDER={raw!r} 无效（仅允许留空、gemini 或 openai_compat）")
+
+
+def _parse_failover_int(
+    raw: str,
+    *,
+    default: int,
+    field_name: str,
+    min_val: int,
+    max_val: int,
+) -> int:
+    """严格解析启动期故障切换整型参数，非法或越界时 fail-fast 抛 ValueError。"""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return default
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} 必须为整数（允许范围 {min_val}..{max_val}）") from exc
+    if value < min_val or value > max_val:
+        raise ValueError(f"{field_name} 超出允许范围 {min_val}..{max_val}: {value}")
+    return value
 
 
 def _parse_group_float_map(
@@ -335,6 +372,9 @@ class LLMConfig:
     openai_compat_model: str
     openai_compat_bg_model: str
     openai_compat_embedding_model: str
+    fallback_provider: str = ""
+    failover_cooldown_seconds: int = LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT
+    failover_failure_threshold: int = LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -363,8 +403,6 @@ class PlatformConfig:
     bili_auto_browse_startup_grace_seconds: int = 1800
     bili_approval_ttl_seconds: int = 21600
     bili_provocation_threshold: float = 0.6
-    enable_bili_hot_comment_collection: bool = False
-    bili_hot_comment_ttl_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -420,12 +458,10 @@ class SafetyConfig:
 
 @dataclass(frozen=True)
 class TelemetryConfig:
-    """脱敏运行遥测与数据轨 D2 被动采集配置快照。"""
+    """脱敏运行遥测配置快照。"""
 
     enable_interaction_telemetry: bool = False
     telemetry_ttl_days: int = 14
-    enable_bili_hot_comment_collection: bool = False
-    bili_hot_comment_ttl_days: int = 30
 
 
 TOKEN_BUDGET_DAILY_LIMIT_DEFAULT: int = 100_000

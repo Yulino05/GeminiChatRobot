@@ -1,6 +1,7 @@
-"""Gemini 多模态对话、图片/表情包理解、结构化档案提炼与聊天总结通用封装。
+"""供应商无关的多模态对话、图片/表情包理解、结构化档案提炼与聊天总结统一门面。
 
-所有人设语气词、任务提示词与兜底台词均由 `prompts/` 热加载，本模块不包含特定人设或特定游戏领域硬编码。
+所有模型调用统一经由 `ProviderRouter` 执行中性协议请求；本模块不导入任何具体厂商
+SDK，也不包含厂商类型分支。所有人设语气词、任务提示词与兜底台词均由 `prompts/` 热加载。
 """
 
 from __future__ import annotations
@@ -10,11 +11,8 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any, cast
-
-from google import genai
-from google.genai import types
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 from core.config import Settings
 from core.llm_context import CAPTION_MAX_OUTPUT_TOKENS as _CAPTION_MAX_OUTPUT_TOKENS
@@ -42,10 +40,19 @@ from core.llm_context import extract_function_calls as _extract_function_call_da
 from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
 from core.llm_providers import (
     EmbeddingResponse,
-    GeminiProvider,
+    LLMProvider,
+    LLMRequest,
     LLMResponse,
-    OpenAICompatProvider,
-    create_llm_provider,
+    ModelSlot,
+    ProviderAttempt,
+    ProviderCapability,
+    ProviderMessage,
+    ProviderPart,
+    ProviderRouter,
+    RoutedProviderError,
+    ToolCall,
+    ToolDefinition,
+    create_llm_router,
 )
 from core.memory import (
     OwnerMemory,
@@ -145,6 +152,51 @@ class ChatReplyResult:
 ToolExecutor = Callable[[ToolCallRequest], Awaitable[dict[str, Any] | None]]
 
 
+def _coerce_contents_to_messages(contents: Any) -> tuple[ProviderMessage, ...]:
+    """将文本或中性消息序列归一化为 `tuple[ProviderMessage, ...]`。"""
+    if isinstance(contents, ProviderMessage):
+        return (contents,)
+    if isinstance(contents, str):
+        return (ProviderMessage(role="user", parts=(ProviderPart(kind="text", text=contents),)),)
+    if isinstance(contents, Sequence) and not isinstance(contents, (bytes, bytearray)):
+        messages: list[ProviderMessage] = []
+        loose_parts: list[ProviderPart] = []
+        for item in contents:
+            if isinstance(item, ProviderMessage):
+                if loose_parts:
+                    messages.append(ProviderMessage(role="user", parts=tuple(loose_parts)))
+                    loose_parts.clear()
+                messages.append(item)
+            elif isinstance(item, ProviderPart):
+                loose_parts.append(item)
+            elif isinstance(item, str):
+                loose_parts.append(ProviderPart(kind="text", text=item))
+            elif isinstance(item, Mapping):
+                role = str(item.get("role", "user") or "user")
+                raw_parts = item.get("parts", ()) or ()
+                parts: list[ProviderPart] = []
+                for part in raw_parts:
+                    if isinstance(part, ProviderPart):
+                        parts.append(part)
+                    elif isinstance(part, Mapping) and "text" in part:
+                        parts.append(ProviderPart(kind="text", text=str(part.get("text", ""))))
+                    elif isinstance(part, str):
+                        parts.append(ProviderPart(kind="text", text=part))
+                messages.append(ProviderMessage(role=role, parts=tuple(parts)))
+            else:
+                loose_parts.append(ProviderPart(kind="text", text=str(item)))
+        if loose_parts:
+            messages.append(ProviderMessage(role="user", parts=tuple(loose_parts)))
+        if messages:
+            return tuple(messages)
+    return (
+        ProviderMessage(
+            role="user",
+            parts=(ProviderPart(kind="text", text="" if contents is None else str(contents)),),
+        ),
+    )
+
+
 class GeminiLLM:
     def __init__(
         self,
@@ -154,6 +206,7 @@ class GeminiLLM:
         *,
         token_budget: TokenBudget | None = None,
         budget_store: TokenBudgetRepository | None = None,
+        router: ProviderRouter | None = None,
     ) -> None:
         self.settings = settings
         self.templates = PromptTemplateManager(
@@ -163,6 +216,7 @@ class GeminiLLM:
         self.error_reporter = error_reporter or LLMErrorReporter(
             logs_dir=settings.logs_dir,
             get_api_key=lambda: self.settings.gemini_api_key,
+            get_extra_secrets=lambda: (self.settings.openai_compat_api_key,),
             is_notify_enabled=lambda: self.settings.llm_error_notify_owner,
             get_notify_cooldown=lambda: self.settings.llm_error_notify_cooldown_seconds,
         )
@@ -179,10 +233,62 @@ class GeminiLLM:
         else:
             self.token_budget = TokenBudget(None, settings)
         self.last_budget_decision: BudgetDecision | None = None
-        self.provider = create_llm_provider(settings, client_getter=lambda: self._get_client())
+        self.router: ProviderRouter = router or create_llm_router(
+            settings,
+            client_getter=lambda: self._get_client(),
+        )
         self._closed = False
-        self._client: genai.Client | None = None
-        self._client_api_key: str = ""
+
+    @property
+    def provider(self) -> LLMProvider:
+        """当前主 Provider（透传 `router.primary`，兼容测试替换与检查）。"""
+        return self.router.primary
+
+    @provider.setter
+    def provider(self, value: LLMProvider) -> None:
+        self.router.primary = value
+
+    def _resolve_primary_model(self, slot: ModelSlot, *, explicit_model: str = "") -> str:
+        cleaned = (explicit_model or "").strip()
+        if cleaned:
+            return cleaned
+        resolver = getattr(self.router.primary, "resolve_model", None)
+        if callable(resolver):
+            try:
+                resolved = str(resolver(slot, explicit_model="") or "").strip()
+                if resolved:
+                    return resolved
+            except Exception:
+                pass
+        if slot is ModelSlot.EMBEDDING:
+            return self.settings.gemini_embedding_model
+        if slot is ModelSlot.SUMMARY:
+            return self.settings.summary_model
+        if slot is ModelSlot.REFLECTION:
+            return self.settings.reflection_model
+        if slot is ModelSlot.BACKGROUND:
+            return self.settings.bg_model
+        return self.settings.gemini_model
+
+    def _resolve_reported_model(
+        self,
+        exc: BaseException,
+        *,
+        slot: ModelSlot,
+        explicit_model: str = "",
+    ) -> str:
+        if isinstance(exc, RoutedProviderError):
+            models = [a.model for a in exc.attempts if a.model]
+            unique_models: list[str] = []
+            for item in models:
+                if item not in unique_models:
+                    unique_models.append(item)
+            if unique_models:
+                return "+".join(unique_models)
+        exc_model = str(getattr(exc, "model", "") or "").strip()
+        if exc_model:
+            return exc_model
+        return self._resolve_primary_model(slot, explicit_model=explicit_model)
 
     def _report_error(
         self,
@@ -191,12 +297,16 @@ class GeminiLLM:
         model: str,
         exc: BaseException,
         session_id: str = "",
+        provider: str = "",
+        capability: str = "",
     ) -> LLMErrorEvent:
         return self.error_reporter.report_error(
             operation=operation,
             model=model,
             exc=exc,
             session_id=session_id,
+            provider=provider,
+            capability=capability,
         )
 
     @staticmethod
@@ -232,7 +342,7 @@ class GeminiLLM:
 
     @classmethod
     def _extract_budget_usage(cls, response: Any) -> BudgetUsage:
-        """将具体 Provider 响应归一化为供应商无关的 `BudgetUsage` DTO。"""
+        """将中性响应归一化为供应商无关的 `BudgetUsage` DTO。"""
         if response is None:
             return BudgetUsage(usage_missing=True)
         if isinstance(response, (LLMResponse, EmbeddingResponse)):
@@ -318,66 +428,146 @@ class GeminiLLM:
             return "summary"
         return "summary"
 
-    def _record_usage(
-        self,
-        *,
-        task_type: str,
-        model: str,
-        latency_sec: float,
-        response: Any = None,
-        ok: bool,
-        error_category: str = "",
-    ) -> None:
+    @staticmethod
+    def _model_slot_for_operation(operation: str) -> ModelSlot:
+        text = str(operation or "")
+        if "反思" in text or "漂移" in text:
+            return ModelSlot.REFLECTION
+        if "总结" in text and "视频" not in text:
+            return ModelSlot.SUMMARY
+        return ModelSlot.BACKGROUND
+
+    @staticmethod
+    def _model_slot_for_task_type(task_type: str) -> ModelSlot:
+        normalized = str(task_type or "").strip().lower()
+        if normalized == "chat":
+            return ModelSlot.CHAT
+        if normalized == "summary":
+            return ModelSlot.SUMMARY
+        if normalized == "reflection":
+            return ModelSlot.REFLECTION
+        if normalized in {"embed", "embedding"}:
+            return ModelSlot.EMBEDDING
+        return ModelSlot.BACKGROUND
+
+    def _sync_token_ledger_enabled(self) -> None:
         if self._token_ledger_managed:
             self.token_ledger.enabled = bool(getattr(self.settings, "enable_token_ledger", False))
-        usage = getattr(response, "usage_metadata", None) if response is not None else None
-        if usage is None and response is not None:
-            usage = getattr(response, "usage", None)
-        provider_name = str(
-            getattr(
-                response,
-                "provider",
-                "openai_compat" if isinstance(self.provider, OpenAICompatProvider) else "gemini",
-            )
-            or ("openai_compat" if isinstance(self.provider, OpenAICompatProvider) else "gemini")
-        )
-        self.token_ledger.record(
-            TokenUsageRecord(
-                ts=int(time.time()),
-                provider=provider_name,
-                task_type=task_type,
-                model=model,
-                input_tokens=self._usage_value(usage, "prompt_token_count", "input_token_count"),
-                cached_tokens=self._usage_value(
-                    usage,
-                    "cached_content_token_count",
-                    "cachedContentTokenCount",
-                ),
-                output_tokens=self._usage_value(
-                    usage,
-                    "candidates_token_count",
-                    "output_token_count",
-                ),
-                latency_ms=max(0, int(round(latency_sec * 1000))),
-                ok=ok,
-                error_category=error_category or (type(response).__name__ if not ok else ""),
-            )
-        )
 
-    async def _generate_content(
+    def _record_attempts(
+        self,
+        *,
+        attempts: Sequence[ProviderAttempt],
+        task_type: str,
+        fallback_model: str = "",
+        fallback_error_category: str = "",
+        fallback_latency_sec: float = 0.0,
+    ) -> None:
+        """将单次逻辑请求的全部真实 Provider 尝试逐条写入 TokenLedger。"""
+        self._sync_token_ledger_enabled()
+        now_ts = int(time.time())
+        if not attempts:
+            self.token_ledger.record(
+                TokenUsageRecord(
+                    ts=now_ts,
+                    provider=self.router.primary_name,
+                    task_type=task_type,
+                    model=fallback_model,
+                    input_tokens=0,
+                    cached_tokens=0,
+                    output_tokens=0,
+                    latency_ms=max(0, int(round(fallback_latency_sec * 1000))),
+                    ok=False,
+                    error_category=fallback_error_category or "provider_error",
+                )
+            )
+            return
+
+        for attempt in attempts:
+            usage = attempt.usage if attempt.succeeded else {}
+            self.token_ledger.record(
+                TokenUsageRecord(
+                    ts=now_ts,
+                    provider=attempt.provider or self.router.primary_name,
+                    task_type=task_type,
+                    model=attempt.model or fallback_model,
+                    input_tokens=self._usage_value(
+                        usage, "prompt_token_count", "input_token_count"
+                    ),
+                    cached_tokens=self._usage_value(
+                        usage, "cached_content_token_count", "cachedContentTokenCount"
+                    ),
+                    output_tokens=self._usage_value(
+                        usage, "candidates_token_count", "output_token_count"
+                    ),
+                    latency_ms=max(0, int(attempt.latency_ms)),
+                    ok=attempt.succeeded,
+                    error_category=""
+                    if attempt.succeeded
+                    else (attempt.error_category or fallback_error_category or "provider_error"),
+                )
+            )
+
+    def _build_request_from_legacy_args(
         self,
         *,
         model: str,
         contents: Any,
         config: Any,
         task_type: str,
+        max_output_tokens: int | None,
+    ) -> LLMRequest:
+        slot = self._model_slot_for_task_type(task_type)
+        messages = _coerce_contents_to_messages(contents)
+        temperature = (
+            float(getattr(config, "temperature", 0.0) or 0.0) if config is not None else 0.0
+        )
+        cfg_max_tokens = getattr(config, "max_output_tokens", None) if config is not None else None
+        effective_max_tokens = (
+            max_output_tokens if max_output_tokens is not None else cfg_max_tokens
+        )
+        system_instruction = (
+            str(getattr(config, "system_instruction", "") or "") if config is not None else ""
+        )
+        raw_schema = getattr(config, "response_schema", None) if config is not None else None
+        response_schema = dict(raw_schema) if isinstance(raw_schema, Mapping) else None
+        return LLMRequest(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_output_tokens=effective_max_tokens,
+            response_schema=response_schema,
+            system_instruction=system_instruction,
+            model_slot=slot,
+        )
+
+    async def _generate_content(
+        self,
+        request: LLMRequest | None = None,
+        *,
+        task_type: str,
         priority: BudgetPriority = BudgetPriority.BACKGROUND,
         max_output_tokens: int | None = None,
-    ) -> Any:
+        model: str = "",
+        contents: Any = None,
+        config: Any = None,
+    ) -> LLMResponse:
+        """经 ProviderRouter 执行一次逻辑生成请求，严格保证单 claim 预占/单次结算/全败释放。"""
+        effective_request = (
+            request
+            if request is not None
+            else self._build_request_from_legacy_args(
+                model=model,
+                contents=contents,
+                config=config,
+                task_type=task_type,
+                max_output_tokens=max_output_tokens,
+            )
+        )
         effective_max_output = (
             max_output_tokens
             if max_output_tokens is not None
-            else (getattr(config, "max_output_tokens", None) if config is not None else None)
+            else effective_request.max_output_tokens
         )
         budget_request = self.token_budget.build_request(
             task_type=task_type,
@@ -390,60 +580,65 @@ class GeminiLLM:
             raise TokenBudgetExceeded(decision)
 
         started = time.monotonic()
-        effective_model = model
-        if isinstance(self.provider, OpenAICompatProvider):
-            if task_type == "chat":
-                effective_model = self.settings.openai_compat_model
-            else:
-                effective_model = (
-                    self.settings.openai_compat_bg_model or self.settings.openai_compat_model
-                )
+        claim_settled = False
         try:
-            if isinstance(self.provider, OpenAICompatProvider):
-                response = await self.provider.generate_legacy(
-                    model=effective_model,
-                    contents=contents,
-                    config=config,
+            try:
+                routed = await self.router.route_generate(effective_request)
+            except RoutedProviderError as exc:
+                self._record_attempts(
+                    attempts=exc.attempts,
+                    task_type=task_type,
+                    fallback_model=effective_request.model,
+                    fallback_error_category=exc.category,
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
                 )
-            else:
-                response = await cast(GeminiProvider, self.provider).generate_native(
-                    model=effective_model,
-                    contents=cast(Any, contents),
-                    config=config,
+                raise
+            except Exception as exc:
+                self._record_attempts(
+                    attempts=(),
+                    task_type=task_type,
+                    fallback_model=effective_request.model,
+                    fallback_error_category=str(getattr(exc, "category", "") or type(exc).__name__),
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
                 )
-        except Exception as exc:
-            self.token_budget.release(decision.claim_id)
-            self._record_usage(
+                raise
+
+            self._record_attempts(
+                attempts=routed.attempts,
                 task_type=task_type,
-                model=effective_model,
-                latency_sec=max(0.0, time.monotonic() - started),
-                ok=False,
-                error_category=str(getattr(exc, "category", "") or type(exc).__name__),
+                fallback_model=routed.response.model or effective_request.model,
             )
-            raise
-        budget_usage = self._extract_budget_usage(response)
-        self.token_budget.settle(
-            decision.claim_id,
-            budget_usage,
-            reserved_tokens=decision.reserved_tokens,
-        )
-        self._record_usage(
-            task_type=task_type,
-            model=effective_model,
-            latency_sec=max(0.0, time.monotonic() - started),
-            response=response,
-            ok=True,
-        )
-        return response
+            budget_usage = self._extract_budget_usage(routed.response)
+            self.token_budget.settle(
+                decision.claim_id,
+                budget_usage,
+                reserved_tokens=decision.reserved_tokens,
+            )
+            claim_settled = True
+        finally:
+            if not claim_settled:
+                self.token_budget.release(decision.claim_id)
+
+        if routed.used_fallback:
+            logger.info(
+                "LLM 能力 %s 主通道失败后已由备用通道 %s(%s) 接管成功（已抑制主人私聊告警）",
+                routed.capability,
+                routed.response.provider,
+                routed.response.model,
+            )
+        return routed.response
 
     async def _embed_content(
         self,
+        texts: Sequence[str],
         *,
-        model: str,
-        contents: Any,
-        config: Any,
+        model: str = "",
+        output_dim: int = _DEFAULT_EMBED_DIM,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        model_slot: ModelSlot = ModelSlot.EMBEDDING,
         priority: BudgetPriority = BudgetPriority.BACKGROUND,
-    ) -> Any:
+    ) -> EmbeddingResponse:
+        """经 ProviderRouter 执行一次逻辑向量化请求，严格保证单 claim 预占/单次结算/全败释放。"""
         budget_request = self.token_budget.build_request(
             task_type="embed",
             priority=priority,
@@ -455,48 +650,58 @@ class GeminiLLM:
             raise TokenBudgetExceeded(decision)
 
         started = time.monotonic()
-        effective_model = model
-        if isinstance(self.provider, OpenAICompatProvider):
-            effective_model = (
-                self.settings.openai_compat_embedding_model or self.settings.openai_compat_model
-            )
+        claim_settled = False
         try:
-            if isinstance(self.provider, OpenAICompatProvider):
-                response = await self.provider.embed_legacy(
-                    model=effective_model,
-                    contents=contents,
-                    config=config,
+            try:
+                routed = await self.router.route_embed(
+                    texts,
+                    model=model,
+                    output_dim=output_dim,
+                    task_type=task_type,
+                    model_slot=model_slot,
                 )
-            else:
-                response = await cast(GeminiProvider, self.provider).embed_native(
-                    model=effective_model,
-                    contents=cast(Any, contents),
-                    config=config,
+            except RoutedProviderError as exc:
+                self._record_attempts(
+                    attempts=exc.attempts,
+                    task_type="interest",
+                    fallback_model=model,
+                    fallback_error_category=exc.category,
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
                 )
-        except Exception as exc:
-            self.token_budget.release(decision.claim_id)
-            self._record_usage(
+                raise
+            except Exception as exc:
+                self._record_attempts(
+                    attempts=(),
+                    task_type="interest",
+                    fallback_model=model,
+                    fallback_error_category=str(getattr(exc, "category", "") or type(exc).__name__),
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
+                )
+                raise
+
+            self._record_attempts(
+                attempts=routed.attempts,
                 task_type="interest",
-                model=effective_model,
-                latency_sec=max(0.0, time.monotonic() - started),
-                ok=False,
-                error_category=str(getattr(exc, "category", "") or type(exc).__name__),
+                fallback_model=routed.response.model or model,
             )
-            raise
-        budget_usage = self._extract_budget_usage(response)
-        self.token_budget.settle(
-            decision.claim_id,
-            budget_usage,
-            reserved_tokens=decision.reserved_tokens,
-        )
-        self._record_usage(
-            task_type="interest",
-            model=effective_model,
-            latency_sec=max(0.0, time.monotonic() - started),
-            response=response,
-            ok=True,
-        )
-        return response
+            budget_usage = self._extract_budget_usage(routed.response)
+            self.token_budget.settle(
+                decision.claim_id,
+                budget_usage,
+                reserved_tokens=decision.reserved_tokens,
+            )
+            claim_settled = True
+        finally:
+            if not claim_settled:
+                self.token_budget.release(decision.claim_id)
+
+        if routed.used_fallback:
+            logger.info(
+                "LLM 能力 embedding 主通道失败后已由备用通道 %s(%s) 接管成功（已抑制主人私聊告警）",
+                routed.response.provider,
+                routed.response.model,
+            )
+        return routed.response
 
     def _templates(self) -> PromptTemplateManager:
         if self.templates.file_path != self.settings.llm_prompts_path:
@@ -506,25 +711,25 @@ class GeminiLLM:
             )
         return self.templates
 
-    def _get_client(self) -> genai.Client:
-        key = self.settings.gemini_api_key
-        if not key:
-            raise RuntimeError("未配置 GEMINI_API_KEY，请先在根目录 .env 中填写。")
-        if self._client is None or self._client_api_key != key:
-            self._client = genai.Client(api_key=key)
-            self._client_api_key = key
-        return self._client
+    def _get_client(self) -> Any:
+        """非 SDK 委托钩子：默认转交 GeminiProvider 创建客户端，供既有单测安全 monkeypatch。"""
+        for candidate in (self.router.primary, self.router.fallback):
+            if candidate is None:
+                continue
+            default_getter = getattr(candidate, "get_default_client", None)
+            if callable(default_getter):
+                return default_getter()
+        raise RuntimeError("当前未启用 GeminiProvider，无法获取默认 Gemini 客户端。")
 
     async def aclose(self) -> None:
-        """幂等释放当前 Provider 的 HTTP 或 SDK 资源。"""
-
+        """幂等释放主备全部 Provider 的 HTTP 或 SDK 资源。"""
         if self._closed:
             return
         self._closed = True
-        await self.provider.aclose()
+        await self.router.aclose()
 
     @staticmethod
-    def _build_thinking_config(thinking_level: str) -> types.ThinkingConfig | None:
+    def _build_thinking_config(thinking_level: str) -> Any:
         return build_thinking_config(thinking_level)
 
     @staticmethod
@@ -532,17 +737,17 @@ class GeminiLLM:
         return apply_thinking_token_floor(max_tokens, thinking_level)
 
     @staticmethod
-    def _extract_text(response: types.GenerateContentResponse) -> str:
+    def _extract_text(response: Any) -> str:
         if isinstance(response, LLMResponse):
             return response.text
         return extract_text(response)
 
     @staticmethod
-    def _ensure_structured_response_completed(response: types.GenerateContentResponse) -> None:
+    def _ensure_structured_response_completed(response: Any) -> None:
         """Reject truncated structured output before attempting local JSON parsing."""
         if isinstance(response, LLMResponse):
             reason_name = response.finish_reason.upper()
-            if reason_name in {"LENGTH", "MAX_TOKENS"}:
+            if reason_name.endswith("MAX_TOKENS") or reason_name == "LENGTH":
                 raise ValueError("结构化输出因 MAX_TOKENS 截断")
             return
         for candidate in getattr(response, "candidates", None) or []:
@@ -554,7 +759,7 @@ class GeminiLLM:
                 raise ValueError("结构化输出因 MAX_TOKENS 截断")
 
     @staticmethod
-    def _extract_function_calls(response: types.GenerateContentResponse) -> list[ToolCallRequest]:
+    def _extract_function_calls(response: Any) -> list[ToolCallRequest]:
         if isinstance(response, LLMResponse):
             return [
                 ToolCallRequest(name=call.name, args=dict(call.arguments))
@@ -651,7 +856,7 @@ class GeminiLLM:
         is_question_mode: bool = False,
         system_instruction_override: str | Mapping[str, Any] = "",
         dynamic_tail_cue: str = "",
-        function_declarations: Sequence[types.FunctionDeclaration] = (),
+        function_declarations: Sequence[ToolDefinition | Any] = (),
         native_contents: Sequence[dict[str, Any]] | None = None,
         tool_executor: ToolExecutor | None = None,
         max_tool_rounds: int = 2,
@@ -694,25 +899,28 @@ class GeminiLLM:
             function_declarations=function_declarations,
             native_contents=native_contents,
         )
-        contents = prompt_data.contents
-        config_kwargs = prompt_data.config_kwargs
         chat_thinking_level = prompt_data.thinking_level
         call_priority = self._resolve_chat_priority(
             is_private=is_private,
             current_sender_is_owner=current_sender_is_owner,
             budget_priority=budget_priority,
         )
+        base_request = prompt_data.to_llm_request(
+            model="",
+            model_slot=ModelSlot.CHAT,
+            capability=ProviderCapability.CHAT,
+        )
+        messages: list[ProviderMessage] = list(base_request.messages)
 
         t0 = time.monotonic()
         try:
             response = await self._generate_content(
-                model=self.settings.gemini_model,
-                contents=cast(Any, contents),
-                config=types.GenerateContentConfig(**config_kwargs),
+                base_request,
                 task_type="chat",
                 priority=call_priority,
             )
             latency_sec = max(0.0, time.monotonic() - t0)
+            raw_calls: list[ToolCall] = list(response.tool_calls)
             tool_calls = self._extract_function_calls(response)
             reply = self._extract_text(response)
 
@@ -722,10 +930,15 @@ class GeminiLLM:
             max_rounds = max(0, min(MAX_TOOL_ROUNDS, int(max_tool_rounds)))
             deferred_action_seen = False
             while tool_executor is not None and tool_calls and rounds < max_rounds:
-                round_results: list[tuple[ToolCallRequest, dict[str, Any]]] = []
+                round_results: list[tuple[ToolCall, dict[str, Any]]] = []
                 deferred_action = False
                 failed_result = False
-                for call in tool_calls:
+                for idx, call in enumerate(tool_calls):
+                    orig_call = (
+                        raw_calls[idx]
+                        if idx < len(raw_calls)
+                        else ToolCall(name=call.name, arguments=dict(call.args))
+                    )
                     try:
                         result = await asyncio.wait_for(tool_executor(call), timeout=8.0)
                     except TimeoutError:
@@ -746,7 +959,7 @@ class GeminiLLM:
                     if result.get("_defer"):
                         deferred_action = True
                         break
-                    round_results.append((call, result))
+                    round_results.append((orig_call, result))
                 if deferred_action:
                     deferred_action_seen = True
                     break
@@ -757,29 +970,41 @@ class GeminiLLM:
                     )
                     break
 
-                model_content = getattr(getattr(response, "candidates", [None])[0], "content", None)
-                if model_content is not None and isinstance(contents, list):
-                    contents.append(model_content)
-                    contents.append(
-                        types.Content(
-                            role="user",
-                            parts=[
-                                types.Part.from_function_response(
-                                    name=call.name,
-                                    response=result,
-                                )
-                                for call, result in round_results
-                            ],
+                model_parts: list[ProviderPart] = []
+                if reply:
+                    model_parts.append(ProviderPart(kind="text", text=reply))
+                for orig_call, _ in round_results:
+                    model_parts.append(
+                        ProviderPart(
+                            kind="tool_call",
+                            name=orig_call.name,
+                            arguments=dict(orig_call.arguments),
+                            call_id=orig_call.call_id,
                         )
                     )
+                messages.append(ProviderMessage(role="model", parts=tuple(model_parts)))
+                messages.append(
+                    ProviderMessage(
+                        role="tool",
+                        parts=tuple(
+                            ProviderPart(
+                                kind="tool_result",
+                                name=orig_call.name,
+                                call_id=orig_call.call_id,
+                                response=result,
+                            )
+                            for orig_call, result in round_results
+                        ),
+                    )
+                )
+                next_request = replace(base_request, messages=tuple(messages))
                 response = await self._generate_content(
-                    model=self.settings.gemini_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(**config_kwargs),
+                    next_request,
                     task_type="chat",
                     priority=call_priority,
                 )
                 rounds += 1
+                raw_calls = list(response.tool_calls)
                 tool_calls = self._extract_function_calls(response)
                 reply = self._extract_text(response)
 
@@ -795,13 +1020,7 @@ class GeminiLLM:
                 tool_calls = []
                 reply = reply or tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
 
-            usage = getattr(response, "usage_metadata", None)
-            raw_thoughts = (
-                getattr(usage, "thoughts_token_count", None) if usage is not None else None
-            )
-            thinking_tokens = (
-                int(raw_thoughts) if isinstance(raw_thoughts, int) and raw_thoughts > 0 else None
-            )
+            thinking_tokens = response.thoughts_token_count
             if not reply and not tool_calls:
                 return ChatReplyResult(
                     text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name),
@@ -832,13 +1051,12 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation="对话回复",
-                model=self.settings.gemini_model,
+                model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
                 exc=exc,
                 session_id=session_id,
+                capability=ProviderCapability.CHAT.value,
             )
-            logger.error(
-                "调用 Gemini 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
-            )
+            logger.error("调用 LLM 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return ChatReplyResult(
                 text=tpl.render("reply_error_fallback", bot_name=self.settings.bot_name)
             )
@@ -853,28 +1071,29 @@ class GeminiLLM:
         if not images:
             return ""
         tpl = self._templates()
-        contents: list[types.Part | str] = [tpl.get("image_caption_prompt")]
+        parts: list[ProviderPart] = [
+            ProviderPart(kind="text", text=tpl.get("image_caption_prompt"))
+        ]
         for img in images:
-            contents.append(types.Part.from_bytes(data=img.data, mime_type=img.mime_type))
+            parts.append(ProviderPart(kind="image", data=img.data, mime_type=img.mime_type))
 
-        bg_model = self.settings.bg_model
+        # 25 字内后台静默识图固定使用 minimal 思考档，砍掉多余思考 Token 并提速
+        caption_thinking_level = "minimal"
+        request = LLMRequest(
+            model="",
+            messages=(ProviderMessage(role="user", parts=tuple(parts)),),
+            temperature=_TEMP_STRUCTURED,
+            thinking_level=caption_thinking_level,
+            max_output_tokens=self._apply_thinking_token_floor(
+                _CAPTION_MAX_OUTPUT_TOKENS,
+                caption_thinking_level,
+            ),
+            capability=ProviderCapability.VISION,
+            model_slot=ModelSlot.BACKGROUND,
+        )
         try:
-            # 25 字内后台静默识图固定使用 minimal 思考档，砍掉多余思考 Token 并提速
-            caption_thinking_level = "minimal"
-            cfg_kwargs: dict[str, Any] = {
-                "temperature": _TEMP_STRUCTURED,
-                "max_output_tokens": self._apply_thinking_token_floor(
-                    _CAPTION_MAX_OUTPUT_TOKENS,
-                    caption_thinking_level,
-                ),
-            }
-            thinking_cfg = self._build_thinking_config(caption_thinking_level)
-            if thinking_cfg is not None:
-                cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._generate_content(
-                model=bg_model,
-                contents=cast(Any, contents),
-                config=types.GenerateContentConfig(**cfg_kwargs),
+                request,
                 task_type="image_caption",
                 priority=BudgetPriority.BACKGROUND,
             )
@@ -891,9 +1110,10 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation="后台图片描述",
-                model=bg_model,
+                model=self._resolve_reported_model(exc, slot=ModelSlot.BACKGROUND),
                 exc=exc,
                 session_id=session_id,
+                capability=ProviderCapability.VISION.value,
             )
             logger.warning("后台图片描述生成失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return ""
@@ -931,25 +1151,25 @@ class GeminiLLM:
             current_sender_is_owner=current_sender_is_owner,
             budget_priority=budget_priority,
         )
+        bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
+        request = LLMRequest(
+            model="",
+            messages=(
+                ProviderMessage(role="user", parts=(ProviderPart(kind="text", text=prompt),)),
+            ),
+            system_instruction=self.settings.summary_prompt,
+            temperature=_TEMP_SUMMARY,
+            thinking_level=bg_thinking_level,
+            max_output_tokens=self._apply_thinking_token_floor(
+                _SUMMARY_MAX_OUTPUT_TOKENS,
+                bg_thinking_level,
+            ),
+            capability=ProviderCapability.CHAT,
+            model_slot=ModelSlot.SUMMARY,
+        )
         try:
-            bg_thinking_level = (
-                getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
-            )
-            cfg_kwargs: dict[str, Any] = {
-                "system_instruction": self.settings.summary_prompt,
-                "temperature": _TEMP_SUMMARY,
-                "max_output_tokens": self._apply_thinking_token_floor(
-                    _SUMMARY_MAX_OUTPUT_TOKENS,
-                    bg_thinking_level,
-                ),
-            }
-            thinking_cfg = self._build_thinking_config(bg_thinking_level)
-            if thinking_cfg is not None:
-                cfg_kwargs["thinking_config"] = thinking_cfg
             response = await self._generate_content(
-                model=self.settings.summary_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(**cfg_kwargs),
+                request,
                 task_type="summary",
                 priority=call_priority,
             )
@@ -968,12 +1188,13 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation="聊天记录总结",
-                model=self.settings.summary_model,
+                model=self._resolve_reported_model(exc, slot=ModelSlot.SUMMARY),
                 exc=exc,
                 session_id=session_id,
+                capability=ProviderCapability.CHAT.value,
             )
             logger.error(
-                "调用 Gemini 聊天总结接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
+                "调用 LLM 聊天总结接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
             )
             return tpl.render("summary_error_fallback", bot_name=self.settings.bot_name)
 
@@ -989,19 +1210,14 @@ class GeminiLLM:
             return []
         try:
             resp = await self._embed_content(
-                model=self.settings.gemini_embedding_model,
-                contents=cast(Any, list(texts)),
-                config=types.EmbedContentConfig(
-                    task_type=task_type,
-                    output_dimensionality=output_dim,
-                ),
+                list(texts),
+                model="",
+                output_dim=output_dim,
+                task_type=task_type,
+                model_slot=ModelSlot.EMBEDDING,
                 priority=BudgetPriority.BACKGROUND,
             )
-            if isinstance(resp, EmbeddingResponse):
-                vectors = [list(vector) for vector in resp.vectors]
-            else:
-                embeddings = getattr(resp, "embeddings", None) or []
-                vectors = [list(emb.values) for emb in embeddings if getattr(emb, "values", None)]
+            vectors = [list(vector) for vector in resp.vectors]
             return vectors if len(vectors) == len(texts) else None
         except TokenBudgetExceeded as exc:
             self.last_budget_decision = exc.decision
@@ -1015,11 +1231,12 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation="知识库向量化(Embedding)",
-                model=self.settings.gemini_embedding_model,
+                model=self._resolve_reported_model(exc, slot=ModelSlot.EMBEDDING),
                 exc=exc,
+                capability=ProviderCapability.EMBEDDING.value,
             )
             logger.warning(
-                "调用 Gemini Embedding 失败，回退关键词检索 [%s] %s: %s",
+                "调用 LLM Embedding 失败，回退关键词检索 [%s] %s: %s",
                 ev.error_id,
                 ev.category,
                 ev.summary,
@@ -1056,7 +1273,6 @@ class GeminiLLM:
             temperature=_TEMP_STRUCTURED,
             max_output_tokens=_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS,
             thinking_level=getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium",
-            model_override=self.settings.bg_model,
             session_id=session_id,
         )
         if data is None:
@@ -1074,9 +1290,11 @@ class GeminiLLM:
         except (KeyError, TypeError, ValueError) as exc:
             ev = self._report_error(
                 operation="群友性格与关系提炼本地校验",
-                model=self.settings.bg_model,
+                model=self._resolve_primary_model(ModelSlot.BACKGROUND),
                 exc=exc,
                 session_id=session_id,
+                provider=self.router.primary_name,
+                capability=ProviderCapability.BACKGROUND_STRUCTURED.value,
             )
             logger.warning("群友提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return None
@@ -1118,7 +1336,6 @@ class GeminiLLM:
             temperature=_TEMP_STRUCTURED,
             max_output_tokens=_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
             thinking_level=getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium",
-            model_override=self.settings.bg_model,
             session_id=session_id,
         )
         if data is None:
@@ -1130,9 +1347,11 @@ class GeminiLLM:
         except (KeyError, TypeError, ValueError) as exc:
             ev = self._report_error(
                 operation="主人深层记忆提炼本地校验",
-                model=self.settings.bg_model,
+                model=self._resolve_primary_model(ModelSlot.BACKGROUND),
                 exc=exc,
                 session_id=session_id,
+                provider=self.router.primary_name,
+                capability=ProviderCapability.BACKGROUND_STRUCTURED.value,
             )
             logger.warning(
                 "主人记忆提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
@@ -1149,7 +1368,7 @@ class GeminiLLM:
         current_sender_is_owner: bool = False,
         budget_priority: BudgetPriority | None = None,
     ) -> str:
-        """使用 Gemini 原生 Google Search 联网搜索通用信息、热点或热梗。"""
+        """通过具备 web_search 能力的 Provider 执行联网搜索通用信息、热点或热梗。"""
         tpl = self._templates()
         sections = [f"【当前时间】\n{format_current_time()}"]
         if speaker_card:
@@ -1168,24 +1387,29 @@ class GeminiLLM:
             current_sender_is_owner=current_sender_is_owner,
             budget_priority=budget_priority,
         )
-        try:
-            chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
-            cfg_kwargs: dict[str, Any] = {
-                "system_instruction": self.settings.system_prompt,
-                "temperature": _TEMP_ONLINE_LOOKUP,
-                "max_output_tokens": self._apply_thinking_token_floor(
-                    _ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
-                    chat_thinking_level,
+        chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
+        request = LLMRequest(
+            model="",
+            messages=(
+                ProviderMessage(
+                    role="user",
+                    parts=(ProviderPart(kind="text", text="\n\n".join(sections)),),
                 ),
-                "tools": [types.Tool(google_search=types.GoogleSearch())],
-            }
-            thinking_cfg = self._build_thinking_config(chat_thinking_level)
-            if thinking_cfg is not None:
-                cfg_kwargs["thinking_config"] = thinking_cfg
+            ),
+            system_instruction=self.settings.system_prompt,
+            temperature=_TEMP_ONLINE_LOOKUP,
+            thinking_level=chat_thinking_level,
+            max_output_tokens=self._apply_thinking_token_floor(
+                _ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
+                chat_thinking_level,
+            ),
+            use_web_search=True,
+            capability=ProviderCapability.WEB_SEARCH,
+            model_slot=ModelSlot.CHAT,
+        )
+        try:
             response = await self._generate_content(
-                model=self.settings.gemini_model,
-                contents="\n\n".join(sections),
-                config=types.GenerateContentConfig(**cfg_kwargs),
+                request,
                 task_type="chat",
                 priority=call_priority,
             )
@@ -1206,9 +1430,10 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation=f"联网搜索({query[:24]})",
-                model=self.settings.gemini_model,
+                model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
                 exc=exc,
                 session_id=session_id,
+                capability=ProviderCapability.WEB_SEARCH.value,
             )
             logger.error("联网搜索失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
             return tpl.render("online_lookup_error", query=query, bot_name=self.settings.bot_name)
@@ -1227,43 +1452,52 @@ class GeminiLLM:
         session_id: str = "",
         budget_priority: BudgetPriority = BudgetPriority.BACKGROUND,
     ) -> Any:
-        """通用后台原生 Structured Outputs 调用（默认使用 bg_model，支持 model_override 与多模态图片）。"""
-        model_id = (model_override or "").strip() or self.settings.bg_model
+        """通用后台原生 Structured Outputs 调用（按槽位解析模型，支持多模态图片与故障切换）。"""
+        slot = self._model_slot_for_operation(operation)
+        raw_override = (model_override or "").strip()
+        gemini_slot_defaults = {
+            self.settings.gemini_model,
+            self.settings.bg_model,
+            self.settings.reflection_model,
+            self.settings.summary_model,
+        }
+        if raw_override and (
+            self.router.primary_name == "gemini" or raw_override not in gemini_slot_defaults
+        ):
+            explicit_model = raw_override
+        else:
+            explicit_model = ""
         temp = self.settings.gemini_bg_temperature if temperature is None else float(temperature)
         effective_level = (
             (thinking_level or "").strip().lower()
             or getattr(self.settings, "gemini_bg_thinking_level", "medium")
             or "medium"
         )
-        config_kwargs: dict[str, Any] = {
-            "temperature": temp,
-            "max_output_tokens": self._apply_thinking_token_floor(
-                max_output_tokens, effective_level
-            ),
-            "response_mime_type": "application/json",
-            "response_schema": response_schema,
-        }
-        thinking_cfg = self._build_thinking_config(effective_level)
-        if thinking_cfg is not None:
-            config_kwargs["thinking_config"] = thinking_cfg
+        parts: list[ProviderPart] = [ProviderPart(kind="text", text=prompt)]
+        for img in images:
+            parts.append(ProviderPart(kind="image", data=img.data, mime_type=img.mime_type))
 
-        contents: Any = prompt
-        if images:
-            contents = [
-                prompt,
-                *(types.Part.from_bytes(data=img.data, mime_type=img.mime_type) for img in images),
-            ]
+        request = LLMRequest(
+            model=explicit_model,
+            messages=(ProviderMessage(role="user", parts=tuple(parts)),),
+            temperature=temp,
+            thinking_level=effective_level,
+            max_output_tokens=self._apply_thinking_token_floor(max_output_tokens, effective_level),
+            response_schema=response_schema,
+            capability=ProviderCapability.BACKGROUND_STRUCTURED,
+            model_slot=slot,
+        )
 
         call_priority = BudgetPriority(budget_priority)
         try:
             response = await self._generate_content(
-                model=model_id,
-                contents=contents,
-                config=types.GenerateContentConfig(**config_kwargs),
+                request,
                 task_type=self._task_type_for_operation(operation),
                 priority=call_priority,
             )
             self._ensure_structured_response_completed(response)
+            if response.raw_json is not None:
+                return response.raw_json
             raw = self._extract_text(response)
             if not raw:
                 raise ValueError("结构化输出为空")
@@ -1281,9 +1515,14 @@ class GeminiLLM:
         except Exception as exc:
             ev = self._report_error(
                 operation=operation,
-                model=model_id,
+                model=self._resolve_reported_model(
+                    exc,
+                    slot=slot,
+                    explicit_model=explicit_model,
+                ),
                 exc=exc,
                 session_id=session_id,
+                capability=ProviderCapability.BACKGROUND_STRUCTURED.value,
             )
             logger.warning("%s失败 [%s] %s: %s", operation, ev.error_id, ev.category, ev.summary)
             return None

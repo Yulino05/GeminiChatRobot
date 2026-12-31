@@ -13,6 +13,16 @@ import tests  # noqa: F401
 from core.config import Settings
 from core.llm import GeminiLLM
 from core.llm_error_reporter import LLMErrorReporter
+from core.llm_providers import (
+    EmbeddingResponse,
+    LLMRequest,
+    LLMResponse,
+    ModelSlot,
+    ProviderCapabilities,
+    ProviderCapability,
+    ProviderError,
+    ProviderRouter,
+)
 from core.memory import MemoryStore, StoredMessage
 from core.owner_memory import OwnerMemoryService
 from core.profile_growth import ProfileGrowthService
@@ -198,6 +208,125 @@ class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
                 result = await profile.grow_session(profile_sid)
                 self.assertEqual(result, (0, 0, 0))
                 self.assertEqual(store.get_last_growth_msg_id(profile_sid), 0)
+            finally:
+                store.close()
+
+    async def test_structured_json_failover_succeeds_and_double_schema_failure_returns_none(
+        self,
+    ) -> None:
+        class _StructuredStub:
+            def __init__(self, name: str, model: str, outcomes: list[Any]) -> None:
+                self._name = name
+                self._model = model
+                self._outcomes = list(outcomes)
+                self._caps = ProviderCapabilities(
+                    supports_chat=True,
+                    supports_structured_schema=True,
+                    supports_vision=True,
+                    supports_tools=True,
+                    supports_embeddings=True,
+                )
+
+            @property
+            def name(self) -> str:
+                return self._name
+
+            @property
+            def capabilities(self) -> ProviderCapabilities:
+                return self._caps
+
+            def resolve_model(
+                self, slot: ModelSlot | str = ModelSlot.BACKGROUND, *, explicit_model: str = ""
+            ) -> str:
+                del slot
+                return explicit_model or self._model
+
+            async def generate(self, request: LLMRequest) -> LLMResponse:
+                del request
+                outcome = self._outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            async def embed(
+                self,
+                texts: Any,
+                *,
+                model: str = "",
+                output_dim: int = 768,
+                task_type: str = "RETRIEVAL_DOCUMENT",
+                model_slot: ModelSlot | str = ModelSlot.EMBEDDING,
+            ) -> EmbeddingResponse:
+                del texts, model, output_dim, task_type, model_slot
+                raise NotImplementedError
+
+            async def aclose(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = root / ".env"
+            env.write_text("GEMINI_API_KEY=test-key\n", encoding="utf-8")
+            settings = Settings(env_path=env, logs_dir=root / "logs")
+            store = MemoryStore(root / "budget.db")
+            try:
+                primary = _StructuredStub(
+                    "gemini",
+                    "gemini-bg",
+                    [
+                        ProviderError(
+                            "invalid_json_response",
+                            "bad json",
+                            provider="gemini",
+                            model="gemini-bg",
+                            capability=ProviderCapability.BACKGROUND_STRUCTURED,
+                        ),
+                        ProviderError(
+                            "schema_validation",
+                            "bad schema",
+                            provider="gemini",
+                            model="gemini-bg",
+                            capability=ProviderCapability.BACKGROUND_STRUCTURED,
+                        ),
+                    ],
+                )
+                fallback = _StructuredStub(
+                    "openai_compat",
+                    "compat-bg",
+                    [
+                        LLMResponse(
+                            text='{"ok": true}',
+                            raw_json={"ok": True},
+                            usage={"prompt_token_count": 10, "candidates_token_count": 4},
+                            provider="openai_compat",
+                            model="compat-bg",
+                        ),
+                        ProviderError(
+                            "schema_validation",
+                            "fallback bad schema",
+                            provider="openai_compat",
+                            model="compat-bg",
+                            capability=ProviderCapability.BACKGROUND_STRUCTURED,
+                        ),
+                    ],
+                )
+                router = ProviderRouter(primary=primary, fallback=fallback, failure_threshold=5)
+                llm = GeminiLLM(settings, budget_store=store.token_budget, router=router)
+                schema = {
+                    "type": "OBJECT",
+                    "properties": {"ok": {"type": "BOOLEAN"}},
+                    "required": ["ok"],
+                }
+
+                ok_data = await llm.generate_structured_json(
+                    prompt="test", response_schema=schema, operation="兴趣演化"
+                )
+                self.assertEqual(ok_data, {"ok": True})
+
+                fail_data = await llm.generate_structured_json(
+                    prompt="test", response_schema=schema, operation="兴趣演化"
+                )
+                self.assertIsNone(fail_data)
             finally:
                 store.close()
 

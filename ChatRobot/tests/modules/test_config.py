@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import fields
 from pathlib import Path
 
 import tests  # noqa: F401
@@ -206,7 +207,7 @@ class TestConfigHotReload(unittest.TestCase):
                     asyncio.run(brain.shutdown())
                 clear_readonly_tree(root)
 
-    def test_telemetry_and_d2_hot_comment_config_defaults_clamping_and_hot_reload(self) -> None:
+    def test_telemetry_config_defaults_clamping_and_hot_reload(self) -> None:
         import asyncio
 
         from core.brain import BotBrain
@@ -221,8 +222,6 @@ class TestConfigHotReload(unittest.TestCase):
         example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
         self.assertIn("ENABLE_INTERACTION_TELEMETRY=false", example)
         self.assertIn("TELEMETRY_TTL_DAYS=14", example)
-        self.assertIn("ENABLE_BILI_HOT_COMMENT_COLLECTION=false", example)
-        self.assertIn("BILI_HOT_COMMENT_TTL_DAYS=30", example)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -230,55 +229,43 @@ class TestConfigHotReload(unittest.TestCase):
             env.write_text("", encoding="utf-8")
             cfg = Settings(env_path=env, runtime_dir=root / "runtime")
 
-            # 1) 默认最保守关闭，TTL 默认 14 / 30
+            # 1) 默认最保守关闭，TTL 默认 14；TelemetryConfig 仅保留遥测字段
             self.assertFalse(cfg.enable_interaction_telemetry)
             self.assertEqual(cfg.telemetry_ttl_days, 14)
-            self.assertFalse(cfg.enable_bili_hot_comment_collection)
-            self.assertEqual(cfg.bili_hot_comment_ttl_days, 30)
             self.assertIsInstance(cfg.telemetry_config, TelemetryConfig)
+            self.assertEqual(
+                {f.name for f in fields(TelemetryConfig)},
+                {"enable_interaction_telemetry", "telemetry_ttl_days"},
+            )
+            self.assertFalse(any("hot_comment" in f.name for f in fields(PlatformConfig)))
             self.assertEqual(
                 cfg.telemetry_config,
                 TelemetryConfig(
                     enable_interaction_telemetry=False,
                     telemetry_ttl_days=14,
-                    enable_bili_hot_comment_collection=False,
-                    bili_hot_comment_ttl_days=30,
                 ),
             )
 
-            # 2) 上下界越界钳制：TELEMETRY_TTL_DAYS in [1, 90]，BILI_HOT_COMMENT_TTL_DAYS in [1, 180]
+            # 2) 上下界越界钳制：TELEMETRY_TTL_DAYS in [1, 90]
             time.sleep(0.05)
             env.write_text(
-                "ENABLE_INTERACTION_TELEMETRY=true\n"
-                "TELEMETRY_TTL_DAYS=999\n"
-                "ENABLE_BILI_HOT_COMMENT_COLLECTION=true\n"
-                "BILI_HOT_COMMENT_TTL_DAYS=-5\n",
+                "ENABLE_INTERACTION_TELEMETRY=true\nTELEMETRY_TTL_DAYS=999\n",
                 encoding="utf-8",
             )
             self.assertTrue(cfg.reload_if_changed())
             self.assertTrue(cfg.enable_interaction_telemetry)
             self.assertEqual(cfg.telemetry_ttl_days, 90)
-            self.assertTrue(cfg.enable_bili_hot_comment_collection)
-            self.assertEqual(cfg.bili_hot_comment_ttl_days, 1)
 
             time.sleep(0.05)
-            env.write_text(
-                "TELEMETRY_TTL_DAYS=0\nBILI_HOT_COMMENT_TTL_DAYS=365\n",
-                encoding="utf-8",
-            )
+            env.write_text("TELEMETRY_TTL_DAYS=0\n", encoding="utf-8")
             self.assertTrue(cfg.reload_if_changed())
             self.assertEqual(cfg.telemetry_ttl_days, 1)
-            self.assertEqual(cfg.bili_hot_comment_ttl_days, 180)
 
             # 非法非数字值回退保留当前有效值
             time.sleep(0.05)
-            env.write_text(
-                "TELEMETRY_TTL_DAYS=not_an_int\nBILI_HOT_COMMENT_TTL_DAYS=bad_val\n",
-                encoding="utf-8",
-            )
+            env.write_text("TELEMETRY_TTL_DAYS=not_an_int\n", encoding="utf-8")
             self.assertTrue(cfg.reload_if_changed())
             self.assertEqual(cfg.telemetry_ttl_days, 1)
-            self.assertEqual(cfg.bili_hot_comment_ttl_days, 180)
 
             # 3) BotBrain 挂载与 _sync_reloaded_config 热同步，且默认关闭零创建 runtime 子目录
             env.write_text("", encoding="utf-8")
@@ -302,28 +289,134 @@ class TestConfigHotReload(unittest.TestCase):
                 )
                 brain = BotBrain(brain_cfg)
                 self.assertFalse(brain.telemetry_writer.enabled)
-                self.assertFalse(brain.bili_hot_comment_collector.enabled)
                 self.assertFalse((brain_runtime / "telemetry").exists())
                 self.assertFalse((brain_runtime / "datasets").exists())
 
                 time.sleep(0.05)
                 env.write_text(
-                    "ENABLE_INTERACTION_TELEMETRY=true\n"
-                    "TELEMETRY_TTL_DAYS=21\n"
-                    "ENABLE_BILI_HOT_COMMENT_COLLECTION=true\n"
-                    "BILI_HOT_COMMENT_TTL_DAYS=45\n",
+                    "ENABLE_INTERACTION_TELEMETRY=true\nTELEMETRY_TTL_DAYS=21\n",
                     encoding="utf-8",
                 )
                 self.assertTrue(brain_cfg.reload_if_changed())
                 brain._sync_reloaded_config()
                 self.assertTrue(brain.telemetry_writer.enabled)
                 self.assertEqual(brain.telemetry_writer.ttl_days, 21)
-                self.assertTrue(brain.bili_hot_comment_collector.enabled)
-                self.assertEqual(brain.bili_hot_comment_collector.ttl_days, 45)
             finally:
                 if brain is not None:
                     asyncio.run(brain.shutdown())
                 clear_readonly_tree(root)
+
+    def test_llm_failover_config_defaults_validation_bounds_and_startup_only(self) -> None:
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("LLM_FALLBACK_PROVIDER=", example)
+        self.assertIn("LLM_FAILOVER_COOLDOWN_SECONDS=60", example)
+        self.assertIn("LLM_FAILOVER_FAILURE_THRESHOLD=2", example)
+
+        with tempfile.TemporaryDirectory() as td:
+            env = Path(td) / ".env"
+
+            # 1) 默认值：显式备用留空关闭，冷却 60s，阈值 2
+            env.write_text("", encoding="utf-8")
+            default_cfg = Settings(env_path=env)
+            self.assertEqual(default_cfg.llm_fallback_provider, "")
+            self.assertEqual(default_cfg.llm_failover_cooldown_seconds, 60)
+            self.assertEqual(default_cfg.llm_failover_failure_threshold, 2)
+            self.assertEqual(default_cfg.llm_config.fallback_provider, "")
+            self.assertEqual(default_cfg.llm_config.failover_cooldown_seconds, 60)
+            self.assertEqual(default_cfg.llm_config.failover_failure_threshold, 2)
+
+            # 2) 合法主备配置（gemini -> openai_compat）与边界值（5/3600、1/5）
+            env.write_text(
+                "LLM_PROVIDER=gemini\n"
+                "GEMINI_API_KEY=valid-gemini-key\n"
+                "LLM_FALLBACK_PROVIDER=openai_compat\n"
+                "OPENAI_COMPAT_BASE_URL=http://127.0.0.1:8000/v1\n"
+                "OPENAI_COMPAT_MODEL=compat-chat\n"
+                "LLM_FAILOVER_COOLDOWN_SECONDS=5\n"
+                "LLM_FAILOVER_FAILURE_THRESHOLD=1\n",
+                encoding="utf-8",
+            )
+            cfg_min = Settings(env_path=env)
+            self.assertEqual(cfg_min.llm_fallback_provider, "openai_compat")
+            self.assertEqual(cfg_min.llm_failover_cooldown_seconds, 5)
+            self.assertEqual(cfg_min.llm_failover_failure_threshold, 1)
+            self.assertEqual(cfg_min.llm_config.fallback_provider, "openai_compat")
+
+            # 非热重载验证：运行期修改 .env 不应改变启动期故障切换配置
+            time.sleep(0.03)
+            env.write_text(
+                "LLM_FALLBACK_PROVIDER=\n"
+                "LLM_FAILOVER_COOLDOWN_SECONDS=300\n"
+                "LLM_FAILOVER_FAILURE_THRESHOLD=5\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(cfg_min.reload_if_changed())
+            self.assertEqual(cfg_min.llm_fallback_provider, "openai_compat")
+            self.assertEqual(cfg_min.llm_failover_cooldown_seconds, 5)
+            self.assertEqual(cfg_min.llm_failover_failure_threshold, 1)
+
+            # 反向合法主备配置（openai_compat -> gemini）+ 上界值 3600 / 5
+            env.write_text(
+                "LLM_PROVIDER=openai_compat\n"
+                "OPENAI_COMPAT_BASE_URL=http://127.0.0.1:8000/v1\n"
+                "OPENAI_COMPAT_MODEL=compat-chat\n"
+                "LLM_FALLBACK_PROVIDER=gemini\n"
+                "GEMINI_API_KEY=valid-gemini-key\n"
+                "LLM_FAILOVER_COOLDOWN_SECONDS=3600\n"
+                "LLM_FAILOVER_FAILURE_THRESHOLD=5\n",
+                encoding="utf-8",
+            )
+            cfg_max = Settings(env_path=env)
+            self.assertEqual(cfg_max.llm_fallback_provider, "gemini")
+            self.assertEqual(cfg_max.llm_failover_cooldown_seconds, 3600)
+            self.assertEqual(cfg_max.llm_failover_failure_threshold, 5)
+
+            # 3) fail-fast 拒绝：无效 Provider 名
+            env.write_text("LLM_FALLBACK_PROVIDER=unknown_vendor\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                Settings(env_path=env)
+
+            # 4) fail-fast 拒绝：备用与主 Provider 相同
+            env.write_text(
+                "LLM_PROVIDER=gemini\nGEMINI_API_KEY=k\nLLM_FALLBACK_PROVIDER=gemini\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                Settings(env_path=env)
+
+            env.write_text(
+                "LLM_PROVIDER=openai_compat\n"
+                "OPENAI_COMPAT_BASE_URL=http://127.0.0.1:8000/v1\n"
+                "OPENAI_COMPAT_MODEL=m\n"
+                "LLM_FALLBACK_PROVIDER=openai_compat\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                Settings(env_path=env)
+
+            # 5) fail-fast 拒绝：备用 Provider 必填配置缺失
+            for bad_env in (
+                "LLM_PROVIDER=gemini\nLLM_FALLBACK_PROVIDER=openai_compat\nOPENAI_COMPAT_MODEL=m\n",
+                "LLM_PROVIDER=gemini\nLLM_FALLBACK_PROVIDER=openai_compat\nOPENAI_COMPAT_BASE_URL=http://x\n",
+                "LLM_PROVIDER=openai_compat\nOPENAI_COMPAT_BASE_URL=http://x\nOPENAI_COMPAT_MODEL=m\nLLM_FALLBACK_PROVIDER=gemini\n",
+                "LLM_PROVIDER=openai_compat\nOPENAI_COMPAT_BASE_URL=http://x\nOPENAI_COMPAT_MODEL=m\nLLM_FALLBACK_PROVIDER=gemini\nGEMINI_API_KEY=your_gemini_api_key_here\n",
+            ):
+                env.write_text(bad_env, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    Settings(env_path=env)
+
+            # 6) fail-fast 拒绝：冷却秒数与失败阈值越界或非整数
+            for bad_bound in (
+                "LLM_FAILOVER_COOLDOWN_SECONDS=4\n",
+                "LLM_FAILOVER_COOLDOWN_SECONDS=3601\n",
+                "LLM_FAILOVER_COOLDOWN_SECONDS=not_int\n",
+                "LLM_FAILOVER_FAILURE_THRESHOLD=0\n",
+                "LLM_FAILOVER_FAILURE_THRESHOLD=6\n",
+                "LLM_FAILOVER_FAILURE_THRESHOLD=abc\n",
+            ):
+                env.write_text(bad_bound, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    Settings(env_path=env)
 
     def test_startup_grace_config_defaults_clamping_and_hot_reload(self) -> None:
         env_example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(

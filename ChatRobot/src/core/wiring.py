@@ -11,9 +11,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 from actions import (
     ActionRegistry,
@@ -40,7 +39,6 @@ class SkillWiringDeps:
     memory: MemoryStore
     stickers: StickerManager
     video_source_client: VideoSourceClient | None = None
-    comment_collector: Callable[[str, Sequence[Any]], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -66,7 +64,6 @@ def build_default_skill_registry(
     memory: MemoryStore,
     stickers: StickerManager,
     video_source_client: VideoSourceClient | None = None,
-    comment_collector: Callable[[str, Sequence[Any]], Any] | None = None,
 ) -> SkillRegistry:
     """按默认策略装配跨平台领域技能注册表（攻略 RAG + 公开视频阅读）。"""
     registry = SkillRegistry()
@@ -78,15 +75,14 @@ def build_default_skill_registry(
             stickers=stickers,
         )
     )
-    video_kwargs: dict[str, Any] = {
-        "cfg": cfg,
-        "llm": llm,
-        "memory": memory,
-        "client": video_source_client,
-    }
-    if comment_collector is not None:
-        video_kwargs["comment_collector"] = comment_collector
-    registry.register(VideoWatcherSkill(**video_kwargs))
+    registry.register(
+        VideoWatcherSkill(
+            cfg=cfg,
+            llm=llm,
+            memory=memory,
+            client=video_source_client,
+        )
+    )
     return registry
 
 
@@ -136,7 +132,6 @@ def default_skill_registry_factory(deps: SkillWiringDeps) -> SkillRegistry:
         memory=deps.memory,
         stickers=deps.stickers,
         video_source_client=deps.video_source_client,
-        comment_collector=deps.comment_collector,
     )
 
 

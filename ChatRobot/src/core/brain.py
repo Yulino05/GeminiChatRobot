@@ -75,7 +75,7 @@ from core.protocol import ChannelAdapter, IncomingMessage
 from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
 from core.runtime_context import RuntimeContext
 from core.simulation import GlobalAttentionTracker
-from core.telemetry import BiliHotCommentCollector, TelemetryWriter
+from core.telemetry import TelemetryWriter
 from core.trigger_policy import TriggerPolicy
 from core.wiring import (
     ActionRegistryFactory,
@@ -217,11 +217,6 @@ class BotBrain:
             enabled=cfg.enable_interaction_telemetry,
             ttl_days=cfg.telemetry_ttl_days,
         )
-        self.bili_hot_comment_collector = BiliHotCommentCollector(
-            cfg.runtime_dir / "datasets",
-            enabled=cfg.enable_bili_hot_comment_collection,
-            ttl_days=cfg.bili_hot_comment_ttl_days,
-        )
 
         # 组合根注入或默认工厂装配领域技能与互动工具（仅经 core.wiring，不重复构造核心单实例）
         if skill_registry is not None:
@@ -235,7 +230,6 @@ class BotBrain:
                     memory=self.memory,
                     stickers=self.stickers,
                     video_source_client=video_source_client,
-                    comment_collector=self.bili_hot_comment_collector.collect,
                 )
             )
         sc_skill = self.skills.get_skill(StarCitizenGuideSkill.name)
@@ -614,10 +608,6 @@ class BotBrain:
         self.telemetry_writer.update_config(
             enabled=self.cfg.enable_interaction_telemetry,
             ttl_days=self.cfg.telemetry_ttl_days,
-        )
-        self.bili_hot_comment_collector.update_config(
-            enabled=self.cfg.enable_bili_hot_comment_collection,
-            ttl_days=self.cfg.bili_hot_comment_ttl_days,
         )
         if self.cfg.enable_satiety and "feed_bot_ai" not in self.actions.list_tool_names():
             self.actions.register(

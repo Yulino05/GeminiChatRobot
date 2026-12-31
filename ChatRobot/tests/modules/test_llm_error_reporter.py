@@ -16,12 +16,24 @@ import tests  # noqa: F401
 from adapters.qq import build_qq_adapter
 from core.brain import BotBrain
 from core.config import Settings
+from core.llm import GeminiLLM
 from core.llm_error_reporter import (
     LLMErrorEvent,
     LLMErrorReporter,
     classify_llm_error,
     sanitize_error_text,
 )
+from core.llm_providers import (
+    EmbeddingResponse,
+    LLMRequest,
+    LLMResponse,
+    ModelSlot,
+    ProviderCapabilities,
+    ProviderCapability,
+    ProviderError,
+    ProviderRouter,
+)
+from core.memory import MemoryStore
 from tests.support import (
     FIXTURE_INSTANCE_ID,
     FIXTURE_PERSONAS_DIR,
@@ -298,6 +310,255 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                     if brain is not None:
                         await brain.shutdown()
                     clear_readonly_tree(tmp)
+
+    async def test_dedup_key_isolates_provider_and_capability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            notified: list[LLMErrorEvent] = []
+
+            async def _on_notify(ev: LLMErrorEvent) -> bool:
+                notified.append(ev)
+                return True
+
+            reporter = LLMErrorReporter(
+                logs_dir=logs_dir,
+                is_notify_enabled=lambda: True,
+                get_notify_cooldown=lambda: 120.0,
+                notify_callback=_on_notify,
+            )
+
+            err1 = ProviderError(
+                "server_error", "upstream down", provider="gemini", capability="chat"
+            )
+            err2 = ProviderError(
+                "server_error", "upstream down", provider="gemini", capability="chat"
+            )
+            err_other_provider = ProviderError(
+                "server_error", "upstream down", provider="openai_compat", capability="chat"
+            )
+            err_other_cap = ProviderError(
+                "server_error", "upstream down", provider="gemini", capability="embedding"
+            )
+
+            reporter.report_error(operation="对话回复", model="gemini-m", exc=err1)
+            # 相同 (provider, capability, operation, category) 在冷却期内合并抑制
+            reporter.report_error(operation="对话回复", model="gemini-m", exc=err2)
+            # 不同 provider 独立桶 -> 立即告警
+            reporter.report_error(operation="对话回复", model="compat-m", exc=err_other_provider)
+            # 不同 capability 独立桶 -> 立即告警
+            reporter.report_error(operation="对话回复", model="gemini-emb", exc=err_other_cap)
+
+            await reporter.flush_pending_notifications()
+            self.assertEqual(len(notified), 3)
+            self.assertEqual(
+                [(ev.provider, ev.capability) for ev in notified],
+                [
+                    ("gemini", "chat"),
+                    ("openai_compat", "chat"),
+                    ("gemini", "embedding"),
+                ],
+            )
+
+    async def test_failover_success_suppresses_owner_dm_and_total_failure_emits_single_sanitized_alert(
+        self,
+    ) -> None:
+        class _SwitchProvider:
+            def __init__(
+                self,
+                name: str,
+                *,
+                model: str,
+                fail_exc: BaseException | None = None,
+                reply: str = "ok",
+            ) -> None:
+                self._name = name
+                self._model = model
+                self._fail_exc = fail_exc
+                self._reply = reply
+                self._caps = ProviderCapabilities(
+                    supports_chat=True,
+                    supports_web_search=True,
+                    supports_vision=True,
+                    supports_structured_schema=True,
+                    supports_tools=True,
+                    supports_embeddings=True,
+                    supports_thinking=True,
+                    supports_prefix_cache=True,
+                )
+
+            @property
+            def name(self) -> str:
+                return self._name
+
+            @property
+            def capabilities(self) -> ProviderCapabilities:
+                return self._caps
+
+            def resolve_model(
+                self, slot: ModelSlot | str = ModelSlot.CHAT, *, explicit_model: str = ""
+            ) -> str:
+                del slot
+                return explicit_model or self._model
+
+            async def generate(self, request: LLMRequest) -> LLMResponse:
+                del request
+                if self._fail_exc is not None:
+                    raise self._fail_exc
+                return LLMResponse(
+                    text=self._reply,
+                    usage={"prompt_token_count": 10, "candidates_token_count": 5},
+                    provider=self._name,
+                    model=self._model,
+                )
+
+            async def embed(
+                self,
+                texts: Any,
+                *,
+                model: str = "",
+                output_dim: int = 768,
+                task_type: str = "RETRIEVAL_DOCUMENT",
+                model_slot: ModelSlot | str = ModelSlot.EMBEDDING,
+            ) -> EmbeddingResponse:
+                del texts, model, output_dim, task_type, model_slot
+                raise NotImplementedError
+
+            async def aclose(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            logs_dir = root / "logs"
+            env = root / ".env"
+            env.write_text(
+                "GEMINI_API_KEY=AIzaSyPrimarySecretKey1234567890\n"
+                "OPENAI_COMPAT_API_KEY=sk-FallbackSecretKey9876543210\n",
+                encoding="utf-8",
+            )
+            settings = Settings(env_path=env, logs_dir=logs_dir)
+            store = MemoryStore(root / "budget.db")
+            try:
+                notified: list[LLMErrorEvent] = []
+
+                async def _on_notify(ev: LLMErrorEvent) -> bool:
+                    notified.append(ev)
+                    return True
+
+                reporter = LLMErrorReporter(
+                    logs_dir=logs_dir,
+                    get_api_key=lambda: settings.gemini_api_key,
+                    get_extra_secrets=lambda: (settings.openai_compat_api_key,),
+                    is_notify_enabled=lambda: True,
+                    get_notify_cooldown=lambda: 60.0,
+                    notify_callback=_on_notify,
+                )
+
+                # 1) 直接调用 report_error(..., failover_succeeded=True) 绝不发主人私聊告警
+                reporter.report_error(
+                    operation="对话回复",
+                    model="gemini-chat",
+                    exc=ProviderError(
+                        "server_error",
+                        "primary 503",
+                        provider="gemini",
+                        capability=ProviderCapability.CHAT,
+                    ),
+                    failover_succeeded=True,
+                )
+                await reporter.flush_pending_notifications()
+                self.assertEqual(len(notified), 0)
+
+                # 2) 主败备成经 GeminiLLM -> 正常返回备用回复，0 告警通知
+                failover_ok_router = ProviderRouter(
+                    primary=_SwitchProvider(
+                        "gemini",
+                        model="gemini-chat",
+                        fail_exc=ProviderError(
+                            "server_error",
+                            "Gemini 503",
+                            provider="gemini",
+                            model="gemini-chat",
+                            capability=ProviderCapability.CHAT,
+                        ),
+                    ),
+                    fallback=_SwitchProvider(
+                        "openai_compat",
+                        model="compat-chat",
+                        reply="备用接管成功",
+                    ),
+                )
+                llm_ok = GeminiLLM(
+                    settings,
+                    error_reporter=reporter,
+                    budget_store=store.token_budget,
+                    router=failover_ok_router,
+                )
+                reply_ok = await llm_ok.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="群友甲",
+                    current_content="你好",
+                )
+                await reporter.flush_pending_notifications()
+                self.assertEqual(reply_ok.text, "备用接管成功")
+                self.assertEqual(len(notified), 0)
+
+                # 3) 主备全失败 -> 仅发 ONE 条脱敏合并告警，零密钥/Cookie/提示词泄漏
+                total_fail_router = ProviderRouter(
+                    primary=_SwitchProvider(
+                        "gemini",
+                        model="gemini-chat",
+                        fail_exc=ProviderError(
+                            "server_error",
+                            "primary fail AIzaSyPrimarySecretKey1234567890 cookie=SESSDATA=bad",
+                            provider="gemini",
+                            model="gemini-chat",
+                            capability=ProviderCapability.CHAT,
+                        ),
+                    ),
+                    fallback=_SwitchProvider(
+                        "openai_compat",
+                        model="compat-chat",
+                        fail_exc=ProviderError(
+                            "timeout",
+                            "fallback timeout Bearer sk-FallbackSecretKey9876543210",
+                            provider="openai_compat",
+                            model="compat-chat",
+                            capability=ProviderCapability.CHAT,
+                        ),
+                    ),
+                )
+                llm_fail = GeminiLLM(
+                    settings,
+                    error_reporter=reporter,
+                    budget_store=store.token_budget,
+                    router=total_fail_router,
+                )
+                await llm_fail.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="群友甲",
+                    current_content="绝密用户提问内容PROMPT_SECRET_DO_NOT_LEAK",
+                    session_id="qq:group:100001",
+                )
+                await reporter.flush_pending_notifications()
+                self.assertEqual(len(notified), 1)
+                ev = notified[0]
+                self.assertEqual(ev.provider, "gemini+openai_compat")
+                self.assertEqual(ev.capability, "chat")
+                self.assertIn("gemini", ev.summary)
+                self.assertIn("openai_compat", ev.summary)
+                dm_text = reporter.format_owner_dm(ev)
+                log_text = reporter.error_log_path.read_text(encoding="utf-8")
+                jsonl_text = reporter.error_jsonl_path.read_text(encoding="utf-8")
+                combined = "\n".join([dm_text, log_text, jsonl_text])
+                for secret in (
+                    "AIzaSyPrimarySecretKey1234567890",
+                    "sk-FallbackSecretKey9876543210",
+                    "SESSDATA=bad",
+                    "PROMPT_SECRET_DO_NOT_LEAK",
+                ):
+                    self.assertNotIn(secret, combined)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

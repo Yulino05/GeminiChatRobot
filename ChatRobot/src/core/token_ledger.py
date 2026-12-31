@@ -15,8 +15,9 @@ logger = logging.getLogger(__name__)
 
 _SAFE_CATEGORY_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _SENSITIVE_CATEGORY_RE = re.compile(
-    r"(?i)(?:api[_-]?key|secret|token|cookie|password|sessdata|refresh[_-]?token)"
+    r"(?i)(?:api[_-]?key|secret|token|cookie|password|sessdata|refresh[_-]?token|bearer|authorization|aiza|sk-)"
 )
+_CTRL_CHARS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,13 @@ def _safe_non_negative_int(value: object) -> int:
         return max(0, int(cast(Any, value or 0)))
     except (TypeError, ValueError):
         return 0
+
+
+def _safe_label(value: object, max_len: int) -> str:
+    cleaned = _CTRL_CHARS_RE.sub("", str(value or "")).strip()
+    if _SENSITIVE_CATEGORY_RE.search(cleaned):
+        return "redacted"
+    return cleaned[:max_len]
 
 
 def _safe_error_category(value: object) -> str:
@@ -84,9 +92,9 @@ class TokenLedger:
     def _sanitize_record(self, record: TokenUsageRecord) -> TokenUsageRecord:
         return TokenUsageRecord(
             ts=_safe_non_negative_int(record.ts),
-            provider=str(record.provider or "")[:32],
-            task_type=str(record.task_type or "")[:64],
-            model=str(record.model or "")[:160],
+            provider=_safe_label(record.provider, 32),
+            task_type=_safe_label(record.task_type, 64),
+            model=_safe_label(record.model, 160),
             input_tokens=_safe_non_negative_int(record.input_tokens),
             cached_tokens=_safe_non_negative_int(record.cached_tokens),
             output_tokens=_safe_non_negative_int(record.output_tokens),

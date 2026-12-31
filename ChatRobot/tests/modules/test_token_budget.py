@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 import tests  # noqa: F401
+from core.config import Settings
 from core.config_values import TokenBudgetConfig
-from core.memory import TokenBudgetClaimStatus
+from core.llm import GeminiLLM
+from core.llm_error_reporter import LLMErrorReporter
+from core.llm_providers import (
+    EmbeddingResponse,
+    LLMRequest,
+    LLMResponse,
+    ModelSlot,
+    ProviderCapabilities,
+    ProviderCapability,
+    ProviderError,
+    ProviderRouter,
+)
+from core.memory import MemoryStore, TokenBudgetClaimStatus
 from core.token_budget import (
     BudgetPriority,
     BudgetRequest,
@@ -15,6 +33,7 @@ from core.token_budget import (
     TokenBudget,
     TokenBudgetExceeded,
 )
+from core.token_ledger import TokenLedger
 from tests.support import make_test_env
 
 
@@ -358,6 +377,395 @@ class TestTokenBudgetUnit(unittest.TestCase):
             with self.assertRaises(TokenBudgetExceeded) as settle_ctx:
                 budget.settle("closed.owner", BudgetUsage(input_tokens=10, output_tokens=5))
             self.assertEqual(settle_ctx.exception.reason, "budget_unavailable")
+
+
+class _BudgetStubProvider:
+    def __init__(
+        self,
+        name: str,
+        *,
+        model: str,
+        embed_model: str = "",
+        gen_outcomes: list[Any] | None = None,
+        embed_outcomes: list[Any] | None = None,
+    ) -> None:
+        self._name = name
+        self._model = model
+        self._embed_model = embed_model or f"{name}-embed"
+        self._gen = list(gen_outcomes or [])
+        self._emb = list(embed_outcomes or [])
+        self._caps = ProviderCapabilities(
+            supports_chat=True,
+            supports_web_search=True,
+            supports_vision=True,
+            supports_structured_schema=True,
+            supports_tools=True,
+            supports_embeddings=True,
+            supports_thinking=True,
+            supports_prefix_cache=True,
+        )
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return self._caps
+
+    def resolve_model(
+        self, slot: ModelSlot | str = ModelSlot.CHAT, *, explicit_model: str = ""
+    ) -> str:
+        if explicit_model:
+            return explicit_model
+        return self._embed_model if str(slot) == ModelSlot.EMBEDDING.value else self._model
+
+    async def generate(self, request: LLMRequest) -> LLMResponse:
+        del request
+        outcome = self._gen.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    async def embed(
+        self,
+        texts: Any,
+        *,
+        model: str = "",
+        output_dim: int = 768,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        model_slot: ModelSlot | str = ModelSlot.EMBEDDING,
+    ) -> EmbeddingResponse:
+        del texts, model, output_dim, task_type, model_slot
+        outcome = self._emb.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    async def aclose(self) -> None:
+        return None
+
+
+class TestSingleClaimFailoverBudgetSemantics(unittest.IsolatedAsyncioTestCase):
+    """验证单次逻辑请求严格单 claim 预算契约：主成、主败备成、全败三种路径。"""
+
+    def _make_env(self, root: Path) -> tuple[Settings, MemoryStore, TokenLedger, Path]:
+        env_path = root / ".env"
+        env_path.write_text(
+            "GEMINI_API_KEY=test-key\n"
+            "TOKEN_BUDGET_DAILY_LIMIT=5000\n"
+            "TOKEN_BUDGET_OWNER_RESERVE=500\n"
+            "TOKEN_BUDGET_INPUT_RESERVE=200\n"
+            "TOKEN_BUDGET_MAX_CALL_RESERVATION=1000\n",
+            encoding="utf-8",
+        )
+        settings = Settings(env_path=env_path, logs_dir=root / "logs")
+        store = MemoryStore(root / "budget.db")
+        ledger_path = root / "ledger.jsonl"
+        ledger = TokenLedger(path=ledger_path, enabled=True)
+        return settings, store, ledger, ledger_path
+
+    async def test_path1_primary_succeeds_single_claim_settled_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            settings, store, ledger, ledger_path = self._make_env(root)
+            try:
+                primary = _BudgetStubProvider(
+                    "gemini",
+                    model="gemini-chat",
+                    gen_outcomes=[
+                        LLMResponse(
+                            text="主通道成功",
+                            usage={
+                                "prompt_token_count": 120,
+                                "cached_content_token_count": 50,
+                                "candidates_token_count": 30,
+                            },
+                            provider="gemini",
+                            model="gemini-chat",
+                        )
+                    ],
+                )
+                fallback = _BudgetStubProvider("openai_compat", model="compat-chat")
+                router = ProviderRouter(primary=primary, fallback=fallback)
+                llm = GeminiLLM(
+                    settings,
+                    token_ledger=ledger,
+                    budget_store=store.token_budget,
+                    router=router,
+                )
+
+                res = await llm.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="群友甲",
+                    current_content="你好",
+                )
+                self.assertEqual(res.text, "主通道成功")
+
+                claims = store.token_budget.list_claims()
+                self.assertEqual(len(claims), 1)
+                self.assertEqual(claims[0].status, TokenBudgetClaimStatus.SETTLED)
+                self.assertEqual(claims[0].actual_tokens, 150)
+
+                daily = llm.token_budget.get_daily_usage()
+                assert daily is not None
+                self.assertEqual(daily.used_tokens, 150)
+                self.assertEqual(daily.reserved_tokens, 0)
+
+                ledger_rows = [
+                    json.loads(line)
+                    for line in ledger_path.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertEqual(len(ledger_rows), 1)
+                self.assertEqual(ledger_rows[0]["provider"], "gemini")
+                self.assertTrue(ledger_rows[0]["ok"])
+            finally:
+                store.close()
+
+    async def test_path2_primary_fails_fallback_succeeds_single_claim_and_two_ledger_rows(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            settings, store, ledger, ledger_path = self._make_env(root)
+            try:
+                reporter = LLMErrorReporter(logs_dir=root / "logs", is_notify_enabled=lambda: True)
+                primary = _BudgetStubProvider(
+                    "gemini",
+                    model="gemini-chat",
+                    gen_outcomes=[
+                        ProviderError(
+                            "server_error",
+                            "primary 503",
+                            provider="gemini",
+                            model="gemini-chat",
+                            capability=ProviderCapability.CHAT,
+                        )
+                    ],
+                    embed_outcomes=[
+                        ProviderError(
+                            "timeout",
+                            "primary embed timeout",
+                            provider="gemini",
+                            model="gemini-embed",
+                            capability=ProviderCapability.EMBEDDING,
+                        )
+                    ],
+                )
+                fallback = _BudgetStubProvider(
+                    "openai_compat",
+                    model="compat-chat",
+                    embed_model="compat-embed",
+                    gen_outcomes=[
+                        LLMResponse(
+                            text="备用通道接管成功",
+                            usage={
+                                "prompt_token_count": 80,
+                                "cached_content_token_count": 40,
+                                "candidates_token_count": 20,
+                            },
+                            provider="openai_compat",
+                            model="compat-chat",
+                        )
+                    ],
+                    embed_outcomes=[
+                        EmbeddingResponse(
+                            vectors=((0.2, 0.8),),
+                            usage={"prompt_token_count": 15},
+                            provider="openai_compat",
+                            model="compat-embed",
+                        )
+                    ],
+                )
+                router = ProviderRouter(primary=primary, fallback=fallback)
+                llm = GeminiLLM(
+                    settings,
+                    error_reporter=reporter,
+                    token_ledger=ledger,
+                    budget_store=store.token_budget,
+                    router=router,
+                )
+
+                res = await llm.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="群友甲",
+                    current_content="测试主败备成",
+                )
+                self.assertEqual(res.text, "备用通道接管成功")
+
+                # 严格单 claim：只创建 1 条 claim、仅按备用最终实际用量 100 结算一次（零双扣）
+                claims = store.token_budget.list_claims()
+                self.assertEqual(len(claims), 1)
+                self.assertEqual(claims[0].status, TokenBudgetClaimStatus.SETTLED)
+                self.assertEqual(claims[0].actual_tokens, 100)
+                daily = llm.token_budget.get_daily_usage()
+                assert daily is not None
+                self.assertEqual(daily.used_tokens, 100)
+                self.assertEqual(daily.reserved_tokens, 0)
+
+                # TokenLedger 忠实记录 2 条真实尝试（各自带真实 provider 与 model）
+                ledger_rows = [
+                    json.loads(line)
+                    for line in ledger_path.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertEqual(len(ledger_rows), 2)
+                self.assertEqual(
+                    (ledger_rows[0]["provider"], ledger_rows[0]["model"], ledger_rows[0]["ok"]),
+                    ("gemini", "gemini-chat", False),
+                )
+                self.assertEqual(
+                    (ledger_rows[1]["provider"], ledger_rows[1]["model"], ledger_rows[1]["ok"]),
+                    ("openai_compat", "compat-chat", True),
+                )
+                # 主败备成绝不触发主人报错告警
+                self.assertEqual(reporter.total_errors, 0)
+
+                # Embedding 同样满足单 claim + 双尝试记账
+                vecs = await llm.embed_texts(["hi"], output_dim=2)
+                self.assertEqual(vecs, [[0.2, 0.8]])
+                claims_after_embed = store.token_budget.list_claims()
+                self.assertEqual(len(claims_after_embed), 2)
+                self.assertEqual(claims_after_embed[1].actual_tokens, 15)
+                daily2 = llm.token_budget.get_daily_usage()
+                assert daily2 is not None
+                self.assertEqual(daily2.used_tokens, 115)
+                self.assertEqual(daily2.reserved_tokens, 0)
+            finally:
+                store.close()
+
+    async def test_path3_total_failure_releases_single_claim_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            settings, store, ledger, ledger_path = self._make_env(root)
+            try:
+                # 3a) 主备全部失败 -> 单 claim RELEASED，零幽灵预占，账本记两条失败尝试
+                primary = _BudgetStubProvider(
+                    "gemini",
+                    model="gemini-chat",
+                    gen_outcomes=[
+                        ProviderError(
+                            "server_error",
+                            "primary 503",
+                            provider="gemini",
+                            model="gemini-chat",
+                            capability=ProviderCapability.CHAT,
+                        )
+                    ],
+                )
+                fallback = _BudgetStubProvider(
+                    "openai_compat",
+                    model="compat-chat",
+                    gen_outcomes=[
+                        ProviderError(
+                            "timeout",
+                            "fallback timeout",
+                            provider="openai_compat",
+                            model="compat-chat",
+                            capability=ProviderCapability.CHAT,
+                        )
+                    ],
+                )
+                router_dual = ProviderRouter(primary=primary, fallback=fallback)
+                llm_dual = GeminiLLM(
+                    settings,
+                    token_ledger=ledger,
+                    budget_store=store.token_budget,
+                    router=router_dual,
+                )
+                await llm_dual.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="群友甲",
+                    current_content="全败测试",
+                )
+
+                # 3b) 无备用且主失败 -> 单 claim RELEASED，零幽灵预占，账本记一条失败尝试
+                primary_only = _BudgetStubProvider(
+                    "gemini",
+                    model="gemini-chat",
+                    gen_outcomes=[
+                        ProviderError(
+                            "rate_limit",
+                            "primary 429",
+                            provider="gemini",
+                            model="gemini-chat",
+                            capability=ProviderCapability.CHAT,
+                        )
+                    ],
+                )
+                router_single = ProviderRouter(primary=primary_only, fallback=None)
+                llm_single = GeminiLLM(
+                    settings,
+                    token_ledger=ledger,
+                    budget_store=store.token_budget,
+                    router=router_single,
+                )
+                await llm_single.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="群友甲",
+                    current_content="单主失败测试",
+                )
+
+                claims = store.token_budget.list_claims()
+                self.assertEqual(len(claims), 2)
+                self.assertTrue(all(c.status is TokenBudgetClaimStatus.RELEASED for c in claims))
+                daily = llm_dual.token_budget.get_daily_usage()
+                assert daily is not None
+                self.assertEqual(daily.used_tokens, 0)
+                self.assertEqual(daily.reserved_tokens, 0)
+
+                ledger_rows = [
+                    json.loads(line)
+                    for line in ledger_path.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertEqual(len(ledger_rows), 3)
+                self.assertTrue(all(row["ok"] is False for row in ledger_rows))
+                self.assertEqual(
+                    [row["provider"] for row in ledger_rows],
+                    ["gemini", "openai_compat", "gemini"],
+                )
+            finally:
+                store.close()
+
+    async def test_cancelled_error_during_generate_and_embed_releases_claim_cleanly(self) -> None:
+        """asyncio.CancelledError (BaseException) 中断 route_generate / route_embed 时不泄漏预占 claim。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            settings, store, ledger, _ledger_path = self._make_env(root)
+            try:
+                cancelling_provider = _BudgetStubProvider(
+                    "gemini",
+                    model="gemini-chat",
+                    embed_model="gemini-embed",
+                    gen_outcomes=[asyncio.CancelledError()],
+                    embed_outcomes=[asyncio.CancelledError()],
+                )
+                router = ProviderRouter(primary=cancelling_provider, fallback=None)
+                llm = GeminiLLM(
+                    settings,
+                    token_ledger=ledger,
+                    budget_store=store.token_budget,
+                    router=router,
+                )
+
+                with self.assertRaises(asyncio.CancelledError):
+                    await llm.chat_reply_with_tools(
+                        recent_messages=[],
+                        current_sender="群友甲",
+                        current_content="生成途中被取消",
+                    )
+
+                with self.assertRaises(asyncio.CancelledError):
+                    await llm.embed_texts(["向量化途中被取消"], output_dim=2)
+
+                claims = store.token_budget.list_claims()
+                self.assertEqual(len(claims), 2)
+                self.assertTrue(all(c.status is TokenBudgetClaimStatus.RELEASED for c in claims))
+                daily = llm.token_budget.get_daily_usage()
+                assert daily is not None
+                self.assertEqual(daily.reserved_tokens, 0)
+                self.assertEqual(daily.used_tokens, 0)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

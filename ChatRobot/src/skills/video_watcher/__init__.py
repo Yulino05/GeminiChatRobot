@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 from core.media import PreparedImage
@@ -15,7 +15,6 @@ from skills.video_watcher.models import VideoReport
 from skills.video_watcher.protocols import (
     BrowseOutcome,
     BrowseStatus,
-    SourceComment,
     SourceSearchItem,
     SourceVideoRef,
     VideoSourceClient,
@@ -72,14 +71,12 @@ class VideoWatcherSkill(BaseSkill):
         http_client: Any | None = None,
         reader: VideoWatcherReader | None = None,
         source_platform: str = BILI_SOURCE_PLATFORM,
-        comment_collector: Callable[[str, Sequence[SourceComment]], Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self.llm = llm
         self.memory = memory
         self.source_platform = str(source_platform or BILI_SOURCE_PLATFORM)
         self.client: VideoSourceClient | None = client
-        self._comment_collector = comment_collector
 
         if reader is not None:
             self.reader: VideoWatcherReader | None = reader
@@ -94,7 +91,6 @@ class VideoWatcherSkill(BaseSkill):
                 prompt_path=getattr(cfg, "video_watcher_prompt_path", None)
                 if cfg is not None
                 else None,
-                comment_collector=comment_collector,
             )
         else:
             self.reader = None

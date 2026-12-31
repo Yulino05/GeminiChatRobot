@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -294,7 +294,6 @@ class VideoWatcherReader:
         summary_caller: SummaryCaller | None = None,
         llm_timeout_seconds: float = 20.0,
         prompt_path: Path | str | None = None,
-        comment_collector: Callable[[str, Sequence[SourceComment]], Any] | None = None,
     ) -> None:
         self.client = client
         self.assets = assets
@@ -304,7 +303,6 @@ class VideoWatcherReader:
         self.prompt_path: Path = (
             Path(prompt_path) if prompt_path is not None else VIDEO_WATCHER_PROMPT_PATH
         )
-        self._comment_collector = comment_collector
 
     async def read_video(
         self,
@@ -347,12 +345,6 @@ class VideoWatcherReader:
             if self._summary_caller is not None:
                 raise
             comments = []
-
-        if comments and self._comment_collector is not None:
-            try:
-                self._comment_collector(source_ref.source_id, comments[:8])
-            except Exception as exc:
-                logger.debug("视频热评被动采集回调异常（已忽略）: %s", type(exc).__name__)
 
         # Tier 2 可选 ffmpeg 关键帧（仅在无字幕且显式允许时尝试，未装 ffmpeg 自动降级）
         keyframe_images: list[PreparedImage] = []
