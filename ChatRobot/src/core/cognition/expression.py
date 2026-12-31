@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -35,6 +36,9 @@ if TYPE_CHECKING:
 PUBLIC_CHANNEL_GUIDANCE_HINT: str = (
     "当前为公开评论区，请用简短自然的纯文本回复，避免提及求赞、三连、关注、私信、外链或引流词。"
 )
+MAX_DYNAMIC_TAIL_CHARS: int = 2048
+
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[。！？!?；;])")
 
 
 def _coerce_state_snapshot(
@@ -190,6 +194,130 @@ def derive_reply_length_profile(
     return "group_concise"
 
 
+def _join_nonempty(*segments: str) -> str:
+    return "\n".join(seg for seg in segments if seg)
+
+
+def _is_section_header_line(line: str) -> bool:
+    stripped = line.strip()
+    return len(stripped) >= 2 and stripped.startswith("【") and stripped.endswith("】")
+
+
+def _trim_single_line_tail(line: str, budget: int) -> str:
+    if budget <= 0 or not line:
+        return ""
+    if len(line) <= budget:
+        return line
+    sentences = [part for part in _SENTENCE_BOUNDARY_RE.split(line) if part]
+    if len(sentences) > 1:
+        kept: list[str] = []
+        total = 0
+        for sentence in sentences:
+            if total + len(sentence) <= budget:
+                kept.append(sentence)
+                total += len(sentence)
+            else:
+                break
+        if kept:
+            return "".join(kept).rstrip()
+    return line[:budget].rstrip()
+
+
+def _trim_from_tail_on_boundary(text: str, budget: int) -> str:
+    """按行边界与句边界从尾部裁剪段落，避免留下孤立分组标题。"""
+    if budget <= 0 or not text:
+        return ""
+    if len(text) <= budget:
+        return text
+
+    lines = text.split("\n")
+    if len(lines) > 1:
+        kept: list[str] = []
+        total = 0
+        for line in lines:
+            sep = 1 if kept else 0
+            if total + sep + len(line) <= budget:
+                kept.append(line)
+                total += sep + len(line)
+            else:
+                break
+
+        was_truncated = len(kept) < len(lines)
+        if was_truncated:
+            while kept and _is_section_header_line(kept[-1]):
+                kept.pop()
+
+        if kept:
+            return "\n".join(kept)
+
+        if _is_section_header_line(lines[0]):
+            if (
+                len(lines) >= 2
+                and len(lines[0]) + 1 < budget
+                and not _is_section_header_line(lines[1])
+            ):
+                rem_budget = budget - len(lines[0]) - 1
+                trimmed_first_item = _trim_single_line_tail(lines[1], rem_budget)
+                if trimmed_first_item:
+                    return f"{lines[0]}\n{trimmed_first_item}"
+            return ""
+        return _trim_single_line_tail(lines[0], budget)
+
+    if _is_section_header_line(lines[0]):
+        return ""
+    return _trim_single_line_tail(lines[0], budget)
+
+
+def _trim_single_line_older(line: str, budget: int) -> str:
+    if budget <= 0 or not line:
+        return ""
+    if len(line) <= budget:
+        return line
+    sentences = [part for part in _SENTENCE_BOUNDARY_RE.split(line) if part]
+    if len(sentences) > 1:
+        kept_rev: list[str] = []
+        total = 0
+        for sentence in reversed(sentences):
+            if total + len(sentence) <= budget:
+                kept_rev.append(sentence)
+                total += len(sentence)
+            else:
+                break
+        if kept_rev:
+            return "".join(reversed(kept_rev)).lstrip()
+    return line[-budget:].lstrip()
+
+
+def _trim_older_lines_on_boundary(text: str, budget: int) -> str:
+    """按行边界与句边界优先丢弃较早事件/较早行，保留更新的尾部内容。"""
+    if budget <= 0 or not text:
+        return ""
+    if len(text) <= budget:
+        return text
+
+    lines = text.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ""
+
+    if len(lines) > 1:
+        kept_rev: list[str] = []
+        total = 0
+        for line in reversed(lines):
+            sep = 1 if kept_rev else 0
+            if total + sep + len(line) <= budget:
+                kept_rev.append(line)
+                total += sep + len(line)
+            else:
+                break
+        if any(line.strip() for line in kept_rev):
+            return "\n".join(reversed(kept_rev))
+        return _trim_single_line_older(lines[-1], budget)
+
+    return _trim_single_line_older(lines[0], budget)
+
+
 def compose_dynamic_tail_cue(
     *,
     rendered_base_tail: str = "",
@@ -197,6 +325,7 @@ def compose_dynamic_tail_cue(
     lore_context: str = "",
     living_memory_tail: str = "",
     is_public_channel: bool = False,
+    max_chars: int = MAX_DYNAMIC_TAIL_CHARS,
 ) -> str:
     """按 `flush_burst()` 精确字节序拼接唯一动态尾部（绝不修改 `fixed_system_prefix`）。
 
@@ -206,14 +335,50 @@ def compose_dynamic_tail_cue(
     3. `lore_context`（公域置空）
     4. `living_memory_tail`（公域置空）
     跳过空串后以单个 `"\\n"` 连接，绝不追加 `affect_cue` 或 `inner_thought_hint`。
+
+    当总长度不超过 `max_chars`（默认 `MAX_DYNAMIC_TAIL_CHARS = 2048`）时输出与原拼接字节级完全一致；
+    超限时按低优先级顺序（`lore_context` -> `living_memory_tail` 尾部 -> `rendered_base_tail` 较早行/句）
+    在换行或句边界裁剪至 `<= max_chars` Unicode 字符。
     """
-    segments = (
-        rendered_base_tail,
-        anti_repeat_hint,
-        "" if is_public_channel else lore_context,
-        "" if is_public_channel else living_memory_tail,
-    )
-    return "\n".join(seg for seg in segments if seg)
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+        raise ValueError("max_chars 必须为正整数")
+
+    eff_base = rendered_base_tail
+    eff_anti = anti_repeat_hint
+    eff_lore = "" if is_public_channel else lore_context
+    eff_living = "" if is_public_channel else living_memory_tail
+
+    raw = _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
+    if len(raw) <= max_chars:
+        return raw
+
+    # 1. 优先裁剪/丢弃最低优先级 lore_context
+    if eff_lore:
+        other_without_lore = _join_nonempty(eff_base, eff_anti, eff_living)
+        lore_budget = max_chars - len(other_without_lore) - (1 if other_without_lore else 0)
+        eff_lore = _trim_from_tail_on_boundary(eff_lore, lore_budget)
+        candidate = _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
+        if len(candidate) <= max_chars:
+            return candidate
+
+    # 2. 其次从尾部裁剪/丢弃 living_memory_tail
+    if eff_living:
+        other_without_living = _join_nonempty(eff_base, eff_anti)
+        living_budget = max_chars - len(other_without_living) - (1 if other_without_living else 0)
+        eff_living = _trim_from_tail_on_boundary(eff_living, living_budget)
+        candidate = _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
+        if len(candidate) <= max_chars:
+            return candidate
+
+    # 3. 最后裁剪 rendered_base_tail 中的较早行/较早句
+    base_budget = max_chars - len(eff_anti) - (1 if eff_anti else 0)
+    if base_budget <= 0:
+        eff_base = ""
+        eff_anti = _trim_from_tail_on_boundary(eff_anti, max_chars)
+    else:
+        eff_base = _trim_older_lines_on_boundary(eff_base, base_budget)
+
+    return _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
 
 
 def _compose_effective_skill_guidance(

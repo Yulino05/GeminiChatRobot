@@ -33,6 +33,7 @@ from core.cognition import (
     derive_somatic_cue,
     guard_expression_plan_for_execution,
 )
+from core.cognition.expression import MAX_DYNAMIC_TAIL_CHARS
 from core.media import PreparedImage
 from core.memory.living_memory_store import DeepMemory, ProspectiveNote, RelationState
 from core.memory.models import StoredMessage, TimelineEvent, UserProfile, UserRelation
@@ -881,6 +882,180 @@ class TestUnidirectionalFourStageProtocols(unittest.TestCase):
 
         output = asyncio.run(_run())
         self.assertEqual(output, "正常状态，顺着语境随口接|中性尾部")
+
+
+class TestDynamicTailCapContracts(unittest.TestCase):
+    def test_constant_and_under_cap_byte_identical(self) -> None:
+        self.assertEqual(MAX_DYNAMIC_TAIL_CHARS, 2048)
+
+        base = "[此刻体感] 有点饿\n[顺嘴可提的近期记忆] 刚聊了飞船涂装。"
+        anti = "[避免复读] 换个起手词"
+        lore = "【可自然呼应的个人小设定】\n- 喜欢喝热红茶"
+        living = "【本会话沉淀的深层记忆】\n- 偏好夜间听轻音乐"
+        expected = "\n".join((base, anti, lore, living))
+
+        under_cap = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            anti_repeat_hint=anti,
+            lore_context=lore,
+            living_memory_tail=living,
+        )
+        self.assertEqual(under_cap, expected)
+        self.assertEqual(under_cap.encode("utf-8"), expected.encode("utf-8"))
+
+        # 恰好等于 2048 字符时亦保持字节级完全一致
+        exact_base = "甲" * 1000
+        exact_living = "乙" * (MAX_DYNAMIC_TAIL_CHARS - len(exact_base) - 1)
+        exact_expected = f"{exact_base}\n{exact_living}"
+        self.assertEqual(len(exact_expected), MAX_DYNAMIC_TAIL_CHARS)
+        exact_out = compose_dynamic_tail_cue(
+            rendered_base_tail=exact_base,
+            living_memory_tail=exact_living,
+        )
+        self.assertEqual(exact_out, exact_expected)
+        self.assertEqual(exact_out.encode("utf-8"), exact_expected.encode("utf-8"))
+
+        with self.assertRaises(ValueError):
+            compose_dynamic_tail_cue(rendered_base_tail="x", max_chars=0)
+        with self.assertRaises(ValueError):
+            compose_dynamic_tail_cue(rendered_base_tail="x", max_chars=cast(Any, True))
+
+    def test_over_cap_trims_lore_first_then_living_tail_then_older_base_lines(self) -> None:
+        # 1. 仅 lore 超限：优先裁剪/丢弃 lore，完整保留 base、anti 与 living
+        base = "[此刻体感] 正常状态\n[顺嘴可提的近期记忆] 刚聊了星际公民飞船涂装。"
+        anti = "[避免复读] 别重复上一句开场"
+        living = (
+            "【本会话沉淀的深层记忆】\n"
+            "- 喜欢晚上喝热红茶\n"
+            "【本会话待自然跟进的小纸条】\n"
+            "- [周末计划] 问问爬山顺不顺利"
+        )
+        huge_lore = "【可自然呼应的个人小设定】\n" + "\n".join(
+            f"- 设定条目{i:02d}：" + ("测试设定描述文本。" * 10) for i in range(40)
+        )
+        trimmed_lore = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            anti_repeat_hint=anti,
+            lore_context=huge_lore,
+            living_memory_tail=living,
+        )
+        self.assertLessEqual(len(trimmed_lore), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertIn(base, trimmed_lore)
+        self.assertIn(anti, trimmed_lore)
+        self.assertIn(living, trimmed_lore)
+        self.assertIn("设定条目00", trimmed_lore)
+        self.assertNotIn("设定条目39", trimmed_lore)
+
+        # 2. living 超限：先完全丢弃 lore，再从尾部裁剪 living（不留孤立【标题】）
+        huge_living = (
+            "【本会话沉淀的深层记忆】\n"
+            + "\n".join(f"- 深层记忆{i:02d}：" + ("详细记忆条目正文。" * 10) for i in range(30))
+            + "\n【本会话待自然跟进的小纸条】\n"
+            + "- [尾段纸条] 这条位于最末尾应先被裁掉"
+        )
+        trimmed_living = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            anti_repeat_hint=anti,
+            lore_context="【可自然呼应的个人小设定】\n- 应最先被整段丢弃的设定",
+            living_memory_tail=huge_living,
+        )
+        self.assertLessEqual(len(trimmed_living), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertIn(base, trimmed_living)
+        self.assertIn(anti, trimmed_living)
+        self.assertNotIn("应最先被整段丢弃的设定", trimmed_living)
+        self.assertIn("深层记忆00", trimmed_living)
+        self.assertNotIn("尾段纸条", trimmed_living)
+        self.assertFalse(trimmed_living.rstrip().endswith("】"))
+
+        # 3. rendered_base_tail 自身超限：丢弃较早行，保留更新的尾部事件与 anti_repeat_hint
+        huge_base = "\n".join(
+            f"事件{i:02d}：" + ("这是一段按时间顺序排列的历史事件记录。" * 4) for i in range(40)
+        )
+        trimmed_base = compose_dynamic_tail_cue(
+            rendered_base_tail=huge_base,
+            anti_repeat_hint=anti,
+            lore_context="【设定】应被丢弃",
+            living_memory_tail="【记忆】应被丢弃",
+        )
+        self.assertLessEqual(len(trimmed_base), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertIn(anti, trimmed_base)
+        self.assertNotIn("事件00", trimmed_base)
+        self.assertIn("事件39", trimmed_base)
+        self.assertNotIn("【设定】", trimmed_base)
+        self.assertNotIn("【记忆】", trimmed_base)
+
+    def test_sentence_boundary_and_expression_planner_enforce_2048_cap(self) -> None:
+        # 单行长句按句边界裁剪（优先丢较早句、保留较新句）
+        single_line_base = "".join(f"旧句{i:02d}记录了测试上下文细节。" for i in range(200))
+        out = compose_dynamic_tail_cue(rendered_base_tail=single_line_base)
+        self.assertLessEqual(len(out), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertTrue(out.endswith("。"))
+        self.assertNotIn("旧句00", out)
+        self.assertIn("旧句199", out)
+
+        # 无标点极端长行仍强制满足硬上限
+        no_punct = "无标点连续字符" * 500
+        self.assertLessEqual(len(compose_dynamic_tail_cue(rendered_base_tail=no_punct)), 2048)
+
+        # 回归测试 P1-3：预算极紧（<= 标题长度+1）时绝不泄露孤立或截断的【标题】
+        tight_exact = compose_dynamic_tail_cue(
+            rendered_base_tail="A" * 2035,
+            living_memory_tail="【本会话沉淀的深层记忆】\n- 喜欢热红茶",
+        )
+        self.assertEqual(tight_exact, "A" * 2035)
+        self.assertNotIn("【", tight_exact)
+
+        tight_smaller = compose_dynamic_tail_cue(
+            rendered_base_tail="A" * 2040,
+            living_memory_tail="【本会话沉淀的深层记忆】\n- 喜欢热红茶",
+        )
+        self.assertEqual(tight_smaller, "A" * 2040)
+        self.assertNotIn("【", tight_smaller)
+
+        # 连续两个【标题】行且第二行也是标题时亦不留孤立标题
+        nested_headers = compose_dynamic_tail_cue(
+            rendered_base_tail="A" * 2020,
+            living_memory_tail="【外层标题】\n【内层标题】\n- 很长的内容" + ("丙" * 80),
+        )
+        self.assertEqual(nested_headers, "A" * 2020)
+
+        # 回归测试 P1-4：超长 rendered_base_tail 带尾部换行时不返回空串，保留最新 <= 2048 字符
+        trailing_nl = ("甲" * 3000) + "\n"
+        trimmed_nl = compose_dynamic_tail_cue(rendered_base_tail=trailing_nl)
+        self.assertEqual(len(trimmed_nl), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertEqual(trimmed_nl, "甲" * MAX_DYNAMIC_TAIL_CHARS)
+
+        trailing_multi_nl = "旧行\n" + ("乙" * 2500) + "\n\n"
+        trimmed_multi_nl = compose_dynamic_tail_cue(rendered_base_tail=trailing_multi_nl)
+        self.assertEqual(len(trimmed_multi_nl), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertEqual(trimmed_multi_nl, "乙" * MAX_DYNAMIC_TAIL_CHARS)
+
+        # 通过 ExpressionPlanner.plan() 端到端验证硬上限与公域剥离
+        scope, profile = _make_scope_and_profile(is_private=True)
+        frame = PerceptionFrame(
+            scope=scope,
+            channel_profile=profile,
+            burst_sender="主人(ID:qq:user:20001)",
+            clean_text="晚上好",
+            query_text="晚上好",
+            is_direct=True,
+            is_private=True,
+            is_owner_dm=True,
+            current_sender_is_owner=True,
+        )
+        cognition = _make_sample_cognition(
+            is_owner_dm=True,
+            lore_context="【小设定】\n" + "\n".join(f"- 设定{i}" + ("甲" * 60) for i in range(50)),
+        )
+        plan = ExpressionPlanner().plan(
+            frame,
+            cognition,
+            rendered_base_tail="[此刻体感] 正常状态",
+            living_memory_tail="【深层记忆】\n- 喜欢热红茶",
+        )
+        self.assertLessEqual(len(plan.dynamic_tail_cue), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertIn("[此刻体感] 正常状态", plan.dynamic_tail_cue)
+        self.assertIn("喜欢热红茶", plan.dynamic_tail_cue)
 
 
 if __name__ == "__main__":
