@@ -1,6 +1,6 @@
 # MUAI · 暮暮（机器人本体）
 
-> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.7.2 · schema v9**，待签收发布）
+> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.7.2 · schema v9**）
 
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./pyproject.toml)

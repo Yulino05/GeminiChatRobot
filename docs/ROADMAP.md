@@ -1,13 +1,13 @@
-# MUAI 主路线图（v0.7.1 基线 → v1.0.0）
+# MUAI 主路线图（v0.7.2 基线 → v1.0.0）
 
-> **文档定位**：v0.7.1 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.7.1（长跑底座与运行态解耦，schema v9）** 已发布，全部离线验证、静态检查与归档留证已收口。
+> **文档定位**：v0.7.2 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
+> **当前基线**：**v0.7.2（内核四段认知管线、适配器窄接口与模型无关 Provider 组合层，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.7.1）
+## 一、已完成基线（✅ v0.6.1 – v0.7.2）
 
 实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
@@ -20,6 +20,7 @@
 | v0.6.5 | Local Alpha 独立 Supervisor、无黑框启动器与计划任务、IPC/CLI/MCP 薄客户端、「星光陪伴」本机控制面板（核心零侵入） | v8（不变） | `docs/archive/v0.6.5_local_alpha_supervisor_plan.md` |
 | v0.7.0 | Soma（灵枢）收口：退役 `shadow`/`legacy` 过渡分支与开关、补齐 P1 巩固并发/迁移演练/回归门禁、补齐 QQ 主动分享 `outbound_intents` 防崩溃重发、清零全仓 `mypy` 与 Layer 0/平台常量耦合 | v8（不变） | `docs/archive/v0.7.0_soma_cleanup_plan.md` / `docs/release/v0.7.0_release_report.md` |
 | v0.7.1 | 长跑底座与运行态解耦：独立本地日历日 Token 预算门禁、`RuntimeContext` 协作者运行态收口与跨重启调度恢复、只读全仓自检 `tools/doctor.py`、B 站 429 分类告警与跨平台 `path_policy` | v9 | `docs/archive/v0.7.1_long_run_budget_plan.md` / `docs/release/v0.7.1_release_report.md` |
+| v0.7.2 | 内核四段认知管线、适配器窄接口与模型无关 Provider 组合层：深层只读 `PerceptionFrame` + 纯函数 `ExpressionPlanner` + 双道公域硬门禁、`AdapterHostPort` 与 `core/wiring.py` 组合根、8 能力 `ProviderRouter` 与单 claim 预算语义、清零非 Gemini SDK 泄漏与废弃 D2 | v9（不变） | `docs/archive/v0.7.2_provider_failover_plan.md` / `docs/release/v0.7.2_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -108,7 +109,7 @@ flowchart LR
 | :--- | :---: | :--- | :---: |
 | **v0.7.0** | ✅ | Soma（灵枢）收口与发布留证 | v8 |
 | **v0.7.1** | ✅ | 长跑底座（独立 Token 预算、重启连续性、`doctor`、B 站 429）+ `BotBrain` 4 协作者运行态收口（详见 [docs/archive/v0.7.1_long_run_budget_plan.md](archive/v0.7.1_long_run_budget_plan.md) 与 [docs/release/v0.7.1_release_report.md](release/v0.7.1_release_report.md)） | **v9（已发布）** |
-| **v0.7.2** | 📋 | 内核四段认知管线定型（`PerceptionFrame` / `ExpressionPlanner` / 4 阶段插槽）+ 模型无关 Provider 组合层 + 清理废弃 D2 | 不变 |
+| **v0.7.2** | ✅ | 内核四段认知管线定型（`PerceptionFrame` / `CognitionSnapshot` / 纯函数 `ExpressionPlanner` / 双道公域门禁）+ 适配器窄接口与组合根 + 8 能力模型无关 `ProviderRouter` + 清理废弃 D2（详见 [docs/archive/v0.7.2_provider_failover_plan.md](archive/v0.7.2_provider_failover_plan.md) 与 [docs/release/v0.7.2_release_report.md](release/v0.7.2_release_report.md)） | 不变（v9） |
 | **v0.7.3** | 📋 | 活体记忆完整闭环（纯规则生产、上下文减法、主人私聊审批、完整墓碑删除传播） | 不变 |
 | **v0.7.4** | 📋 | 本地轻量感知两件套可选插件（`bge-small-zh` INT8 + `RapidOCR` PP-OCRv4 Mobile INT8） | 不变 |
 | **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
@@ -131,9 +132,9 @@ flowchart LR
 - **`tools/doctor.py` 只读自检**（全仓唯一定义）：覆盖配置与目录权限、schema 版本与 WAL、磁盘、熔断与发布门禁、QQ 连接与回执、B 站凭证/WBI/读取链路、FFmpeg 与可选依赖、缓存目录；默认只读离线，真实网络探测仅限显式 CLI 参数，严禁输出凭据或写业务库。
 - **B 站 429 分类与稳定性加固**：B 站 429 并入凭证与风控告警（不误报 Cookie 失效、不改写凭证文件）；收口 Windows/Linux 日志与备份路径策略；顺手加固 Alpha Panel / Supervisor HTTP 测试服的确定性 `shutdown + server_close + join` teardown，消除 Windows 偶发连接重置。
 
-### v0.7.2　内核四段认知管线定型 + 模型无关 Provider 组合层（schema v9，内部拆 A / B / C 三段验收）
+### v0.7.2　内核四段认知管线定型 + 模型无关 Provider 组合层（schema v9，✅ 已发布）
 
-> 为控制单次变更风险，本版本在施工与验收时严格拆分为 `v0.7.2A → v0.7.2B → v0.7.2C` 三个独立推进阶段（不为未来版本预写空壳层）：
+> 施工计划书已归档至 [docs/archive/v0.7.2_provider_failover_plan.md](archive/v0.7.2_provider_failover_plan.md)，完整离线发布留证见 [docs/release/v0.7.2_release_report.md](release/v0.7.2_release_report.md)。
 
 - **`v0.7.2A`（窄接口与组合根收口）**：
   - 将 `BotBrain.__init__` 中硬编码装配的具体 `Actions` / `Skills` 迁至启动组合根注入；

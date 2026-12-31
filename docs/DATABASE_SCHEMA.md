@@ -226,4 +226,3 @@ CREATE INDEX IF NOT EXISTS idx_kb_chunks_path
 - `bili_credentials.json`：B 站独立小号登录凭证（JSON，由 `tools/bili_login.py` 原子写入或手动配置）。
 - `bili_processed.json`：外设跨重启已处理事件防重表（JSON，由 `adapters/common/dedup.py` 维护，默认保留最近 10,000 条）。
 - `telemetry/`（默认关闭不创建）：启用 `ENABLE_INTERACTION_TELEMETRY=true` 后按 UTC 日期分片保存脱敏标量遥测 `telemetry_YYYY-MM-DD.jsonl` 与本地随机盐 `.salt`（按 `TELEMETRY_TTL_DAYS` 自动清理）。
-- `datasets/`（默认关闭不创建）：启用 `ENABLE_BILI_HOT_COMMENT_COLLECTION=true` 后按 UTC 日期分片保存数据轨 D2 脱敏 B 站热评 `bili_hot_comments_YYYY-MM-DD.jsonl`（按 `BILI_HOT_COMMENT_TTL_DAYS` 自动清理）。
