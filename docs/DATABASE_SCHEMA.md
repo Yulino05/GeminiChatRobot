@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 8`），无需手动导入 `.sql` 文件。  
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库版本 `schema_version = 9`），无需手动导入 `.sql` 文件。  
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
 ---
@@ -34,7 +34,7 @@ python tools/reseal_persona.py
 ## 三、主记忆库：`instances/<instance_id>/memory.db`
 
 建表与迁移源码位置：
-- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 8`，`database.py` 仅管理连接与锁，不再承载 DDL）。
+- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 9`，`database.py` 仅管理连接与锁，不再承载 DDL）。
 - **迁移与恢复机制（v0.6.1 起）**：按版本号严格递增逐步骤在独立 `BEGIN IMMEDIATE` 事务内执行，失败仅回滚当前步骤；已有库（`version >= 5`）存在待升级步骤时自动先通过 `sqlite3.Connection.backup()` 备份至同目录 `backups/`（最多保留最近 3 份）；数据库版本低于 v5 或高于当前代码版本时均拒绝启动，防止静默损坏。
 
 ### 1. 基础对话与记忆表（v2，v5 起 `messages.message_id` 为 `TEXT`）
@@ -50,11 +50,11 @@ python tools/reseal_persona.py
 | `session_memes` | 按会话隔离的 `/学梗` 专属热梗词典 | `(session_id, keyword)` |
 | `owner_memories` | 主人全局深层记忆胶囊（支持私密隔离与纪念日 `MM-DD`） | `id` 自增；索引 `(owner_id, share_in_group, updated_at DESC)` |
 
-### 2. MUAI 生命体与跨平台资产表（v3、v4、v5、v6、v7 & v8）
+### 2. MUAI 生命体与跨平台资产表（v3、v4、v5、v6、v7、v8 & v9）
 
 | 表名 | 用途 | 主键 / 索引 |
 | :--- | :--- | :--- |
-| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 8`） | `version` |
+| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 9`） | `version` |
 | `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** + **v7 双尺度情绪与迟滞 3 字段**（`mood_fast`、`mood_slow`、`activity_mode_since`；v6→v7 迁移无损回填 `mood_slow = mood, mood_fast = 0.0`） | `id CHECK (id = 1)` |
 | `self_timeline` | 脱敏后的第一人称近期经历（`daily_diary`、`watched_video`、`fed_snack`、`drift_note` 等） | `id` 自增；索引 `(timestamp DESC, id DESC)`、`(event_type, timestamp DESC)` |
 | `interests` | 可培养兴趣与反回音室来源记录（含 7 天衰减与唤醒词导出） | `topic`；索引 `(score DESC, updated_at DESC)` |
@@ -67,6 +67,9 @@ python tools/reseal_persona.py
 | `prospective_notes` | **v8 新增**：按 `session_id` 严格隔离的前瞻小纸条（单域活跃上限 5 条、TTL 3–7 天、单次提及归档 `done`） | `id` 自增；索引 `(session_id, status, expires_at ASC)` |
 | `relation_state` | **v8 新增**：机器人 ↔ 某用户的纯本地确定性数值关系（`familiarity` / `affinity` / `recent_friction`，0 LLM、公域物理禁写） | `(session_id, user_id)` |
 | `memory_tombstones` | **v8 新增**：撤回/删除防复活墓碑（含归一化 `content_hash`，查询/候选入队/休眠巩固均自动过滤） | `id` 自增；索引 `(target_table, target_id)`、`(content_hash)` |
+| `token_budget_daily` | **v9 新增**：按本机本地日历日 `YYYY-MM-DD` 惰性建行的独立 Token 预算聚合计数（`used_tokens`、`reserved_tokens`，不依赖 `TokenLedger`，不含计费字段） | `local_date` |
+| `token_budget_claims` | **v9 新增**：单次模型调用的持久化预算预留单（幂等 `claim_id`、`background`/`group`/`owner_dm` 优先级、`reserved`/`settled`/`released`/`aborted` 状态机，重启遗留 `reserved` 自动转 `aborted` 释放预留） | `claim_id`；索引 `(local_date, status)`、`(status, created_at ASC)` |
+| `scheduler_runtime_state` | **v9 新增**：按命名空间 `state_key`（当前 `scheduler:*`，预留 `cognitive:*`）存取窄 JSON 对象的通用调度运行态表（单 key 原子 upsert、UTF-8 8192 字节上限、禁存敏感键与 `monotonic` 绝对值） | `state_key` |
 
 ### 3. 核心表完整 DDL 参考
 
@@ -150,6 +153,40 @@ CREATE INDEX IF NOT EXISTS identity_links_identity_idx
 
 CREATE INDEX IF NOT EXISTS identity_links_lookup_idx
     ON identity_links (platform, user_id, revoked_at);
+
+-- 独立本地 Token 预算日聚合表（schema_version=9）
+CREATE TABLE IF NOT EXISTS token_budget_daily (
+    local_date TEXT PRIMARY KEY,
+    used_tokens INTEGER NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
+    reserved_tokens INTEGER NOT NULL DEFAULT 0 CHECK (reserved_tokens >= 0),
+    updated_at INTEGER NOT NULL
+);
+
+-- Token 预算单次调用预留单（schema_version=9）
+CREATE TABLE IF NOT EXISTS token_budget_claims (
+    claim_id TEXT PRIMARY KEY,
+    local_date TEXT NOT NULL,
+    priority TEXT NOT NULL CHECK (priority IN ('background', 'group', 'owner_dm')),
+    task_type TEXT NOT NULL,
+    reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
+    actual_tokens INTEGER NOT NULL DEFAULT 0 CHECK (actual_tokens >= 0),
+    status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released', 'aborted')),
+    created_at INTEGER NOT NULL,
+    settled_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_budget_claims_date_status
+    ON token_budget_claims (local_date, status);
+
+CREATE INDEX IF NOT EXISTS idx_token_budget_claims_status_created
+    ON token_budget_claims (status, created_at ASC);
+
+-- 通用窄 JSON 调度运行态表（schema_version=9）
+CREATE TABLE IF NOT EXISTS scheduler_runtime_state (
+    state_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 ```
 
 ---

@@ -447,6 +447,52 @@ def _apply_v8_living_memory(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE summaries ADD COLUMN {col_name} {col_ddl}")
 
 
+_V9_LONG_RUN_BUDGET_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS token_budget_daily (
+        local_date TEXT PRIMARY KEY,
+        used_tokens INTEGER NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
+        reserved_tokens INTEGER NOT NULL DEFAULT 0 CHECK (reserved_tokens >= 0),
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS token_budget_claims (
+        claim_id TEXT PRIMARY KEY,
+        local_date TEXT NOT NULL,
+        priority TEXT NOT NULL CHECK (priority IN ('background', 'group', 'owner_dm')),
+        task_type TEXT NOT NULL,
+        reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
+        actual_tokens INTEGER NOT NULL DEFAULT 0 CHECK (actual_tokens >= 0),
+        status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released', 'aborted')),
+        created_at INTEGER NOT NULL,
+        settled_at INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_token_budget_claims_date_status
+        ON token_budget_claims (local_date, status)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_token_budget_claims_status_created
+        ON token_budget_claims (status, created_at ASC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS scheduler_runtime_state (
+        state_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+)
+
+
+def _apply_v9_long_run_budget(conn: sqlite3.Connection) -> None:
+    """执行 v9 独立 Token 预算与通用窄 JSON 调度运行态增量建表语句。"""
+    for statement in _V9_LONG_RUN_BUDGET_DDL_STATEMENTS:
+        conn.execute(statement)
+
+
 def validate_migration_steps(steps: Sequence[MigrationStep]) -> tuple[MigrationStep, ...]:
     """校验迁移步骤列表非空、名称有效且版本号严格单调递增（禁止重复或乱序）。"""
     normalized = tuple(steps)
@@ -489,6 +535,11 @@ _PRODUCTION_MIGRATION_STEPS: tuple[MigrationStep, ...] = (
         version=8,
         name="v8_privacy_membrane_living_memory",
         apply=_apply_v8_living_memory,
+    ),
+    MigrationStep(
+        version=9,
+        name="v9_token_budget_and_scheduler_state",
+        apply=_apply_v9_long_run_budget,
     ),
 )
 

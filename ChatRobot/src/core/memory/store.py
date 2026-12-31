@@ -22,7 +22,9 @@ from core.memory.models import (
 from core.memory.owner_store import OwnerMemoryRepository
 from core.memory.profile_store import ProfileRepository
 from core.memory.runtime_state_store import RuntimeStateRepository
+from core.memory.scheduler_state_store import SchedulerStateRepository
 from core.memory.timeline_store import TimelineRepository
+from core.memory.token_budget_store import TokenBudgetRepository
 
 
 class MemoryStore:
@@ -44,6 +46,8 @@ class MemoryStore:
         self.identity_links = IdentityLinkRepository(self.db)
         self.runtime_state = RuntimeStateRepository(self.db)
         self.living = LivingMemoryRepository(self.db)
+        self.token_budget = TokenBudgetRepository(self.db)
+        self.scheduler_state = SchedulerStateRepository(self.db)
 
     def close(self) -> None:
         self.db.close()

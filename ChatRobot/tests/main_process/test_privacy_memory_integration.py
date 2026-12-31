@@ -96,8 +96,8 @@ class TestPrivacyMemoryIntegration(unittest.TestCase):
             brain: BotBrain | None = None
             try:
                 brain = self._build_brain(tmp_root)
-                self.assertEqual(LATEST_SCHEMA_VERSION, 8)
-                self.assertEqual(get_schema_version(brain.memory.db.conn), 8)
+                self.assertGreaterEqual(LATEST_SCHEMA_VERSION, 8)
+                self.assertEqual(get_schema_version(brain.memory.db.conn), LATEST_SCHEMA_VERSION)
                 sealed_sha = brain.sealed_snapshot.sha256
 
                 qq_adapter = _CaptureAdapter("qq", is_public=False)
