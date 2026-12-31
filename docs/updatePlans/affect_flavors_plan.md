@@ -136,7 +136,7 @@ class FlavorStateSnapshot:
 4. **通用表驱动阶段链与单链互斥**：全部 3 条阶段链（`hurt_chain` 18h / 正向余温链 `peak -> afterglow` 4h / 中度生气退烧链 `moderate -> cooling` 3h）均由统一的声明式 `stage_schedule` 驱动（严禁为单条链写死特判分支）；硬锁 `MAX_ACTIVE_FLAVORS = 2` 且**同时活跃 `FlavorKind.CHAIN` 至多 1 条**（单链互斥优先级：`angry(owner)` 退烧链 > `hurt_chain` > 正向余温链，避免双链叠成戏精）。
 5. **感觉习惯化（Sensory Habituation，纯函数 0-Token）**：短窗（默认 `20 min`）内重复触发同一 `flavor_id`（如连续夸奖或连续投喂）时，先按当前习惯化因子缩放有效增量 $\Delta_{\text{eff}} = \Delta \cdot h$（$h \in [0.25, 1.0]$），再将 $h$ 下调并随时间按指数（约数小时）自然恢复至 `1.0`，杜绝反复刺激下的机械同幅反应或轻易顶满。
 6. **告别闭合度（`last_turn_closed_cleanly`，纯函数 0-Token）**：通过确定性道别词表（如“晚安 / 去睡了 / 先忙 / 回头聊”）在 `affect_flavors_json` 内维护轻量闭合标记（不新增数据库列）；区分「正常道别后隔夜」与「聊到一半突然断线」，正常道别后长时间静默绝不误触委屈/失落，且在隔夜重逢时自然消解昨日浅层残余情绪。
-7. **停机/系统休眠离线空白护栏（`last_alive_heartbeat_ts`，0-Token 硬规则）**：跨进程停机重启（`now_ts - last_alive_heartbeat_ts` 超过离线空白阈值）或进程未退出但 OS 休眠唤醒（墙钟跨度显著大于单调钟推进 `wall_dt - mono_dt >= 1800s`）产生的离线空白段，**仅用于按真实墙钟自然衰减既有活跃情绪，一律严禁计入“超时未回复 / 分享冷场 / 被冷落”负面判定或新触发 `hurt_chain` / `down_guilty(loss)`**，并同步向 `v0.7.6` 预期引擎剔除该空白段以防拉歪互动间隔 EMA 基线。
+7. **停机/系统休眠离线空白护栏（`last_alive_heartbeat_ts`，0-Token 硬规则）**：跨进程停机重启（`now_ts - last_alive_heartbeat_ts` 超过离线空白阈值）或进程未退出但 OS 休眠唤醒（墙钟跨度显著大于单调钟推进 `wall_dt - mono_dt >= 1800s`）产生的离线空白段，**仅用于按真实墙钟自然衰减既有活跃情绪，一律严禁计入“超时未回复 / 分享冷场 / 被冷落”负面判定或新触发 `hurt_chain` / `down_guilty(loss)`**，并同步向 `v0.7.6` 预期引擎剔除该空白段以防拉歪互动间隔 EMA 基线。实现必须遵守**先读旧心跳、先判定 `offline_gap_detected`、后刷新当前心跳**的顺序，且将同一判定结果传给 v0.7.6。若判定结果缺失，v0.7.6 不得把长墙钟间隔直接作为主人冷落或 EMA 样本。
 
 ---
 
