@@ -936,6 +936,86 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("按哈希屏蔽笔记", group_ctx)
         self.assertGreater(diary_keep, 0)
 
+    def test_deep_memory_candidate_limit_private_pool_vs_public_zero_sql(self) -> None:
+        sid = "qq:group:100001"
+        for idx in range(1, 28):
+            cid = self.store.living.upsert_memory_candidate(
+                sid,
+                f"候选语义池深层记忆条目编号_{idx:02d}",
+                subject_user_id="qq:user:20001",
+                now_ts=self.t0 + 200 + idx,
+            )
+            assert cid is not None
+            self.store.living.promote_candidate_to_deep_memory(cid, now_ts=self.t0 + 300 + idx)
+
+        priv_caps = AdapterCapabilities(supports_proactive=True, is_public_channel=False)
+        grp_scope = SessionScope(
+            platform="qq",
+            session_id=sid,
+            target_id="100001",
+            is_private=False,
+            is_public_channel=False,
+        )
+
+        # Default (deep_memory_candidate_limit=None) preserves deep_memory_limit=3
+        default_ctx = self.membrane.assemble(
+            scope=grp_scope,
+            capabilities=priv_caps,
+            now_ts=self.t0 + 400,
+        )
+        self.assertEqual(len(default_ctx.deep_memories), 3)
+
+        # Candidate pool limit=24 fetches 24 active deep memories in private scope
+        cand_ctx = self.membrane.assemble(
+            scope=grp_scope,
+            capabilities=priv_caps,
+            deep_memory_candidate_limit=24,
+            now_ts=self.t0 + 400,
+        )
+        self.assertEqual(len(cand_ctx.deep_memories), 24)
+
+        # Candidate pool limit=0 skips query and returns empty tuple
+        with patch.object(
+            self.store.living,
+            "get_active_deep_memories",
+            wraps=self.store.living.get_active_deep_memories,
+        ) as m_zero:
+            zero_ctx = self.membrane.assemble(
+                scope=grp_scope,
+                capabilities=priv_caps,
+                deep_memory_candidate_limit=0,
+                now_ts=self.t0 + 400,
+            )
+            self.assertEqual(zero_ctx.deep_memories, ())
+            self.assertEqual(m_zero.call_count, 0)
+
+        # PUBLIC_READONLY remains physically short-circuited (0 private SQL queries) even when candidate_limit=24
+        pub_caps = AdapterCapabilities(is_public_channel=True)
+        pub_scope = SessionScope(
+            platform="bilibili",
+            session_id="bilibili:thread:t_pub_cand",
+            target_id="t_pub_cand",
+            is_private=False,
+            is_public_channel=True,
+        )
+        sql_statements: list[str] = []
+        self.store.db.conn.set_trace_callback(sql_statements.append)
+        try:
+            pub_ctx = self.membrane.assemble(
+                scope=pub_scope,
+                capabilities=pub_caps,
+                deep_memory_candidate_limit=24,
+                now_ts=self.t0 + 400,
+            )
+        finally:
+            self.store.db.conn.set_trace_callback(None)
+
+        self.assertEqual(pub_ctx.read_scope, MemoryReadScope.PUBLIC_READONLY)
+        self.assertEqual(pub_ctx.deep_memories, ())
+        lowered_sql = "\n".join(sql_statements).lower()
+        for priv_tbl in PRIVATE_TABLES:
+            self.assertNotIn(priv_tbl, lowered_sql)
+
 
 if __name__ == "__main__":
     unittest.main()

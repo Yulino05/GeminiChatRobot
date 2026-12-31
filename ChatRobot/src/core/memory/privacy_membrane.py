@@ -206,6 +206,7 @@ class PrivacyMembrane:
         owner_user_ids: Sequence[UserId] = (),
         dm_peer_user_id: UserId = "",
         deep_memory_limit: int = MAX_INJECTED_DEEP_MEMORIES,
+        deep_memory_candidate_limit: int | None = None,
         prospective_note_limit: int = MAX_INJECTED_PROSPECTIVE_NOTES,
         timeline_limit: int = 4,
         include_timeline: bool = True,
@@ -300,11 +301,16 @@ class PrivacyMembrane:
         prospective_notes: tuple[ProspectiveNote, ...] = ()
         relation_states: tuple[RelationState, ...] = ()
         if living_repo is not None:
-            if deep_memory_limit > 0:
+            effective_deep_limit = (
+                max(0, int(deep_memory_candidate_limit))
+                if deep_memory_candidate_limit is not None
+                else int(deep_memory_limit)
+            )
+            if effective_deep_limit > 0:
                 deep_memories = tuple(
                     living_repo.get_active_deep_memories(
                         sid,
-                        limit=int(deep_memory_limit),
+                        limit=effective_deep_limit,
                         now_ts=now_ts,
                     )
                 )

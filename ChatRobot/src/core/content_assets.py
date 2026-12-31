@@ -5,12 +5,13 @@ from __future__ import annotations
 import random
 import re
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from core.identifiers import SessionId, normalize_session_id
+from core.perception.similarity import top_k_similar
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,80 @@ class PersonaLoreManager:
             elif history_match:
                 history_hits.append(entry.content)
         return (current_hits + history_hits)[: max(0, int(max_items))]
+
+    def match_with_embeddings(
+        self,
+        trigger_text: str,
+        recent_user_texts: Sequence[str],
+        *,
+        now_hour: int,
+        max_items: int = 2,
+        query_embedding: Sequence[float] | None = None,
+        entry_embeddings: (
+            Sequence[Sequence[float] | None] | Mapping[str, Sequence[float] | None] | None
+        ) = None,
+        min_score: float = 0.72,
+    ) -> list[str]:
+        """纯计算增强匹配：精确关键词命中最高优先，名额未满时对时间窗内条目做语义补足。"""
+        limit = max(0, int(max_items))
+        if limit == 0:
+            return []
+
+        entries = self.load_entries()
+        current = (trigger_text or "").lower()
+        history = [(text or "").lower() for text in recent_user_texts]
+        current_hits: list[str] = []
+        history_hits: list[str] = []
+        for entry in entries:
+            if entry.time_window is not None and not in_time_window(now_hour, entry.time_window):
+                continue
+            if not entry.keywords:
+                continue
+            current_match = any(keyword in current for keyword in entry.keywords)
+            history_match = any(
+                any(keyword in text for keyword in entry.keywords) for text in history
+            )
+            if current_match:
+                current_hits.append(entry.content)
+            elif history_match:
+                history_hits.append(entry.content)
+
+        results: list[str] = (current_hits + history_hits)[:limit]
+        if len(results) >= limit or query_embedding is None or entry_embeddings is None:
+            return results
+
+        seen_contents: set[str] = set(results)
+        semantic_candidates: list[tuple[str, Sequence[float]]] = []
+        for idx, entry in enumerate(entries):
+            if entry.time_window is not None and not in_time_window(now_hour, entry.time_window):
+                continue
+            if entry.content in seen_contents:
+                continue
+            if isinstance(entry_embeddings, Mapping):
+                cand_vec = entry_embeddings.get(entry.content)
+            else:
+                cand_vec = entry_embeddings[idx] if idx < len(entry_embeddings) else None
+            if cand_vec is None:
+                continue
+            semantic_candidates.append((entry.content, cand_vec))
+
+        if not semantic_candidates:
+            return results
+
+        semantic_hits = top_k_similar(
+            query_embedding,
+            semantic_candidates,
+            top_k=len(semantic_candidates),
+            min_score=float(min_score),
+        )
+        for hit in semantic_hits:
+            if hit.item in seen_contents:
+                continue
+            results.append(hit.item)
+            seen_contents.add(hit.item)
+            if len(results) >= limit:
+                break
+        return results
 
 
 def match_persona_lore(

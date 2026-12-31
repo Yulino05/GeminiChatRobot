@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable, Sequence
 
 from core.config import Settings
 from core.content_assets import StickerManager, extract_sticker_tag
@@ -54,6 +55,8 @@ class StarCitizenGuideSkill(BaseSkill):
         memory: MemoryStore,
         stickers: StickerManager,
         kb: KnowledgeBase | None = None,
+        local_embed_fn: Callable[..., Awaitable[Sequence[Sequence[float]] | None]] | None = None,
+        local_embedding_signature: str | Callable[[], str] | None = None,
     ) -> None:
         self.cfg = cfg
         self.llm = llm
@@ -63,6 +66,8 @@ class StarCitizenGuideSkill(BaseSkill):
             knowledge_dir=cfg.knowledge_dir,
             db_path=cfg.knowledge_db_path,
             embed_fn=llm.embed_texts,
+            local_embed_fn=local_embed_fn,
+            local_embedding_signature=local_embedding_signature,
         )
         self.templates = PromptTemplateManager(
             cfg.star_citizen_skill_path,

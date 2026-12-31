@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
 from actions import (
@@ -29,6 +29,9 @@ from core.memory import MemoryStore
 from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
 from skills.video_watcher.protocols import VideoSourceClient
 
+LocalEmbedCallback = Callable[..., Awaitable[Sequence[Sequence[float]] | None]]
+LocalEmbeddingSignatureSpec = str | Callable[[], str]
+
 
 @dataclass(frozen=True)
 class SkillWiringDeps:
@@ -39,6 +42,8 @@ class SkillWiringDeps:
     memory: MemoryStore
     stickers: StickerManager
     video_source_client: VideoSourceClient | None = None
+    local_embed_fn: LocalEmbedCallback | None = None
+    local_embedding_signature: LocalEmbeddingSignatureSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,8 @@ def build_default_skill_registry(
     memory: MemoryStore,
     stickers: StickerManager,
     video_source_client: VideoSourceClient | None = None,
+    local_embed_fn: LocalEmbedCallback | None = None,
+    local_embedding_signature: LocalEmbeddingSignatureSpec | None = None,
 ) -> SkillRegistry:
     """按默认策略装配跨平台领域技能注册表（攻略 RAG + 公开视频阅读）。"""
     registry = SkillRegistry()
@@ -73,6 +80,8 @@ def build_default_skill_registry(
             llm=llm,
             memory=memory,
             stickers=stickers,
+            local_embed_fn=local_embed_fn,
+            local_embedding_signature=local_embedding_signature,
         )
     )
     registry.register(
@@ -132,6 +141,8 @@ def default_skill_registry_factory(deps: SkillWiringDeps) -> SkillRegistry:
         memory=deps.memory,
         stickers=deps.stickers,
         video_source_client=deps.video_source_client,
+        local_embed_fn=deps.local_embed_fn,
+        local_embedding_signature=deps.local_embedding_signature,
     )
 
 

@@ -6,6 +6,14 @@ of optional third-party libraries (`onnxruntime`, `tokenizers`, `rapidocr_onnxru
 
 from __future__ import annotations
 
+from core.perception.embedding import (
+    BGE_ZH_QUERY_PREFIX,
+    DEFAULT_EMBEDDING_CACHE_SIZE,
+    DEFAULT_MAX_TOKEN_LENGTH,
+    EmbeddingBackendLoader,
+    EmbeddingCacheKey,
+    LocalEmbeddingPlugin,
+)
 from core.perception.manifest import (
     EMBEDDING_PLUGIN_IDS,
     ERR_FILE_MISSING,
@@ -90,6 +98,13 @@ from core.perception.similarity import (
 )
 
 __all__ = [
+    # embedding
+    "BGE_ZH_QUERY_PREFIX",
+    "DEFAULT_EMBEDDING_CACHE_SIZE",
+    "DEFAULT_MAX_TOKEN_LENGTH",
+    "EmbeddingBackendLoader",
+    "EmbeddingCacheKey",
+    "LocalEmbeddingPlugin",
     # manifest
     "EMBEDDING_PLUGIN_IDS",
     "ERR_FILE_MISSING",
