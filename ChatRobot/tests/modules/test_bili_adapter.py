@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 
@@ -229,8 +230,6 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                         tool_calls=[],
                     )
 
-                brain.llm.chat_reply_with_tools = _mock_chat_reply
-
                 cred_path = root / "runtime" / "bili_credentials.json"
                 auth = BiliAuthManager(cred_path)
                 auth.save_credentials(
@@ -243,75 +242,76 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                 )
 
                 transport = httpx.MockTransport(_http_handler)
-                async with httpx.AsyncClient(transport=transport) as http_client:
-                    bili_client = BilibiliClient(auth=auth, http_client=http_client)
-                    reader = VideoWatcherReader(client=bili_client, assets=brain.memory.assets)
-                    adapter = BilibiliAdapter(
-                        cfg,
-                        brain,
-                        client=bili_client,
-                        auth=auth,
-                        video_reader=reader,
-                        send_delay_range=(0.0, 0.0),
-                    )
-                    # 0. 初始化即自动注册到 brain._adapters，无需等到收到首条 @ 通知
-                    self.assertIs(brain._adapters.get("bilibili"), adapter)
+                with patch.object(brain.llm, "chat_reply_with_tools", new=_mock_chat_reply):
+                    async with httpx.AsyncClient(transport=transport) as http_client:
+                        bili_client = BilibiliClient(auth=auth, http_client=http_client)
+                        reader = VideoWatcherReader(client=bili_client, assets=brain.memory.assets)
+                        adapter = BilibiliAdapter(
+                            cfg,
+                            brain,
+                            client=bili_client,
+                            auth=auth,
+                            video_reader=reader,
+                            send_delay_range=(0.0, 0.0),
+                        )
+                        # 0. 初始化即自动注册到 brain._adapters，无需等到收到首条 @ 通知
+                        self.assertIs(brain._adapters.get("bilibili"), adapter)
 
-                    # 1. 首次轮询：仅 1 条合法白名单 @ 通知通过
-                    count1 = await adapter.poll_once()
-                    await asyncio.sleep(0.15)
-                    self.assertEqual(count1, 1)
+                        # 1. 首次轮询：仅 1 条合法白名单 @ 通知通过
+                        count1 = await adapter.poll_once()
+                        await asyncio.sleep(0.15)
+                        self.assertEqual(count1, 1)
 
-                    # 2. DRY_RUN=true 绝不调用发评 API，但完整走完 LLM + 清洗并落入 dry_run_records
-                    self.assertEqual(post_comment_calls, 0)
-                    self.assertEqual(len(adapter.dry_run_records), 1)
-                    dry_text = adapter.dry_run_records[0].text
-                    self.assertNotIn("**", dry_text)
-                    self.assertNotIn("https://", dry_text)
-                    self.assertIn("哼谁是糖猫啊", dry_text)
-                    self.assertIn("太真实了", dry_text)
+                        # 2. DRY_RUN=true 绝不调用发评 API，但完整走完 LLM + 清洗并落入 dry_run_records
+                        self.assertEqual(post_comment_calls, 0)
+                        self.assertEqual(len(adapter.dry_run_records), 1)
+                        dry_text = adapter.dry_run_records[0].text
+                        self.assertNotIn("**", dry_text)
+                        self.assertNotIn("https://", dry_text)
+                        self.assertIn("哼谁是糖猫啊", dry_text)
+                        self.assertIn("太真实了", dry_text)
 
-                    # 3. 验证 is_public_channel=True 自动剥离主人私密记忆、禁用表情包并注入公开评论区防吞评提示
-                    self.assertEqual(len(captured_llm_kwargs), 1)
-                    self.assertEqual(captured_llm_kwargs[0]["owner_memory_context"], "")
-                    self.assertEqual(captured_llm_kwargs[0]["available_stickers"], [])
-                    self.assertIn("避免提及求赞", captured_llm_kwargs[0]["skill_guidance"])
-                    self.assertIn("视频客观摘要", captured_llm_kwargs[0]["current_content"])
-                    self.assertIn("UP主:星际老舰长", captured_llm_kwargs[0]["current_content"])
-                    self.assertIn(
-                        "所在主评: Pyro 星系这波风险太高了",
-                        captured_llm_kwargs[0]["current_content"],
-                    )
+                        # 3. 验证 is_public_channel=True 自动剥离主人私密记忆、禁用表情包并注入公开评论区防吞评提示
+                        self.assertEqual(len(captured_llm_kwargs), 1)
+                        self.assertEqual(captured_llm_kwargs[0]["owner_memory_context"], "")
+                        self.assertEqual(captured_llm_kwargs[0]["available_stickers"], [])
+                        self.assertIn("避免提及求赞", captured_llm_kwargs[0]["skill_guidance"])
+                        self.assertIn("视频客观摘要", captured_llm_kwargs[0]["current_content"])
+                        self.assertIn("UP主:星际老舰长", captured_llm_kwargs[0]["current_content"])
+                        self.assertIn(
+                            "所在主评: Pyro 星系这波风险太高了",
+                            captured_llm_kwargs[0]["current_content"],
+                        )
 
-                    # 3.5 验证入站会话已切换为 bilibili:thread:{public_token}（不含原生 oid/rpid），且不流入长期学习计数
-                    self.assertEqual(
-                        brain.memory.count_session_messages("bilibili:group:987654"),
-                        0,
-                    )
-                    stored_sids = [
-                        str(r[0])
-                        for r in brain.memory.db.conn.execute(
-                            "SELECT DISTINCT session_id FROM messages"
-                        ).fetchall()
-                    ]
-                    self.assertEqual(len(stored_sids), 1)
-                    self.assertTrue(stored_sids[0].startswith("bilibili:thread:bili-msg-"))
-                    self.assertNotIn("987654", stored_sids[0])
-                    self.assertNotIn("777001", stored_sids[0])
-                    self.assertEqual(brain._interest_pending_msgs, {})
-                    self.assertEqual(brain._knowledge_pending_msgs, {})
+                        # 3.5 验证入站会话已切换为 bilibili:thread:{public_token}（不含原生 oid/rpid），且不流入长期学习计数
+                        self.assertEqual(
+                            brain.memory.count_session_messages("bilibili:group:987654"),
+                            0,
+                        )
+                        stored_sids = [
+                            str(r[0])
+                            for r in brain.memory.db.conn.execute(
+                                "SELECT DISTINCT session_id FROM messages"
+                            ).fetchall()
+                        ]
+                        self.assertEqual(len(stored_sids), 1)
+                        self.assertTrue(stored_sids[0].startswith("bilibili:thread:bili-msg-"))
+                        self.assertNotIn("987654", stored_sids[0])
+                        self.assertNotIn("777001", stored_sids[0])
+                        self.assertEqual(brain._interest_pending_msgs, {})
+                        self.assertEqual(brain._knowledge_pending_msgs, {})
 
-                    # 4. 模拟重启重建 Adapter：rpid=777001 已持久化去重，不会重复处理
-                    adapter_restarted = BilibiliAdapter(
-                        cfg,
-                        brain,
-                        client=bili_client,
-                        auth=auth,
-                        video_reader=reader,
-                        send_delay_range=(0.0, 0.0),
-                    )
-                    count2 = await adapter_restarted.poll_once()
-                    self.assertEqual(count2, 0)
+                        # 4. 模拟重启重建 Adapter：rpid=777001 已持久化去重，不会重复处理
+                        adapter_restarted = BilibiliAdapter(
+                            cfg,
+                            brain,
+                            client=bili_client,
+                            auth=auth,
+                            video_reader=reader,
+                            send_delay_range=(0.0, 0.0),
+                        )
+                        count2 = await adapter_restarted.poll_once()
+                        self.assertEqual(count2, 0)
             finally:
                 if brain is not None:
                     await brain.shutdown()

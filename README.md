@@ -1,11 +1,11 @@
 # MUAI（Multi-platform Unified Agent Interface）
 
-> **多平台统一智能体接口** — 支持 Gemini 原生与 OpenAI-compatible 双轨网关的单一生命体跨平台陪伴机器人（示例人设：暮暮）
+> **多平台统一智能体接口** — 基于内核四段认知管线与供应商无关 `ProviderRouter`（Gemini 原生 / OpenAI-compatible 显式主备切换）的单一生命体跨平台陪伴机器人（示例人设：暮暮）
 
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](./docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./ChatRobot/pyproject.toml)
 
-本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）**架构，以 **MUAI 生命实例（schema v9）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、单向隐私膜（`PrivacyMembrane`）保障公域零泄露、独立本地日历日 Token 预算门禁、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检，以及独立进程托管的 Local Alpha 本地常驻与本机控制面板。
+本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）+ `core/cognition/` 四段单向认知插槽**架构，以 **MUAI 生命实例（schema v9）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、单向隐私膜（`PrivacyMembrane`）叠加双道公域表达硬门禁保障公域零泄露、适配器窄接口（`core/protocol.py` `AdapterHostPort`）与组合根装配（`core/wiring.py`）、8 能力模型无关 `ProviderRouter`（显式 `LLM_FALLBACK_PROVIDER` 故障切换 + 单 claim 独立本地 Token 预算门禁 + 双尝试账本）、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检，以及独立进程托管的 Local Alpha 本地常驻与本机控制面板。
 
 ## 仓库目录结构
 
@@ -23,7 +23,7 @@ GeminiChatRobot/
 │   ├── AGENTS_PLAN_STANDARD.md      # 版本计划书撰写、命名与编审标准
 │   ├── updatePlans/                 # 待施工主线计划书与独立支线设计
 │   ├── archive/                     # 已完成版本归档施工书（v0.4.0 → v0.7.1，一版本一文件）
-│   └── release/                     # 各版本发布留证总报告（一级平铺，如 v0.7.1_release_report.md）
+│   └── release/                     # 各版本发布留证总报告（一级平铺，如 v0.7.1_release_report.md、v0.7.2_release_report.md）
 ├── start_alpha.bat                  # Local Alpha 一键无黑框常驻（静默 NapCat + Supervisor + 星光控制面板）
 ├── stop_alpha.bat                   # Local Alpha 一键按序安全关闭（面板 -> MUAI+Supervisor -> NapCat）
 ├── start_all.bat                    # 经典终端模式一键启动（NapCat + 机器人黑框）

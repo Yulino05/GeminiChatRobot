@@ -9,6 +9,7 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import tests  # noqa: F401
 from core.protocol import (
@@ -215,7 +216,7 @@ class TestTelemetryWriter(unittest.IsolatedAsyncioTestCase):
                 telemetry_writer=writer,
                 global_attention=attn,
             )
-            pipeline = ReplyPipeline(stub_brain)
+            pipeline = ReplyPipeline(cast(Any, stub_brain))
             pub_profile = derive_channel_profile(
                 AdapterCapabilities(is_public_channel=True),
                 SessionScope(

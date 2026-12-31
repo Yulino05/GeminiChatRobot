@@ -18,6 +18,7 @@ DOCS_ROOT = REPOSITORY_ROOT / "docs"
 
 SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 PLAN_NAME_RE = re.compile(r"^v\d+\.\d+\.\d+_[a-z0-9]+(?:_[a-z0-9]+)*_plan\.md$")
+ALLOWED_GOOGLE_GENAI_RELPATH = Path("core") / "llm_providers" / "gemini.py"
 MODEL_VERSION_RE = re.compile(
     r"(?i)\b(?:o[1-4](?:[-_.](?:mini|preview|pro))?"
     r"|gemini|gemma|gpt|claude|deepseek|qwen|llama|mistral)"
@@ -59,11 +60,11 @@ def _import_targets(path: Path, source_root: Path) -> list[tuple[str, int]]:
         resolved = _resolve_import(path, source_root, node.module, node.level)
         if resolved:
             targets.append((resolved, node.lineno))
-        if node.module is None:
-            targets.extend(
-                (f"{resolved}.{alias.name}" if resolved else alias.name, node.lineno)
-                for alias in node.names
-            )
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            full_target = f"{resolved}.{alias.name}" if resolved else alias.name
+            targets.append((full_target, node.lineno))
     return targets
 
 
@@ -98,6 +99,12 @@ def _architecture_import_violations(source_root: Path) -> list[tuple[str, str, i
             elif target == "adapters" or target.startswith("adapters."):
                 violations.append(("integrations_to_adapters", str(path), line, target))
 
+    adapters_root = source_root / "adapters"
+    for path in _python_files(adapters_root):
+        for target, line in _import_targets(path, source_root):
+            if target == "core.brain" or target.startswith("core.brain."):
+                violations.append(("adapters_to_core_brain", str(path), line, target))
+
     integrations_common_root = integrations_root / "common"
     for path in _python_files(integrations_common_root):
         for target, line in _import_targets(path, source_root):
@@ -105,6 +112,20 @@ def _architecture_import_violations(source_root: Path) -> list[tuple[str, str, i
                 parts = target.split(".")
                 if len(parts) > 1 and parts[1] != "common":
                     violations.append(("integrations_common_to_platform", str(path), line, target))
+    return violations
+
+
+def _google_genai_import_violations(source_root: Path) -> list[tuple[str, str, int, str]]:
+    """Enforce that across `src/core/` and `src/actions/`, only `core/llm_providers/gemini.py` imports `google.genai`."""
+    violations: list[tuple[str, str, int, str]] = []
+    allowed_path = (source_root / ALLOWED_GOOGLE_GENAI_RELPATH).resolve()
+    for sub in ("core", "actions"):
+        for path in _python_files(source_root / sub):
+            if path.resolve() == allowed_path:
+                continue
+            for target, line in _import_targets(path, source_root):
+                if target == "google.genai" or target.startswith("google.genai."):
+                    violations.append(("forbidden_google_genai_import", str(path), line, target))
     return violations
 
 
@@ -176,6 +197,83 @@ def _repository_convention_violations(
 class TestArchitectureContracts(unittest.TestCase):
     def test_current_import_boundaries_are_clean(self) -> None:
         self.assertEqual(_architecture_import_violations(SRC_ROOT), [])
+
+    def test_only_gemini_provider_may_import_google_genai(self) -> None:
+        self.assertTrue((SRC_ROOT / ALLOWED_GOOGLE_GENAI_RELPATH).is_file())
+        self.assertEqual(_google_genai_import_violations(SRC_ROOT), [])
+
+    def test_adapters_never_import_core_brain(self) -> None:
+        adapter_violations = [
+            item
+            for item in _architecture_import_violations(SRC_ROOT)
+            if item[0] == "adapters_to_core_brain"
+        ]
+        self.assertEqual(adapter_violations, [])
+
+    def test_google_genai_guard_detects_all_import_forms_and_allows_gemini_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            src = root / "src"
+            for package in ("core/llm_providers", "actions"):
+                (src / package).mkdir(parents=True, exist_ok=True)
+                (src / package / "__init__.py").write_text("", encoding="utf-8")
+            (src / "core" / "__init__.py").write_text("", encoding="utf-8")
+            (src / "core" / "llm_providers" / "gemini.py").write_text(
+                "from google import genai\nfrom google.genai import types\n",
+                encoding="utf-8",
+            )
+            (src / "core" / "leak_import.py").write_text(
+                "import google.genai\n",
+                encoding="utf-8",
+            )
+            (src / "core" / "leak_from.py").write_text(
+                "from google import genai as sdk\n",
+                encoding="utf-8",
+            )
+            (src / "actions" / "leak_types.py").write_text(
+                "from google.genai import types\n",
+                encoding="utf-8",
+            )
+
+            violations = _google_genai_import_violations(src)
+
+        flagged_files = {Path(item[1]).name for item in violations}
+        self.assertEqual(flagged_files, {"leak_import.py", "leak_from.py", "leak_types.py"})
+        self.assertTrue(all(item[0] == "forbidden_google_genai_import" for item in violations))
+
+    def test_adapter_brain_guard_detects_direct_from_and_relative_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            src = root / "src"
+            for package in ("core", "adapters/qq", "adapters/bilibili"):
+                (src / package).mkdir(parents=True, exist_ok=True)
+                (src / package / "__init__.py").write_text("", encoding="utf-8")
+            (src / "adapters" / "__init__.py").write_text("", encoding="utf-8")
+            (src / "adapters" / "qq" / "good.py").write_text(
+                "from core.protocol import AdapterHostPort\n",
+                encoding="utf-8",
+            )
+            (src / "adapters" / "qq" / "bad_direct.py").write_text(
+                "from core.brain import BotBrain\n",
+                encoding="utf-8",
+            )
+            (src / "adapters" / "bilibili" / "bad_from.py").write_text(
+                "from core import brain\n",
+                encoding="utf-8",
+            )
+            (src / "adapters" / "qq" / "bad_relative.py").write_text(
+                "from ...core import brain\n",
+                encoding="utf-8",
+            )
+
+            violations = [
+                item
+                for item in _architecture_import_violations(src)
+                if item[0] == "adapters_to_core_brain"
+            ]
+
+        flagged_files = {Path(item[1]).name for item in violations}
+        self.assertEqual(flagged_files, {"bad_direct.py", "bad_from.py", "bad_relative.py"})
 
     def test_current_model_literals_are_config_driven(self) -> None:
         self.assertEqual(_model_version_violations(CHATROBOT_ROOT), [])
