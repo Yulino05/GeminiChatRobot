@@ -331,7 +331,7 @@ class TriggerPolicy:
             if is_direct:
                 rem = b.cooldown.remaining_seconds(msg.session_id, is_direct=True)
                 delayed = max(debounce_delay, rem)
-                logger.debug(
+                logger.info(
                     "[%s] 直呼消息命中短暂冷却，顺延 %.2fs 入队不丢弃",
                     msg.session_id,
                     delayed,
@@ -683,7 +683,7 @@ class TriggerPolicy:
                     decision.eff_prob * 100,
                 )
             else:
-                logger.debug(
+                logger.info(
                     "[%s] 动态插话命中 (%s, 有效概率=%.0f%%)",
                     msg.session_id,
                     decision.interject_mode,
