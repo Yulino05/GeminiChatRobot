@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import tests  # noqa: F401
 from core.brain import BotBrain
@@ -382,8 +383,6 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                 async def _fake_chat_reply(**kwargs: Any) -> ChatReplyResult:
                     return ChatReplyResult(text="收到喵", thinking_level="low", latency_sec=0.05)
 
-                brain.llm.chat_reply_with_tools = _fake_chat_reply
-
                 async def _run() -> None:
                     try:
                         base_ts = int(datetime(2026, 12, 25, 14, 0).timestamp())
@@ -460,7 +459,8 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                     finally:
                         await brain.shutdown()
 
-                asyncio.run(_run())
+                with patch.object(brain.llm, "chat_reply_with_tools", new=_fake_chat_reply):
+                    asyncio.run(_run())
             finally:
                 close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
@@ -533,8 +533,6 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                     if operation == "视频知识归档":
                         return {"action": "skip", "reason": "trivial_chat"}
                     return []
-
-                brain.llm.generate_structured_json = _fake_structured_json
 
                 async def _run() -> None:
                     try:
@@ -614,7 +612,8 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                     finally:
                         await brain.shutdown()
 
-                asyncio.run(_run())
+                with patch.object(brain.llm, "generate_structured_json", new=_fake_structured_json):
+                    asyncio.run(_run())
             finally:
                 close_brain_databases(brain)
                 _cleanup_readonly_snapshots(tmp_root)
