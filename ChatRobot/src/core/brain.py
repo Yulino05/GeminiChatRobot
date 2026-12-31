@@ -25,6 +25,7 @@ from actions import (
 from core.brain_dispatch import dispatch_private_message
 from core.brain_runtime import BrainRuntime
 from core.changelog_tool import ChangelogManager
+from core.cognition import ExpressionPlanner
 from core.commands import CommandHandler
 from core.config import Settings
 from core.content_assets import (
@@ -263,7 +264,12 @@ class BotBrain:
                 )
             )
 
-        self._reply_pipeline = ReplyPipeline(self, runtime_ctx=self.runtime_ctx)
+        self.expression_planner = ExpressionPlanner()
+        self._reply_pipeline = ReplyPipeline(
+            self,
+            runtime_ctx=self.runtime_ctx,
+            expression_planner=self.expression_planner,
+        )
         self.debouncer: MessageDebouncer[_PendingMessageItem] = MessageDebouncer(
             on_flush=self._reply_pipeline.flush_burst,
             get_delay=lambda: self.cfg.message_debounce_seconds,

@@ -10,8 +10,21 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+from core.cognition import (
+    CognitionSnapshot,
+    EvidenceSource,
+    ExecutionGuardResult,
+    ExpressionPlan,
+    ExpressionPlanner,
+    FrozenGlobalStateSnapshot,
+    FrozenStoredMessage,
+    MemorySnapshot,
+    PerceptionFrame,
+    derive_somatic_cue,
+    guard_expression_plan_for_execution,
+)
 from core.content_assets import extract_sticker_tag
 from core.identifiers import (
     ExternalMessageId,
@@ -26,7 +39,6 @@ from core.pacing import (
     is_pass_reply,
     split_human_bubbles,
 )
-from core.persona.state_math import SATIETY_FULL_THRESHOLD, SATIETY_HUNGRY_THRESHOLD
 from core.protocol import (
     ChannelAdapter,
     ChannelProfile,
@@ -101,10 +113,16 @@ class ReplyPipeline:
         brain: BotBrain,
         *,
         runtime_ctx: RuntimeContext | None = None,
+        expression_planner: ExpressionPlanner | None = None,
     ) -> None:
         self._brain = brain
         self._runtime_ctx = (
             runtime_ctx if runtime_ctx is not None else RuntimeContext.from_host(brain)
+        )
+        self._expression_planner: ExpressionPlanner = (
+            expression_planner
+            if expression_planner is not None
+            else getattr(brain, "expression_planner", None) or ExpressionPlanner()
         )
         self._recent_stickers: dict[SessionId, deque[str]] = {}
 
@@ -295,7 +313,8 @@ class ReplyPipeline:
         summary: _BurstSummary,
         raw_reply: str,
         available_stickers: list[str],
-        skill_injection: SkillPromptInjection | None,
+        skill_injection: SkillPromptInjection | None = None,
+        skill_disables_split: bool | None = None,
         allow_pass: bool,
         is_direct: bool,
         is_private: bool,
@@ -330,12 +349,17 @@ class ReplyPipeline:
             is_private=is_private,
             is_public_channel=bool(adapter.capabilities.is_public_channel),
         )
+        resolved_skill_disables_split = (
+            bool(skill_disables_split)
+            if skill_disables_split is not None
+            else bool(skill_injection and skill_injection.disable_bubble_split)
+        )
         publish_result = PublishGate().evaluate(
             scope,
             has_reply_text=bool(reply_text),
             has_sticker=bool(sticker_path and sticker_category),
             split_enabled=b.cfg.split_reply_bubbles,
-            skill_disables_split=bool(skill_injection and skill_injection.disable_bubble_split),
+            skill_disables_split=resolved_skill_disables_split,
         )
         publish_decision = publish_result.value
         disable_split = not bool(publish_decision and publish_decision.split_bubbles)
@@ -482,18 +506,16 @@ class ReplyPipeline:
         except Exception as exc:
             logger.debug("运行遥测打点忽略异常: %s", type(exc).__name__)
 
-    async def flush_burst(
+    async def _perceive_burst(
         self,
         session_id: SessionId,
         items: list[_PendingMessageItem],
-    ) -> None:
+    ) -> PerceptionFrame:
+        """阶段 ①（感知）：收集连发摘要、引用/图片、历史上下文与单向隐私膜快照，构建深层只读 `PerceptionFrame`。"""
         b = self._brain
-        if not items or session_id in self._runtime_ctx.muted_sessions:
-            return
-
         last_item = items[-1]
         adapter = last_item.adapter
-        is_private = last_item.is_private
+        is_private = bool(last_item.is_private)
         is_direct = True if is_private else any(it.is_direct for it in items)
         is_followup = any(it.is_followup for it in items)
         started_at = last_item.received_at
@@ -514,414 +536,598 @@ class ReplyPipeline:
             allow_profile_lookup=(not is_public_scope),
         )
 
-        async with b._get_session_lock(session_id):
-            quoted_text, prepared_images, seen_reply_ids = await self.collect_quoted_and_images(
-                adapter, session_id, items
-            )
-            query_text = f"{summary.current_content}\n{quoted_text}".strip()
-            recent_without_current, attention_context_block = self.select_context_history(
+        quoted_text, prepared_images, seen_reply_ids = await self.collect_quoted_and_images(
+            adapter, session_id, items
+        )
+        query_text = f"{summary.current_content}\n{quoted_text}".strip()
+        recent_without_current, attention_context_block = self.select_context_history(
+            session_id=session_id,
+            items=items,
+            seen_reply_ids=seen_reply_ids,
+            query_text=query_text,
+            is_direct=is_direct,
+            is_private=is_private,
+            has_images=bool(prepared_images),
+        )
+
+        active_uids = (
+            {it.user_id for it in items}
+            | {uid for it in items for uid in it.at_user_ids}
+            | {m.user_id for m in recent_without_current if m.role == "user"}
+        )
+        profile_uids = set(active_uids)
+        effective_profiles_mode = (
+            "off" if b.cfg.enable_memory_pull_tools else b.cfg.inject_profiles_mode
+        )
+        if effective_profiles_mode == "off":
+            profile_uids = set()
+        elif effective_profiles_mode == "minimal":
+            recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
+            profile_uids = {it.user_id for it in items} | recent_uids
+
+        membrane = getattr(b, "privacy_membrane", None) or PrivacyMembrane(b.memory)
+        mem_ctx = membrane.assemble(
+            scope=scope,
+            capabilities=adapter.capabilities,
+            channel_profile=channel_profile,
+            profile_user_ids=list(profile_uids),
+            exclude_speaker_user_ids=([it.user_id for it in items] if not is_private else ()),
+            relation_user_ids=list(profile_uids),
+            state_user_ids=list(active_uids),
+            include_relations=(not is_private and effective_profiles_mode == "full"),
+            relations_limit=_GROUP_RELATIONS_LIMIT,
+            owner_memory_builder=lambda: b._build_owner_memory_context(
                 session_id=session_id,
-                items=items,
-                seen_reply_ids=seen_reply_ids,
+                dm_peer_user_id=last_item.user_id,
+                is_private=is_private,
+                active_uids=active_uids,
                 query_text=query_text,
-                is_direct=is_direct,
-                is_private=is_private,
-                has_images=bool(prepared_images),
-            )
+            ),
+            timeline_limit=4,
+        )
+        memory_snapshot = MemorySnapshot.from_scoped_context(
+            mem_ctx,
+            is_public_channel=is_public_scope,
+        )
 
-            active_uids = (
-                {it.user_id for it in items}
-                | {uid for it in items for uid in it.at_user_ids}
-                | {m.user_id for m in recent_without_current if m.role == "user"}
-            )
-            profile_uids = set(active_uids)
-            effective_profiles_mode = (
-                "off" if b.cfg.enable_memory_pull_tools else b.cfg.inject_profiles_mode
-            )
-            if effective_profiles_mode == "off":
-                profile_uids = set()
-            elif effective_profiles_mode == "minimal":
-                recent_uids = {m.user_id for m in recent_without_current[-10:] if m.role == "user"}
-                profile_uids = {it.user_id for it in items} | recent_uids
+        global_attn = getattr(b, "global_attention", None)
+        attention_load = (
+            float(global_attn.get_snapshot().attention_load) if global_attn is not None else 0.0
+        )
+        if prepared_images and all(not (it.display_content or "").strip() for it in items):
+            evidence_source = EvidenceSource.EXTERNAL_MEDIA.value
+        elif quoted_text:
+            evidence_source = EvidenceSource.QUOTED.value
+        else:
+            evidence_source = EvidenceSource.USER_EXPLICIT.value
 
-            membrane = getattr(b, "privacy_membrane", None) or PrivacyMembrane(b.memory)
-            mem_ctx = membrane.assemble(
-                scope=scope,
-                capabilities=adapter.capabilities,
-                channel_profile=channel_profile,
-                profile_user_ids=list(profile_uids),
-                exclude_speaker_user_ids=([it.user_id for it in items] if not is_private else ()),
-                relation_user_ids=list(profile_uids),
-                state_user_ids=list(active_uids),
-                include_relations=(not is_private and effective_profiles_mode == "full"),
-                relations_limit=_GROUP_RELATIONS_LIMIT,
-                owner_memory_builder=lambda: b._build_owner_memory_context(
-                    session_id=session_id,
-                    dm_peer_user_id=last_item.user_id,
-                    is_private=is_private,
-                    active_uids=active_uids,
-                    query_text=query_text,
-                ),
-                timeline_limit=4,
-            )
-            profiles = list(mem_ctx.profiles)
-            relations = list(mem_ctx.relations)
-            owner_memory_context = mem_ctx.owner_memory_context
+        current_sender_is_owner = bool(b._is_owner(last_item.user_id))
+        is_owner_dm = bool(is_private and not is_public_scope and current_sender_is_owner)
 
-            skill_injection = await b.skills.enrich_chat(
-                summary.current_content,
-                is_direct=is_direct,
-                is_private=is_private,
-            )
-            suppress_casual_extras = bool(
-                skill_injection and skill_injection.disable_stickers_and_tools
-            )
+        return PerceptionFrame(
+            scope=scope,
+            channel_profile=channel_profile,
+            burst_sender=summary.current_sender,
+            clean_text=summary.current_content,
+            query_text=query_text,
+            quoted_text=quoted_text,
+            unique_senders=tuple(summary.unique_senders),
+            reply_target_msg_id=summary.reply_target_msg_id,
+            prepared_images=tuple(prepared_images),
+            recent_messages=tuple(
+                FrozenStoredMessage.from_message(m) for m in recent_without_current
+            ),
+            attention_context_block=attention_context_block,
+            speaker_cards=speaker_cards,
+            memory_snapshot=memory_snapshot,
+            is_direct=is_direct,
+            is_private=is_private,
+            is_owner_dm=is_owner_dm,
+            current_sender_is_owner=current_sender_is_owner,
+            is_followup=is_followup,
+            primary_user_id=last_item.user_id,
+            primary_nickname=last_item.nickname,
+            self_id=last_item.self_id,
+            burst_count=len(items),
+            at_user_ids=tuple(uid for it in items for uid in it.at_user_ids),
+            started_at=started_at,
+            attention_load=attention_load,
+            confidence=1.0,
+            evidence_source=evidence_source,
+            sensor_signals={},
+        )
 
-            recent_human_texts = [
+    async def _evolve_cognition(
+        self,
+        frame: PerceptionFrame,
+        *,
+        adapter: ChannelAdapter,
+    ) -> CognitionSnapshot:
+        """阶段 ②（认知演化）：仅消费深层只读 `PerceptionFrame`，产出不可变 `CognitionSnapshot`。"""
+        b = self._brain
+        session_id = frame.scope.session_id
+        is_public_scope = frame.is_public_channel
+
+        skill_injection = await b.skills.enrich_chat(
+            frame.clean_text,
+            is_direct=frame.is_direct,
+            is_private=frame.is_private,
+        )
+        suppress_casual_extras = bool(
+            skill_injection and skill_injection.disable_stickers_and_tools
+        )
+        skill_disables_split = bool(skill_injection and skill_injection.disable_bubble_split)
+
+        recent_human_texts = [
+            m.content
+            for m in frame.recent_messages
+            if m.role == "user" and (m.content or "").strip()
+        ][-_MEME_SCAN_RECENT_MESSAGES:]
+        lore_context = ""
+        if (
+            b.cfg.enable_persona_lore
+            and not suppress_casual_extras
+            and frame.memory_snapshot.allow_lore
+        ):
+            recent_user_texts = [
                 m.content
-                for m in recent_without_current
-                if m.role == "user" and (m.content or "").strip()
-            ][-_MEME_SCAN_RECENT_MESSAGES:]
-            lore_context = ""
-            if b.cfg.enable_persona_lore and not suppress_casual_extras and mem_ctx.allow_lore:
-                recent_user_texts = [
-                    m.content
-                    for m in recent_without_current[-b.cfg.persona_lore_scan_messages :]
-                    if m.role == "user"
-                ]
-                matched_lore = b.persona_lore.match(
-                    query_text,
-                    recent_user_texts,
-                    now_hour=datetime.now().hour,
-                    max_items=b.cfg.persona_lore_max_items,
-                )
-                if matched_lore:
-                    lore_context = "【可自然呼应的个人小设定（仅贴合语境时使用）】\n" + "\n".join(
-                        f"- {item}" for item in matched_lore
-                    )
-            session_memes = (
-                b.memory.get_session_memes(session_id) if mem_ctx.allow_session_memes else []
+                for m in frame.recent_messages[-b.cfg.persona_lore_scan_messages :]
+                if m.role == "user"
+            ]
+            matched_lore = b.persona_lore.match(
+                frame.query_text,
+                recent_user_texts,
+                now_hour=datetime.now().hour,
+                max_items=b.cfg.persona_lore_max_items,
             )
-            meme_hits: list[Any] = []
-            seen_meme_meanings: set[str] = set()
-            for scan_text in [summary.current_content, *recent_human_texts]:
-                if not (scan_text or "").strip():
-                    continue
-                remaining = max(0, 6 - len(meme_hits))
-                if remaining <= 0:
-                    break
-                current_hits, _ = b.memes.match_text(
-                    scan_text,
-                    session_memes=session_memes,
-                    max_hits=remaining,
+            if matched_lore:
+                lore_context = "【可自然呼应的个人小设定（仅贴合语境时使用）】\n" + "\n".join(
+                    f"- {item}" for item in matched_lore
                 )
-                for hit in current_hits:
-                    meaning = str(getattr(hit, "meaning", ""))
-                    if meaning in seen_meme_meanings:
-                        continue
-                    seen_meme_meanings.add(meaning)
-                    meme_hits.append(hit)
-                    if len(meme_hits) >= 6:
-                        break
-            meme_context = b.memes.format_matches_for_prompt(meme_hits)
-            # 合并 Phase 5 自我知识库中的 memes（尊重 deprecated 标记并按标题去重）
-            auto_memes = (
-                b.knowledge_maintainer.search(
-                    query_text,
-                    limit=3,
-                    include_deprecated=False,
-                    category="memes",
-                )
-                if (meme_hits and mem_ctx.allow_session_memes)
-                else []
-            )
-            if auto_memes:
-                existing_kw_lower = {
-                    (getattr(m, "matched_keyword", "") or "").strip().lower() for m in meme_hits
-                }
-                extra_lines = [
-                    f"- {note.title}：{note.content[:120]}"
-                    for note in auto_memes
-                    if note.title.strip().lower() not in existing_kw_lower
-                ]
-                if extra_lines:
-                    meme_context = (
-                        f"{meme_context}\n" + "\n".join(extra_lines)
-                        if meme_context
-                        else "\n".join(extra_lines)
-                    )
 
-            burst_signal = b._trigger_policy.build_physical_signal(
-                session_id=session_id,
-                user_id=last_item.user_id,
-                text=summary.current_content,
-                now_ts=int(time.time()),
-                adapter=adapter,
-                burst_count=len(items),
-                has_images=bool(prepared_images),
-                is_reply_or_followup=is_followup,
-                is_direct_call=is_direct,
+        session_memes = (
+            b.memory.get_session_memes(session_id)
+            if frame.memory_snapshot.allow_session_memes
+            else []
+        )
+        meme_hits: list[Any] = []
+        seen_meme_meanings: set[str] = set()
+        for scan_text in [frame.clean_text, *recent_human_texts]:
+            if not (scan_text or "").strip():
+                continue
+            remaining = max(0, 6 - len(meme_hits))
+            if remaining <= 0:
+                break
+            current_hits, _ = b.memes.match_text(
+                scan_text,
+                session_memes=session_memes,
+                max_hits=remaining,
             )
-            # 非直呼群聊真正触发插话回复时，结算一次实际互动精力消耗并刷新 last_active_ts
-            if not is_direct and not is_private:
-                b.state_engine.observe_signal(burst_signal, engaged=True)
-            tone_cue = b.state_engine.synthesize_tone_cue(burst_signal)
-            recent_timeline = list(mem_ctx.timeline_events)
-            recent_event_is_allowed = (not b.cfg.enable_memory_pull_tools) and (
-                not recent_without_current
-                or any(
-                    _memory_event_is_related(summary.current_content, ev.first_person_summary)
-                    for ev in recent_timeline
+            for hit in current_hits:
+                meaning = str(getattr(hit, "meaning", ""))
+                if meaning in seen_meme_meanings:
+                    continue
+                seen_meme_meanings.add(meaning)
+                meme_hits.append(hit)
+                if len(meme_hits) >= 6:
+                    break
+        meme_context = b.memes.format_matches_for_prompt(meme_hits)
+        # 合并 Phase 5 自我知识库中的 memes（尊重 deprecated 标记并按标题去重）
+        auto_memes = (
+            b.knowledge_maintainer.search(
+                frame.query_text,
+                limit=3,
+                include_deprecated=False,
+                category="memes",
+            )
+            if (meme_hits and frame.memory_snapshot.allow_session_memes)
+            else []
+        )
+        if auto_memes:
+            existing_kw_lower = {
+                (getattr(m, "matched_keyword", "") or "").strip().lower() for m in meme_hits
+            }
+            extra_lines = [
+                f"- {note.title}：{note.content[:120]}"
+                for note in auto_memes
+                if note.title.strip().lower() not in existing_kw_lower
+            ]
+            if extra_lines:
+                meme_context = (
+                    f"{meme_context}\n" + "\n".join(extra_lines)
+                    if meme_context
+                    else "\n".join(extra_lines)
                 )
+
+        burst_signal = b._trigger_policy.build_physical_signal(
+            session_id=session_id,
+            user_id=frame.primary_user_id,
+            text=frame.clean_text,
+            now_ts=int(time.time()),
+            adapter=adapter,
+            burst_count=frame.burst_count,
+            has_images=bool(frame.prepared_images),
+            is_reply_or_followup=frame.is_followup,
+            is_direct_call=frame.is_direct,
+        )
+        # 非直呼群聊真正触发插话回复时，结算一次实际互动精力消耗并刷新 last_active_ts
+        if not frame.is_direct and not frame.is_private:
+            b.state_engine.observe_signal(burst_signal, engaged=True)
+        tone_cue_result = b.state_engine.synthesize_tone_cue(burst_signal)
+        state_snapshot = FrozenGlobalStateSnapshot.from_state(b.state_engine.get_state())
+
+        recent_timeline = frame.memory_snapshot.timeline_events
+        recent_event_is_allowed = (not b.cfg.enable_memory_pull_tools) and (
+            not frame.recent_messages
+            or any(
+                _memory_event_is_related(frame.clean_text, ev.first_person_summary)
+                for ev in recent_timeline
             )
-            relevant_timeline = recent_timeline if recent_event_is_allowed else []
-            slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
-            state_snapshot = b.state_engine.get_state()
-            somatic_cue = ""
+        )
+        relevant_timeline = recent_timeline if recent_event_is_allowed else ()
+
+        changelog_context = (
+            b.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
+            if (frame.is_direct and b.changelog.is_update_query(frame.query_text))
+            else ""
+        )
+        self_knowledge_context = (
+            b._build_self_knowledge_context(include_diary=frame.is_owner_dm)
+            if (
+                frame.is_direct
+                and not is_public_scope
+                and b._is_self_reflection_query(frame.query_text)
+            )
+            else ""
+        )
+        is_question_mode = bool(
+            frame.is_direct
+            and (
+                b._is_question_mode(frame.clean_text)
+                or bool(self_knowledge_context)
+                or bool(changelog_context)
+            )
+        )
+        allow_pass = bool(
+            (not frame.is_private)
+            and (not frame.is_direct)
+            and (not suppress_casual_extras)
+            and b.cfg.allow_ambient_pass
+        )
+        allow_tools = bool(
+            frame.is_direct
+            and not suppress_casual_extras
+            and not is_public_scope
+            and (b.cfg.enable_ai_action_tools or b.cfg.enable_memory_pull_tools)
+        )
+
+        return CognitionSnapshot(
+            burst_signal=burst_signal,
+            state_snapshot=state_snapshot,
+            tone_cue=tone_cue_result.synthesized_tone_cue,
+            tone_cue_result=tone_cue_result,
+            relevant_timeline=relevant_timeline,
+            skill_context=(skill_injection.context_block if skill_injection else ""),
+            skill_guidance=(skill_injection.length_guidance if skill_injection else ""),
+            skill_temperature=(skill_injection.temperature if skill_injection else None),
+            skill_min_output_tokens=(
+                skill_injection.min_max_output_tokens if skill_injection else 0
+            ),
+            suppress_casual_extras=suppress_casual_extras,
+            skill_disables_split=skill_disables_split,
+            lore_context=lore_context,
+            meme_context=meme_context,
+            changelog_context=changelog_context,
+            self_knowledge_context=self_knowledge_context,
+            is_question_mode=is_question_mode,
+            allow_pass=allow_pass,
+            allow_tools=allow_tools,
+        )
+
+    def _plan_expression(
+        self,
+        frame: PerceptionFrame,
+        cognition: CognitionSnapshot,
+    ) -> ExpressionPlan:
+        """阶段 ③（表达规划）：准备纯值输入并交由无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`（Gate 1）。"""
+        b = self._brain
+        session_id = frame.scope.session_id
+        is_public_scope = frame.is_public_channel
+        slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
+
+        somatic_cue = derive_somatic_cue(cognition.state_snapshot, slim_prompt=slim_prompt)
+        if cognition.tone_cue_result is not None:
             if slim_prompt:
-                if state_snapshot.satiety < SATIETY_HUNGRY_THRESHOLD:
-                    somatic_cue = "有点饿"
-                elif state_snapshot.satiety >= SATIETY_FULL_THRESHOLD:
-                    somatic_cue = "吃撑了"
-                elif (
-                    state_snapshot.activity_mode in {"休眠", "犯困"}
-                    or state_snapshot.energy <= 35.0
-                ):
-                    somatic_cue = "困意明显"
-                dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
-                    tone_cue,
-                    relevant_timeline,
+                rendered_base_tail = b.dialogue_renderer.render_dynamic_tail(
+                    cognition.tone_cue_result,
+                    cast(Any, cognition.relevant_timeline),
                     is_public_channel=is_public_scope,
                     slim=True,
                     somatic_cue=somatic_cue,
                 )
             else:
-                dynamic_tail_cue = b.dialogue_renderer.render_dynamic_tail(
-                    tone_cue,
-                    relevant_timeline,
+                rendered_base_tail = b.dialogue_renderer.render_dynamic_tail(
+                    cognition.tone_cue_result,
+                    cast(Any, cognition.relevant_timeline),
                     is_public_channel=is_public_scope,
-                    include_recent_memory=bool(relevant_timeline),
+                    include_recent_memory=bool(cognition.relevant_timeline),
                 )
-            anti_repeat_enabled = bool(b.cfg.enable_reply_anti_repeat) or not slim_prompt
-            if anti_repeat_enabled:
-                anti_repeat_hint = build_anti_repetition_hint(
-                    recent_without_current,
-                    scan_limit=b.cfg.reply_anti_repeat_window,
-                )
-                if anti_repeat_hint:
-                    dynamic_tail_cue = (
-                        f"{dynamic_tail_cue}\n{anti_repeat_hint}"
-                        if dynamic_tail_cue
-                        else anti_repeat_hint
-                    )
-            if lore_context:
-                dynamic_tail_cue = (
-                    f"{dynamic_tail_cue}\n{lore_context}" if dynamic_tail_cue else lore_context
-                )
-            living_tail = render_living_memory_tail(mem_ctx)
-            if living_tail:
-                dynamic_tail_cue = (
-                    f"{dynamic_tail_cue}\n{living_tail}" if dynamic_tail_cue else living_tail
-                )
-            changelog_context = (
-                b.changelog.format_for_prompt(limit=_CHANGELOG_PROMPT_LIMIT)
-                if (is_direct and b.changelog.is_update_query(query_text))
-                else ""
+        else:
+            rendered_base_tail = cognition.tone_cue
+
+        anti_repeat_enabled = bool(b.cfg.enable_reply_anti_repeat) or not slim_prompt
+        anti_repeat_hint = (
+            build_anti_repetition_hint(
+                cast(Any, frame.recent_messages),
+                scan_limit=b.cfg.reply_anti_repeat_window,
             )
-            is_owner_dm_flag = is_private and b._is_owner(last_item.user_id)
-            self_knowledge_context = (
-                b._build_self_knowledge_context(include_diary=is_owner_dm_flag)
-                if (is_direct and not is_public_scope and b._is_self_reflection_query(query_text))
-                else ""
-            )
-            is_question_mode = bool(
-                is_direct
-                and (
-                    b._is_question_mode(summary.current_content)
-                    or bool(self_knowledge_context)
-                    or bool(changelog_context)
-                )
+            if anti_repeat_enabled
+            else ""
+        )
+        living_memory_tail = render_living_memory_tail(cast(Any, frame.memory_snapshot))
+
+        if (
+            is_public_scope
+            or cognition.suppress_casual_extras
+            or not frame.channel_profile.supports_stickers
+        ):
+            candidate_stickers: list[str] = []
+        else:
+            candidate_stickers = b._roll_available_stickers(session_id)
+            # 规则触发桶（晚安/冷热/红包等）独立于普通随机概率，只要未禁发图即按语境直接激活
+            if b.cfg.sticker_reply_probability > 0:
+                for rb in b.stickers.match_rule_bucket_labels(frame.query_text):
+                    if rb not in candidate_stickers:
+                        candidate_stickers.append(rb)
+        if candidate_stickers and b.cfg.enable_reply_anti_repeat:
+            candidate_stickers = filter_recent_stickers(
+                candidate_stickers,
+                cast(Any, frame.recent_messages),
+                recent_categories=self._recent_stickers.get(session_id, ()),
+                window=3,
             )
 
-            if suppress_casual_extras or not channel_profile.supports_stickers:
-                available_stickers: list[str] = []
-            else:
-                available_stickers = b._roll_available_stickers(session_id)
-                # 规则触发桶（晚安/冷热/红包等）独立于普通随机概率，只要未禁发图即按语境直接激活
-                if b.cfg.sticker_reply_probability > 0:
-                    for rb in b.stickers.match_rule_bucket_labels(query_text):
-                        if rb not in available_stickers:
-                            available_stickers.append(rb)
-            if available_stickers and b.cfg.enable_reply_anti_repeat:
-                available_stickers = filter_recent_stickers(
-                    available_stickers,
-                    recent_without_current,
-                    recent_categories=self._recent_stickers.get(session_id, ()),
-                    window=3,
-                )
-            rolled_catchphrase = (
-                None
-                if (suppress_casual_extras or is_question_mode)
-                else b.catchphrases.roll_catchphrase(session_id, b.cfg.catchphrase_probability)
+        rolled_catchphrase = (
+            None
+            if (is_public_scope or cognition.suppress_casual_extras or cognition.is_question_mode)
+            else b.catchphrases.roll_catchphrase(session_id, b.cfg.catchphrase_probability)
+        )
+        catchphrase_hint = rolled_catchphrase.format_hint() if rolled_catchphrase else ""
+
+        return self._expression_planner.plan(
+            frame,
+            cognition,
+            slim_prompt=slim_prompt,
+            rendered_base_tail=rendered_base_tail,
+            anti_repeat_hint=anti_repeat_hint,
+            living_memory_tail=living_memory_tail,
+            available_stickers=candidate_stickers,
+            catchphrase_hint=catchphrase_hint,
+        )
+
+    async def _execute_expression_plan(
+        self,
+        frame: PerceptionFrame,
+        cognition: CognitionSnapshot,
+        plan: ExpressionPlan,
+        *,
+        adapter: ChannelAdapter,
+        items: list[_PendingMessageItem] | None = None,
+    ) -> ExecutionGuardResult:
+        """阶段 ④（模型与执行）：执行 Gate 2 二次公域门禁校验，再组装模型请求、处理工具回合、PublishGate、派发与遥测。"""
+        b = self._brain
+        session_id = frame.scope.session_id
+        is_public_scope = frame.is_public_channel
+        slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
+
+        # 第二道公域硬门禁（Gate 2）：组装模型请求前对照权威 SessionScope 复核并剥离绕过规划器的私域提示
+        guard_result = guard_expression_plan_for_execution(
+            plan,
+            scope=frame.scope,
+            channel_profile=frame.channel_profile,
+            is_owner_dm=frame.is_owner_dm,
+        )
+        if guard_result.violated:
+            logger.warning(
+                "%s",
+                guard_result.format_sanitized_warning(session_id=session_id),
             )
-            allow_pass = (
-                (not is_private)
-                and (not is_direct)
-                and (not suppress_casual_extras)
-                and b.cfg.allow_ambient_pass
-            )
-            ai_tool_decls = (
-                b.actions.get_ai_tool_declarations()
-                if (
-                    is_direct
-                    and not suppress_casual_extras
-                    and not is_public_scope
-                    and (b.cfg.enable_ai_action_tools or b.cfg.enable_memory_pull_tools)
-                )
-                else []
-            )
-            native_contents: list[dict[str, Any]] | None = None
-            if b.cfg.enable_native_multiturn:
-                media_parts = [
-                    {
-                        "inlineData": {
-                            "mimeType": img.mime_type,
-                            "data": base64.b64encode(img.data).decode("ascii"),
-                        }
-                    }
-                    for img in prepared_images
-                ]
-                owner_qq = next(iter(b.cfg.owner_users), "") if b.cfg.owner_users else ""
-                native_contents = build_native_multiturn_contents(
-                    recent_without_current,
-                    {
-                        "created_at": int(time.time()),
-                        "user_id": last_item.user_id,
-                        "nickname": last_item.nickname,
-                        "content": summary.current_content,
-                    },
-                    current_time_str=datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    owner_qq=str(owner_qq),
-                    media_parts=media_parts,
-                    slim=slim_prompt,
-                )
+        effective_plan = guard_result.plan
 
-            tool_executor = None
-            if b.cfg.enable_memory_pull_tools and ai_tool_decls:
-                from actions import MEMORY_RECALL_TOOL_NAMES
-
-                tool_ctx = b._build_action_context(
-                    adapter,
-                    platform=last_item.platform,
-                    session_id=last_item.session_id,
-                    target_id=last_item.target_id,
-                    user_id=last_item.user_id,
-                    self_id=last_item.self_id,
-                    text=summary.current_content,
-                    is_private=is_private,
-                    at_user_ids=[uid for it in items for uid in it.at_user_ids],
-                    is_at_bot=is_direct,
-                    has_images=bool(prepared_images),
-                    is_direct_signal=is_direct,
-                )
-
-                async def _execute_pull_tool(call: Any) -> dict[str, Any] | None:
-                    if call.name not in MEMORY_RECALL_TOOL_NAMES:
-                        return {"_defer": True}
-                    return await b.actions.execute_ai_tool(call.name, call.args, tool_ctx)
-
-                tool_executor = _execute_pull_tool
-            effective_skill_guidance = skill_injection.length_guidance if skill_injection else ""
-            if is_public_scope:
-                public_hint = "当前为公开评论区，请用简短自然的纯文本回复，避免提及求赞、三连、关注、私信、外链或引流词。"
-                effective_skill_guidance = (
-                    f"{effective_skill_guidance}\n{public_hint}"
-                    if effective_skill_guidance
-                    else public_hint
-                )
-
-            reply_result = await b.llm.chat_reply_with_tools(
-                recent_messages=recent_without_current,
-                current_sender=summary.current_sender,
-                current_content=summary.current_content,
-                current_sender_is_owner=b._is_owner(last_item.user_id),
-                speaker_cards=speaker_cards,
-                skill_context=(skill_injection.context_block if skill_injection else ""),
-                skill_guidance=effective_skill_guidance,
-                skill_temperature=(skill_injection.temperature if skill_injection else None),
-                skill_min_output_tokens=(
-                    skill_injection.min_max_output_tokens if skill_injection else 0
-                ),
-                meme_context=meme_context,
-                images=prepared_images,
-                quoted_context=quoted_text,
-                profiles=profiles,
-                relations=relations,
-                is_direct=is_direct,
-                is_private=is_private,
-                allow_pass=allow_pass,
-                available_stickers=available_stickers,
-                catchphrase_hint=rolled_catchphrase.format_hint() if rolled_catchphrase else "",
-                attention_context_block=attention_context_block,
-                owner_memory_context=owner_memory_context,
-                changelog_context=changelog_context,
-                self_knowledge_context=self_knowledge_context,
-                is_question_mode=is_question_mode,
-                system_instruction_override=b.fixed_system_prefix,
-                dynamic_tail_cue=dynamic_tail_cue,
-                function_declarations=ai_tool_decls,
-                native_contents=native_contents,
-                tool_executor=tool_executor,
-                max_tool_rounds=2,
-                session_id=session_id,
-            )
-
-            if await b._try_execute_tool_calls(
-                adapter=adapter,
-                reply_result=reply_result,
-                items=items,
-                current_content=summary.current_content,
-                is_direct=is_direct,
-                is_private=is_private,
-                is_followup=is_followup,
-                has_images=bool(prepared_images),
-                started_at=started_at,
-            ):
-                self._record_flush_telemetry(
+        resolved_items = (
+            items
+            if items is not None
+            else [
+                _PendingMessageItem(
+                    adapter=adapter,
+                    platform=frame.scope.platform,
                     session_id=session_id,
-                    channel_profile=channel_profile,
-                    state_snapshot=state_snapshot,
-                    current_content=summary.current_content,
-                    replied=True,
+                    target_id=frame.scope.target_id,
+                    is_private=frame.is_private,
+                    user_id=frame.primary_user_id,
+                    self_id=frame.self_id,
+                    message_id=frame.reply_target_msg_id,
+                    nickname=frame.primary_nickname,
+                    display_content=frame.clean_text,
+                    image_urls=[],
+                    reply_message_id=None,
+                    row_id=0,
+                    is_direct=frame.is_direct,
+                    received_at=frame.started_at,
+                    is_followup=frame.is_followup,
+                    at_user_ids=list(frame.at_user_ids),
                 )
-                return
+            ]
+        )
+        summary = _BurstSummary(
+            unique_senders=list(frame.unique_senders),
+            current_sender=frame.burst_sender,
+            current_content=frame.clean_text,
+            reply_target_msg_id=frame.reply_target_msg_id,
+        )
 
-            llm_tail = ""
-            if reply_result.thinking_level and reply_result.latency_sec > 0:
-                if reply_result.thinking_tokens:
-                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s · Token: {reply_result.thinking_tokens})"
-                else:
-                    llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s)"
-
-            replied = await self.deliver_reply_and_record(
-                adapter=adapter,
-                session_id=session_id,
-                items=items,
-                summary=summary,
-                raw_reply=reply_result.text,
-                available_stickers=available_stickers,
-                skill_injection=skill_injection,
-                allow_pass=allow_pass,
-                is_direct=is_direct,
-                is_private=is_private,
-                is_followup=is_followup,
-                started_at=started_at,
-                llm_tail=llm_tail,
+        ai_tool_decls = (
+            b.actions.get_ai_tool_declarations()
+            if (cognition.allow_tools and not is_public_scope)
+            else []
+        )
+        native_contents: list[dict[str, Any]] | None = None
+        if b.cfg.enable_native_multiturn:
+            media_parts = [
+                {
+                    "inlineData": {
+                        "mimeType": img.mime_type,
+                        "data": base64.b64encode(img.data).decode("ascii"),
+                    }
+                }
+                for img in frame.prepared_images
+            ]
+            owner_qq = next(iter(b.cfg.owner_users), "") if b.cfg.owner_users else ""
+            native_contents = build_native_multiturn_contents(
+                frame.recent_messages,
+                {
+                    "created_at": int(time.time()),
+                    "user_id": frame.primary_user_id,
+                    "nickname": frame.primary_nickname,
+                    "content": frame.clean_text,
+                },
+                current_time_str=datetime.now().strftime("%Y-%m-%d %H:%M"),
+                owner_qq=str(owner_qq),
+                media_parts=media_parts,
+                slim=slim_prompt,
             )
+
+        tool_executor = None
+        if b.cfg.enable_memory_pull_tools and ai_tool_decls:
+            from actions import MEMORY_RECALL_TOOL_NAMES
+
+            tool_ctx = b._build_action_context(
+                adapter,
+                platform=frame.scope.platform,
+                session_id=session_id,
+                target_id=frame.scope.target_id,
+                user_id=frame.primary_user_id,
+                self_id=frame.self_id,
+                text=frame.clean_text,
+                is_private=frame.is_private,
+                at_user_ids=list(frame.at_user_ids),
+                is_at_bot=frame.is_direct,
+                has_images=bool(frame.prepared_images),
+                is_direct_signal=frame.is_direct,
+            )
+
+            async def _execute_pull_tool(call: Any) -> dict[str, Any] | None:
+                if call.name not in MEMORY_RECALL_TOOL_NAMES:
+                    return {"_defer": True}
+                return await b.actions.execute_ai_tool(call.name, call.args, tool_ctx)
+
+            tool_executor = _execute_pull_tool
+
+        available_stickers_list = list(effective_plan.available_stickers)
+        reply_result = await b.llm.chat_reply_with_tools(
+            recent_messages=cast(Any, list(frame.recent_messages)),
+            current_sender=frame.burst_sender,
+            current_content=frame.clean_text,
+            current_sender_is_owner=frame.current_sender_is_owner,
+            speaker_cards=frame.speaker_cards,
+            skill_context=cognition.skill_context,
+            skill_guidance=effective_plan.effective_skill_guidance,
+            skill_temperature=cognition.skill_temperature,
+            skill_min_output_tokens=cognition.skill_min_output_tokens,
+            meme_context=cognition.meme_context,
+            images=list(frame.prepared_images),
+            quoted_context=frame.quoted_text,
+            profiles=cast(Any, list(frame.memory_snapshot.profiles)),
+            relations=cast(Any, list(frame.memory_snapshot.relations)),
+            is_direct=frame.is_direct,
+            is_private=frame.is_private,
+            allow_pass=effective_plan.allow_pass,
+            available_stickers=available_stickers_list,
+            catchphrase_hint=effective_plan.catchphrase_hint,
+            attention_context_block=frame.attention_context_block,
+            owner_memory_context=frame.memory_snapshot.owner_memory_context,
+            changelog_context=cognition.changelog_context,
+            self_knowledge_context=cognition.self_knowledge_context,
+            is_question_mode=effective_plan.is_question_mode,
+            system_instruction_override=b.fixed_system_prefix,
+            dynamic_tail_cue=effective_plan.dynamic_tail_cue,
+            function_declarations=cast(Any, ai_tool_decls),
+            native_contents=native_contents,
+            tool_executor=tool_executor,
+            max_tool_rounds=2,
+            session_id=session_id,
+        )
+
+        if await b._try_execute_tool_calls(
+            adapter=adapter,
+            reply_result=reply_result,
+            items=resolved_items,
+            current_content=frame.clean_text,
+            is_direct=frame.is_direct,
+            is_private=frame.is_private,
+            is_followup=frame.is_followup,
+            has_images=bool(frame.prepared_images),
+            started_at=frame.started_at,
+        ):
             self._record_flush_telemetry(
                 session_id=session_id,
-                channel_profile=channel_profile,
-                state_snapshot=state_snapshot,
-                current_content=summary.current_content,
-                replied=replied,
+                channel_profile=frame.channel_profile,
+                state_snapshot=cognition.state_snapshot,
+                current_content=frame.clean_text,
+                replied=True,
+            )
+            return guard_result
+
+        llm_tail = ""
+        if reply_result.thinking_level and reply_result.latency_sec > 0:
+            if reply_result.thinking_tokens:
+                llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s · Token: {reply_result.thinking_tokens})"
+            else:
+                llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s)"
+
+        replied = await self.deliver_reply_and_record(
+            adapter=adapter,
+            session_id=session_id,
+            items=resolved_items,
+            summary=summary,
+            raw_reply=reply_result.text,
+            available_stickers=available_stickers_list,
+            skill_injection=None,
+            skill_disables_split=cognition.skill_disables_split,
+            allow_pass=effective_plan.allow_pass,
+            is_direct=frame.is_direct,
+            is_private=frame.is_private,
+            is_followup=frame.is_followup,
+            started_at=frame.started_at,
+            llm_tail=llm_tail,
+        )
+        self._record_flush_telemetry(
+            session_id=session_id,
+            channel_profile=frame.channel_profile,
+            state_snapshot=cognition.state_snapshot,
+            current_content=frame.clean_text,
+            replied=replied,
+        )
+        return guard_result
+
+    async def flush_burst(
+        self,
+        session_id: SessionId,
+        items: list[_PendingMessageItem],
+    ) -> None:
+        b = self._brain
+        if not items or session_id in self._runtime_ctx.muted_sessions:
+            return
+
+        adapter = items[-1].adapter
+        async with b._get_session_lock(session_id):
+            frame = await self._perceive_burst(session_id, items)
+            cognition = await self._evolve_cognition(frame, adapter=adapter)
+            plan = self._plan_expression(frame, cognition)
+            await self._execute_expression_plan(
+                frame,
+                cognition,
+                plan,
+                adapter=adapter,
+                items=items,
             )

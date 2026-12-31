@@ -22,6 +22,11 @@ from typing import Any
 import httpx
 
 from core.brain import BotBrain, InstanceNotReadyError
+from core.cognition import (
+    PUBLIC_CHANNEL_GUIDANCE_HINT,
+    ExpressionPlan,
+    ExpressionPlanner,
+)
 from core.config import Settings
 from core.context_attention import AttentionKeywordRule
 from core.llm import ChatReplyResult, GeminiLLM
@@ -1020,6 +1025,79 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(h.adapter.sent_messages), 2)
             recent = h.brain.memory.get_recent_messages("qq:group:100001", limit=10)
             self.assertTrue(any("第3句来斗嘴" in m.content for m in recent))
+
+    async def test_brain_wires_stateless_expression_planner_and_public_gate2_end_to_end(
+        self,
+    ) -> None:
+        env_lines = (
+            *_DEFAULT_RUNTIME_ENV,
+            "ALLOWED_GROUPS=100001,bilibili:thread:998877",
+        )
+        async with self._brain_harness(env_lines=env_lines) as h:
+            self.assertIsInstance(h.brain.expression_planner, ExpressionPlanner)
+            self.assertIs(h.brain._reply_pipeline._expression_planner, h.brain.expression_planner)
+
+            pub_adapter = StubChannelAdapter(
+                AdapterCapabilities(is_public_channel=True),
+                platform_name="bilibili",
+            )
+            h.brain.register_adapter(pub_adapter)
+
+            captured_calls: list[dict[str, Any]] = []
+
+            async def _stub_chat(**kwargs: Any) -> ChatReplyResult:
+                captured_calls.append(kwargs)
+                return ChatReplyResult(text="公域实测安全回复")
+
+            h.brain.llm.chat_reply_with_tools = _stub_chat
+
+            # 模拟阶段 ③ 被绕过，向阶段 ④ 注入携带私域槽位的伪造 ExpressionPlan
+            def _forged_plan(frame: Any, cognition: Any) -> ExpressionPlan:
+                del frame, cognition
+                return ExpressionPlan(
+                    dynamic_tail_cue="公域正常尾部",
+                    available_stickers=("偷笑吃瓜",),
+                    effective_skill_guidance="",
+                    affect_cue="私域粘人情绪_RUNTIME_SECRET",
+                    inner_thought_hint="私域心事独白_RUNTIME_SECRET",
+                    is_owner_dm=True,
+                    is_public_channel=False,
+                )
+
+            h.brain._reply_pipeline._plan_expression = _forged_plan
+
+            with self.assertLogs("jiqimao.brain", level="WARNING") as log_cm:
+                await h.brain.handle_incoming(
+                    IncomingMessage(
+                        platform="bilibili",
+                        session_id="bilibili:thread:998877",
+                        target_id="998877",
+                        user_id="bilibili:user:555002",
+                        self_id="bilibili:user:999999",
+                        message_id="bili-e2e-gate2",
+                        nickname="路人观众",
+                        text="这个片段不错",
+                        display_content="这个片段不错",
+                        is_private=False,
+                        is_at_bot=True,
+                    ),
+                    pub_adapter,
+                )
+                await asyncio.sleep(0.08)
+
+            self.assertEqual(len(captured_calls), 1)
+            self.assertEqual(len(pub_adapter.sent_messages), 1)
+            llm_call = captured_calls[0]
+            self.assertEqual(llm_call["available_stickers"], [])
+            self.assertIn(PUBLIC_CHANNEL_GUIDANCE_HINT, llm_call["skill_guidance"])
+            self.assertEqual(llm_call["system_instruction_override"], h.brain.fixed_system_prefix)
+            self.assertNotIn("RUNTIME_SECRET", repr(llm_call))
+
+            joined_logs = "\n".join(log_cm.output)
+            self.assertIn("[cognition.gate2]", joined_logs)
+            self.assertIn("affect_cue", joined_logs)
+            self.assertIn("inner_thought_hint", joined_logs)
+            self.assertNotIn("RUNTIME_SECRET", joined_logs)
 
 
 if __name__ == "__main__":

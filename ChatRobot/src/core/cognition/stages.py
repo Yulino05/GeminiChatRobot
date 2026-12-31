@@ -145,14 +145,19 @@ def guard_expression_plan_for_execution(
             is_public_channel=is_public,
         )
 
-    if plan.is_public_channel != is_public or plan.is_owner_dm != effective_owner_dm:
+    expected_guidance = (
+        _ensure_public_guidance(plan.effective_skill_guidance)
+        if is_public
+        else plan.effective_skill_guidance
+    )
+    if (
+        plan.is_public_channel != is_public
+        or plan.is_owner_dm != effective_owner_dm
+        or plan.effective_skill_guidance != expected_guidance
+    ):
         normalized_plan = replace(
             plan,
-            effective_skill_guidance=(
-                _ensure_public_guidance(plan.effective_skill_guidance)
-                if is_public
-                else plan.effective_skill_guidance
-            ),
+            effective_skill_guidance=expected_guidance,
             is_owner_dm=effective_owner_dm,
             is_public_channel=is_public,
         )

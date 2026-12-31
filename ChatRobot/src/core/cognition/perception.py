@@ -288,13 +288,18 @@ class MemorySnapshot:
         resolved_scope = MemoryReadScope(self.read_scope)
         object.__setattr__(self, "read_scope", resolved_scope)
         if resolved_scope is MemoryReadScope.PUBLIC_READONLY:
+            public_timeline = tuple(
+                FrozenTimelineEvent.from_event(ev)
+                for ev in self.timeline_events
+                if str(ev.sanitized_source_platform) == "public"
+            )
             object.__setattr__(self, "profiles", ())
             object.__setattr__(self, "relations", ())
             object.__setattr__(self, "owner_memory_context", "")
             object.__setattr__(self, "deep_memories", ())
             object.__setattr__(self, "prospective_notes", ())
             object.__setattr__(self, "relation_states", ())
-            object.__setattr__(self, "timeline_events", ())
+            object.__setattr__(self, "timeline_events", public_timeline)
             object.__setattr__(self, "allow_lore", False)
             object.__setattr__(self, "allow_session_memes", False)
             return
@@ -335,7 +340,12 @@ class MemorySnapshot:
     ) -> MemorySnapshot:
         """将浅冻结 `ScopedMemoryContext` 转为深层不可变 `MemorySnapshot`。"""
         if is_public_channel or ctx.read_scope is MemoryReadScope.PUBLIC_READONLY:
-            return cls.empty_public()
+            return cls(
+                read_scope=MemoryReadScope.PUBLIC_READONLY,
+                timeline_events=tuple(
+                    FrozenTimelineEvent.from_event(ev) for ev in ctx.timeline_events
+                ),
+            )
         return cls(
             read_scope=ctx.read_scope,
             profiles=tuple(FrozenUserProfile.from_profile(p) for p in ctx.profiles),
@@ -360,7 +370,18 @@ def _coerce_memory_snapshot(
     default_read_scope: MemoryReadScope,
 ) -> MemorySnapshot:
     if force_public:
-        return MemorySnapshot.empty_public()
+        if value is _UNSET_MEMORY_SNAPSHOT:
+            return MemorySnapshot.empty_public()
+        if isinstance(value, (MemorySnapshot, ScopedMemoryContext)):
+            return MemorySnapshot(
+                read_scope=MemoryReadScope.PUBLIC_READONLY,
+                timeline_events=tuple(
+                    FrozenTimelineEvent.from_event(ev) for ev in value.timeline_events
+                ),
+            )
+        raise TypeError(
+            f"memory_snapshot 必须为 MemorySnapshot 或 ScopedMemoryContext，实际为 {type(value).__name__}"
+        )
     if value is _UNSET_MEMORY_SNAPSHOT:
         return MemorySnapshot(read_scope=default_read_scope)
     if isinstance(value, MemorySnapshot):
@@ -415,7 +436,7 @@ class PerceptionFrame:
             self.scope.is_public_channel
             or self.channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
         )
-        effective_private = bool(self.is_private and not is_public)
+        effective_private = bool(self.is_private and self.scope.is_private and not is_public)
         effective_owner_dm = bool(self.is_owner_dm and effective_private and not is_public)
 
         object.__setattr__(self, "is_direct", bool(self.is_direct))
