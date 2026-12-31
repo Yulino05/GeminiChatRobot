@@ -12,12 +12,14 @@ from typing import TYPE_CHECKING, Any
 from core.identifiers import (
     SessionId,
     SessionKind,
+    UserId,
     extract_platform,
     get_session_kind,
     make_dm_session_id_for_user,
     normalize_session_id,
 )
 from core.memory import StoredMessage
+from core.memory.living_memory_store import is_writable_private_session
 from core.persona import ProactiveDecision, is_in_sleep_hours
 from core.runtime_context import RuntimeContext
 from core.simulation import ConsolidationReport, run_sleep_consolidation_batch
@@ -149,6 +151,20 @@ class LearningScheduler:
             error_until_ts=error_until_ts,
             now_ts=now_ts,
         )
+
+    def _resolve_primary_owner_dm_target(self) -> tuple[SessionId, UserId] | None:
+        """解析唯一可写的非公域主人私聊会话（公域或未配置主人时静默返回 None）。"""
+        owner_users = getattr(getattr(self._brain, "cfg", None), "owner_users", ())
+        for owner_uid in sorted(owner_users):
+            clean_uid = str(owner_uid or "").strip()
+            if not clean_uid:
+                continue
+            plat = extract_platform(clean_uid, default=DEFAULT_IM_PLATFORM)
+            dm_session_id = make_dm_session_id_for_user(clean_uid, default_platform=plat)
+            if not is_writable_private_session(dm_session_id):
+                continue
+            return dm_session_id, clean_uid
+        return None
 
     async def run_proactive_tick(
         self,
@@ -318,10 +334,16 @@ class LearningScheduler:
                         )
                         if fallback_snippet:
                             today_summaries = [fallback_snippet]
+                    owner_target = self._resolve_primary_owner_dm_target()
+                    owner_dm_sid = owner_target[0] if owner_target is not None else None
+                    owner_uid = owner_target[1] if owner_target is not None else ""
                     refl = await b.reflection_service.run_daily_reflection(
                         now_ts=ts,
                         today_summaries=today_summaries,
                         trigger_hour=b.cfg.reflection_trigger_hour,
+                        living_repo=getattr(b.memory, "living", None),
+                        owner_dm_session_id=owner_dm_sid,
+                        owner_user_id=owner_uid,
                     )
                     if refl is not None:
                         summary["reflection_ran"] = True

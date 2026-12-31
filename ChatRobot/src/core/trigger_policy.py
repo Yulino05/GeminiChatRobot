@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from core.brain_dispatch import process_private_ingress_living_memory
 from core.identifiers import (
     ExternalMessageId,
     ExternalMessageIdInput,
@@ -501,12 +502,12 @@ class TriggerPolicy:
                 )
             return
 
+        is_public = bool(adapter.capabilities.is_public_channel)
         display_content = (
             self.enrich_at_mentions(msg.session_id, msg.display_content, msg.at_user_ids)
-            if msg.at_user_ids
+            if (msg.at_user_ids and not is_public)
             else msg.display_content
         )
-        is_public = bool(adapter.capabilities.is_public_channel)
         use_window_gate = (not is_public) and b.cfg.enable_windowed_listening
         window_now_ts = time.time()
         event_ts = float(msg.created_at if msg.created_at else window_now_ts)
@@ -542,7 +543,7 @@ class TriggerPolicy:
                     self.activate_direct_window_and_backfill(msg.session_id, now_ts=window_now_ts)
                 return
 
-        session_memes = b.memory.get_session_memes(msg.session_id)
+        session_memes = [] if is_public else b.memory.get_session_memes(msg.session_id)
         meme_hits, meme_auto_trigger = b.memes.match_text(msg.text, session_memes=session_memes)
         called_by_name = any(alias and alias in msg.text for alias in b.cfg.bot_aliases)
         is_reply_to_bot = self.is_reply_to_bot(msg.session_id, msg.reply_message_id, msg.self_id)
@@ -576,9 +577,10 @@ class TriggerPolicy:
                     )
                     return
 
-        b.memory.upsert_user_profile(
-            session_id=msg.session_id, user_id=msg.user_id, nickname=msg.nickname, memo=None
-        )
+        if not is_public:
+            b.memory.upsert_user_profile(
+                session_id=msg.session_id, user_id=msg.user_id, nickname=msg.nickname, memo=None
+            )
         row_id = b.memory.save_message(
             session_id=msg.session_id,
             message_id=msg.message_id,
@@ -642,6 +644,15 @@ class TriggerPolicy:
                     )
                 except Exception as exc:
                     logger.debug("更新群聊关系状态失败（已忽略）: %s", exc)
+                process_private_ingress_living_memory(
+                    living_repo=living_repo,
+                    msg=msg,
+                    adapter=adapter,
+                    source_message_id=row_id,
+                    is_owner_dm_session=False,
+                    is_ally_bot=is_peer_bot,
+                    now_ts=msg.created_at,
+                )
         is_followup = b.interjection.is_in_active_window(
             msg.session_id, b.cfg.active_chat_window_seconds
         )

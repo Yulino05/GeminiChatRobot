@@ -17,12 +17,40 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core.identifiers import (
+    SessionId,
+    SessionKind,
+    UserId,
+    extract_platform,
+    extract_raw_id,
+    get_session_kind,
+    normalize_session_id,
+)
 from core.memory.interest_store import InterestRepository
+from core.memory.living_memory_store import (
+    CANDIDATE_SOURCE_CONFIDENCE_CAPS,
+    CandidateConflictStatus,
+    CandidateMeta,
+    CandidateSourceKind,
+    LivingMemoryRepository,
+    is_writable_private_session,
+    make_candidate_meta,
+)
+from core.memory.memory_production import produce_from_reflection_hook
 from core.memory.timeline_store import TimelineRepository
 from core.persona.instance_manager import PresetData
 from core.persona.state import StateEngine
+from core.protocol import (
+    AdapterCapabilities,
+    MemoryWriteScope,
+    SessionScope,
+    derive_channel_profile,
+)
+from platform_constants import BILI_PLATFORM_NAME
 
 logger = logging.getLogger(__name__)
+
+_PUBLIC_PLATFORMS: frozenset[str] = frozenset({BILI_PLATFORM_NAME, "public"})
 
 VALID_MOOD_SHIFTS: frozenset[int] = frozenset({-2, -1, 0, 1, 2})
 VALID_DRIFT_TAGS: frozenset[str] = frozenset(
@@ -72,6 +100,153 @@ class DriftCheckResult:
     drift_tag: str
     drift_note: str | None
     timeline_event_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ReflectionHookPersistenceResult:
+    """夜间反思 `tomorrow_hook` 确定性活体记忆落盘结果（脱敏摘要）。"""
+
+    kind: str = "skipped"
+    record_id: int | None = None
+    reason: str = ""
+
+
+def _merge_reflection_candidate_meta(
+    existing: CandidateMeta | None,
+    incoming: CandidateMeta,
+) -> CandidateMeta:
+    """合并反思候选与既有待审候选元数据（保留高置信来源并提升/保留冲突标记与目标 ID）。"""
+    if existing is None:
+        return incoming
+    if existing.confidence_cap > incoming.confidence_cap:
+        chosen_source = existing.source_kind
+        chosen_cap = existing.confidence_cap
+    else:
+        chosen_source = incoming.source_kind
+        chosen_cap = incoming.confidence_cap
+
+    if (
+        existing.conflict_status is CandidateConflictStatus.SUPERSEDED
+        or incoming.conflict_status is CandidateConflictStatus.SUPERSEDED
+    ):
+        merged_conflict = CandidateConflictStatus.SUPERSEDED
+    elif (
+        existing.conflict_status is CandidateConflictStatus.POTENTIAL_CONFLICT
+        or incoming.conflict_status is CandidateConflictStatus.POTENTIAL_CONFLICT
+    ):
+        merged_conflict = CandidateConflictStatus.POTENTIAL_CONFLICT
+    else:
+        merged_conflict = CandidateConflictStatus.NONE
+
+    merged_targets = tuple(
+        dict.fromkeys((*existing.conflict_target_ids, *incoming.conflict_target_ids))
+    )
+    return make_candidate_meta(
+        chosen_source,
+        confidence_cap=chosen_cap,
+        conflict_status=merged_conflict,
+        conflict_target_ids=merged_targets,
+    )
+
+
+def persist_reflection_hook_memory(
+    tomorrow_hook: str | None,
+    *,
+    living_repo: LivingMemoryRepository | None,
+    owner_dm_session_id: SessionId | None,
+    owner_user_id: UserId = "",
+    now_ts: int,
+) -> ReflectionHookPersistenceResult:
+    """将已通过 Schema 校验的 `tomorrow_hook` 确定性落盘至主人私聊活体记忆（零 LLM、双重门禁、静默降级）。"""
+    if living_repo is None:
+        return ReflectionHookPersistenceResult(kind="skipped", reason="no_living_repo")
+    if not isinstance(tomorrow_hook, str) or not tomorrow_hook.strip():
+        return ReflectionHookPersistenceResult(kind="skipped", reason="empty_hook")
+    raw_sid = str(owner_dm_session_id or "").strip()
+    if not raw_sid:
+        return ReflectionHookPersistenceResult(kind="skipped", reason="no_owner_dm_session")
+
+    try:
+        norm_sid = normalize_session_id(raw_sid)
+        session_kind = get_session_kind(norm_sid)
+    except (TypeError, ValueError):
+        return ReflectionHookPersistenceResult(kind="skipped", reason="invalid_session")
+    if session_kind is not SessionKind.DM:
+        return ReflectionHookPersistenceResult(kind="skipped", reason="non_dm_session")
+
+    plat = extract_platform(norm_sid)
+    is_public_plat = plat in _PUBLIC_PLATFORMS
+    channel_profile = derive_channel_profile(
+        AdapterCapabilities(is_public_channel=is_public_plat),
+        SessionScope(
+            platform=plat,
+            session_id=norm_sid,
+            target_id=extract_raw_id(norm_sid),
+            is_private=True,
+            is_public_channel=is_public_plat,
+        ),
+    )
+    if channel_profile.memory_write_scope is not MemoryWriteScope.FULL_PRIVATE:
+        return ReflectionHookPersistenceResult(kind="skipped", reason="write_scope_blocked")
+    if not is_writable_private_session(norm_sid):
+        return ReflectionHookPersistenceResult(kind="skipped", reason="non_writable_session")
+
+    hook_result = produce_from_reflection_hook(tomorrow_hook, now_ts=now_ts)
+    if hook_result.is_empty:
+        return ReflectionHookPersistenceResult(
+            kind="skipped",
+            reason=hook_result.skipped_reason or "empty",
+        )
+
+    try:
+        if hook_result.prospective_note is not None:
+            note = hook_result.prospective_note
+            note_id = living_repo.add_prospective_note(
+                norm_sid,
+                note.content,
+                target_user_id=owner_user_id,
+                topic_hint=note.topic_hint,
+                source_message_id=None,
+                ttl_seconds=note.ttl_seconds,
+                now_ts=now_ts,
+            )
+            if note_id is None:
+                return ReflectionHookPersistenceResult(kind="skipped", reason="repo_rejected")
+            return ReflectionHookPersistenceResult(kind="prospective_note", record_id=note_id)
+
+        if hook_result.candidate is not None:
+            cand = hook_result.candidate
+            clamped_conf = min(
+                cand.confidence,
+                CANDIDATE_SOURCE_CONFIDENCE_CAPS[CandidateSourceKind.SUMMARY],
+            )
+            cand_id = living_repo.upsert_memory_candidate(
+                norm_sid,
+                cand.content,
+                subject_user_id=owner_user_id,
+                category=cand.category,
+                source_message_ids=(),
+                confidence=clamped_conf,
+                affect_intensity=cand.affect_intensity,
+                expires_at=cand.expires_at,
+                now_ts=now_ts,
+            )
+            if cand_id is None:
+                return ReflectionHookPersistenceResult(kind="skipped", reason="repo_rejected")
+            summary_meta = make_candidate_meta(
+                CandidateSourceKind.SUMMARY,
+                conflict_status=cand.conflict_status.value,
+                conflict_target_ids=cand.conflict_target_ids,
+            )
+            existing_meta = living_repo.get_candidate_meta_map([cand_id]).get(cand_id)
+            meta_to_save = _merge_reflection_candidate_meta(existing_meta, summary_meta)
+            living_repo.save_candidate_meta(cand_id, meta_to_save, now_ts=now_ts)
+            return ReflectionHookPersistenceResult(kind="summary_candidate", record_id=cand_id)
+    except Exception as exc:
+        logger.debug("夜间反思 tomorrow_hook 活体记忆落盘失败（已静默降级）: %s", exc)
+        return ReflectionHookPersistenceResult(kind="error", reason=type(exc).__name__)
+
+    return ReflectionHookPersistenceResult(kind="skipped", reason="empty")
 
 
 def should_run_reflection(
@@ -125,6 +300,9 @@ class ReflectionService:
         drift_prompt_path: Path | str,
         llm_caller: StructuredCaller | None = None,
         error_cooldown_seconds: int = 300,
+        living_repo: LivingMemoryRepository | None = None,
+        owner_dm_session_id: SessionId | None = None,
+        owner_user_id: UserId = "",
     ) -> None:
         self.state_engine = state_engine
         self.timeline = timeline
@@ -134,6 +312,9 @@ class ReflectionService:
         self.drift_prompt_path = Path(drift_prompt_path)
         self._llm_caller = llm_caller
         self._error_cooldown_seconds = max(0, int(error_cooldown_seconds))
+        self._living_repo = living_repo
+        self._owner_dm_session_id = owner_dm_session_id
+        self._owner_user_id = owner_user_id
         self._last_error_ts: int = 0
 
     def _innate_traits_summary(self) -> str:
@@ -183,6 +364,9 @@ class ReflectionService:
         today_summaries: Sequence[str] = (),
         trigger_hour: int = 3,
         force: bool = False,
+        living_repo: LivingMemoryRepository | None = None,
+        owner_dm_session_id: SessionId | None = None,
+        owner_user_id: UserId = "",
     ) -> ReflectionResult | None:
         """执行每日夜间反思（零事件当日 0 次 LLM 调用；离线 30 小时仅补跑一次）。"""
         ts = int(now_ts if now_ts is not None else time.time())
@@ -228,34 +412,41 @@ class ReflectionService:
             self._last_error_ts = ts
             logger.warning("夜间反思调用异常，已静默降级且不标记当日完成: %s", exc)
             return None
-        if not isinstance(raw, dict):
+        if (
+            not isinstance(raw, dict)
+            or "tomorrow_mood_shift" not in raw
+            or "diary" not in raw
+            or isinstance(raw["tomorrow_mood_shift"], bool)
+            or not isinstance(raw["tomorrow_mood_shift"], int)
+            or raw["tomorrow_mood_shift"] not in VALID_MOOD_SHIFTS
+            or not isinstance(raw["diary"], str)
+            or not raw["diary"].strip()
+            or (
+                "owner_signal" in raw
+                and raw["owner_signal"] is not None
+                and not isinstance(raw["owner_signal"], str)
+            )
+            or (
+                "tomorrow_hook" in raw
+                and raw["tomorrow_hook"] is not None
+                and not isinstance(raw["tomorrow_hook"], str)
+            )
+        ):
             self._last_error_ts = ts
+            logger.warning("夜间反思返回缺字段或字段类型错误，已静默降级且不标记当日完成")
             return None
 
-        raw_shift = raw.get("tomorrow_mood_shift", 0)
-        if (
-            isinstance(raw_shift, bool)
-            or not isinstance(raw_shift, int)
-            or raw_shift not in VALID_MOOD_SHIFTS
-        ):
-            shift = 0
-        else:
-            shift = raw_shift
-
+        shift = raw["tomorrow_mood_shift"]
         raw_signal = raw.get("owner_signal")
         owner_signal = (
-            str(raw_signal).strip()[:120]
-            if isinstance(raw_signal, str) and raw_signal.strip()
-            else None
+            raw_signal.strip()[:120] if isinstance(raw_signal, str) and raw_signal.strip() else None
         )
 
-        diary = str(raw.get("diary") or "").strip()[:280]
-        if not diary:
-            return None
+        diary = raw["diary"].strip()[:280]
 
         raw_hook = raw.get("tomorrow_hook")
         tomorrow_hook = (
-            str(raw_hook).strip()[:60] if isinstance(raw_hook, str) and raw_hook.strip() else None
+            raw_hook.strip()[:60] if isinstance(raw_hook, str) and raw_hook.strip() else None
         )
 
         # 慢语义校准写回 state.py（含限幅 tomorrow_mood_bias 与次日 P6 低落线索）
@@ -275,6 +466,21 @@ class ReflectionService:
             mood_tag=f"shift:{shift:+d}",
             timestamp=ts,
         )
+
+        target_living = living_repo if living_repo is not None else self._living_repo
+        target_dm_sid = (
+            owner_dm_session_id if owner_dm_session_id is not None else self._owner_dm_session_id
+        )
+        target_owner_uid = owner_user_id or self._owner_user_id
+        if tomorrow_hook and target_living is not None and target_dm_sid:
+            persist_reflection_hook_memory(
+                tomorrow_hook,
+                living_repo=target_living,
+                owner_dm_session_id=target_dm_sid,
+                owner_user_id=target_owner_uid,
+                now_ts=ts,
+            )
+
         return ReflectionResult(
             owner_signal=owner_signal,
             tomorrow_mood_shift=shift,

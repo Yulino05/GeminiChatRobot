@@ -10,6 +10,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from core.config import (
     DRIFT_CHECK_PROMPT_PATH,
@@ -18,6 +19,11 @@ from core.config import (
     VIDEO_WATCHER_PROMPT_PATH,
 )
 from core.memory import MemoryStore
+from core.memory.living_memory_store import (
+    CandidateConflictStatus,
+    CandidateSourceKind,
+    make_candidate_meta,
+)
 from core.memory.runtime_state_store import OutboundIntentStatus
 from core.persona import (
     DRIFT_CHECK_SCHEMA,
@@ -31,6 +37,7 @@ from core.persona import (
     should_run_reflection,
     strip_markdown,
 )
+from core.persona.reflection import persist_reflection_hook_memory
 from core.protocol import AdapterCapabilities
 from tests.support import (
     FIXTURE_PERSONA_ID,
@@ -765,6 +772,339 @@ class TestReflectionAndLifecycle(unittest.TestCase):
             self.assertFalse(dec_after.llm_called)
             self.assertEqual(llm_calls, 0)
             self.assertEqual(len(env.adapter.sent_messages), sent_before)
+
+    def test_reflection_hook_deterministic_writes_zero_dirty_on_errors_and_silent_degradation(
+        self,
+    ) -> None:
+        with make_test_env(seed=37) as env:
+            base_ts = int(datetime(2026, 12, 28, 3, 30).timestamp())
+            owner_dm = "qq:dm:10001"
+            owner_uid = "qq:user:10001"
+
+            def _living_counts() -> tuple[int, int, int]:
+                c_row = env.store.db.conn.execute(
+                    "SELECT COUNT(*) FROM memory_candidates"
+                ).fetchone()
+                n_row = env.store.db.conn.execute(
+                    "SELECT COUNT(*) FROM prospective_notes"
+                ).fetchone()
+                d_row = env.store.db.conn.execute("SELECT COUNT(*) FROM deep_memories").fetchone()
+                assert c_row is not None and n_row is not None and d_row is not None
+                return int(c_row[0]), int(n_row[0]), int(d_row[0])
+
+            # 1. Zero events -> 0-token skip, zero living writes
+            async def _never_called(_p: str, _s: dict[str, Any]) -> dict[str, Any]:
+                raise AssertionError("should skip without LLM call")
+
+            skip_svc = ReflectionService(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                interests=env.store.interests,
+                preset=env.preset,
+                reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                llm_caller=_never_called,
+                living_repo=env.store.living,
+                owner_dm_session_id=owner_dm,
+                owner_user_id=owner_uid,
+            )
+            self.assertIsNone(asyncio.run(skip_svc.run_daily_reflection(now_ts=base_ts)))
+            self.assertEqual(_living_counts(), (0, 0, 0))
+
+            # Seed one timeline event for subsequent reflection runs
+            day2_ts = base_ts + 86400
+            env.store.timeline.add_event(
+                event_type="chat_highlight",
+                first_person_summary="聊到了新项目上线安排",
+                sanitized_source_platform="qq",
+                timestamp=day2_ts - 1800,
+            )
+
+            # 2. LLM exception -> zero dirty writes
+            async def _boom_llm(_p: str, _s: dict[str, Any]) -> dict[str, Any]:
+                raise RuntimeError("synthetic reflection failure")
+
+            err_svc = ReflectionService(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                interests=env.store.interests,
+                preset=env.preset,
+                reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                llm_caller=_boom_llm,
+                error_cooldown_seconds=0,
+                living_repo=env.store.living,
+                owner_dm_session_id=owner_dm,
+                owner_user_id=owner_uid,
+            )
+            self.assertIsNone(asyncio.run(err_svc.run_daily_reflection(now_ts=day2_ts, force=True)))
+            self.assertEqual(_living_counts(), (0, 0, 0))
+
+            # 3. Invalid JSON / schema payloads -> zero dirty writes
+            bad_payloads: list[Any] = [
+                None,
+                "not-a-dict",
+                {"diary": "缺少 mood_shift"},
+                {"tomorrow_mood_shift": 9, "diary": "mood_shift 越界"},
+                {"tomorrow_mood_shift": True, "diary": "mood_shift 布尔"},
+                {"tomorrow_mood_shift": 0, "diary": "   "},
+                {"tomorrow_mood_shift": 0, "diary": "合法日记", "tomorrow_hook": 12345},
+            ]
+            for idx, payload in enumerate(bad_payloads):
+
+                async def _bad_llm(_p: str, _s: dict[str, Any], out: Any = payload) -> Any:
+                    return out
+
+                bad_svc = ReflectionService(
+                    state_engine=env.engine,
+                    timeline=env.store.timeline,
+                    interests=env.store.interests,
+                    preset=env.preset,
+                    reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                    drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                    llm_caller=_bad_llm,
+                    error_cooldown_seconds=0,
+                    living_repo=env.store.living,
+                    owner_dm_session_id=owner_dm,
+                    owner_user_id=owner_uid,
+                )
+                self.assertIsNone(
+                    asyncio.run(bad_svc.run_daily_reflection(now_ts=day2_ts + idx, force=True))
+                )
+            self.assertEqual(_living_counts(), (0, 0, 0))
+            self.assertEqual(
+                env.store.timeline.get_events_between(
+                    0, day2_ts + 100, event_types=("daily_diary",)
+                ),
+                [],
+            )
+
+            # 4. Dual gate blocks non-DM and public sessions with zero writes
+            for blocked_sid in ("qq:group:100001", "bilibili:dm:10001", "bilibili:thread:pub01"):
+                outcome = persist_reflection_hook_memory(
+                    "明天记得提醒主人提交发布清单",
+                    living_repo=env.store.living,
+                    owner_dm_session_id=blocked_sid,
+                    owner_user_id=owner_uid,
+                    now_ts=day2_ts,
+                )
+                self.assertEqual(outcome.kind, "skipped")
+                self.assertIsNone(outcome.record_id)
+            self.assertEqual(_living_counts(), (0, 0, 0))
+
+            # 5. Valid reflection with followup hook -> 1 prospective note (TTL 3d)
+            async def _followup_llm(_p: str, _s: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "owner_signal": None,
+                    "tomorrow_mood_shift": 1,
+                    "diary": "今天大家干劲很足。",
+                    "tomorrow_hook": "明天顺便提醒主人提交发布清单",
+                }
+
+            ok_svc = ReflectionService(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                interests=env.store.interests,
+                preset=env.preset,
+                reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                llm_caller=_followup_llm,
+                living_repo=env.store.living,
+                owner_dm_session_id=owner_dm,
+                owner_user_id=owner_uid,
+            )
+            res_note = asyncio.run(ok_svc.run_daily_reflection(now_ts=day2_ts, force=True))
+            self.assertIsNotNone(res_note)
+            self.assertEqual(_living_counts(), (0, 1, 0))
+            active_notes = env.store.living.get_active_prospective_notes(owner_dm, now_ts=day2_ts)
+            self.assertEqual(len(active_notes), 1)
+            self.assertEqual(active_notes[0].expires_at, day2_ts + 3 * 86400)
+
+            # 6. Valid reflection with factual hook -> 1 summary candidate (<=0.70, not promoted)
+            day3_ts = day2_ts + 86400
+            env.store.timeline.add_event(
+                event_type="chat_highlight",
+                first_person_summary="今天聊了新入手的咖啡豆",
+                sanitized_source_platform="qq",
+                timestamp=day3_ts - 600,
+            )
+
+            async def _summary_cand_llm(_p: str, _s: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "owner_signal": None,
+                    "tomorrow_mood_shift": 0,
+                    "diary": "今天话题很轻松。",
+                    "tomorrow_hook": "主人最近迷上了浅烘手冲咖啡豆",
+                }
+
+            cand_svc = ReflectionService(
+                state_engine=env.engine,
+                timeline=env.store.timeline,
+                interests=env.store.interests,
+                preset=env.preset,
+                reflection_prompt_path=REFLECTION_PROMPT_PATH,
+                drift_prompt_path=DRIFT_CHECK_PROMPT_PATH,
+                llm_caller=_summary_cand_llm,
+                living_repo=env.store.living,
+                owner_dm_session_id=owner_dm,
+                owner_user_id=owner_uid,
+            )
+            res_cand = asyncio.run(cand_svc.run_daily_reflection(now_ts=day3_ts, force=True))
+            self.assertIsNotNone(res_cand)
+            self.assertEqual(_living_counts(), (1, 1, 0))
+            pending = env.store.living.list_pending_candidates(limit=10, now_ts=day3_ts)
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0].session_id, owner_dm)
+            self.assertLessEqual(pending[0].confidence, 0.70)
+            self.assertIs(
+                env.store.living.get_candidate_meta(pending[0].id).source_kind,
+                CandidateSourceKind.SUMMARY,
+            )
+
+            # 7. Living repo error during hook persistence silently degrades without breaking reflection
+            day4_ts = day3_ts + 86400
+            env.store.timeline.add_event(
+                event_type="chat_highlight",
+                first_person_summary="今天讨论了版本验收",
+                sanitized_source_platform="qq",
+                timestamp=day4_ts - 600,
+            )
+            with patch.object(
+                env.store.living,
+                "add_prospective_note",
+                side_effect=RuntimeError("synthetic note store failure"),
+            ):
+                res_degraded = asyncio.run(ok_svc.run_daily_reflection(now_ts=day4_ts, force=True))
+            self.assertIsNotNone(res_degraded)
+            assert res_degraded is not None
+            self.assertGreater(res_degraded.timeline_event_id, 0)
+
+    def test_reflection_hook_merge_preserves_conflict_metadata_across_source_tiers(self) -> None:
+        with make_test_env(seed=39) as env:
+            base_ts = int(datetime(2026, 12, 29, 3, 30).timestamp())
+            owner_dm = "qq:dm:10001"
+            owner_uid = "qq:user:10001"
+
+            # 1. Existing EXTERNAL_MEDIA (0.55) candidate with POTENTIAL_CONFLICT:
+            #    merging reflection SUMMARY upgrades source to SUMMARY (0.70) while preserving conflict metadata
+            ext_text = "主人最近迷上了浅烘手冲咖啡豆"
+            ext_cid = env.store.living.upsert_memory_candidate(
+                owner_dm,
+                ext_text,
+                subject_user_id=owner_uid,
+                category="fact",
+                confidence=0.52,
+                now_ts=base_ts - 3600,
+            )
+            assert ext_cid is not None
+            self.assertTrue(
+                env.store.living.save_candidate_meta(
+                    ext_cid,
+                    make_candidate_meta(
+                        CandidateSourceKind.EXTERNAL_MEDIA,
+                        conflict_status=CandidateConflictStatus.POTENTIAL_CONFLICT,
+                        conflict_target_ids=(11, 12),
+                    ),
+                    now_ts=base_ts - 3600,
+                )
+            )
+
+            out_ext = persist_reflection_hook_memory(
+                ext_text,
+                living_repo=env.store.living,
+                owner_dm_session_id=owner_dm,
+                owner_user_id=owner_uid,
+                now_ts=base_ts,
+            )
+            self.assertEqual(out_ext.kind, "summary_candidate")
+            self.assertEqual(out_ext.record_id, ext_cid)
+            merged_ext_meta = env.store.living.get_candidate_meta(ext_cid)
+            self.assertIs(merged_ext_meta.source_kind, CandidateSourceKind.SUMMARY)
+            self.assertAlmostEqual(merged_ext_meta.confidence_cap, 0.70, places=4)
+            self.assertIs(
+                merged_ext_meta.conflict_status,
+                CandidateConflictStatus.POTENTIAL_CONFLICT,
+            )
+            self.assertEqual(merged_ext_meta.conflict_target_ids, (11, 12))
+
+            # 2. Existing SUMMARY (0.70) candidate with SUPERSEDED:
+            #    merging reflection SUMMARY preserves SUPERSEDED and conflict_target_ids
+            sum_text = "主人最近换了静音机械键盘轴体"
+            sum_cid = env.store.living.upsert_memory_candidate(
+                owner_dm,
+                sum_text,
+                subject_user_id=owner_uid,
+                category="fact",
+                confidence=0.65,
+                now_ts=base_ts - 3600,
+            )
+            assert sum_cid is not None
+            self.assertTrue(
+                env.store.living.save_candidate_meta(
+                    sum_cid,
+                    make_candidate_meta(
+                        CandidateSourceKind.SUMMARY,
+                        conflict_status=CandidateConflictStatus.SUPERSEDED,
+                        conflict_target_ids=(21,),
+                    ),
+                    now_ts=base_ts - 3600,
+                )
+            )
+            out_sum = persist_reflection_hook_memory(
+                sum_text,
+                living_repo=env.store.living,
+                owner_dm_session_id=owner_dm,
+                owner_user_id=owner_uid,
+                now_ts=base_ts,
+            )
+            self.assertEqual(out_sum.kind, "summary_candidate")
+            self.assertEqual(out_sum.record_id, sum_cid)
+            merged_sum_meta = env.store.living.get_candidate_meta(sum_cid)
+            self.assertIs(merged_sum_meta.source_kind, CandidateSourceKind.SUMMARY)
+            self.assertAlmostEqual(merged_sum_meta.confidence_cap, 0.70, places=4)
+            self.assertIs(merged_sum_meta.conflict_status, CandidateConflictStatus.SUPERSEDED)
+            self.assertEqual(merged_sum_meta.conflict_target_ids, (21,))
+
+            # 3. Existing USER_EXPLICIT (0.85) candidate with POTENTIAL_CONFLICT:
+            #    merging reflection SUMMARY preserves USER_EXPLICIT (0.85) AND conflict metadata
+            exp_text = "主人最近搬进了带阳台的书房"
+            exp_cid = env.store.living.upsert_memory_candidate(
+                owner_dm,
+                exp_text,
+                subject_user_id=owner_uid,
+                category="fact",
+                confidence=0.80,
+                now_ts=base_ts - 3600,
+            )
+            assert exp_cid is not None
+            self.assertTrue(
+                env.store.living.save_candidate_meta(
+                    exp_cid,
+                    make_candidate_meta(
+                        CandidateSourceKind.USER_EXPLICIT,
+                        conflict_status=CandidateConflictStatus.POTENTIAL_CONFLICT,
+                        conflict_target_ids=(33,),
+                    ),
+                    now_ts=base_ts - 3600,
+                )
+            )
+            out_exp = persist_reflection_hook_memory(
+                exp_text,
+                living_repo=env.store.living,
+                owner_dm_session_id=owner_dm,
+                owner_user_id=owner_uid,
+                now_ts=base_ts,
+            )
+            self.assertEqual(out_exp.kind, "summary_candidate")
+            self.assertEqual(out_exp.record_id, exp_cid)
+            merged_exp_meta = env.store.living.get_candidate_meta(exp_cid)
+            self.assertIs(merged_exp_meta.source_kind, CandidateSourceKind.USER_EXPLICIT)
+            self.assertAlmostEqual(merged_exp_meta.confidence_cap, 0.85, places=4)
+            self.assertIs(
+                merged_exp_meta.conflict_status,
+                CandidateConflictStatus.POTENTIAL_CONFLICT,
+            )
+            self.assertEqual(merged_exp_meta.conflict_target_ids, (33,))
 
 
 if __name__ == "__main__":
