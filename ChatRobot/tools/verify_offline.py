@@ -98,6 +98,29 @@ def _module_is_installed(module_name: str) -> bool:
     return importlib.util.find_spec(module_name) is not None
 
 
+def _resolve_git_commit(ref: str) -> str | None:
+    """Resolve a git ref to a commit SHA, or return None if unavailable."""
+    candidate = ref.strip()
+    if not candidate:
+        return None
+    try:
+        completed = subprocess.run(
+            ("git", "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"),
+            cwd=REPOSITORY_ROOT,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        return None
+    if completed.returncode != 0:
+        return None
+    resolved = completed.stdout.strip()
+    return resolved or None
+
+
 def _git_paths(command: Sequence[str]) -> list[Path]:
     try:
         completed = subprocess.run(
@@ -157,13 +180,24 @@ def _ci_changed_paths() -> list[Path]:
     return []
 
 
-def _changed_python_files(explicit_files: Sequence[str] | None) -> list[Path]:
-    if explicit_files:
+def _changed_python_files(
+    explicit_files: Sequence[str] | None,
+    *,
+    base_ref: str | None = None,
+) -> list[Path]:
+    if explicit_files is not None:
         candidates = [CHATROBOT_ROOT / filename for filename in explicit_files]
     else:
         candidates = _git_paths(("git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD"))
         candidates.extend(_git_paths(("git", "ls-files", "--others", "--exclude-standard")))
-        candidates.extend(_ci_changed_paths())
+        if base_ref is not None:
+            candidates.extend(
+                _git_paths(
+                    ("git", "diff", "--name-only", "--diff-filter=ACMR", f"{base_ref}...HEAD")
+                )
+            )
+        else:
+            candidates.extend(_ci_changed_paths())
 
     result: set[Path] = set()
     for candidate in candidates:
@@ -203,8 +237,29 @@ def _format_summary(results: Sequence[CheckResult]) -> str:
     )
 
 
-def run_validation(explicit_files: Sequence[str] | None = None) -> int:
-    changed_files = _changed_python_files(explicit_files)
+def run_validation(
+    explicit_files: Sequence[str] | None = None,
+    *,
+    base_ref: str | None = None,
+) -> int:
+    resolved_base: str | None = None
+    if base_ref is not None:
+        resolved_base = _resolve_git_commit(base_ref)
+        if resolved_base is None:
+            error_result = CheckResult(
+                "git base ref",
+                "FAIL",
+                returncode=2,
+                detail=f"unable to resolve git commit ref: {base_ref!r}",
+            )
+            print(_format_command_result(error_result))
+            print(_format_summary([error_result]))
+            return 2
+
+    if resolved_base is not None:
+        changed_files = _changed_python_files(explicit_files, base_ref=resolved_base)
+    else:
+        changed_files = _changed_python_files(explicit_files)
     results: list[CheckResult] = []
     if not changed_files:
         results.append(
@@ -285,14 +340,23 @@ def run_validation(explicit_files: Sequence[str] | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    scope_group = parser.add_mutually_exclusive_group()
+    scope_group.add_argument(
         "--changed",
         nargs="*",
         metavar="PATH",
         help="Python files relative to ChatRobot to check instead of Git-discovered changes",
     )
+    scope_group.add_argument(
+        "--base",
+        metavar="REF",
+        help=(
+            "Git base ref (e.g. origin/main) to compare against HEAD via REF...HEAD "
+            "in addition to uncommitted working-tree changes"
+        ),
+    )
     args = parser.parse_args(argv)
-    return run_validation(args.changed)
+    return run_validation(args.changed, base_ref=args.base)
 
 
 if __name__ == "__main__":

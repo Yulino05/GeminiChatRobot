@@ -66,6 +66,59 @@ class TestVerifyOfflineSummary(unittest.TestCase):
             output,
         )
 
+    def test_base_ref_discovers_committed_and_working_tree_python_files(self) -> None:
+        committed_py = verify_offline.CHATROBOT_ROOT / "tools" / "verify_offline.py"
+        dirty_py = verify_offline.CHATROBOT_ROOT / "tools" / "doctor.py"
+        non_py = verify_offline.REPOSITORY_ROOT / "README.md"
+        seen_commands: list[tuple[str, ...]] = []
+
+        def fake_git_paths(command: tuple[str, ...]) -> list[Path]:
+            seen_commands.append(tuple(command))
+            if "HEAD" in command:
+                return [dirty_py]
+            if "--others" in command:
+                return []
+            if "abc1234...HEAD" in command:
+                return [committed_py, non_py]
+            return []
+
+        with patch.object(verify_offline, "_git_paths", side_effect=fake_git_paths):
+            discovered = verify_offline._changed_python_files(None, base_ref="abc1234")
+
+        self.assertEqual(discovered, sorted([committed_py.resolve(), dirty_py.resolve()]))
+        self.assertTrue(any("abc1234...HEAD" in cmd for cmd in seen_commands))
+
+    def test_explicit_empty_changed_list_does_not_fallback_to_git_scan(self) -> None:
+        with patch.object(verify_offline, "_git_paths") as mock_git_paths:
+            discovered = verify_offline._changed_python_files([])
+        self.assertEqual(discovered, [])
+        mock_git_paths.assert_not_called()
+
+    def test_invalid_base_ref_fails_closed_without_running_tests(self) -> None:
+        output = io.StringIO()
+        with (
+            patch.object(verify_offline, "_resolve_git_commit", return_value=None),
+            patch.object(verify_offline, "_run_command") as mock_run,
+            redirect_stdout(output),
+        ):
+            code = verify_offline.run_validation(base_ref="origin/nonexistent")
+
+        self.assertEqual(code, 2)
+        mock_run.assert_not_called()
+        text = output.getvalue()
+        self.assertIn("[FAIL] git base ref", text)
+        self.assertIn(
+            "[SUMMARY] PASS=0 FAIL=1 SKIPPED=0 NOT_INSTALLED=0 RESULT=FAILED",
+            text,
+        )
+
+    def test_main_rejects_mutually_exclusive_base_and_changed(self) -> None:
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                verify_offline.main(["--base", "origin/main", "--changed", "tools/doctor.py"])
+        self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
