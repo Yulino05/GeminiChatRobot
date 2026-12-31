@@ -152,15 +152,15 @@ flowchart LR
 
 ### v0.7.3　活体记忆完整闭环（纯规则基线，schema v9）
 
-> 目标：在**零 ONNX、纯规则**前提下一次性跑通「生产 → 有界待审 → 主人审批 → 召回强化 → 完整删除传播」，不再让 `needs_approval` 跨版本悬置。
+> 目标：在**零 ONNX、纯规则**前提下一次性跑通「生产 → 有界待审 → 主人审批 → 召回强化 → 完整删除传播」，不再让 `needs_approval` 跨版本悬置（`/总结` 保持外挂工具指令定位，不纳入记忆循环）。
 
 - **确定性生产、来源监控与反馈**：私域对话和夜间反思按确定性门槛写入 `memory_candidates` 与 `prospective_notes`，公域物理禁写；在运行时与候选元数据中区分来源（用户明确陈述 / 推断候选 / 外部素材 / 摘要）、置信度与冲突状态（不扩 schema）；深层记忆实际进入私域上下文后递增 `recall_count`；前瞻小纸条命中明确完成信号置为 `done`、到期置为 `expired`。
-- **有界候选队列与主人私聊审批**：`needs_approval` 维护实例级数量上限与 TTL，不自动晋升；同步落地主人私聊审批指令（如 `/记忆待审`、`/记忆通过 <ID>`、`/记忆拒绝 <ID>`）与幂等审计。
-- **跨来源上下文减法**：基于 `summaries.covered_start_id` / `covered_end_id` 与确定性词面规则削减近期消息、摘要、时间线与自我知识库的重复注入；用 `tools/dev_cli.py inspect-prompt` 做减法审计与固定前缀哈希守卫。
+- **有界候选队列与主人私聊审批**：`needs_approval` 维护实例级数量上限与 TTL，不自动晋升；同步落地主人私聊审批指令（`/记忆 待审|通过 <ID>|拒绝 <ID>`，兼容 `/记忆待审` 等快捷别名）与幂等审计。
+- **主回复跨来源上下文减法**：基于确定性词面规则削减主回复真实注入的四类来源（近期消息 / 深层记忆 / 相关时间线 / 自我知识库）之间的重复注入（`summaries` 不注入主回复也不参与去重）；用 `tools/dev_cli.py inspect-prompt` 做减法审计与固定前缀哈希守卫。
 - **完整墓碑删除传播（补齐 v0.6.4 缺口）**：
-  1. `self_timeline` 统一墓碑过滤（`PrivacyMembrane` 与 `MemoryRecallAction._search_self()` 含 `knowledge/auto_learned` 零回流）；
-  2. `summaries` 按覆盖区间整段失效（被删消息落入 `[covered_start_id, covered_end_id]` 即以 `target_table='summaries'` 写入墓碑，无区间历史行按时间窗保守失效，可由 `/总结` 重建）；
-  3. 撤回正式记忆级联失效依赖深层记忆，并验收「删除 → 摘要失效 → 备份恢复 → 依旧零召回」全链路离线用例。
+  1. `self_timeline` 统一墓碑过滤（`PrivacyMembrane`、`TriggerPolicy` 与 `MemoryRecallAction._search_self()` 含 `knowledge/auto_learned` 零回流）；
+  2. 撤回正式记忆（`deep_memories` / `owner_memories`）单事务级联失效依赖深层记忆、关联候选与关联小纸条，全路径零触碰 `summaries`（仅 `/清空上下文` 同步清理该会话旧 `summaries`，无墓碑阻断重跑 `/总结`）；
+  3. 验收「删除/撤回 → 级联失效 → `Connection.backup()` 备份恢复 → 全记忆入口零召回」全链路离线用例。
 
 ### v0.7.4　本地轻量感知两件套（可选插件，schema v9）
 
