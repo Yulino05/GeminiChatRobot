@@ -1,7 +1,7 @@
 # MUAI 版本更新日志
 # 说明：
 # - 本文件支持热读取（修改保存后立即生效，无需重启机器人）。
-# - 新版本请写在最上方；也可以用 `python src/core/changelog_tool.py add ...` 或 QQ 内发送 `暮暮 /记更新` 自动追加。
+# - 新版本请写在最上方；也可以用 `python ChatRobot/src/core/changelog_tool.py add ...` 自动追加。
 # - 格式：## 版本号 | YYYY-MM-DD | 更新主题（下一行起用 `- ` 列出要点）
 
 ## v0.7.2 | 2026-12-31 | 内核四段认知管线、适配器窄接口与模型无关 Provider 组合层（schema v9 不变）
