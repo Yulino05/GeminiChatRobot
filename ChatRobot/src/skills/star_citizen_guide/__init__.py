@@ -88,12 +88,16 @@ class StarCitizenGuideSkill(BaseSkill):
 
     def _query_commands(self) -> tuple[str, ...]:
         raw = self._tpl().get_meta("commands", "/查攻略, /攻略, /查资料, /知识库")
-        cmds = tuple(c.strip() for c in raw.replace("，", ",").split(",") if c.strip().startswith("/"))
+        cmds = tuple(
+            c.strip() for c in raw.replace("，", ",").split(",") if c.strip().startswith("/")
+        )
         return cmds or ("/查攻略", "/攻略", "/查资料", "/知识库")
 
     def _admin_commands(self) -> tuple[str, ...]:
         raw = self._tpl().get_meta("admin_commands", "/更新知识库, /重载知识库")
-        cmds = tuple(c.strip() for c in raw.replace("，", ",").split(",") if c.strip().startswith("/"))
+        cmds = tuple(
+            c.strip() for c in raw.replace("，", ",").split(",") if c.strip().startswith("/")
+        )
         return cmds or ("/更新知识库", "/重载知识库")
 
     def _skill_temperature(self) -> float:

@@ -148,7 +148,11 @@ def chunk_document(
                 if buf:
                     chunks.append((heading, buf))
                     tail = buf[-overlap_chars:].strip() if overlap_chars > 0 else ""
-                    buf = f"{tail}\n{para}".strip() if (tail and len(tail) + len(para) + 1 <= max_chars) else para
+                    buf = (
+                        f"{tail}\n{para}".strip()
+                        if (tail and len(tail) + len(para) + 1 <= max_chars)
+                        else para
+                    )
                 else:
                     buf = para
         if buf:

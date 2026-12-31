@@ -502,7 +502,7 @@ class TestPerceptionFrameContracts(unittest.TestCase):
             cast(Any, ocr_tuple[0])["intercepted"] = False
 
         # object dtype ndarray 内嵌可变容器也递归冻结
-        nested_obj_arr = np.empty(1, dtype=object)
+        nested_obj_arr: Any = np.empty(1, dtype=object)
         nested_obj_arr[0] = {"k": [1, 2]}
         frozen_nested = freeze_value(nested_obj_arr)
         self.assertIsInstance(frozen_nested, tuple)

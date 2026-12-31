@@ -103,7 +103,9 @@ class PersonaLoreManager:
             if not entry.keywords:
                 continue
             current_match = any(keyword in current for keyword in entry.keywords)
-            history_match = any(any(keyword in text for keyword in entry.keywords) for text in history)
+            history_match = any(
+                any(keyword in text for keyword in entry.keywords) for text in history
+            )
             if current_match:
                 current_hits.append(entry.content)
             elif history_match:
@@ -208,6 +210,7 @@ def match_persona_lore(
             history_hits.append(entry.content)
     return (current_hits + history_hits)[: max(0, int(max_items))]
 
+
 # 支持自动扫描入库的本地表情包图片文件扩展名集合
 _STICKER_EXTENSIONS: set[str] = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 # 提取回复末尾表情包标签的正则（兼容 [sticker:xxx]、[表情:xxx]、[发了表情包:xxx]、裸 [表情包] 及可选反引号包裹）
@@ -219,9 +222,49 @@ _STICKER_TAG_RE = re.compile(
 _LOW_WEIGHT_STICKER_WEIGHT: float = 0.25
 # 下划线前缀规则触发桶的 0 Token 关键词映射（仅命中场景时动态加入本轮候选，日常不占 Prompt）
 _RULE_BUCKET_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "_困了晚安": ("晚安", "睡了", "去睡", "睡觉", "好困", "困死", "犯困", "熬夜", "打哈欠", "眯一会", "早点睡"),
-    "_冷热体感": ("好热", "热死", "热化", "中暑", "空调", "好冷", "冷死", "冻死", "发抖", "降温", "下雪", "秋裤", "天气"),
-    "_特殊场景": ("红包", "发财", "暴富", "老板大气", "收到", "遵命", "收到啦", "许愿", "保佑", "玄学", "出金", "欧皇", "抽卡"),
+    "_困了晚安": (
+        "晚安",
+        "睡了",
+        "去睡",
+        "睡觉",
+        "好困",
+        "困死",
+        "犯困",
+        "熬夜",
+        "打哈欠",
+        "眯一会",
+        "早点睡",
+    ),
+    "_冷热体感": (
+        "好热",
+        "热死",
+        "热化",
+        "中暑",
+        "空调",
+        "好冷",
+        "冷死",
+        "冻死",
+        "发抖",
+        "降温",
+        "下雪",
+        "秋裤",
+        "天气",
+    ),
+    "_特殊场景": (
+        "红包",
+        "发财",
+        "暴富",
+        "老板大气",
+        "收到",
+        "遵命",
+        "收到啦",
+        "许愿",
+        "保佑",
+        "玄学",
+        "出金",
+        "欧皇",
+        "抽卡",
+    ),
 }
 # 各情绪桶给模型看的精简释义（按本轮可用子集动态渲染，避免与冷却过滤冲突）
 _STICKER_BUCKET_DESCRIPTIONS: dict[str, str] = {
@@ -993,7 +1036,9 @@ class CatchphraseManager:
                 entries.append(CatchphraseEntry(phrase=line))
         return entries
 
-    def roll_catchphrase(self, session_id: SessionId | int, probability: float) -> CatchphraseEntry | None:
+    def roll_catchphrase(
+        self, session_id: SessionId | int, probability: float
+    ) -> CatchphraseEntry | None:
         if probability <= 0:
             return None
         entries = self.load_entries()
@@ -1206,11 +1251,7 @@ class FoodLexiconManager:
             if len(parts) < 3:
                 continue
             raw_names = (
-                parts[0]
-                .replace("／", "/")
-                .replace("，", "/")
-                .replace(",", "/")
-                .replace("、", "/")
+                parts[0].replace("／", "/").replace("，", "/").replace(",", "/").replace("、", "/")
             )
             aliases = tuple(n.strip() for n in raw_names.split("/") if n.strip())
             if not aliases:

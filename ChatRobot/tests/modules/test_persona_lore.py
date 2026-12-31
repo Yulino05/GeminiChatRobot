@@ -27,7 +27,9 @@ class PersonaLoreTests(unittest.TestCase):
     def test_unrelated_is_zero_injection(self):
         entries = [
             # 该词条与普通输入法抱怨无关
-            type("Entry", (), {"keywords": ("小鱼干",), "time_window": None, "content": "投喂设定"})()
+            type(
+                "Entry", (), {"keywords": ("小鱼干",), "time_window": None, "content": "投喂设定"}
+            )()
         ]
         self.assertEqual(match_persona_lore("这个输入法要干嘛", [], entries, 12), [])
 
@@ -41,7 +43,9 @@ class PersonaLoreTests(unittest.TestCase):
 
     def test_time_gate_and_self_trigger_guard(self):
         entries = [
-            type("Entry", (), {"keywords": ("好困",), "time_window": (23, 5), "content": "睡觉啦"})(),
+            type(
+                "Entry", (), {"keywords": ("好困",), "time_window": (23, 5), "content": "睡觉啦"}
+            )(),
             type("Entry", (), {"keywords": ("grok",), "time_window": None, "content": "宿敌"})(),
         ]
         self.assertEqual(match_persona_lore("好困", [], entries, 16), [])
