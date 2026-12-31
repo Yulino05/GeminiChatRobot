@@ -17,8 +17,15 @@ import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
+
+from core.path_policy import (
+    DEFAULT_DB_STEM,
+    build_migration_backup_path,
+    format_backup_timestamp,
+    normalize_path,
+    resolve_backup_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -598,14 +605,13 @@ def _resolve_backup_location(
             db_file_str = str(row[2] or "").strip()
             break
 
-    if backup_dir is not None:
-        db_stem = Path(db_file_str).stem if db_file_str else "memory"
-        return Path(backup_dir), (db_stem or "memory")
+    if db_file_str:
+        return resolve_backup_dir(db_file_str, backup_dir=backup_dir)
 
-    if not db_file_str:
-        return None
-    db_path = Path(db_file_str).resolve()
-    return db_path.parent / "backups", (db_path.stem or "memory")
+    if backup_dir is not None and str(backup_dir).strip():
+        return normalize_path(backup_dir), DEFAULT_DB_STEM
+
+    return None
 
 
 def _create_pre_upgrade_backup(
@@ -623,13 +629,23 @@ def _create_pre_upgrade_backup(
     target_dir, db_stem = location
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    ts_label = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
-    candidate = target_dir / f"{db_stem}_{ts_label}_from_v{current_version}_to_v{target_version}.db"
+    ts_label = format_backup_timestamp()
+    candidate = build_migration_backup_path(
+        target_dir,
+        db_stem,
+        current_version,
+        target_version,
+        timestamp=ts_label,
+    )
     seq = 1
     while candidate.exists():
-        candidate = (
-            target_dir
-            / f"{db_stem}_{ts_label}_{seq:02d}_from_v{current_version}_to_v{target_version}.db"
+        candidate = build_migration_backup_path(
+            target_dir,
+            db_stem,
+            current_version,
+            target_version,
+            timestamp=ts_label,
+            seq=seq,
         )
         seq += 1
 

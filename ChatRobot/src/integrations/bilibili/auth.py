@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 
 from integrations.common.credentials import JsonCredentialStore
+from integrations.common.readonly import extract_retry_after_seconds
 
 logger = logging.getLogger("muai.bili.auth")
 
@@ -196,6 +197,8 @@ class CredentialRefreshResult:
     ok: bool
     reason_category: str
     refreshed_at: int = 0
+    retry_after_seconds: int | None = None
+    http_status: int | None = None
 
     @property
     def reason(self) -> str:
@@ -209,6 +212,10 @@ class CredentialRefreshResult:
     def credentials_present(self) -> bool:
         return self.reason_category not in {"missing_credentials", "missing_refresh_token"}
 
+    @property
+    def rate_limited(self) -> bool:
+        return self.reason_category == "credential_rate_limited"
+
 
 class BiliAuthManager:
     """管理 B 站扫码凭证读写、Cookie 续期检测与 12 小时 WBI 密钥缓存。"""
@@ -218,6 +225,8 @@ class BiliAuthManager:
         self._wbi_img_key: str = ""
         self._wbi_sub_key: str = ""
         self._wbi_fetched_at: float = 0.0
+        self._last_credential_retry_after: int | None = None
+        self._last_credential_http_status: int | None = None
 
     def load_credentials(self) -> BiliCredentials | None:
         raw = self.store.load()
@@ -325,6 +334,8 @@ class BiliAuthManager:
 
     async def check_cookie_refresh_needed(self, http_client: httpx.AsyncClient) -> tuple[bool, str]:
         """检测当前凭证是否需要基于 refresh_token 续期。返回 `(needs_refresh, reason)`。"""
+        self._last_credential_retry_after = None
+        self._last_credential_http_status = None
         creds = self.load_credentials()
         if creds is None:
             return True, "missing_credentials"
@@ -336,13 +347,32 @@ class BiliAuthManager:
                 params={"csrf": creds.bili_jct},
                 headers=self.build_auth_headers(),
             )
+            if int(resp.status_code) == 429:
+                self._last_credential_retry_after = extract_retry_after_seconds(
+                    getattr(resp, "headers", None)
+                )
+                self._last_credential_http_status = 429
+                return False, "credential_rate_limited"
             resp.raise_for_status()
             payload = resp.json()
             code = int(payload.get("code", -1))
+            if code == 429:
+                self._last_credential_retry_after = None
+                self._last_credential_http_status = int(resp.status_code)
+                return False, "credential_rate_limited"
             if code != 0:
                 return True, f"cookie_info_code:{code}"
             data = payload.get("data") or {}
             return bool(data.get("refresh", False)), "ok"
+        except httpx.HTTPStatusError as exc:
+            if int(exc.response.status_code) == 429:
+                self._last_credential_retry_after = extract_retry_after_seconds(
+                    getattr(exc.response, "headers", None)
+                )
+                self._last_credential_http_status = 429
+                return False, "credential_rate_limited"
+            logger.warning("检测 B 站凭证状态失败: %s", type(exc).__name__)
+            return False, f"check_error:{type(exc).__name__.lower()}"
         except Exception as exc:
             logger.warning("检测 B 站凭证状态失败: %s", type(exc).__name__)
             return False, f"check_error:{type(exc).__name__.lower()}"
@@ -353,7 +383,7 @@ class BiliAuthManager:
         *,
         force: bool = False,
     ) -> CredentialRefreshResult:
-        """按 refresh_token 续期并仅在响应完整时原子保存新凭证。"""
+        """按 refresh_token 续期并仅在响应完整时原子保存新凭证；429 绝不清除或改写凭证文件。"""
 
         creds = self.load_credentials()
         if creds is None:
@@ -362,7 +392,15 @@ class BiliAuthManager:
             try:
                 needed, reason = await self.check_cookie_refresh_needed(http_client)
             except Exception:
-                needed, _reason = True, "check_error"
+                needed, reason = True, "check_error"
+            if reason == "credential_rate_limited":
+                return CredentialRefreshResult(
+                    False,
+                    "credential_rate_limited",
+                    0,
+                    retry_after_seconds=self._last_credential_retry_after,
+                    http_status=self._last_credential_http_status,
+                )
             if not needed:
                 return CredentialRefreshResult(True, "not_needed", 0)
         if not creds.refresh_token:
@@ -373,11 +411,33 @@ class BiliAuthManager:
                 data={"refresh_token": creds.refresh_token, "csrf": creds.bili_jct},
                 headers=self.build_auth_headers(),
             )
+            if int(resp.status_code) == 429:
+                retry_after = extract_retry_after_seconds(getattr(resp, "headers", None))
+                return CredentialRefreshResult(
+                    False,
+                    "credential_rate_limited",
+                    0,
+                    retry_after_seconds=retry_after,
+                    http_status=429,
+                )
             resp.raise_for_status()
             payload = resp.json()
             code = int(payload.get("code", -1))
+            if code == 429:
+                return CredentialRefreshResult(
+                    False,
+                    "credential_rate_limited",
+                    0,
+                    retry_after_seconds=None,
+                    http_status=int(resp.status_code),
+                )
             if code != 0:
-                return CredentialRefreshResult(False, f"api_rejected:{code}")
+                return CredentialRefreshResult(
+                    False,
+                    f"api_rejected:{code}",
+                    0,
+                    http_status=int(resp.status_code),
+                )
             data = payload.get("data") or {}
             cookies = dict(resp.cookies)
             new_creds = BiliCredentials(
@@ -400,8 +460,20 @@ class BiliAuthManager:
             self.save_credentials(new_creds)
             return CredentialRefreshResult(True, "refreshed", int(time.time()))
         except httpx.HTTPStatusError as exc:
+            if int(exc.response.status_code) == 429:
+                retry_after = extract_retry_after_seconds(getattr(exc.response, "headers", None))
+                return CredentialRefreshResult(
+                    False,
+                    "credential_rate_limited",
+                    0,
+                    retry_after_seconds=retry_after,
+                    http_status=429,
+                )
             return CredentialRefreshResult(
-                False, f"api_rejected:http_status:{exc.response.status_code}"
+                False,
+                f"api_rejected:http_status:{exc.response.status_code}",
+                0,
+                http_status=int(exc.response.status_code),
             )
         except (httpx.HTTPError, TimeoutError):
             return CredentialRefreshResult(False, "network_error")

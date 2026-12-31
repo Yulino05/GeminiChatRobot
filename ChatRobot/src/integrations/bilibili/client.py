@@ -18,6 +18,7 @@ from integrations.bilibili.url_parser import (
     resolve_bvids_in_text,
 )
 from integrations.common import ReadOnlyAccessError, ReadOnlyRequestExecutor
+from integrations.common.readonly import extract_retry_after_seconds
 from platform_constants import BILI_SOURCE_PLATFORM
 from skills.video_watcher.protocols import (
     SourceComment,
@@ -37,8 +38,10 @@ _MSGFEED_REPLY_URL = "https://api.bilibili.com/x/msgfeed/reply"
 _USER_INFO_URL = "https://api.bilibili.com/x/space/acc/info"
 _SEARCH_WBI_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
 
-# B 站高危风控 / 验证码 / 拦截错误码（命中立即触发 Layer 2 熔断器切只读）
+# B 站高危风控 / 验证码 / 拦截错误码（命中立即触发 Layer 2 熔断器切只读；429 独立归类不纳入此处）
 BILI_RISK_ERROR_CODES: tuple[int, ...] = (412, -352, 12002, 12015, 12025, 12051)
+BILI_RATE_LIMIT_ERROR_CODE: int = 429
+DEFAULT_WRITE_RATE_LIMIT_BACKOFF_SECONDS: int = 60
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -146,7 +149,7 @@ class BiliReplyNotification:
 
 @dataclass(frozen=True)
 class BiliPostCommentResult:
-    """B 站发评 API 返回结构（供 Layer 2 熔断器精确识别 HTTP 412 与风控错误码）。"""
+    """B 站发评 API 返回结构（供 Layer 2 精确区分 HTTP 412 风控、429 限流与普通错误）。"""
 
     ok: bool
     code: int
@@ -155,6 +158,12 @@ class BiliPostCommentResult:
     message: str = ""
     success_toast: str = ""
     success_action: int = 0
+    error_category: str = ""
+    retry_after_seconds: int | None = None
+
+    @property
+    def rate_limited(self) -> bool:
+        return self.error_category in {"http_429_rate_limit", "api_429_rate_limit"}
 
 
 class BilibiliClient:
@@ -226,6 +235,14 @@ class BilibiliClient:
                 "B 站只读响应无法解析",
                 retryable=True,
             ) from exc
+        if code == BILI_RATE_LIMIT_ERROR_CODE:
+            raise ReadOnlyAccessError(
+                "api_429_rate_limit",
+                "B 站只读接口限流 (code=429)",
+                status_code=int(getattr(response, "status_code", 200) or 200),
+                retryable=True,
+                risk=False,
+            )
         if code in BILI_RISK_ERROR_CODES:
             category = "http_412" if code == 412 else "risk_code"
             raise ReadOnlyAccessError(
@@ -719,6 +736,22 @@ class BilibiliClient:
                     code=412,
                     http_status=412,
                     message="HTTP 412 风控拦截",
+                    error_category="http_412",
+                )
+            if http_status == 429:
+                retry_after = extract_retry_after_seconds(getattr(resp, "headers", None))
+                backoff_sec = (
+                    retry_after
+                    if retry_after is not None
+                    else DEFAULT_WRITE_RATE_LIMIT_BACKOFF_SECONDS
+                )
+                return BiliPostCommentResult(
+                    ok=False,
+                    code=429,
+                    http_status=429,
+                    message="HTTP 429 rate limited",
+                    error_category="http_429_rate_limit",
+                    retry_after_seconds=backoff_sec,
                 )
             if http_status >= 400:
                 return BiliPostCommentResult(
@@ -726,6 +759,7 @@ class BilibiliClient:
                     code=http_status,
                     http_status=http_status,
                     message=f"HTTP {http_status}",
+                    error_category="http_error",
                 )
 
             payload = resp.json()
@@ -742,13 +776,25 @@ class BilibiliClient:
                 code=599,
                 http_status=599,
                 message=f"transport_or_decode_error:{type(exc).__name__}",
+                error_category="network_error",
+            )
+        if code == BILI_RATE_LIMIT_ERROR_CODE:
+            return BiliPostCommentResult(
+                ok=False,
+                code=BILI_RATE_LIMIT_ERROR_CODE,
+                http_status=http_status,
+                message="API 429 rate limited",
+                error_category="api_429_rate_limit",
+                retry_after_seconds=DEFAULT_WRITE_RATE_LIMIT_BACKOFF_SECONDS,
             )
         if code != 0:
+            err_cat = "risk_code" if code in BILI_RISK_ERROR_CODES else "api_error"
             return BiliPostCommentResult(
                 ok=False,
                 code=code,
                 http_status=http_status,
                 message=msg,
+                error_category=err_cat,
             )
         resp_data = payload.get("data") or {}
         rpid_val = resp_data.get("rpid")

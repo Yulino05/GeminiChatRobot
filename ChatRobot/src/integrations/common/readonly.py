@@ -3,15 +3,102 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any, TypeVar
 
 import httpx
 
 T = TypeVar("T")
+
+RETRY_AFTER_MIN_SECONDS: int = 1
+RETRY_AFTER_MAX_SECONDS: int = 3600
+
+
+def parse_retry_after_seconds(
+    value: str | int | float | None,
+    *,
+    now_wall_ts: float | None = None,
+    min_seconds: int = RETRY_AFTER_MIN_SECONDS,
+    max_seconds: int = RETRY_AFTER_MAX_SECONDS,
+) -> int | None:
+    """Parse HTTP Retry-After (delta-seconds or HTTP-date) and clamp to [min_seconds, max_seconds]."""
+    if value is None or isinstance(value, bool):
+        return None
+    low = max(1, int(min_seconds))
+    high = max(low, int(max_seconds))
+
+    if isinstance(value, (int, float)):
+        numeric_val = float(value)
+        if not math.isfinite(numeric_val):
+            return None
+        seconds = math.ceil(numeric_val) if numeric_val > 0 else low
+        return max(low, min(high, int(seconds)))
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    numeric: float | None
+    try:
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+
+    if numeric is not None:
+        if not math.isfinite(numeric):
+            return None
+        seconds = math.ceil(numeric) if numeric > 0 else low
+        return max(low, min(high, int(seconds)))
+
+    try:
+        parsed_dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed_dt is None:
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    now_ts = float(now_wall_ts if now_wall_ts is not None else time.time())
+    delta = parsed_dt.timestamp() - now_ts
+    seconds = math.ceil(delta) if delta > 0 else low
+    return max(low, min(high, int(seconds)))
+
+
+def extract_retry_after_seconds(
+    headers: Any,
+    *,
+    now_wall_ts: float | None = None,
+    min_seconds: int = RETRY_AFTER_MIN_SECONDS,
+    max_seconds: int = RETRY_AFTER_MAX_SECONDS,
+) -> int | None:
+    """Extract and clamp Retry-After from an HTTP response header mapping."""
+    if headers is None:
+        return None
+    raw_value: Any = None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        raw_value = getter("retry-after")
+        if raw_value is None:
+            raw_value = getter("Retry-After")
+    if raw_value is None and hasattr(headers, "items"):
+        for key, val in headers.items():
+            if str(key).strip().lower() == "retry-after":
+                raw_value = val
+                break
+    if raw_value is None:
+        return None
+    return parse_retry_after_seconds(
+        raw_value,
+        now_wall_ts=now_wall_ts,
+        min_seconds=min_seconds,
+        max_seconds=max_seconds,
+    )
 
 
 @dataclass(frozen=True)
@@ -157,6 +244,7 @@ class ReadOnlyAccessError(RuntimeError):
         retryable: bool = False,
         risk: bool = False,
         attempts: int = 0,
+        operation: str = "",
     ) -> None:
         self.category = (category or "read_only_failure").strip()[:80]
         self.status_code = status_code
@@ -164,6 +252,7 @@ class ReadOnlyAccessError(RuntimeError):
         self.retryable = bool(retryable)
         self.risk = bool(risk)
         self.attempts = max(0, int(attempts))
+        self.operation = (operation or "").strip()[:80]
         safe_message = (message or self.category).strip()[:240]
         super().__init__(safe_message)
 
@@ -181,10 +270,12 @@ class ReadOnlyRequestExecutor:
         limiter: ReadOnlyRateLimiter | None = None,
         breaker: ReadOnlyCircuitBreaker | None = None,
         clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         self.config = config or ReadOnlyRateLimitConfig()
         self._clock = clock or time.monotonic
+        self._wall_clock = wall_clock or time.time
         self.limiter = limiter or ReadOnlyRateLimiter(self.config)
         self.breaker = breaker or ReadOnlyCircuitBreaker(
             cooldown_seconds=self.config.circuit_cooldown_seconds,
@@ -261,26 +352,54 @@ class ReadOnlyRequestExecutor:
                         reason=failure.category,
                         now_ts=self._clock(),
                     )
+                if not failure.operation:
+                    failure.operation = operation
                 failure.attempts = attempt
-                if not failure.retryable or attempt > self.config.max_retries:
-                    raise failure
-                delay = min(
+                endpoint_backoff = min(
                     self.config.max_backoff_seconds,
                     self.config.initial_backoff_seconds * (2 ** max(0, attempt - 1)),
+                )
+                if not failure.retryable or attempt > self.config.max_retries:
+                    if failure.retryable and failure.retry_after_seconds <= 0.0:
+                        failure.retry_after_seconds = endpoint_backoff
+                    raise failure
+                if (
+                    failure.retry_after_seconds > 0.0
+                    and failure.retry_after_seconds > self.config.max_backoff_seconds
+                ):
+                    raise failure
+                delay = (
+                    failure.retry_after_seconds
+                    if failure.retry_after_seconds > 0.0
+                    else endpoint_backoff
                 )
                 failure.retry_after_seconds = delay
                 await self._sleep(delay)
 
-    @staticmethod
-    def _validate_http_status(response: T, *, operation: str) -> None:
+    def _validate_http_status(self, response: T, *, operation: str) -> None:
         status = int(getattr(response, "status_code", 0) or 0)
-        if status in {412, 429}:
+        if status == 412:
             raise ReadOnlyAccessError(
-                f"http_{status}",
-                f"{operation}: HTTP {status}",
-                status_code=status,
+                "http_412",
+                f"{operation}: HTTP 412",
+                status_code=412,
                 retryable=True,
                 risk=True,
+                operation=operation,
+            )
+        if status == 429:
+            retry_after = extract_retry_after_seconds(
+                getattr(response, "headers", None),
+                now_wall_ts=self._wall_clock(),
+            )
+            raise ReadOnlyAccessError(
+                "http_429_rate_limit",
+                f"{operation}: HTTP 429",
+                retry_after_seconds=float(retry_after) if retry_after is not None else 0.0,
+                status_code=429,
+                retryable=True,
+                risk=False,
+                operation=operation,
             )
         if 500 <= status <= 599:
             raise ReadOnlyAccessError(
@@ -288,10 +407,12 @@ class ReadOnlyRequestExecutor:
                 f"{operation}: upstream HTTP {status}",
                 status_code=status,
                 retryable=True,
+                operation=operation,
             )
         if status >= 400:
             raise ReadOnlyAccessError(
                 "http_error",
                 f"{operation}: HTTP {status}",
                 status_code=status,
+                operation=operation,
             )

@@ -23,6 +23,7 @@ from adapters.bilibili import BilibiliAdapter
 from adapters.qq.factory import build_qq_adapter
 from core.brain import BotBrain
 from core.config import settings
+from core.path_policy import resolve_log_file_paths
 from integrations.bilibili.auth import BiliAuthManager
 from integrations.bilibili.client import BilibiliClient
 
@@ -197,10 +198,11 @@ def _setup_logging(
 
         if write_files:
             try:
-                logs_dir.mkdir(parents=True, exist_ok=True)
+                log_paths = resolve_log_file_paths(logs_dir)
+                log_paths.logs_dir.mkdir(parents=True, exist_ok=True)
                 # 1. logs/bot.log（7 天）：主业务流水，过滤 httpx/genai 常规 INFO 刷屏
                 bot_handler = TimedRotatingFileHandler(
-                    filename=str(logs_dir / "bot.log"),
+                    filename=str(log_paths.bot_log),
                     when="midnight",
                     interval=1,
                     backupCount=_LOG_BACKUP_DAYS,
@@ -212,7 +214,7 @@ def _setup_logging(
 
                 # 2. logs/error.log（14 天）：全仓 WARNING 及以上告警与异常堆栈
                 error_handler = TimedRotatingFileHandler(
-                    filename=str(logs_dir / "error.log"),
+                    filename=str(log_paths.error_log),
                     when="midnight",
                     interval=1,
                     backupCount=_ERROR_LOG_BACKUP_DAYS,
@@ -224,7 +226,7 @@ def _setup_logging(
 
                 # 3. logs/http.log（3 天）：底层网络与 SDK 请求流水
                 http_handler = TimedRotatingFileHandler(
-                    filename=str(logs_dir / "http.log"),
+                    filename=str(log_paths.http_log),
                     when="midnight",
                     interval=1,
                     backupCount=_HTTP_LOG_BACKUP_DAYS,

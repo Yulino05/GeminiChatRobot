@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import random
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -81,6 +83,7 @@ from integrations.bilibili import (
     BiliReplyNotification,
     CredentialRefreshResult,
 )
+from integrations.common import ReadOnlyAccessError
 from platform_constants import BILI_PLATFORM_NAME, BILI_SOURCE_PLATFORM
 from skills.video_watcher.protocols import SourceVideoRef, VideoReportReader
 
@@ -91,6 +94,14 @@ _DEFAULT_MAX_REPLY_CHARS: int = 180
 _DEFAULT_SEND_DELAY_RANGE: tuple[float, float] = (5.0, 15.0)
 _MAX_PENDING_REPLY_META: int = 500
 _MAX_NOTIFICATION_FAILURE_RETRIES: int = 3
+_DEFAULT_RATE_LIMIT_ALERT_COOLDOWN_SECONDS: float = 300.0
+_DEFAULT_RATE_LIMIT_BACKOFF_SECONDS: int = 60
+_ENDPOINT_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
+_RATE_LIMIT_ADVICE_BY_CATEGORY: dict[str, str] = {
+    "http_429_rate_limit": "保持现有凭证与风控状态，按退避秒数延后重试",
+    "api_429_rate_limit": "保持现有凭证与风控状态，按退避秒数延后重试",
+    "credential_rate_limited": "保留当前凭证文件，等待退避结束后再检查续期",
+}
 
 
 @dataclass(frozen=True)
@@ -115,12 +126,24 @@ class BiliSendResult:
         "sent",
         "pending_approval",
         "rate_limited",
+        "http_429_rate_limit",
+        "api_429_rate_limit",
         "breaker_open",
         "http_412",
         "network_error",
         "rejected",
     ]
     external_id: str | None = None
+    error_category: str = ""
+    retry_after_seconds: int | None = None
+
+    @property
+    def is_rate_limited(self) -> bool:
+        return self.status in {
+            "rate_limited",
+            "http_429_rate_limit",
+            "api_429_rate_limit",
+        } or self.error_category in {"http_429_rate_limit", "api_429_rate_limit"}
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, str):
@@ -131,6 +154,8 @@ class BiliSendResult:
             self.ok == other.ok
             and self.status == other.status
             and self.external_id == other.external_id
+            and self.error_category == other.error_category
+            and self.retry_after_seconds == other.retry_after_seconds
         )
 
 
@@ -147,6 +172,8 @@ class BiliApprovalActionResult:
         "already_processed",
         "breaker_open",
         "rate_limited",
+        "http_429_rate_limit",
+        "api_429_rate_limit",
         "http_412",
         "network_error",
         "failed",
@@ -154,6 +181,16 @@ class BiliApprovalActionResult:
     approval_id: str = ""
     item_status: str = ""
     external_id: str | None = None
+    error_category: str = ""
+    retry_after_seconds: int | None = None
+
+    @property
+    def is_rate_limited(self) -> bool:
+        return self.status in {
+            "rate_limited",
+            "http_429_rate_limit",
+            "api_429_rate_limit",
+        } or self.error_category in {"http_429_rate_limit", "api_429_rate_limit"}
 
 
 @dataclass(frozen=True)
@@ -205,6 +242,7 @@ class BilibiliAdapter(PlatformAdapter):
         risk_config: RiskConfig | None = None,
         wall_clock: Callable[[], float] | None = None,
         local_date_fn: Callable[[int], str] | None = None,
+        rate_limit_alert_cooldown_seconds: float = _DEFAULT_RATE_LIMIT_ALERT_COOLDOWN_SECONDS,
     ) -> None:
         self.cfg = cfg
         self.brain = brain
@@ -262,6 +300,10 @@ class BilibiliAdapter(PlatformAdapter):
         self._ephemeral_runtime_states: dict[SessionId, ScopeRuntimeState] = {}
         self._dry_run_runtime_states: dict[SessionId, ScopeRuntimeState] = {}
         self._on_risk_alert = on_risk_alert
+        self._rate_limit_alert_cooldown_seconds: float = max(
+            0.0, float(rate_limit_alert_cooldown_seconds)
+        )
+        self._rate_limit_alert_last_sent_ts: dict[str, float] = {}
         self._send_delay_range = send_delay_range
         self.max_reply_chars = max(20, int(max_reply_chars))
         self._pending_reply_meta: dict[ExternalMessageId, dict[str, Any]] = {}
@@ -784,6 +826,19 @@ class BilibiliAdapter(PlatformAdapter):
                 result = CredentialRefreshResult(False, "network_error")
         if result.reason_category == "not_needed":
             return result
+        if result.reason_category == "credential_rate_limited":
+            backoff_sec = (
+                result.retry_after_seconds
+                if result.retry_after_seconds is not None
+                else _DEFAULT_RATE_LIMIT_BACKOFF_SECONDS
+            )
+            await self._emit_rate_limit_alert(
+                category="credential_rate_limited",
+                endpoint_category="credential_refresh",
+                http_status=result.http_status if result.http_status else 429,
+                backoff_seconds=backoff_sec,
+            )
+            return result
         if result.ok:
             message = "B 站凭证续期成功，后续评论区服务可以继续运行。"
         else:
@@ -921,6 +976,13 @@ class BilibiliAdapter(PlatformAdapter):
                 parts.append(
                     f"[视频客观摘要: 《{report.title}》{author_part}{report.summary}{hooks_part}]"
                 )
+            except ReadOnlyAccessError as exc:
+                if exc.category in {"http_429_rate_limit", "api_429_rate_limit"}:
+                    await self._emit_readonly_rate_limit_alert(
+                        exc,
+                        default_endpoint="video_reader",
+                    )
+                logger.debug("B 站评论区拉取视频摘要受限 (%s): %s", notif.bvid, exc.category)
             except Exception as exc:
                 logger.debug("B 站评论区拉取视频摘要失败 (%s): %s", notif.bvid, exc)
         if not parts and notif.video_title:
@@ -958,13 +1020,32 @@ class BilibiliAdapter(PlatformAdapter):
             return 0
 
         self_mid = creds.dede_user_id
+        try:
+            at_notifications = await self.client.get_at_notifications(limit=20)
+        except ReadOnlyAccessError as exc:
+            if exc.category in {"http_429_rate_limit", "api_429_rate_limit"}:
+                await self._emit_readonly_rate_limit_alert(
+                    exc,
+                    default_endpoint="reply_at_notifications",
+                )
+                return 0
+            raise
         notification_items: list[tuple[BiliAtNotification | BiliReplyNotification, bool]] = [
-            (notif, False) for notif in await self.client.get_at_notifications(limit=20)
+            (notif, False) for notif in at_notifications
         ]
         if self.comment_mode == "reply_and_at":
             get_replies = getattr(self.client, "get_reply_notifications", None)
             if get_replies is not None:
-                reply_notifications = await get_replies(limit=20)
+                try:
+                    reply_notifications = await get_replies(limit=20)
+                except ReadOnlyAccessError as exc:
+                    if exc.category in {"http_429_rate_limit", "api_429_rate_limit"}:
+                        await self._emit_readonly_rate_limit_alert(
+                            exc,
+                            default_endpoint="reply_notifications",
+                        )
+                        return 0
+                    raise
                 notification_items.extend((notif, True) for notif in reply_notifications)
         processed_count = 0
         seen_rpids: set[int] = set()
@@ -1111,6 +1192,88 @@ class BilibiliAdapter(PlatformAdapter):
 
         return processed_count
 
+    @staticmethod
+    def _format_rate_limit_alert(
+        *,
+        category: str,
+        endpoint_category: str,
+        http_status: int,
+        backoff_seconds: int,
+    ) -> str:
+        safe_category = (
+            category if category in _RATE_LIMIT_ADVICE_BY_CATEGORY else "http_429_rate_limit"
+        )
+        safe_endpoint = _ENDPOINT_SANITIZE_RE.sub(
+            "_", str(endpoint_category or "").strip().lower()
+        ).strip("_")
+        if not safe_endpoint:
+            safe_endpoint = "bili_endpoint"
+        safe_status = int(http_status) if int(http_status) > 0 else 429
+        safe_backoff = max(1, min(3600, int(backoff_seconds)))
+        advice = _RATE_LIMIT_ADVICE_BY_CATEGORY[safe_category]
+        return (
+            f"【B 站限流告警】类别={safe_category} | 端点={safe_endpoint} | "
+            f"HTTP={safe_status} | 退避={safe_backoff}s | 建议：{advice}"
+        )
+
+    async def _emit_rate_limit_alert(
+        self,
+        *,
+        category: str,
+        endpoint_category: str,
+        http_status: int,
+        backoff_seconds: int,
+        now_ts: float | None = None,
+    ) -> bool:
+        safe_category = (
+            category if category in _RATE_LIMIT_ADVICE_BY_CATEGORY else "http_429_rate_limit"
+        )
+        ts = float(now_ts if now_ts is not None else self._wall_clock())
+        cooldown = max(0.0, float(self._rate_limit_alert_cooldown_seconds))
+        last_sent = self._rate_limit_alert_last_sent_ts.get(safe_category)
+        if last_sent is not None and 0.0 <= (ts - last_sent) < cooldown:
+            logger.info(
+                "B 站限流告警在冷却期内已合并 (category=%s, endpoint=%s, remaining=%.0fs)",
+                safe_category,
+                endpoint_category,
+                cooldown - (ts - last_sent),
+            )
+            return False
+        self._rate_limit_alert_last_sent_ts[safe_category] = ts
+        message = self._format_rate_limit_alert(
+            category=safe_category,
+            endpoint_category=endpoint_category,
+            http_status=http_status,
+            backoff_seconds=backoff_seconds,
+        )
+        await self._emit_risk_alert(message)
+        return True
+
+    async def _emit_readonly_rate_limit_alert(
+        self,
+        exc: ReadOnlyAccessError,
+        *,
+        default_endpoint: str,
+    ) -> int:
+        backoff_sec = (
+            max(1, min(3600, int(math.ceil(exc.retry_after_seconds))))
+            if exc.retry_after_seconds > 0.0
+            else _DEFAULT_RATE_LIMIT_BACKOFF_SECONDS
+        )
+        http_status = (
+            int(exc.status_code)
+            if exc.status_code is not None and exc.status_code > 0
+            else (429 if exc.category == "http_429_rate_limit" else 200)
+        )
+        endpoint = exc.operation or default_endpoint
+        await self._emit_rate_limit_alert(
+            category=exc.category,
+            endpoint_category=endpoint,
+            http_status=http_status,
+            backoff_seconds=backoff_sec,
+        )
+        return backoff_sec
+
     async def _emit_risk_alert(self, message: str) -> None:
         if self._on_risk_alert is None:
             return
@@ -1191,6 +1354,25 @@ class BilibiliAdapter(PlatformAdapter):
         try:
             info = await get_video_info(source_id)
             oid = int(getattr(info, "aid", 0) or 0)
+        except ReadOnlyAccessError as exc:
+            if exc.category in {"http_429_rate_limit", "api_429_rate_limit"}:
+                backoff_sec = await self._emit_readonly_rate_limit_alert(
+                    exc,
+                    default_endpoint="video_metadata",
+                )
+                status_429: Literal["http_429_rate_limit", "api_429_rate_limit"] = (
+                    "http_429_rate_limit"
+                    if exc.category == "http_429_rate_limit"
+                    else "api_429_rate_limit"
+                )
+                return BiliSendResult(
+                    False,
+                    status_429,
+                    error_category=status_429,
+                    retry_after_seconds=backoff_sec,
+                )
+            logger.debug("自主评论读取 B 站视频 oid 受限: %s", exc.category)
+            return None
         except Exception as exc:
             logger.debug("自主评论读取 B 站视频 oid 失败: %s", type(exc).__name__)
             return None
@@ -1204,6 +1386,25 @@ class BilibiliAdapter(PlatformAdapter):
             return None
         try:
             owner_name = await get_user_name(owner_uid)
+        except ReadOnlyAccessError as exc:
+            if exc.category in {"http_429_rate_limit", "api_429_rate_limit"}:
+                backoff_sec = await self._emit_readonly_rate_limit_alert(
+                    exc,
+                    default_endpoint="public_user_name",
+                )
+                user_status_429: Literal["http_429_rate_limit", "api_429_rate_limit"] = (
+                    "http_429_rate_limit"
+                    if exc.category == "http_429_rate_limit"
+                    else "api_429_rate_limit"
+                )
+                return BiliSendResult(
+                    False,
+                    user_status_429,
+                    error_category=user_status_429,
+                    retry_after_seconds=backoff_sec,
+                )
+            logger.debug("查询 B 站主人公开昵称受限: %s", exc.category)
+            return None
         except Exception as exc:
             logger.debug("查询 B 站主人公开昵称失败: %s", type(exc).__name__)
             return None
@@ -1559,7 +1760,16 @@ class BilibiliAdapter(PlatformAdapter):
     ) -> BiliApprovalActionResult:
         """在 `_send_lock` 内按「状态校验 -> 风控与限流放行 -> 预占 outbound_intents -> 发评 -> 原子写回运行态」发布评论。"""
         alert_message: str | None = None
-        fail_status: Literal["http_412", "network_error", "failed"] = "failed"
+        rate_limit_alert_payload: tuple[str, str, int, int, float] | None = None
+        fail_status: Literal[
+            "http_412",
+            "http_429_rate_limit",
+            "api_429_rate_limit",
+            "network_error",
+            "failed",
+        ] = "failed"
+        fail_error_category: str = ""
+        fail_retry_after: int | None = None
         async with self._send_lock:
             self._risk_alert_message = None
             ts = int(now_ts if now_ts is not None else self._now_wall_ts())
@@ -1719,7 +1929,14 @@ class BilibiliAdapter(PlatformAdapter):
                     item_status="failed",
                 )
 
-            is_success = bool(res.ok and (res.rpid if item.kind == "main_comment" else True))
+            is_rate_limited_429 = bool(
+                res.rate_limited or res.http_status == 429 or res.code == 429
+            )
+            is_success = bool(
+                res.ok
+                and not is_rate_limited_429
+                and (res.rpid if item.kind == "main_comment" else True)
+            )
             if is_success:
                 global_state, thread_state = self._load_risk_states(thread_session_id)
                 next_global, next_thread, _ = reduce_risk_state(
@@ -1786,72 +2003,128 @@ class BilibiliAdapter(PlatformAdapter):
                     external_id=external_ref,
                 )
 
-            err_code = res.http_status if res.http_status == 412 else res.code
-            err_code_str = str(err_code)
-            if res.http_status == 412:
-                fail_status = "http_412"
-                error_category = "http_412"
-            elif res.http_status >= 500 or res.code == 599:
-                fail_status = "network_error"
-                error_category = "network_error"
-            else:
-                fail_status = "failed"
-                error_category = f"api_code_{res.code}" if res.code else "api_failed"
-
-            ev_kind = (
-                RuntimeEventKind.RISK_BLOCKED
-                if err_code_str in self._risk_config.risk_error_codes
-                else RuntimeEventKind.PUBLISH_FAILED
-            )
-            fail_reason_str = f"http={res.http_status} code={res.code} msg={res.message}"
-            global_state, thread_state = self._load_risk_states(thread_session_id)
-            was_breaker_open = global_state.breaker_open_until_ts > ts
-            next_global, next_thread, fail_dec = reduce_risk_state(
-                global_state,
-                thread_state=thread_state,
-                profile=profile,
-                event=RuntimeEvent(
-                    kind=ev_kind,
-                    reason=fail_reason_str,
-                    error_code=err_code_str,
-                    count_thread_turn=count_thread_turn,
-                ),
-                config=self._risk_config,
-                now_wall_ts=ts,
-                local_date=local_date,
-            )
-            self._save_risk_states(next_global, next_thread, now_ts=ts)
-            if intent_claimed and self.runtime_state_repo is not None:
-                self.runtime_state_repo.mark_outbound_failed(
-                    intent_key,
-                    error_category=error_category,
+            if is_rate_limited_429:
+                rate_limit_status: Literal["http_429_rate_limit", "api_429_rate_limit"] = (
+                    "http_429_rate_limit"
+                    if (res.http_status == 429 or res.error_category == "http_429_rate_limit")
+                    else "api_429_rate_limit"
+                )
+                rl_http_status = (
+                    429
+                    if rate_limit_status == "http_429_rate_limit"
+                    else (int(res.http_status) if res.http_status > 0 else 200)
+                )
+                rl_backoff_sec = (
+                    max(1, min(3600, int(res.retry_after_seconds)))
+                    if res.retry_after_seconds is not None
+                    else _DEFAULT_RATE_LIMIT_BACKOFF_SECONDS
+                )
+                if intent_claimed and self.runtime_state_repo is not None:
+                    self.runtime_state_repo.mark_outbound_failed(
+                        intent_key,
+                        error_category=rate_limit_status,
+                        now_ts=ts,
+                    )
+                self.approval_store.mark_failed(
+                    item.approval_id,
+                    reason=rate_limit_status,
                     now_ts=ts,
                 )
-            self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
-            tripped = bool(
-                fail_dec.breaker_open
-                and (not was_breaker_open or ev_kind is RuntimeEventKind.RISK_BLOCKED)
-            )
-            logger.warning(
-                "B 站发评失败 (oid=%d, http=%d, code=%d, msg=%s, tripped=%s)",
-                item.oid,
-                res.http_status,
-                res.code,
-                res.message,
-                tripped,
-            )
-            if tripped:
-                self._risk_alert_message = (
-                    f"【B 站外设风控熔断告警】发评接口返回异常（HTTP {res.http_status} / code={res.code} / {res.message}），"
-                    "已自动将 B 站写通道切换为 6 小时只读模式，QQ 主通道不受影响。"
+                logger.warning(
+                    "B 站发评触发限流 (oid=%d, category=%s, http=%d, backoff=%ds)，"
+                    "不推进发送状态、不触发 412 熔断。",
+                    item.oid,
+                    rate_limit_status,
+                    rl_http_status,
+                    rl_backoff_sec,
                 )
-            self.approval_store.mark_failed(
-                item.approval_id,
-                reason=f"http={res.http_status} code={res.code}",
-                now_ts=ts,
-            )
-            alert_message = self._risk_alert_message
+                fail_status = rate_limit_status
+                fail_error_category = rate_limit_status
+                fail_retry_after = rl_backoff_sec
+                rate_limit_alert_payload = (
+                    rate_limit_status,
+                    "comment_post",
+                    rl_http_status,
+                    rl_backoff_sec,
+                    float(ts),
+                )
+            else:
+                err_code = res.http_status if res.http_status == 412 else res.code
+                err_code_str = str(err_code)
+                if res.http_status == 412:
+                    fail_status = "http_412"
+                    error_category = "http_412"
+                elif res.http_status >= 500 or res.code == 599:
+                    fail_status = "network_error"
+                    error_category = "network_error"
+                else:
+                    fail_status = "failed"
+                    error_category = f"api_code_{res.code}" if res.code else "api_failed"
+                fail_error_category = error_category
 
+                ev_kind = (
+                    RuntimeEventKind.RISK_BLOCKED
+                    if err_code_str in self._risk_config.risk_error_codes
+                    else RuntimeEventKind.PUBLISH_FAILED
+                )
+                fail_reason_str = f"http={res.http_status} code={res.code} msg={res.message}"
+                global_state, thread_state = self._load_risk_states(thread_session_id)
+                was_breaker_open = global_state.breaker_open_until_ts > ts
+                next_global, next_thread, fail_dec = reduce_risk_state(
+                    global_state,
+                    thread_state=thread_state,
+                    profile=profile,
+                    event=RuntimeEvent(
+                        kind=ev_kind,
+                        reason=fail_reason_str,
+                        error_code=err_code_str,
+                        count_thread_turn=count_thread_turn,
+                    ),
+                    config=self._risk_config,
+                    now_wall_ts=ts,
+                    local_date=local_date,
+                )
+                self._save_risk_states(next_global, next_thread, now_ts=ts)
+                if intent_claimed and self.runtime_state_repo is not None:
+                    self.runtime_state_repo.mark_outbound_failed(
+                        intent_key,
+                        error_category=error_category,
+                        now_ts=ts,
+                    )
+                self._mirror_circuit_breaker_from_state(next_global, now_wall_ts=ts)
+                tripped = bool(
+                    fail_dec.breaker_open
+                    and (not was_breaker_open or ev_kind is RuntimeEventKind.RISK_BLOCKED)
+                )
+                logger.warning(
+                    "B 站发评失败 (oid=%d, http=%d, code=%d, msg=%s, tripped=%s)",
+                    item.oid,
+                    res.http_status,
+                    res.code,
+                    res.message,
+                    tripped,
+                )
+                if tripped:
+                    self._risk_alert_message = (
+                        f"【B 站外设风控熔断告警】发评接口返回异常（HTTP {res.http_status} / code={res.code} / {res.message}），"
+                        "已自动将 B 站写通道切换为 6 小时只读模式，QQ 主通道不受影响。"
+                    )
+                self.approval_store.mark_failed(
+                    item.approval_id,
+                    reason=f"http={res.http_status} code={res.code}",
+                    now_ts=ts,
+                )
+                alert_message = self._risk_alert_message
+
+        if rate_limit_alert_payload is not None:
+            rl_cat, rl_ep, rl_http, rl_backoff, rl_ts = rate_limit_alert_payload
+            await self._emit_rate_limit_alert(
+                category=rl_cat,
+                endpoint_category=rl_ep,
+                http_status=rl_http,
+                backoff_seconds=rl_backoff,
+                now_ts=rl_ts,
+            )
         if alert_message:
             await self._emit_risk_alert(alert_message)
         return BiliApprovalActionResult(
@@ -1859,6 +2132,8 @@ class BilibiliAdapter(PlatformAdapter):
             status=fail_status,
             approval_id=item.approval_id,
             item_status="failed",
+            error_category=fail_error_category,
+            retry_after_seconds=fail_retry_after,
         )
 
     def _register_reply_thread(
