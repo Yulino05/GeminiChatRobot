@@ -43,6 +43,7 @@ from core.reply_context import (
 )
 from core.reply_context import memory_event_is_related as _memory_event_is_related
 from core.reply_context import strip_orphan_backticks as _strip_orphan_backticks
+from core.runtime_context import RuntimeContext
 from core.simulation import evaluate_provocation
 from skills import SkillPromptInjection
 
@@ -95,8 +96,16 @@ class _BurstSummary:
 class ReplyPipeline:
     """负责连发聚合、人物卡/上下文拼装、LLM 生成、多气泡派发与落库记账。"""
 
-    def __init__(self, brain: BotBrain) -> None:
+    def __init__(
+        self,
+        brain: BotBrain,
+        *,
+        runtime_ctx: RuntimeContext | None = None,
+    ) -> None:
         self._brain = brain
+        self._runtime_ctx = (
+            runtime_ctx if runtime_ctx is not None else RuntimeContext.from_host(brain)
+        )
         self._recent_stickers: dict[SessionId, deque[str]] = {}
 
     def build_speaker_cards(
@@ -386,7 +395,7 @@ class ReplyPipeline:
             and b.cfg.enable_windowed_listening
         ):
             b.listening_window.renew_direct_if_active(session_id, now_ts=time.time())
-        b._reply_count += 1
+        self._runtime_ctx.increment_reply_count()
         if (
             not is_private
             and b.cfg.bot_peer_users
@@ -479,7 +488,7 @@ class ReplyPipeline:
         items: list[_PendingMessageItem],
     ) -> None:
         b = self._brain
-        if not items or session_id in b._muted_sessions:
+        if not items or session_id in self._runtime_ctx.muted_sessions:
             return
 
         last_item = items[-1]

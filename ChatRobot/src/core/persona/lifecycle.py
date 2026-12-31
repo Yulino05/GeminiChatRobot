@@ -14,7 +14,7 @@ import logging
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -27,11 +27,13 @@ from core.memory.runtime_state_store import (
     OutboundIntentStatus,
     RuntimeStateRepository,
 )
+from core.memory.scheduler_state_store import SchedulerStateRepository
 from core.memory.timeline_store import TimelineRepository
 from core.persona.instance_manager import PresetData
 from core.persona.state import StateEngine
 from core.persona.state_math import PhysicalSignal, is_in_sleep_hours
 from core.protocol import AdapterCapabilities, ChannelAdapter
+from core.runtime_context import PROACTIVE_SCHEDULER_STATE_KEY, coerce_non_negative_int
 from platform_constants import QQ_PLATFORM_NAME
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,7 @@ class LifecycleScheduler:
         error_cooldown_seconds: int = 300,
         enable_satiety: bool = True,
         runtime_state_repo: RuntimeStateRepository | None = None,
+        scheduler_state_repo: SchedulerStateRepository | None = None,
     ) -> None:
         self.state_engine = state_engine
         self.timeline = timeline
@@ -112,10 +115,63 @@ class LifecycleScheduler:
         self._rng = rng or random.Random()
         self._error_cooldown_seconds = max(0, int(error_cooldown_seconds))
         self._last_error_ts: int = 0
+        self._error_until_ts: int = 0
         self.enable_satiety: bool = bool(enable_satiety)
         self._runtime_state_repo = runtime_state_repo
+        self._scheduler_state_repo = scheduler_state_repo
         if self._runtime_state_repo is not None:
             self.recover_pending_intents()
+        if self._scheduler_state_repo is not None:
+            self._restore_proactive_error_state()
+
+    @property
+    def error_until_ts(self) -> int:
+        """当前主动分享错误退避截止时间（Unix 墙钟秒，0 表示无退避）。"""
+        return self._error_until_ts
+
+    def _restore_proactive_error_state(self) -> None:
+        repo = self._scheduler_state_repo
+        if repo is None:
+            return
+        try:
+            payload = repo.get_payload(PROACTIVE_SCHEDULER_STATE_KEY)
+            if not isinstance(payload, Mapping):
+                return
+            restored_until = coerce_non_negative_int(payload.get("proactive_error_until_ts", 0))
+            self._error_until_ts = restored_until
+            if restored_until > 0 and self._error_cooldown_seconds > 0:
+                self._last_error_ts = max(0, restored_until - self._error_cooldown_seconds)
+        except Exception as exc:
+            logger.warning(
+                "主动分享启动恢复错误退避失败（已静默降级）: %s",
+                exc,
+            )
+
+    def _persist_proactive_error_state(self, *, now_ts: int) -> None:
+        repo = self._scheduler_state_repo
+        if repo is None:
+            return
+        ts = coerce_non_negative_int(now_ts)
+        try:
+            existing_last_run = 0
+            existing = repo.get_payload(PROACTIVE_SCHEDULER_STATE_KEY)
+            if isinstance(existing, Mapping):
+                existing_last_run = coerce_non_negative_int(
+                    existing.get("proactive_schedule_last_run_ts", 0)
+                )
+            repo.save_state(
+                PROACTIVE_SCHEDULER_STATE_KEY,
+                {
+                    "proactive_schedule_last_run_ts": existing_last_run,
+                    "proactive_error_until_ts": coerce_non_negative_int(self._error_until_ts),
+                },
+                now_ts=ts,
+            )
+        except Exception as exc:
+            logger.warning(
+                "主动分享持久化错误退避失败（已静默降级）: %s",
+                exc,
+            )
 
     @classmethod
     def _material_intent_prefix(cls, material_id: int) -> str:
@@ -339,7 +395,12 @@ class LifecycleScheduler:
         ts = int(now_ts if now_ts is not None else time.time())
         hour = int(local_hour) % 24 if local_hour is not None else datetime.fromtimestamp(ts).hour
 
-        if self._last_error_ts > 0 and (ts - self._last_error_ts) < self._error_cooldown_seconds:
+        if self._error_until_ts > 0 and ts < self._error_until_ts:
+            return ProactiveDecision(sent=False, blocked_reason="error_backoff")
+        if (
+            self._last_error_ts > 0
+            and 0 <= (ts - self._last_error_ts) < self._error_cooldown_seconds
+        ):
             return ProactiveDecision(sent=False, blocked_reason="error_backoff")
 
         # 离线恢复先推进状态衰减
@@ -391,13 +452,22 @@ class LifecycleScheduler:
             raw = await self._llm_caller(prompt, PROACTIVE_SCHEMA)
         except Exception as exc:
             self._last_error_ts = ts
+            self._error_until_ts = ts + self._error_cooldown_seconds
+            self._persist_proactive_error_state(now_ts=ts)
             logger.warning("主动分享评估 LLM 调用异常，已静默降级且不脏写状态: %s", exc)
             return ProactiveDecision(sent=False, blocked_reason="llm_error", llm_called=True)
         if not isinstance(raw, dict):
             self._last_error_ts = ts
+            self._error_until_ts = ts + self._error_cooldown_seconds
+            self._persist_proactive_error_state(now_ts=ts)
             return ProactiveDecision(
                 sent=False, blocked_reason="malformed_llm_output", llm_called=True
             )
+
+        if self._error_until_ts > 0 or self._last_error_ts > 0:
+            self._error_until_ts = 0
+            self._last_error_ts = 0
+            self._persist_proactive_error_state(now_ts=ts)
 
         # 仅在 LLM 正常返回后记录本次评估时间戳（确保离线 12h 恢复单次评估，且异常不脏写）
         self.state_engine.mark_proactive_evaluated(ts)

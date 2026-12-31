@@ -19,6 +19,7 @@ from core.identifiers import (
 )
 from core.memory import StoredMessage
 from core.persona import ProactiveDecision, is_in_sleep_hours
+from core.runtime_context import RuntimeContext
 from core.simulation import ConsolidationReport, run_sleep_consolidation_batch
 from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
 from skills.video_watcher.protocols import BrowseOutcome, BrowseStatus
@@ -35,6 +36,9 @@ _LEARNING_SNIPPET_MAX_MESSAGES: int = 25
 _LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
     {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
 )
+_PROACTIVE_FAILURE_REASONS: frozenset[str] = frozenset(
+    {"llm_error", "malformed_llm_output", "send_error", "send_failed", "error_backoff"}
+)
 
 
 class LearningScheduler:
@@ -44,19 +48,37 @@ class LearningScheduler:
         self,
         brain: BotBrain,
         *,
+        runtime_ctx: RuntimeContext | None = None,
         video_watcher_getter: Callable[[], Any] | None = None,
         sleep_hours_getter: Callable[[], tuple[int, int]] | None = None,
         bili_comment_callback: Callable[[Any], Any] | None = None,
         started_at_ts: int | None = None,
     ) -> None:
         self._brain = brain
+        self._runtime_ctx = (
+            runtime_ctx if runtime_ctx is not None else RuntimeContext.from_host(brain)
+        )
         self._video_watcher_getter = video_watcher_getter
         self._sleep_hours_getter = sleep_hours_getter
         self._bili_comment_callback = bili_comment_callback
         self._started_at_ts = int(started_at_ts if started_at_ts is not None else time.time())
-        self._bili_empty_backoff_until_ts = 0
-        self._bili_interest_cursor = 0
         self._bili_interest_cooldowns: dict[str, int] = {}
+
+    @property
+    def _bili_empty_backoff_until_ts(self) -> int:
+        return self._runtime_ctx.bili_browse.empty_backoff_until_ts
+
+    @_bili_empty_backoff_until_ts.setter
+    def _bili_empty_backoff_until_ts(self, value: int) -> None:
+        self._runtime_ctx.bili_browse.empty_backoff_until_ts = max(0, int(value))
+
+    @property
+    def _bili_interest_cursor(self) -> int:
+        return self._runtime_ctx.bili_browse.interest_cursor
+
+    @_bili_interest_cursor.setter
+    def _bili_interest_cursor(self, value: int) -> None:
+        self._runtime_ctx.bili_browse.interest_cursor = max(0, int(value))
 
     @staticmethod
     def format_desensitized_group_snippet(
@@ -97,9 +119,36 @@ class LearningScheduler:
             return
         if (display_content or "").strip() in _LEARNING_MEDIA_PLACEHOLDERS:
             return
-        b = self._brain
-        b._interest_pending_msgs[norm_sid] = b._interest_pending_msgs.get(norm_sid, 0) + 1
-        b._knowledge_pending_msgs[norm_sid] = b._knowledge_pending_msgs.get(norm_sid, 0) + 1
+        ctx = self._runtime_ctx
+        ctx.interest_pending_msgs[norm_sid] = ctx.interest_pending_msgs.get(norm_sid, 0) + 1
+        ctx.knowledge_pending_msgs[norm_sid] = ctx.knowledge_pending_msgs.get(norm_sid, 0) + 1
+
+    def _record_proactive_tick_outcome(
+        self,
+        results: list[ProactiveDecision],
+        *,
+        now_ts: int,
+    ) -> None:
+        """在主动分享调度完成后按成功/空结果/失败边界更新单调时钟与持久化状态。"""
+        if not results:
+            return
+        ctx = self._runtime_ctx
+        lifecycle = getattr(self._brain, "lifecycle_scheduler", None)
+        error_until_ts = int(getattr(lifecycle, "error_until_ts", 0))
+        any_sent = any(d.sent for d in results)
+        has_failure = any(d.blocked_reason in _PROACTIVE_FAILURE_REASONS for d in results)
+        if has_failure and not any_sent:
+            ctx.proactive.error_until_ts = max(0, error_until_ts)
+            return
+
+        now_mono = time.monotonic()
+        ctx.runtime.proactive_schedule.mark_run(now_mono)
+        ctx.last_proactive_loop_ts = now_mono
+        ctx.persist_proactive_state(
+            last_run_wall_ts=now_ts,
+            error_until_ts=error_until_ts,
+            now_ts=now_ts,
+        )
 
     async def run_proactive_tick(
         self,
@@ -108,12 +157,14 @@ class LearningScheduler:
         local_hour: int | None = None,
         min_interval_seconds: int = 3600,
     ) -> list[ProactiveDecision]:
-        """Phase 4 主动分享调度入口：统一通过 `brain._adapters` 派发并校验全部 7 项硬门禁。"""
+        """Phase 4 主动分享调度入口：统一通过 `runtime_ctx.adapters` 派发并校验全部 7 项硬门禁。"""
         b = self._brain
+        ctx = self._runtime_ctx
+        ts = int(now_ts if now_ts is not None else time.time())
         results: list[ProactiveDecision] = []
         for owner_uid in sorted(b.cfg.owner_users):
             plat = extract_platform(owner_uid, default=DEFAULT_IM_PLATFORM)
-            adapter = b._adapters.get(plat) or b._adapters.get(DEFAULT_IM_PLATFORM)
+            adapter = ctx.adapters.get(plat) or ctx.adapters.get(DEFAULT_IM_PLATFORM)
             if adapter is None:
                 continue
             dm_session_id = make_dm_session_id_for_user(owner_uid, default_platform=plat)
@@ -123,12 +174,13 @@ class LearningScheduler:
                 adapter=adapter,
                 target_session_id=dm_session_id,
                 last_chat_ts=last_chat_ts,
-                now_ts=now_ts,
+                now_ts=ts,
                 local_hour=local_hour,
                 min_interval_seconds=min_interval_seconds,
-                is_muted=(dm_session_id in b._muted_sessions),
+                is_muted=(dm_session_id in ctx.muted_sessions),
             )
             results.append(decision)
+        self._record_proactive_tick_outcome(results, now_ts=ts)
         return results
 
     def run_sleep_consolidation_if_sleeping(
@@ -186,6 +238,7 @@ class LearningScheduler:
     async def run_learning_tick(self, now_ts: int | None = None) -> dict[str, Any]:
         """执行一轮 MUAI 四大长期学习模块调度（静默写库与日志，异常隔离不中断主循环）。"""
         b = self._brain
+        ctx = self._runtime_ctx
         ts = int(now_ts if now_ts is not None else time.time())
         summary: dict[str, Any] = {
             "interests_decayed": 0,
@@ -196,17 +249,15 @@ class LearningScheduler:
             "snapshot_created": False,
             "sleep_consolidation": None,
         }
-        if b._learning_tick_lock is None:
-            b._learning_tick_lock = asyncio.Lock()
-        async with b._learning_tick_lock:
+        async with ctx.get_learning_tick_lock():
             summary["sleep_consolidation"] = self.run_sleep_consolidation_if_sleeping(ts)
 
             # 1. 可培养兴趣演化 + 7 天静默遗忘衰减
             if b.cfg.enable_interest_evolution:
-                if (ts - b._last_interest_decay_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS:
+                if (ts - ctx.last_interest_decay_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS:
                     try:
                         decayed = b.interest_service.decay_stale_interests(ts)
-                        b._last_interest_decay_ts = ts
+                        ctx.last_interest_decay_ts = ts
                         summary["interests_decayed"] = decayed
                         if decayed > 0:
                             logger.info("长期学习[兴趣衰减] 已衰减 %d 条 7 天未提及兴趣", decayed)
@@ -215,13 +266,13 @@ class LearningScheduler:
 
                 threshold = b.cfg.interest_evolution_interval_messages
                 ready_sids = [
-                    sid for sid, cnt in list(b._interest_pending_msgs.items()) if cnt >= threshold
+                    sid for sid, cnt in list(ctx.interest_pending_msgs.items()) if cnt >= threshold
                 ]
                 for sid in ready_sids:
                     recent = b.memory.get_recent_messages(sid, limit=_LEARNING_SNIPPET_MAX_MESSAGES)
                     snippet = self.format_desensitized_group_snippet(recent)
                     if not snippet:
-                        b._interest_pending_msgs[sid] = 0
+                        ctx.interest_pending_msgs[sid] = 0
                         continue
                     prev_err_ts = b.interest_service._last_error_ts
                     if (
@@ -236,7 +287,7 @@ class LearningScheduler:
                             weight=b.cfg.qq_interest_weight,
                         )
                         if b.interest_service._last_error_ts == prev_err_ts:
-                            b._interest_pending_msgs[sid] = 0
+                            ctx.interest_pending_msgs[sid] = 0
                         summary["interests_updated"] += len(updated)
                         if updated:
                             logger.info(
@@ -301,7 +352,7 @@ class LearningScheduler:
                 kb_threshold = b.cfg.self_knowledge_interval_messages
                 ready_kb_sids = [
                     sid
-                    for sid, cnt in list(b._knowledge_pending_msgs.items())
+                    for sid, cnt in list(ctx.knowledge_pending_msgs.items())
                     if cnt >= kb_threshold
                 ]
                 kb_caller = b._make_bg_structured_caller("自我知识库维护")
@@ -309,7 +360,7 @@ class LearningScheduler:
                     recent = b.memory.get_recent_messages(sid, limit=_LEARNING_SNIPPET_MAX_MESSAGES)
                     snippet = self.format_desensitized_group_snippet(recent)
                     if not snippet:
-                        b._knowledge_pending_msgs[sid] = 0
+                        ctx.knowledge_pending_msgs[sid] = 0
                         continue
                     try:
                         decision, note = await b.knowledge_maintainer.process_candidate(
@@ -320,7 +371,7 @@ class LearningScheduler:
                             now_ts=ts,
                         )
                         if decision.rejected_reason != "empty_or_malformed_proposal":
-                            b._knowledge_pending_msgs[sid] = 0
+                            ctx.knowledge_pending_msgs[sid] = 0
                         if note is not None:
                             summary["knowledge_notes_written"] += 1
                             logger.info(
@@ -337,11 +388,11 @@ class LearningScheduler:
 
             if b.cfg.enable_self_knowledge_maintenance:
                 if (summary["reflection_ran"] or summary["knowledge_notes_written"] > 0) and (
-                    (ts - b._last_snapshot_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS
+                    (ts - ctx.last_snapshot_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS
                 ):
                     try:
                         snap = b.knowledge_maintainer.create_snapshot(now_ts=ts)
-                        b._last_snapshot_ts = ts
+                        ctx.last_snapshot_ts = ts
                         summary["snapshot_created"] = True
                         logger.info(
                             "长期学习[实例快照] 已创建备份 %s (%d bytes)",
@@ -377,6 +428,7 @@ class LearningScheduler:
     async def learn_from_watched_videos(self, ts: int, summary: dict[str, Any]) -> None:
         """抽取近期未学习过的 watched_video 客观摘要（按 source_ref_id 去重），送入兴趣与知识维护。"""
         b = self._brain
+        ctx = self._runtime_ctx
         if not b.cfg.enable_interest_evolution and not b.cfg.enable_self_knowledge_maintenance:
             return
         since_ts = ts - 7 * _LEARNING_DAILY_INTERVAL_SECONDS
@@ -395,11 +447,11 @@ class LearningScheduler:
         )
         for ev in reversed(video_events):
             ref_key = (ev.source_ref_id or "").strip() or f"tl:{ev.id}"
-            if ref_key in b._learned_video_refs:
+            if ref_key in ctx.learned_video_refs:
                 continue
             cache_marker_key = f"learned_video:{ref_key}"
             if b.memory.assets.get_media_cache(cache_marker_key) is not None:
-                b._learned_video_refs.add(ref_key)
+                ctx.learned_video_refs.add(ref_key)
                 continue
 
             material = self.build_watched_video_learning_material(
@@ -407,7 +459,7 @@ class LearningScheduler:
                 ev.first_person_summary,
             )
             if not material:
-                b._learned_video_refs.add(ref_key)
+                ctx.learned_video_refs.add(ref_key)
                 b.memory.assets.save_media_cache(cache_marker_key, {"learned_at": ts})
                 continue
 
@@ -465,7 +517,7 @@ class LearningScheduler:
                     logger.warning("长期学习[视频知识] %s 异常: %s", ref_key, exc)
 
             if not had_error:
-                b._learned_video_refs.add(ref_key)
+                ctx.learned_video_refs.add(ref_key)
                 b.memory.assets.save_media_cache(cache_marker_key, {"learned_at": ts})
 
     async def run_bili_auto_browse_tick(
@@ -475,12 +527,14 @@ class LearningScheduler:
         local_hour: int | None = None,
         force: bool = False,
     ) -> Any:
-        """低频自主刷 B 站并汇总报告，成功后仅通知专用评论回调。"""
+        """低频自主刷 B 站并汇总报告，成功后仅通知专用评论回调，并在成功/失败/空结果边界持久化调度态。"""
         b = self._brain
+        ctx = self._runtime_ctx
+        bili_state = ctx.bili_browse
         ts = int(now_ts if now_ts is not None else time.time())
-        if b._bili_browse_failure_until_ts > ts:
+        if bili_state.failure_until_ts > ts:
             return None
-        if self._bili_empty_backoff_until_ts > ts:
+        if bili_state.empty_backoff_until_ts > ts:
             return None
         if not force:
             if not b.cfg.enable_bili_auto_browse:
@@ -508,13 +562,13 @@ class LearningScheduler:
             )
             if st.energy <= 35.0 or st.activity_mode == "休眠":
                 return None
-            bili_adapter = b._adapters.get(BILI_PLATFORM_NAME)
+            bili_adapter = ctx.adapters.get(BILI_PLATFORM_NAME)
             cb = getattr(bili_adapter, "circuit_breaker", None)
             if cb is not None and cb.is_open():
                 return None
             base_sec = max(1800.0, float(b.cfg.bili_auto_browse_interval_hours) * 3600.0)
-            needed = b._next_bili_browse_interval_sec or base_sec
-            if b._last_bili_browse_ts > 0 and (ts - b._last_bili_browse_ts) < needed:
+            needed = bili_state.next_interval_sec or base_sec
+            if bili_state.last_browse_ts > 0 and (ts - bili_state.last_browse_ts) < needed:
                 return None
 
         interests = b.memory.interests.list_interests(limit=5, min_score=60.0)
@@ -532,9 +586,9 @@ class LearningScheduler:
         )
         if not eligible:
             return None
-        index = self._bili_interest_cursor % len(eligible)
+        index = bili_state.interest_cursor % len(eligible)
         chosen_interest = eligible[index]
-        self._bili_interest_cursor = (index + 1) % len(eligible)
+        next_cursor = (index + 1) % len(eligible)
         cooldown = max(
             60,
             int(getattr(b.cfg, "bili_auto_browse_interest_cooldown_seconds", 21600)),
@@ -546,6 +600,7 @@ class LearningScheduler:
         )
         if video_watcher is None:
             return None
+        bili_state.interest_cursor = next_cursor
         global_attention = getattr(b, "global_attention", None)
         if global_attention is not None:
             global_attention.record_activity(
@@ -553,23 +608,36 @@ class LearningScheduler:
                 weight=0.25,
                 hold_seconds=45.0,
             )
-        outcome = await video_watcher.browse_once(chosen_interest.topic, limit=5)
+        try:
+            outcome = await video_watcher.browse_once(chosen_interest.topic, limit=5)
+        except Exception as exc:
+            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            ctx.persist_bili_browse_state(now_ts=ts)
+            logger.warning(
+                "自主探索[B站只读] 本轮异常，进入 %d 秒独立退避: %s",
+                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
+                type(exc).__name__,
+            )
+            return None
         if not isinstance(outcome, BrowseOutcome):
-            b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            ctx.persist_bili_browse_state(now_ts=ts)
             logger.warning(
                 "自主探索[B站只读] 本轮失败，进入 %d 秒独立退避",
                 _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
             )
             return None
         if outcome.status == BrowseStatus.EMPTY:
-            self._bili_empty_backoff_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            bili_state.empty_backoff_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            ctx.persist_bili_browse_state(now_ts=ts)
             logger.info(
                 "自主探索[B站只读] 本轮无可用候选，进入 %d 秒空结果退避",
                 _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
             )
             return None
         if outcome.status != BrowseStatus.SUCCESS:
-            b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            ctx.persist_bili_browse_state(now_ts=ts)
             logger.warning(
                 "自主探索[B站只读] 本轮失败，进入 %d 秒独立退避",
                 _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
@@ -577,13 +645,15 @@ class LearningScheduler:
             return outcome.report
         report = outcome.report
         if report is None or not getattr(report, "analysis_succeeded", True):
-            b._bili_browse_failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
+            ctx.persist_bili_browse_state(now_ts=ts)
             return report
-        b._bili_browse_failure_until_ts = 0
-        self._bili_empty_backoff_until_ts = 0
-        b._last_bili_browse_ts = ts
+        bili_state.failure_until_ts = 0
+        bili_state.empty_backoff_until_ts = 0
+        bili_state.last_browse_ts = ts
         base_sec = max(1800.0, float(b.cfg.bili_auto_browse_interval_hours) * 3600.0)
-        b._next_bili_browse_interval_sec = base_sec * random.uniform(0.85, 1.15)
+        bili_state.next_interval_sec = base_sec * random.uniform(0.85, 1.15)
+        ctx.persist_bili_browse_state(now_ts=ts)
         if report is not None:
             if not force and self._bili_comment_callback is not None:
                 try:
@@ -603,6 +673,7 @@ class LearningScheduler:
     async def learning_loop(self) -> None:
         """后台常驻长期学习、自主探索与主动分享调度循环（支持 .env 热开关与优雅取消退出）。"""
         b = self._brain
+        ctx = self._runtime_ctx
         try:
             await asyncio.sleep(_LEARNING_INITIAL_DELAY_SECONDS)
             while True:
@@ -618,14 +689,16 @@ class LearningScheduler:
                     except Exception as exc:
                         logger.warning("后台自主刷 B 站异常（已静默降级）: %s", exc)
                 now_mono = time.monotonic()
-                proactive_schedule = b._runtime.proactive_schedule
+                proactive_schedule = ctx.runtime.proactive_schedule
                 if proactive_schedule.due(now_mono):
-                    proactive_schedule.mark_run(now_mono)
-                    b._last_proactive_loop_ts = now_mono
                     try:
-                        await b.run_proactive_tick()
+                        results = await b.run_proactive_tick()
                     except Exception as exc:
                         logger.warning("后台主动分享调度异常（已静默降级）: %s", exc)
+                    else:
+                        if not results:
+                            proactive_schedule.mark_run(now_mono)
+                            ctx.last_proactive_loop_ts = now_mono
                 await asyncio.sleep(max(60.0, float(b.cfg.learning_tick_seconds)))
         except asyncio.CancelledError:
             logger.debug("MUAI 长期学习后台循环已安全停止。")

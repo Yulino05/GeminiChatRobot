@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +27,40 @@ logger = logging.getLogger("jiqimao.brain")
 
 _BOT_SENT_MSG_CACHE_SIZE = 500
 _SEEN_EVENT_MSG_CACHE_SIZE = 1000
+
+
+def restore_task_schedule_from_wall_clock(
+    schedule: TaskSchedule,
+    last_run_wall_ts: float | int | None,
+    *,
+    now_wall_ts: float | None = None,
+    now_monotonic: float | None = None,
+) -> float:
+    """将持久化的墙钟时间戳换算为当前进程单调时钟，保持 ``TaskSchedule.due()`` 单调语义不变。
+
+    - ``last_run_wall_ts`` 为 ``None``、非有限数或 ``<= 0`` 时重置调度并返回 ``0.0``；
+    - 墙钟倒退（``now_wall_ts < last_run_wall_ts``）时按 ``0.0`` 经过时间处理，不产生负经过时间。
+    """
+    if last_run_wall_ts is None or isinstance(last_run_wall_ts, bool):
+        schedule.reset()
+        return 0.0
+    try:
+        parsed_last = float(last_run_wall_ts)
+    except (TypeError, ValueError):
+        schedule.reset()
+        return 0.0
+    if not math.isfinite(parsed_last) or parsed_last <= 0.0:
+        schedule.reset()
+        return 0.0
+
+    wall_now = float(now_wall_ts if now_wall_ts is not None else time.time())
+    mono_now = float(now_monotonic if now_monotonic is not None else time.monotonic())
+    if not math.isfinite(wall_now) or not math.isfinite(mono_now):
+        schedule.reset()
+        return 0.0
+    elapsed = max(0.0, wall_now - parsed_last)
+    schedule.last_run_monotonic = mono_now - elapsed
+    return elapsed
 
 
 @dataclass
@@ -98,10 +134,24 @@ class BrainRuntime:
             self.bot_sent_msg_ids.append(normalized_message_id)
         return normalized_message_id
 
+    def restore_proactive_schedule(
+        self,
+        last_run_wall_ts: float | int | None,
+        *,
+        now_wall_ts: float | None = None,
+        now_monotonic: float | None = None,
+    ) -> float:
+        """按持久化墙钟时间戳恢复主动分享 ``TaskSchedule`` 的进程内单调时钟基准。"""
+        return restore_task_schedule_from_wall_clock(
+            self.proactive_schedule,
+            last_run_wall_ts,
+            now_wall_ts=now_wall_ts,
+            now_monotonic=now_monotonic,
+        )
+
     async def cancel_background_tasks(self) -> None:
         """取消并等待当前登记的后台任务。"""
         for task in list(self.bg_tasks):
             task.cancel()
         if self.bg_tasks:
             await asyncio.gather(*self.bg_tasks, return_exceptions=True)
-

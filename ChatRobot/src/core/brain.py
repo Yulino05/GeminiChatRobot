@@ -75,6 +75,7 @@ from core.persona import (
 from core.profile_growth import ProfileGrowthService
 from core.protocol import ChannelAdapter, IncomingMessage
 from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
+from core.runtime_context import RuntimeContext
 from core.simulation import GlobalAttentionTracker
 from core.telemetry import BiliHotCommentCollector, TelemetryWriter
 from core.trigger_policy import TriggerPolicy
@@ -115,8 +116,13 @@ class BotBrain:
         )
         self.instance_dir: Path = self.sealed_snapshot.instance_dir
         self.memory = MemoryStore(self.instance_dir / "memory.db")
+        self.runtime_ctx = RuntimeContext(
+            runtime=BrainRuntime(),
+            scheduler_state_repo=self.memory.scheduler_state,
+        )
+        self.runtime_ctx.restore_from_store()
         self.privacy_membrane = PrivacyMembrane(self.memory)
-        self.llm = GeminiLLM(cfg)
+        self.llm = GeminiLLM(cfg, budget_store=self.memory.token_budget)
         self.dialogue_renderer = DialogueCueRenderer(cfg.dialogue_cue_template_path)
         self.fixed_system_prefix: str = (
             cfg.system_prompt
@@ -156,6 +162,7 @@ class BotBrain:
             llm_caller=self._make_bg_structured_caller("主动分享评估", thinking_level="low"),
             enable_satiety=cfg.enable_satiety,
             runtime_state_repo=self.memory.runtime_state,
+            scheduler_state_repo=self.memory.scheduler_state,
         )
         self.knowledge_maintainer = KnowledgeMaintainer(
             self.instance_dir,
@@ -220,7 +227,7 @@ class BotBrain:
             )
         )
 
-        self._reply_pipeline = ReplyPipeline(self)
+        self._reply_pipeline = ReplyPipeline(self, runtime_ctx=self.runtime_ctx)
         self.debouncer: MessageDebouncer[_PendingMessageItem] = MessageDebouncer(
             on_flush=self._reply_pipeline.flush_burst,
             get_delay=lambda: self.cfg.message_debounce_seconds,
@@ -250,40 +257,24 @@ class BotBrain:
         )
         self.skills.register(self._video_watcher_skill)
 
-        # 单一事实源运行时状态（由 BotBrain 持有，三大协作器通过引用共享）
+        # 单一事实源运行时状态（由 RuntimeContext 集中持有，四大协作者显式经 runtime_ctx 读写）
         self.global_attention = GlobalAttentionTracker()
-        self._runtime = BrainRuntime()
+        self._runtime = self.runtime_ctx.runtime
         self._bg_tasks = self._runtime.bg_tasks
-        self._adapters: dict[str, ChannelAdapter] = {}
-        self._seen_unallowed_groups: set[SessionId] = set()
-        self._seen_unallowed_users: set[UserId] = set()
-        self._muted_sessions: set[SessionId] = set()
         self._session_locks = self._runtime.session_locks
         self._bot_sent_msg_ids = self._runtime.bot_sent_msg_ids
         self._seen_event_msg_queue = self._runtime.seen_event_msg_queue
         self._seen_event_msg_set = self._runtime.seen_event_msg_set
-        self._reply_count: int = 0
-        self._cache_hit_count: int = 0
-        self._interest_pending_msgs: dict[SessionId, int] = {}
-        self._knowledge_pending_msgs: dict[SessionId, int] = {}
-        self._learned_video_refs: set[str] = set()
-        self._last_interest_decay_ts: int = 0
-        self._last_snapshot_ts: int = 0
-        self._last_proactive_loop_ts: float = 0.0
-        self._last_bili_browse_ts: int = 0
-        self._next_bili_browse_interval_sec: float = 0.0
-        self._bili_browse_failure_until_ts: int = 0
-        self._learning_tick_lock: asyncio.Lock | None = None
-        self._learning_loop_task: asyncio.Task[Any] | None = None
 
         # 装配三大平级协作器
         self._learning_scheduler = LearningScheduler(
             self,
+            runtime_ctx=self.runtime_ctx,
             video_watcher_getter=lambda: self.video_watcher,
             sleep_hours_getter=lambda: self.state_engine.knobs.sleep_hours,
             bili_comment_callback=self._maybe_comment_on_bili_browse,
         )
-        self._trigger_policy = TriggerPolicy(self)
+        self._trigger_policy = TriggerPolicy(self, runtime_ctx=self.runtime_ctx)
 
         self.llm.error_reporter.set_notify_callback(self._notify_owners_on_llm_error)
 
@@ -313,16 +304,19 @@ class BotBrain:
             growth=self.growth,
             owner_memory=self.owner_memory,
             changelog=self.changelog,
-            muted_sessions=self._muted_sessions,
+            muted_sessions=self.runtime_ctx.muted_sessions,
             send_text=self._noop_send_text,
-            get_runtime_stats=lambda: (self._reply_count, self._cache_hit_count),
+            get_runtime_stats=lambda: (
+                self.runtime_ctx.reply_count,
+                self.runtime_ctx.cache_hit_count,
+            ),
             on_reply_increment=self._inc_reply_count,
             state_engine=self.state_engine,
             instance_id=self.active_instance_id,
             foods=self.foods,
             feed_bot=self._feed_bot_callback,
             on_config_reloaded=self._sync_reloaded_config,
-            get_adapter=self._adapters.get,
+            get_adapter=self.runtime_ctx.adapters.get,
             trigger_bili_browse=lambda: self.run_bili_auto_browse_tick(force=True),
             notify_owners_text=self.notify_owners_text,
             listening_window=self.listening_window,
@@ -358,12 +352,85 @@ class BotBrain:
     def _build_self_knowledge_context(self, *, include_diary: bool = False) -> str:
         return self._trigger_policy.build_self_knowledge_context(include_diary=include_diary)
 
+    # === RuntimeContext 兼容薄代理属性（仅覆盖既有外部单测零回归） ===
+    @property
+    def _adapters(self) -> dict[str, ChannelAdapter]:
+        return self.runtime_ctx.adapters
+
+    @property
+    def _muted_sessions(self) -> set[SessionId]:
+        return self.runtime_ctx.muted_sessions
+
+    @property
+    def _interest_pending_msgs(self) -> dict[SessionId, int]:
+        return self.runtime_ctx.interest_pending_msgs
+
+    @property
+    def _knowledge_pending_msgs(self) -> dict[SessionId, int]:
+        return self.runtime_ctx.knowledge_pending_msgs
+
+    @property
+    def _learning_loop_task(self) -> asyncio.Task[Any] | None:
+        return self.runtime_ctx.learning_loop_task
+
+    @_learning_loop_task.setter
+    def _learning_loop_task(self, value: asyncio.Task[Any] | None) -> None:
+        self.runtime_ctx.learning_loop_task = value
+
+    @property
+    def _last_bili_browse_ts(self) -> int:
+        return self.runtime_ctx.bili_browse.last_browse_ts
+
+    @_last_bili_browse_ts.setter
+    def _last_bili_browse_ts(self, value: int) -> None:
+        self.runtime_ctx.bili_browse.last_browse_ts = max(0, int(value))
+
+    @property
+    def _next_bili_browse_interval_sec(self) -> float:
+        return self.runtime_ctx.bili_browse.next_interval_sec
+
+    @_next_bili_browse_interval_sec.setter
+    def _next_bili_browse_interval_sec(self, value: float) -> None:
+        self.runtime_ctx.bili_browse.next_interval_sec = max(0.0, float(value))
+
+    @property
+    def _bili_browse_failure_until_ts(self) -> int:
+        return self.runtime_ctx.bili_browse.failure_until_ts
+
+    @_bili_browse_failure_until_ts.setter
+    def _bili_browse_failure_until_ts(self, value: int) -> None:
+        self.runtime_ctx.bili_browse.failure_until_ts = max(0, int(value))
+
+    @property
+    def _last_proactive_loop_ts(self) -> float:
+        return self.runtime_ctx.last_proactive_loop_ts
+
+    @_last_proactive_loop_ts.setter
+    def _last_proactive_loop_ts(self, value: float) -> None:
+        self.runtime_ctx.last_proactive_loop_ts = float(value)
+
+    @property
+    def _reply_count(self) -> int:
+        return self.runtime_ctx.reply_count
+
+    @_reply_count.setter
+    def _reply_count(self, value: int) -> None:
+        self.runtime_ctx.reply_count = max(0, int(value))
+
+    @property
+    def _cache_hit_count(self) -> int:
+        return self.runtime_ctx.cache_hit_count
+
+    @_cache_hit_count.setter
+    def _cache_hit_count(self, value: int) -> None:
+        self.runtime_ctx.cache_hit_count = max(0, int(value))
+
     def register_adapter(self, adapter: ChannelAdapter) -> None:
         """注册平台外设实例（供后台异常告警等主动私聊通知路由使用）。"""
         plat = (
             getattr(adapter, "platform_name", "") or DEFAULT_IM_PLATFORM
         ).strip().lower() or DEFAULT_IM_PLATFORM
-        self._adapters[plat] = adapter
+        self.runtime_ctx.adapters[plat] = adapter
 
     async def notify_owners_text(self, text: str) -> bool:
         """通过已注册的 QQ（或对应平台）外设向所有主人发送纯文本私聊告警/通知。"""
@@ -372,7 +439,9 @@ class BotBrain:
         any_sent = False
         for owner_uid in sorted(self.cfg.owner_users):
             plat = extract_platform(owner_uid, default=DEFAULT_IM_PLATFORM)
-            adapter = self._adapters.get(plat) or self._adapters.get(DEFAULT_IM_PLATFORM)
+            adapter = self.runtime_ctx.adapters.get(plat) or self.runtime_ctx.adapters.get(
+                DEFAULT_IM_PLATFORM
+            )
             if adapter is None:
                 continue
             raw_target = extract_raw_id(owner_uid)
@@ -403,7 +472,7 @@ class BotBrain:
         return None
 
     def _inc_reply_count(self) -> None:
-        self._reply_count += 1
+        self.runtime_ctx.increment_reply_count()
 
     def _is_duplicate_event_message(
         self, session_id: SessionId, message_id: ExternalMessageIdInput
@@ -499,7 +568,7 @@ class BotBrain:
         for img in images:
             cached = self.memory.get_image_caption_cache(img.sha256)
             if cached:
-                self._cache_hit_count += 1
+                self.runtime_ctx.increment_cache_hit_count()
                 captions.append(cached)
                 continue
             desc = await self.llm.describe_images([img], session_id=session_id)
@@ -539,8 +608,8 @@ class BotBrain:
                     is_enabled=lambda: self.cfg.enable_satiety,
                 )
             )
-        self._seen_unallowed_groups.clear()
-        self._seen_unallowed_users.clear()
+        self.runtime_ctx.seen_unallowed_groups.clear()
+        self.runtime_ctx.seen_unallowed_users.clear()
 
     def _is_owner(self, user_id: UserId) -> bool:
         return normalize_user_id(user_id) in self.cfg.owner_users
@@ -556,7 +625,7 @@ class BotBrain:
             is_direct=is_direct,
             active_window=self.cfg.active_chat_window_seconds,
         )
-        self._reply_count += 1
+        self.runtime_ctx.increment_reply_count()
         self.actions.notify_bot_replied(session_id)
 
     def _save_action_assistant_message(
@@ -655,7 +724,7 @@ class BotBrain:
             send_text=_send_text,
             send_image=_send_image,
             get_session_lock=self._get_session_lock,
-            is_muted=lambda sid: sid in self._muted_sessions,
+            is_muted=lambda sid: sid in self.runtime_ctx.muted_sessions,
             can_reply=lambda sid, direct: self.cooldown.can_reply(sid, is_direct=direct),
             mark_cooldown=self.cooldown.mark_replied,
             record_reply_sent=self._record_action_reply_sent,
@@ -736,8 +805,11 @@ class BotBrain:
         for warn in self.cfg.validate():
             logger.warning(warn)
         self._spawn_task(self.skills.startup_all())
-        if self._learning_loop_task is None or self._learning_loop_task.done():
-            self._learning_loop_task = self._spawn_task(self._learning_loop())
+        if (
+            self.runtime_ctx.learning_loop_task is None
+            or self.runtime_ctx.learning_loop_task.done()
+        ):
+            self.runtime_ctx.learning_loop_task = self._spawn_task(self._learning_loop())
             logger.info(
                 "已启动后台定时调度循环（心跳间隔=%.0fs，长期学习=%s，自主刷B站=%s，兴趣=%s，夜间反思=%s@%02d:00，周度漂移=%s，自我知识库=%s）",
                 self.cfg.learning_tick_seconds,
@@ -765,7 +837,7 @@ class BotBrain:
 
     async def _maybe_comment_on_bili_browse(self, report: Any) -> Any:
         """将成功的自主浏览结果交给 B 站专用适配器。"""
-        adapter = self._adapters.get(BILI_PLATFORM_NAME)
+        adapter = self.runtime_ctx.adapters.get(BILI_PLATFORM_NAME)
         callback = getattr(adapter, "maybe_comment_on_browsed_video", None)
         if callback is None:
             return None
@@ -819,7 +891,7 @@ class BotBrain:
         await self._trigger_policy.handle_group_incoming(msg, adapter)
 
     async def _handle_private_incoming(self, msg: IncomingMessage, adapter: ChannelAdapter) -> None:
-        await dispatch_private_message(self, msg, adapter)
+        await dispatch_private_message(self, msg, adapter, runtime_ctx=self.runtime_ctx)
 
     async def shutdown(self) -> None:
         """优雅释放大脑所有后台任务、HTTP 连接、技能句柄与 SQLite 数据库。"""

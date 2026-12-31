@@ -22,6 +22,7 @@ from core.listening_window import BufferedTextItem
 from core.pacing import should_trigger_reply
 from core.persona import PhysicalSignal
 from core.protocol import ChannelAdapter, IncomingMessage
+from core.runtime_context import RuntimeContext
 from platform_constants import QQ_PLATFORM_NAME
 
 if TYPE_CHECKING:
@@ -96,8 +97,16 @@ class _TriggerDecision:
 class TriggerPolicy:
     """负责物理信号采集、触发概率/注意力仲裁、延迟等待、引用判定与 @ 提及补全。"""
 
-    def __init__(self, brain: BotBrain) -> None:
+    def __init__(
+        self,
+        brain: BotBrain,
+        *,
+        runtime_ctx: RuntimeContext | None = None,
+    ) -> None:
         self._brain = brain
+        self._runtime_ctx = (
+            runtime_ctx if runtime_ctx is not None else RuntimeContext.from_host(brain)
+        )
 
     def compute_interest_hit_score(self, text: str) -> float:
         lowered = (text or "").lower()
@@ -173,7 +182,7 @@ class TriggerPolicy:
         if normalized_reply_id is None:
             return False
         b = self._brain
-        if normalized_reply_id in b._bot_sent_msg_ids:
+        if normalized_reply_id in self._runtime_ctx.runtime.bot_sent_msg_ids:
             return True
         stored = b.memory.get_message_by_platform_id(session_id, normalized_reply_id)
         return stored is not None and (stored.role == "assistant" or stored.user_id == self_id)
@@ -454,10 +463,11 @@ class TriggerPolicy:
         from core.commands import CommandContext
 
         b = self._brain
+        ctx = self._runtime_ctx
         allow_public_at = bool(adapter.capabilities.is_public_channel and msg.is_at_bot)
         if not allow_public_at and msg.session_id not in b.cfg.allowed_groups:
-            if msg.session_id not in b._seen_unallowed_groups:
-                b._seen_unallowed_groups.add(msg.session_id)
+            if msg.session_id not in ctx.seen_unallowed_groups:
+                ctx.seen_unallowed_groups.add(msg.session_id)
                 hint_id = msg.target_id if msg.platform == QQ_PLATFORM_NAME else msg.session_id
                 logger.info(
                     "收到未在白名单中的群消息 session=%s (发送者: %s)，已默认拒绝；如需启用请将 %s 加入 .env 的 ALLOWED_GROUPS",
@@ -561,7 +571,7 @@ class TriggerPolicy:
             )
         b.growth.maybe_schedule(msg.session_id)
         b._learning_scheduler.record_group_learning_activity(msg.session_id, display_content)
-        if msg.session_id in b._muted_sessions:
+        if msg.session_id in ctx.muted_sessions:
             return
 
         is_peer_bot = msg.user_id in b.cfg.bot_peer_users

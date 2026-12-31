@@ -18,6 +18,7 @@ from core.identifiers import (
     normalize_external_message_id,
 )
 from core.protocol import ChannelAdapter, IncomingMessage
+from core.runtime_context import RuntimeContext
 from platform_constants import QQ_PLATFORM_NAME
 
 if TYPE_CHECKING:
@@ -30,11 +31,14 @@ async def dispatch_private_message(
     brain: BotBrain,
     msg: IncomingMessage,
     adapter: ChannelAdapter,
+    *,
+    runtime_ctx: RuntimeContext | None = None,
 ) -> None:
     """处理私聊入站消息，保持 BotBrain 原有的命令、动作和回复顺序。"""
+    ctx = runtime_ctx if runtime_ctx is not None else RuntimeContext.from_host(brain)
     if msg.user_id not in brain.cfg.allowed_private_users:
-        if msg.user_id not in brain._seen_unallowed_users:
-            brain._seen_unallowed_users.add(msg.user_id)
+        if msg.user_id not in ctx.seen_unallowed_users:
+            ctx.seen_unallowed_users.add(msg.user_id)
             hint_id = msg.target_id if msg.platform == QQ_PLATFORM_NAME else msg.user_id
             logger.info(
                 "收到未在私聊白名单中的消息 user_id=%s (%s)，已默认拒绝；如需允许私聊请将 %s 加入 .env 的 ALLOWED_PRIVATE_USERS",
@@ -122,7 +126,7 @@ async def dispatch_private_message(
     if global_attention is not None:
         global_attention.record_activity(session_id, weight=0.35, hold_seconds=60.0)
 
-    if session_id in brain._muted_sessions:
+    if session_id in ctx.muted_sessions:
         return
 
     private_action_ctx = brain._build_action_context(
