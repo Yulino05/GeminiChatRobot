@@ -8,7 +8,8 @@ import logging
 import random
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,14 +27,22 @@ from core.cognition import (
     guard_expression_plan_for_execution,
 )
 from core.content_assets import extract_sticker_tag
+from core.context_dedup import deduplicate_context
 from core.identifiers import (
     ExternalMessageId,
     SessionId,
     UserId,
     normalize_external_message_id,
 )
+from core.knowledge.maintainer import KnowledgeMaintainer, KnowledgeNote
 from core.media import PreparedImage, download_and_prepare_images
-from core.memory import PrivacyMembrane, StoredMessage, render_living_memory_tail
+from core.memory import (
+    MAX_INJECTED_DEEP_MEMORIES,
+    DeepMemory,
+    PrivacyMembrane,
+    StoredMessage,
+    render_living_memory_tail,
+)
 from core.pacing import (
     compute_bubble_typing_delay,
     is_pass_reply,
@@ -70,6 +79,125 @@ _CHANGELOG_PROMPT_LIMIT: int = 4
 _GROUP_RELATIONS_LIMIT: int = 10
 _STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
 _LOG_REPLY_PREVIEW_CHARS: int = 80
+_MAX_PENDING_STAGE_TRACKING: int = 32
+_DEEP_MEMORY_SECTION_HEADER: str = "【本会话沉淀的深层记忆（仅作自然背景，切勿生硬背诵）】"
+_PROSPECTIVE_NOTE_SECTION_HEADER_PREFIX: str = "\n【本会话待自然跟进的小纸条"
+_SELF_KNOWLEDGE_NOTES_SECTION_HEADER: str = "近期学到的笔记："
+
+
+def _is_self_knowledge_structural_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if stripped.startswith("【") and stripped.endswith("】"):
+        return True
+    if not stripped.startswith(("-", "*", "•", "·")) and stripped.endswith(("：", ":")):
+        return True
+    return stripped.startswith("- （暂无") or stripped.startswith("- (暂无")
+
+
+def _select_dedupable_self_knowledge_indices(lines: Sequence[str]) -> set[int]:
+    """仅筛选自我知识库笔记区（`近期学到的笔记：`）正文行参与去重；无分区标题时回退全部正文行。"""
+    has_section_headers = any(
+        line.strip()
+        and not (line.strip().startswith("【") and line.strip().endswith("】"))
+        and not line.strip().startswith(("-", "*", "•", "·"))
+        and line.strip().endswith(("：", ":"))
+        for line in lines
+    )
+    if not has_section_headers:
+        return {
+            idx for idx, line in enumerate(lines) if not _is_self_knowledge_structural_line(line)
+        }
+
+    in_notes_section = False
+    dedupable: set[int] = set()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or (stripped.startswith("【") and stripped.endswith("】")):
+            continue
+        if not stripped.startswith(("-", "*", "•", "·")) and stripped.endswith(("：", ":")):
+            in_notes_section = stripped == _SELF_KNOWLEDGE_NOTES_SECTION_HEADER
+            continue
+        if in_notes_section and not _is_self_knowledge_structural_line(line):
+            dedupable.add(idx)
+    return dedupable
+
+
+def _extract_self_knowledge_lines(raw_context: str) -> tuple[str, ...]:
+    if not raw_context:
+        return ()
+    lines = raw_context.splitlines()
+    dedupable_indices = _select_dedupable_self_knowledge_indices(lines)
+    return tuple(lines[idx] for idx in sorted(dedupable_indices))
+
+
+def _rebuild_self_knowledge_context(
+    raw_context: str,
+    kept_lines: Sequence[str],
+) -> str:
+    if not raw_context:
+        return ""
+    lines = raw_context.splitlines()
+    dedupable_indices = _select_dedupable_self_knowledge_indices(lines)
+    if len(kept_lines) == len(dedupable_indices):
+        return raw_context
+
+    kept_idx = 0
+    rebuilt: list[str] = []
+    for idx, line in enumerate(lines):
+        if idx not in dedupable_indices:
+            rebuilt.append(line)
+            continue
+        if kept_idx < len(kept_lines) and line == kept_lines[kept_idx]:
+            rebuilt.append(line)
+            kept_idx += 1
+
+    # 清理去重后变空的子标题（例如 `近期学到的笔记：` 下已无条目）
+    pruned: list[str] = []
+    for idx, line in enumerate(rebuilt):
+        stripped = line.strip()
+        is_sub_header = (
+            bool(stripped)
+            and not (stripped.startswith("【") and stripped.endswith("】"))
+            and not stripped.startswith(("-", "*", "•", "·"))
+            and stripped.endswith(("：", ":"))
+        )
+        if is_sub_header:
+            next_line = rebuilt[idx + 1].strip() if idx + 1 < len(rebuilt) else ""
+            next_is_header = (
+                not next_line
+                or (next_line.startswith("【") and next_line.endswith("】"))
+                or (
+                    not next_line.startswith(("-", "*", "•", "·"))
+                    and next_line.endswith(("：", ":"))
+                )
+            )
+            if next_is_header:
+                continue
+        pruned.append(line)
+
+    has_body = any(
+        line.strip()
+        and not (line.strip().startswith("【") and line.strip().endswith("】"))
+        and not (
+            not line.strip().startswith(("-", "*", "•", "·")) and line.strip().endswith(("：", ":"))
+        )
+        for line in pruned
+    )
+    if not has_body:
+        return ""
+    return "\n".join(pruned)
+
+
+def _collect_recent_dedup_inputs(frame: PerceptionFrame) -> list[Any]:
+    recent_inputs: list[Any] = list(frame.recent_messages)
+    for extra_text in (frame.clean_text, frame.quoted_text):
+        for raw_line in str(extra_text or "").splitlines():
+            cleaned = raw_line.strip()
+            if cleaned:
+                recent_inputs.append(cleaned)
+    return recent_inputs
 
 
 @dataclass
@@ -125,6 +253,98 @@ class ReplyPipeline:
             else getattr(brain, "expression_planner", None) or ExpressionPlanner()
         )
         self._recent_stickers: dict[SessionId, deque[str]] = {}
+        self._deduped_deep_memories_by_cognition: dict[
+            int, tuple[object, tuple[DeepMemory, ...]]
+        ] = {}
+        self._injected_deep_memories_by_plan: dict[int, tuple[object, tuple[DeepMemory, ...]]] = {}
+
+    @staticmethod
+    def _track_stage_deep_memories(
+        store: dict[int, tuple[object, tuple[DeepMemory, ...]]],
+        owner_obj: object,
+        memories: tuple[DeepMemory, ...],
+    ) -> None:
+        key = id(owner_obj)
+        store.pop(key, None)
+        store[key] = (owner_obj, memories)
+        while len(store) > _MAX_PENDING_STAGE_TRACKING:
+            oldest_key = next(iter(store))
+            store.pop(oldest_key, None)
+
+    @staticmethod
+    def _consume_stage_deep_memories(
+        store: dict[int, tuple[object, tuple[DeepMemory, ...]]],
+        owner_obj: object,
+    ) -> tuple[DeepMemory, ...] | None:
+        entry = store.pop(id(owner_obj), None)
+        if entry is None:
+            return None
+        tracked_obj, memories = entry
+        return memories if tracked_obj is owner_obj else None
+
+    @staticmethod
+    def _resolve_actually_injected_deep_memories(
+        candidates: Sequence[DeepMemory],
+        dynamic_tail_cue: str,
+    ) -> tuple[DeepMemory, ...]:
+        if not candidates or not dynamic_tail_cue:
+            return ()
+        header_with_nl = f"{_DEEP_MEMORY_SECTION_HEADER}\n"
+        prefixed_pos = dynamic_tail_cue.rfind(f"\n{header_with_nl}")
+        if prefixed_pos >= 0:
+            body_start = prefixed_pos + 1 + len(header_with_nl)
+        elif dynamic_tail_cue.startswith(header_with_nl):
+            body_start = len(header_with_nl)
+        else:
+            return ()
+
+        notes_start = dynamic_tail_cue.find(_PROSPECTIVE_NOTE_SECTION_HEADER_PREFIX, body_start)
+        deep_body = (
+            dynamic_tail_cue[body_start:notes_start]
+            if notes_start >= 0
+            else dynamic_tail_cue[body_start:]
+        )
+        if not deep_body:
+            return ()
+
+        remaining = f"\n{deep_body}\n"
+        injected: list[DeepMemory] = []
+        seen_ids: set[int] = set()
+        for mem in candidates:
+            if mem.id in seen_ids:
+                continue
+            clean = str(mem.content or "").strip()
+            if not clean:
+                continue
+            bullet_token = f"\n- {clean}\n"
+            pos = remaining.find(bullet_token)
+            if pos < 0:
+                continue
+            seen_ids.add(mem.id)
+            injected.append(mem)
+            remaining = remaining[pos + len(bullet_token) - 1 :]
+        return tuple(injected)
+
+    def _record_injected_deep_memory_recalls(
+        self,
+        injected_memories: Sequence[DeepMemory],
+    ) -> None:
+        if not injected_memories:
+            return
+        living = getattr(self._brain.memory, "living", None)
+        record_recall = getattr(living, "record_deep_memory_recall", None)
+        if not callable(record_recall):
+            return
+        ts = int(time.time())
+        seen_ids: set[int] = set()
+        for mem in injected_memories:
+            if mem.id in seen_ids:
+                continue
+            seen_ids.add(mem.id)
+            try:
+                record_recall(mem.id, now_ts=ts)
+            except Exception as exc:
+                logger.debug("深层记忆召回计数更新失败(id=%s): %s", mem.id, type(exc).__name__)
 
     def build_speaker_cards(
         self,
@@ -529,7 +749,10 @@ class ReplyPipeline:
             is_public_channel=bool(adapter.capabilities.is_public_channel),
         )
         channel_profile = derive_channel_profile(adapter.capabilities, scope)
-        is_public_scope = channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+        is_public_scope = bool(
+            scope.is_public_channel
+            or channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+        )
         speaker_cards = self.build_speaker_cards(
             session_id,
             items,
@@ -646,7 +869,12 @@ class ReplyPipeline:
         """阶段 ②（认知演化）：仅消费深层只读 `PerceptionFrame`，产出不可变 `CognitionSnapshot`。"""
         b = self._brain
         session_id = frame.scope.session_id
-        is_public_scope = frame.is_public_channel
+        is_public_scope = bool(
+            frame.is_public_channel
+            or adapter.capabilities.is_public_channel
+            or frame.channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+            or frame.memory_snapshot.read_scope is MemoryReadScope.PUBLIC_READONLY
+        )
 
         skill_injection = await b.skills.enrich_chat(
             frame.clean_text,
@@ -665,7 +893,8 @@ class ReplyPipeline:
         ][-_MEME_SCAN_RECENT_MESSAGES:]
         lore_context = ""
         if (
-            b.cfg.enable_persona_lore
+            not is_public_scope
+            and b.cfg.enable_persona_lore
             and not suppress_casual_extras
             and frame.memory_snapshot.allow_lore
         ):
@@ -687,7 +916,7 @@ class ReplyPipeline:
 
         session_memes = (
             b.memory.get_session_memes(session_id)
-            if frame.memory_snapshot.allow_session_memes
+            if (not is_public_scope and frame.memory_snapshot.allow_session_memes)
             else []
         )
         meme_hits: list[Any] = []
@@ -712,32 +941,6 @@ class ReplyPipeline:
                 if len(meme_hits) >= 6:
                     break
         meme_context = b.memes.format_matches_for_prompt(meme_hits)
-        # 合并 Phase 5 自我知识库中的 memes（尊重 deprecated 标记并按标题去重）
-        auto_memes = (
-            b.knowledge_maintainer.search(
-                frame.query_text,
-                limit=3,
-                include_deprecated=False,
-                category="memes",
-            )
-            if (meme_hits and frame.memory_snapshot.allow_session_memes)
-            else []
-        )
-        if auto_memes:
-            existing_kw_lower = {
-                (getattr(m, "matched_keyword", "") or "").strip().lower() for m in meme_hits
-            }
-            extra_lines = [
-                f"- {note.title}：{note.content[:120]}"
-                for note in auto_memes
-                if note.title.strip().lower() not in existing_kw_lower
-            ]
-            if extra_lines:
-                meme_context = (
-                    f"{meme_context}\n" + "\n".join(extra_lines)
-                    if meme_context
-                    else "\n".join(extra_lines)
-                )
 
         burst_signal = b._trigger_policy.build_physical_signal(
             session_id=session_id,
@@ -757,6 +960,10 @@ class ReplyPipeline:
         state_snapshot = FrozenGlobalStateSnapshot.from_state(b.state_engine.get_state())
 
         recent_timeline = frame.memory_snapshot.timeline_events
+        if is_public_scope:
+            recent_timeline = tuple(
+                ev for ev in recent_timeline if ev.sanitized_source_platform == "public"
+            )
         recent_event_is_allowed = (not b.cfg.enable_memory_pull_tools) and (
             not frame.recent_messages
             or any(
@@ -771,37 +978,120 @@ class ReplyPipeline:
             if (frame.is_direct and b.changelog.is_update_query(frame.query_text))
             else ""
         )
-        self_knowledge_context = (
-            b._build_self_knowledge_context(include_diary=frame.is_owner_dm)
-            if (
-                frame.is_direct
-                and not is_public_scope
-                and b._is_self_reflection_query(frame.query_text)
-            )
-            else ""
-        )
-        is_question_mode = bool(
-            frame.is_direct
-            and (
-                b._is_question_mode(frame.clean_text)
-                or bool(self_knowledge_context)
-                or bool(changelog_context)
-            )
-        )
         allow_pass = bool(
             (not frame.is_private)
             and (not frame.is_direct)
             and (not suppress_casual_extras)
             and b.cfg.allow_ambient_pass
         )
+
+        # 公域强制短路：严禁读取自我知识库 / knowledge/auto_learned、严禁调用 context_dedup 与召回强化
+        if is_public_scope:
+            is_question_mode = bool(
+                frame.is_direct
+                and (b._is_question_mode(frame.clean_text) or bool(changelog_context))
+            )
+            return CognitionSnapshot(
+                burst_signal=burst_signal,
+                state_snapshot=state_snapshot,
+                tone_cue=tone_cue_result.synthesized_tone_cue,
+                tone_cue_result=tone_cue_result,
+                relevant_timeline=relevant_timeline,
+                skill_context=(skill_injection.context_block if skill_injection else ""),
+                skill_guidance=(skill_injection.length_guidance if skill_injection else ""),
+                skill_temperature=(skill_injection.temperature if skill_injection else None),
+                skill_min_output_tokens=(
+                    skill_injection.min_max_output_tokens if skill_injection else 0
+                ),
+                suppress_casual_extras=suppress_casual_extras,
+                skill_disables_split=skill_disables_split,
+                lore_context="",
+                meme_context=meme_context,
+                changelog_context=changelog_context,
+                self_knowledge_context="",
+                is_question_mode=is_question_mode,
+                allow_pass=allow_pass,
+                allow_tools=False,
+            )
+
+        # 非公域分支：合并自我知识库中的 memes（过滤 deprecated 与 memory_tombstones，不删磁盘文件）
+        auto_memes: list[KnowledgeNote] = []
+        if meme_hits and frame.memory_snapshot.allow_session_memes:
+            living_repo = getattr(b.memory, "living", None)
+            is_note_tombstoned = getattr(living_repo, "is_knowledge_note_tombstoned", None)
+            note_is_blocked = (
+                (lambda note: bool(is_note_tombstoned(note.id, note.content, title=note.title)))
+                if callable(is_note_tombstoned)
+                else None
+            )
+            if isinstance(b.knowledge_maintainer, KnowledgeMaintainer):
+                auto_memes = b.knowledge_maintainer.search(
+                    frame.query_text,
+                    limit=3,
+                    include_deprecated=False,
+                    category="memes",
+                    is_blocked=note_is_blocked,
+                )
+            else:
+                raw_auto_memes = b.knowledge_maintainer.search(
+                    frame.query_text,
+                    limit=3,
+                    include_deprecated=False,
+                    category="memes",
+                )
+                auto_memes = KnowledgeMaintainer.filter_notes(
+                    raw_auto_memes,
+                    is_blocked=note_is_blocked,
+                )
+        if auto_memes:
+            existing_kw_lower = {
+                (getattr(m, "matched_keyword", "") or "").strip().lower() for m in meme_hits
+            }
+            extra_lines = [
+                f"- {note.title}：{note.content[:120]}"
+                for note in auto_memes
+                if note.title.strip().lower() not in existing_kw_lower
+            ]
+            if extra_lines:
+                meme_context = (
+                    f"{meme_context}\n" + "\n".join(extra_lines)
+                    if meme_context
+                    else "\n".join(extra_lines)
+                )
+
+        raw_self_knowledge = (
+            b._build_self_knowledge_context(include_diary=frame.is_owner_dm)
+            if (frame.is_direct and b._is_self_reflection_query(frame.query_text))
+            else ""
+        )
+        dedup_result = deduplicate_context(
+            recent_messages=_collect_recent_dedup_inputs(frame),
+            deep_memories=frame.memory_snapshot.deep_memories,
+            timeline_events=relevant_timeline,
+            self_knowledge_lines=_extract_self_knowledge_lines(raw_self_knowledge),
+        )
+        deduped_deep_memories = dedup_result.deep_memories
+        relevant_timeline = dedup_result.timeline_events
+        self_knowledge_context = _rebuild_self_knowledge_context(
+            raw_self_knowledge,
+            dedup_result.self_knowledge_lines,
+        )
+
+        is_question_mode = bool(
+            frame.is_direct
+            and (
+                b._is_question_mode(frame.clean_text)
+                or bool(raw_self_knowledge)
+                or bool(changelog_context)
+            )
+        )
         allow_tools = bool(
             frame.is_direct
             and not suppress_casual_extras
-            and not is_public_scope
             and (b.cfg.enable_ai_action_tools or b.cfg.enable_memory_pull_tools)
         )
 
-        return CognitionSnapshot(
+        cognition = CognitionSnapshot(
             burst_signal=burst_signal,
             state_snapshot=state_snapshot,
             tone_cue=tone_cue_result.synthesized_tone_cue,
@@ -823,6 +1113,12 @@ class ReplyPipeline:
             allow_pass=allow_pass,
             allow_tools=allow_tools,
         )
+        self._track_stage_deep_memories(
+            self._deduped_deep_memories_by_cognition,
+            cognition,
+            deduped_deep_memories,
+        )
+        return cognition
 
     def _plan_expression(
         self,
@@ -832,7 +1128,11 @@ class ReplyPipeline:
         """阶段 ③（表达规划）：准备纯值输入并交由无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`（Gate 1）。"""
         b = self._brain
         session_id = frame.scope.session_id
-        is_public_scope = frame.is_public_channel
+        is_public_scope = bool(
+            frame.is_public_channel
+            or frame.channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+            or frame.memory_snapshot.read_scope is MemoryReadScope.PUBLIC_READONLY
+        )
         slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
 
         somatic_cue = derive_somatic_cue(cognition.state_snapshot, slim_prompt=slim_prompt)
@@ -864,7 +1164,23 @@ class ReplyPipeline:
             if anti_repeat_enabled
             else ""
         )
-        living_memory_tail = render_living_memory_tail(cast(Any, frame.memory_snapshot))
+        if is_public_scope:
+            candidate_deep_memories: tuple[DeepMemory, ...] = ()
+            living_memory_tail = ""
+        else:
+            tracked_deep = self._consume_stage_deep_memories(
+                self._deduped_deep_memories_by_cognition,
+                cognition,
+            )
+            effective_deep = (
+                tracked_deep if tracked_deep is not None else frame.memory_snapshot.deep_memories
+            )
+            candidate_deep_memories = tuple(effective_deep[:MAX_INJECTED_DEEP_MEMORIES])
+            deduped_memory_snapshot = replace(
+                frame.memory_snapshot,
+                deep_memories=candidate_deep_memories,
+            )
+            living_memory_tail = render_living_memory_tail(cast(Any, deduped_memory_snapshot))
 
         if (
             is_public_scope
@@ -894,7 +1210,7 @@ class ReplyPipeline:
         )
         catchphrase_hint = rolled_catchphrase.format_hint() if rolled_catchphrase else ""
 
-        return self._expression_planner.plan(
+        plan = self._expression_planner.plan(
             frame,
             cognition,
             slim_prompt=slim_prompt,
@@ -904,6 +1220,17 @@ class ReplyPipeline:
             available_stickers=candidate_stickers,
             catchphrase_hint=catchphrase_hint,
         )
+        if not is_public_scope:
+            actually_injected = self._resolve_actually_injected_deep_memories(
+                candidate_deep_memories,
+                plan.dynamic_tail_cue,
+            )
+            self._track_stage_deep_memories(
+                self._injected_deep_memories_by_plan,
+                plan,
+                actually_injected,
+            )
+        return plan
 
     async def _execute_expression_plan(
         self,
@@ -917,7 +1244,16 @@ class ReplyPipeline:
         """阶段 ④（模型与执行）：执行 Gate 2 二次公域门禁校验，再组装模型请求、处理工具回合、PublishGate、派发与遥测。"""
         b = self._brain
         session_id = frame.scope.session_id
-        is_public_scope = frame.is_public_channel
+        planned_injected_deep = self._consume_stage_deep_memories(
+            self._injected_deep_memories_by_plan,
+            plan,
+        )
+        is_public_scope = bool(
+            frame.is_public_channel
+            or adapter.capabilities.is_public_channel
+            or frame.channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+            or frame.memory_snapshot.read_scope is MemoryReadScope.PUBLIC_READONLY
+        )
         slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
 
         # 第二道公域硬门禁（Gate 2）：组装模型请求前对照权威 SessionScope 复核并剥离绕过规划器的私域提示
@@ -1057,6 +1393,19 @@ class ReplyPipeline:
             max_tool_rounds=2,
             session_id=session_id,
         )
+
+        # 仅在非公域渠道且确认实际注入最终 dynamic_tail_cue 后递增深层记忆召回计数
+        if not is_public_scope and not guard_result.is_public_channel:
+            recall_candidates = (
+                planned_injected_deep
+                if planned_injected_deep is not None
+                else frame.memory_snapshot.deep_memories[:MAX_INJECTED_DEEP_MEMORIES]
+            )
+            confirmed_injected = self._resolve_actually_injected_deep_memories(
+                recall_candidates,
+                effective_plan.dynamic_tail_cue,
+            )
+            self._record_injected_deep_memory_recalls(confirmed_injected)
 
         if await b._try_execute_tool_calls(
             adapter=adapter,

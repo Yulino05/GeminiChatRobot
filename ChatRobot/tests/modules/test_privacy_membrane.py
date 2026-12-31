@@ -706,10 +706,16 @@ class TestPrivacyMembrane(unittest.IsolatedAsyncioTestCase):
                 friction_delta=0.27,
                 now_ts=now_base,
             )
-            for idx in range(1, 5):
+            distinct_deep_topics = (
+                "平时周末喜欢研究手冲耶加雪菲单品咖啡烘焙曲线",
+                "下个月打算带着胶片单反去海边拍日出和礁石风景",
+                "最近晚上在自学古典吉他指弹并整理和弦练习谱子",
+                "书架上收藏了很多太空科幻小说和天文星图画册集",
+            )
+            for idx, topic in enumerate(distinct_deep_topics, start=1):
                 cid = env.store.living.upsert_memory_candidate(
                     sid,
-                    f"深层记忆事实条目{idx}",
+                    f"深层记忆事实条目：{topic}",
                     now_ts=now_base + idx,
                 )
                 assert cid is not None

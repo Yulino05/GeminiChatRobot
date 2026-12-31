@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 _TOOLS_DIR = Path(__file__).resolve().parent
 _CHATROBOT_ROOT = _TOOLS_DIR.parent
@@ -191,12 +192,36 @@ async def run_interactive_chat() -> None:
 
 def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
     """Build a synthetic prompt report through the production context functions."""
-    from core.config import Settings
+    from core.cognition import (
+        CognitionSnapshot,
+        ExpressionPlanner,
+        FrozenGlobalStateSnapshot,
+        FrozenStoredMessage,
+        MemorySnapshot,
+        PerceptionFrame,
+    )
+    from core.cognition.expression import MAX_DYNAMIC_TAIL_CHARS
+    from core.config import DIALOGUE_CUE_TEMPLATE_PATH, LLM_PROMPTS_PATH, Settings
+    from core.context_dedup import (
+        SOURCE_DEEP_MEMORIES,
+        SOURCE_RECENT_MESSAGES,
+        SOURCE_SELF_KNOWLEDGE_NOTES,
+        SOURCE_TIMELINE_EVENTS,
+        deduplicate_context,
+    )
     from core.llm_context import build_chat_prompt, format_history
-    from core.memory.models import StoredMessage
+    from core.memory import DeepMemory, render_living_memory_tail
+    from core.memory.models import StoredMessage, TimelineEvent
     from core.persona.cue_renderer import DialogueCueRenderer, StateSlots, ToneCueResult
     from core.persona.instance_manager import PresetData
+    from core.persona.state_math import PhysicalSignal
     from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
+    from core.protocol import (
+        AdapterCapabilities,
+        MemoryReadScope,
+        SessionScope,
+        derive_channel_profile,
+    )
 
     scenarios = {"owner_dm_low_battery", "group_normal", "public_bili"}
     if scenario not in scenarios:
@@ -221,8 +246,6 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
             "合成角色，只用于 inspect-prompt 离线透视。\n",
             encoding="utf-8",
         )
-
-        from core.config import DIALOGUE_CUE_TEMPLATE_PATH, LLM_PROMPTS_PATH
 
         settings = Settings(
             env_path=env_path,
@@ -249,6 +272,7 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
         )
         renderer = DialogueCueRenderer(settings.dialogue_cue_template_path)
         fixed_prefix = renderer.render_fixed_prefix(preset)
+        fixed_prefix_sha256 = hashlib.sha256(fixed_prefix.encode("utf-8")).hexdigest()
         relation = (
             "public_readonly" if is_public else ("owner_dm" if is_owner_dm else "group_normal")
         )
@@ -264,38 +288,215 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
                 reciprocity="normal",
             ),
         )
-        dynamic_tail = renderer.render_dynamic_tail(
-            cue,
-            is_public_channel=is_public,
-            include_recent_memory=False,
+        synthetic_ts = 1_700_000_000
+        platform = "bilibili" if is_public else "qq"
+        session_id = (
+            "bilibili:thread:synthetic"
+            if is_public
+            else ("qq:dm:synthetic" if is_owner_dm else "qq:group:synthetic")
         )
+        user_id = "bilibili:user:synthetic" if is_public else "qq:user:synthetic"
+        current_content = "请展示透视结果"
         history = [
             StoredMessage(
                 id=1,
-                session_id="qq:dm:synthetic" if is_owner_dm else "qq:group:synthetic",
+                session_id=session_id,
                 message_id="synthetic-1",
-                user_id="qq:user:synthetic",
+                user_id=user_id,
                 nickname="合成用户",
                 role="user",
-                content="合成历史消息",
+                content="合成历史消息：今天准备去买一杯冰美式咖啡",
                 image_urls=[],
                 image_caption="",
-                created_at=1_700_000_000,
+                created_at=synthetic_ts,
             )
         ]
+
+        scope = SessionScope(
+            platform=platform,
+            session_id=session_id,
+            target_id="synthetic",
+            is_private=is_owner_dm,
+            is_public_channel=is_public,
+        )
+        capabilities = AdapterCapabilities(is_public_channel=is_public)
+        channel_profile = derive_channel_profile(capabilities, scope)
         owner_memory_context = (
             "[合成主人私密记忆] synthetic-private-sentinel" if is_owner_dm else ""
         )
+
+        # 公域场景与 ReplyPipeline 保持一致：强制短路，跳过私域记忆与 context_dedup
+        if is_public:
+            public_timeline = (
+                TimelineEvent(
+                    id=202,
+                    timestamp=synthetic_ts - 600,
+                    sanitized_source_platform="public",
+                    event_type="public_observation",
+                    first_person_summary="今天在公开区看到一条有趣的手工教程",
+                    source_ref_id="public:synthetic:1",
+                    mood_tag="calm",
+                ),
+            )
+            memory_snapshot = MemorySnapshot(
+                read_scope=MemoryReadScope.PUBLIC_READONLY,
+                timeline_events=public_timeline,
+            )
+            effective_timeline = public_timeline
+            self_knowledge_context = ""
+            living_memory_tail = ""
+            dedup_summary: dict[str, Any] = {
+                "kept_counts": {
+                    SOURCE_RECENT_MESSAGES: len(history) + 1,
+                    SOURCE_DEEP_MEMORIES: 0,
+                    SOURCE_TIMELINE_EVENTS: len(public_timeline),
+                    SOURCE_SELF_KNOWLEDGE_NOTES: 0,
+                },
+                "dropped_count": 0,
+                "dropped_reasons": {},
+            }
+            rendered_base_tail = renderer.render_dynamic_tail(
+                cue,
+                public_timeline,
+                is_public_channel=True,
+                include_recent_memory=False,
+            )
+        else:
+            raw_deep_memories = (
+                DeepMemory(
+                    id=101,
+                    session_id=session_id,
+                    subject_user_id=user_id,
+                    category="habit",
+                    content="合成历史消息：今天准备去买一杯冰美式咖啡",
+                    source_candidate_id=None,
+                    source_memory_ids=(),
+                    affect_intensity=0.2,
+                    recall_count=0,
+                    retention_weight=0.8,
+                    last_confirmed_at=synthetic_ts - 3600,
+                    status="active",
+                    expires_at=None,
+                    created_at=synthetic_ts - 3600,
+                    updated_at=synthetic_ts - 3600,
+                ),
+                DeepMemory(
+                    id=102,
+                    session_id=session_id,
+                    subject_user_id=user_id,
+                    category="preference",
+                    content="synthetic-private-deep-memory：平时喜欢清淡低糖的乌龙茶",
+                    source_candidate_id=None,
+                    source_memory_ids=(),
+                    affect_intensity=0.3,
+                    recall_count=0,
+                    retention_weight=0.9,
+                    last_confirmed_at=synthetic_ts - 1800,
+                    status="active",
+                    expires_at=None,
+                    created_at=synthetic_ts - 1800,
+                    updated_at=synthetic_ts - 1800,
+                ),
+            )
+            raw_timeline_events = (
+                TimelineEvent(
+                    id=201,
+                    timestamp=synthetic_ts - 600,
+                    sanitized_source_platform="qq",
+                    event_type="chat_highlight",
+                    first_person_summary="今天在群里聊了新出的独立游戏",
+                    source_ref_id="qq:synthetic:1",
+                    mood_tag="warm",
+                ),
+            )
+            raw_self_knowledge_lines = (
+                "- [general] 饮品记录：synthetic-private-deep-memory：平时喜欢清淡低糖的乌龙茶",
+                "- [references] 离线调试：本地透视命令不会触发真实模型请求",
+            )
+            dedup_result = deduplicate_context(
+                recent_messages=[*history, current_content],
+                deep_memories=raw_deep_memories,
+                timeline_events=raw_timeline_events,
+                self_knowledge_lines=raw_self_knowledge_lines,
+            )
+            dedup_summary = dedup_result.to_redacted_summary()
+            effective_timeline = dedup_result.timeline_events
+            memory_snapshot = MemorySnapshot(
+                read_scope=channel_profile.memory_read_scope,
+                owner_memory_context=owner_memory_context,
+                deep_memories=dedup_result.deep_memories,
+                timeline_events=effective_timeline,
+                allow_lore=True,
+                allow_session_memes=True,
+            )
+            self_knowledge_context = "\n".join(dedup_result.self_knowledge_lines)
+            living_memory_tail = render_living_memory_tail(cast(Any, memory_snapshot))
+            rendered_base_tail = renderer.render_dynamic_tail(
+                cue,
+                effective_timeline,
+                is_public_channel=False,
+                include_recent_memory=bool(effective_timeline),
+            )
+
+        frame = PerceptionFrame(
+            scope=scope,
+            channel_profile=channel_profile,
+            burst_sender="合成用户",
+            clean_text=current_content,
+            query_text=current_content,
+            recent_messages=tuple(FrozenStoredMessage.from_message(m) for m in history),
+            speaker_cards="合成用户（脱敏）",
+            memory_snapshot=memory_snapshot,
+            is_direct=True,
+            is_private=is_owner_dm,
+            is_owner_dm=is_owner_dm,
+            current_sender_is_owner=is_owner_dm,
+            primary_user_id=user_id,
+            primary_nickname="合成用户",
+        )
+        state_snapshot = FrozenGlobalStateSnapshot(
+            energy=30.0 if is_owner_dm else 80.0,
+            social_battery=25.0 if is_owner_dm else 80.0,
+            activity_mode="犯困" if is_owner_dm else "活跃",
+        )
+        burst_signal = PhysicalSignal(
+            session_id=session_id,
+            user_id=user_id,
+            text=current_content,
+            now_ts=synthetic_ts,
+            is_owner_dm=is_owner_dm,
+            is_public_channel=is_public,
+            is_direct_call=True,
+        )
+        cognition = CognitionSnapshot(
+            burst_signal=burst_signal,
+            state_snapshot=state_snapshot,
+            tone_cue=cue.synthesized_tone_cue,
+            tone_cue_result=cue,
+            relevant_timeline=effective_timeline,
+            self_knowledge_context=self_knowledge_context,
+        )
+        expression_plan = ExpressionPlanner().plan(
+            frame,
+            cognition,
+            slim_prompt=True,
+            rendered_base_tail=rendered_base_tail,
+            living_memory_tail=living_memory_tail,
+        )
+        dynamic_tail = expression_plan.dynamic_tail_cue
+        dynamic_tail_chars = len(dynamic_tail)
+        dynamic_tail_within_cap = dynamic_tail_chars <= MAX_DYNAMIC_TAIL_CHARS
+
         prompt_data = build_chat_prompt(
             settings=settings,
             templates=templates,
             recent_messages=history,
             current_sender="合成用户",
-            current_content="请展示透视结果",
+            current_content=current_content,
             current_sender_is_owner=is_owner_dm,
             speaker_cards="合成用户（脱敏）",
             skill_context="",
-            skill_guidance="",
+            skill_guidance=expression_plan.effective_skill_guidance,
             skill_temperature=None,
             skill_min_output_tokens=0,
             knowledge_context="",
@@ -307,14 +508,14 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
             relations=(),
             is_direct=True,
             is_private=is_owner_dm,
-            allow_pass=False,
-            available_stickers=(),
-            catchphrase_hint="",
+            allow_pass=expression_plan.allow_pass,
+            available_stickers=list(expression_plan.available_stickers),
+            catchphrase_hint=expression_plan.catchphrase_hint,
             attention_context_block="",
             owner_memory_context=owner_memory_context,
             changelog_context="",
-            self_knowledge_context="",
-            is_question_mode=False,
+            self_knowledge_context=self_knowledge_context,
+            is_question_mode=expression_plan.is_question_mode,
             system_instruction_override=fixed_prefix,
             dynamic_tail_cue=dynamic_tail,
             function_declarations=(),
@@ -322,16 +523,44 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
         )
         history_text = format_history(history)
         contents_text = "\n\n".join(str(item) for item in prompt_data.contents)
-        private_markers = ["synthetic-private-sentinel", "[合成主人私密记忆]"]
-        leaked_markers = [marker for marker in private_markers if marker in contents_text]
-        privacy_ok = (
-            not leaked_markers
-            if is_public
-            else (
-                all(marker in contents_text for marker in private_markers) if is_owner_dm else True
-            )
-        )
-        violations = leaked_markers if is_public else []
+        dedup_json = json.dumps(dedup_summary, ensure_ascii=False)
+        private_markers = [
+            "synthetic-private-sentinel",
+            "[合成主人私密记忆]",
+            "synthetic-private-deep-memory",
+        ]
+        redaction_forbidden_markers = [
+            *private_markers,
+            "合成用户",
+            "冰美式",
+            "乌龙茶",
+            "独立游戏",
+        ]
+        leaked_in_public = [
+            marker
+            for marker in private_markers
+            if (marker in contents_text or marker in dynamic_tail or marker in dedup_json)
+        ]
+        leaked_in_dedup = [
+            f"dedup_summary:{marker}"
+            for marker in redaction_forbidden_markers
+            if marker in dedup_json
+        ]
+        if is_public:
+            violations = [*leaked_in_public, *leaked_in_dedup]
+            privacy_ok = not violations
+        elif is_owner_dm:
+            missing_owner = [
+                f"missing:{marker}"
+                for marker in ("synthetic-private-sentinel", "[合成主人私密记忆]")
+                if marker not in contents_text
+            ]
+            violations = [*missing_owner, *leaked_in_dedup]
+            privacy_ok = not violations
+        else:
+            violations = list(leaked_in_dedup)
+            privacy_ok = not violations
+
         segments = {
             "fixed_prefix": fixed_prefix,
             "history": history_text,
@@ -347,6 +576,10 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
         text_chars = sum(len(text) for text in segments.values())
         report: dict[str, Any] = {
             "scenario": scenario,
+            "fixed_prefix_sha256": fixed_prefix_sha256,
+            "dynamic_tail_chars": dynamic_tail_chars,
+            "dynamic_tail_within_cap": dynamic_tail_within_cap,
+            "dedup_summary": dedup_summary,
             "segments": {
                 name: {
                     "chars": len(text),
@@ -379,6 +612,11 @@ def run_inspect_prompt(argv: list[str]) -> int:
         return 2
 
     print(f"场景：{report['scenario']}")
+    print(f"固定前缀 SHA-256：{report['fixed_prefix_sha256']}")
+    print(
+        f"动态尾部字符数：{report['dynamic_tail_chars']}"
+        f"（上限内：{'是' if report['dynamic_tail_within_cap'] else '否'}）"
+    )
     for name, segment in report["segments"].items():
         print(f"\n[{name}] 字符数={segment['chars']}")
         print(segment["preview"])
