@@ -42,7 +42,7 @@
 6. **测试与发布收尾**：
    - 全部单测 100% 离线（`unittest` + `tempfile.TemporaryDirectory` + Mock 外部 I/O），至少包含 1 条真实临时 SQLite 跨模块串联用例；
    - **防测试膨胀纪律**：新增测试优先复用 `tests/support/`（如 `make_test_env` / `StubChannelAdapter`）减少样板复制；按**模块职责**命名（禁止再建 `test_v07x_*` / `test_phaseX_*` 杂物箱）；单测试方法保持精简单一职责；退役旧功能时同步清理僵尸测试；
-   - 统一执行 `python tools/verify_offline.py` 及改动文件增量 `ruff` / `mypy`；
+   - 阶段验收执行 `python tools/verify_offline.py` 及改动文件增量 `ruff` / `mypy`；版本封板与获批 `git push` 前，统一执行 `python tools/verify_offline.py --base origin/main` 对齐远端 CI 检查范围；
    - 收尾核对 `git diff --name-only`（未触及 `.env`、生产库与 `id_snapshot.md`）→ 写入 `docs/release/<ver>_release_report.md` → 归档计划书至 `docs/archive/` → 获明确指令后更新 `docs/UPDATELOG.md`；
    - **随版本同步维护的文档清单（按变更触发，避免文档滞后）**：
      - `ChatRobot/.env.example`：新增/修改/删除配置键时同步（保持多级模块分类与安全默认值）；
