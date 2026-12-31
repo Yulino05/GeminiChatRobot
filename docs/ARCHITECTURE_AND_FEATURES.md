@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.2 基线 · v0.7.3 待签收）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.3 基线）
 
-> **统计基线**：`v0.7.2` 正式发布基线 + **`v0.7.3` 待签收**（schema 维持 `v9` 不变，675 项离线单测全通过，全仓 `mypy src` 127 源文件 0 错误）
+> **统计基线**：`v0.7.3` 正式发布基线（schema 维持 `v9` 不变，675 项离线单测全通过，全仓 `mypy src` 127 源文件 0 错误）
 >
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
@@ -79,11 +79,11 @@ flowchart TB
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.2 基线，含 v0.7.3 待签收增量）
+## 三、当前全部功能全景汇报（截至 v0.7.3 基线）
 
 ### 1. 核心大脑、四段认知管线、四源上下文减法与组合根解耦
 - **四段单向认知管线（`core/cognition/` + `core/reply_pipeline.py`）**：`ReplyPipeline.flush_burst()` 固定按「① 感知（产出深层只读 `PerceptionFrame`，冻结 `PreparedImage`、`MappingProxyType` 包装 `sensor_signals`、只读包装 `ScopedMemoryContext` 且公域物理强制空）→ ② 认知演化（产出不可变 `CognitionSnapshot`，公域前置短路，私域执行四源上下文减法）→ ③ 表达规划（无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`，不持有任何可变服务/DB/LLM，并对 `dynamic_tail_cue` 施加 `MAX_DYNAMIC_TAIL_CHARS = 2048` 句/换行边界硬裁剪，未超限字节零变化）→ ④ 模型与执行（执行期二次公域门禁 Gate 2 + `ProviderRouter` + 工具回合 + 私域实际注入后 `record_deep_memory_recall()` + `PublishGate` + 发送落库）」单向推进。
-- **主回复四源上下文减法与公域强制短路（`core/context_dedup.py` · v0.7.3 待签收）**：纯规则零 ONNX/DB 模块仅对主回复真实注入的四类来源按固定优先级去重（`recent_messages` > `deep_memories` > `timeline_events` > `self_knowledge_notes`，**绝不注入或耦合 `/总结` `summaries`**），采用规范化 SHA-256 精确去重 + 扣停用词词面重叠（阈值 `0.72`、有效词元 `>= 3`）并产出脱敏审计摘要；公开渠道（`PUBLIC_READONLY`）在读取自我知识库/`auto_learned`、调用去重器与递增召回计数之前强制短路，保证私域表与 `summaries` 零查询。
+- **主回复四源上下文减法与公域强制短路（`core/context_dedup.py` · v0.7.3）**：纯规则零 ONNX/DB 模块仅对主回复真实注入的四类来源按固定优先级去重（`recent_messages` > `deep_memories` > `timeline_events` > `self_knowledge_notes`，**绝不注入或耦合 `/总结` `summaries`**），采用规范化 SHA-256 精确去重 + 扣停用词词面重叠（阈值 `0.72`、有效词元 `>= 3`）并产出脱敏审计摘要；公开渠道（`PUBLIC_READONLY`）在读取自我知识库/`auto_learned`、调用去重器与递增召回计数之前强制短路，保证私域表与 `summaries` 零查询。
 - **双道公域表达硬门禁（Gate 1 + Gate 2）**：Gate 1（规划/构造期）在非主人私聊或公域强制清空 `affect_cue`、`inner_thought_hint` 与表情包列表；Gate 2（执行期 `guard_expression_plan_for_execution`）在送入模型前对照权威 `SessionScope` 二次复核，即便绕过 `ExpressionPlanner` 传入私域提示也会强制剥离并输出仅含字段名与原因码的脱敏告警。
 - **适配器窄接口与组合根（`core/protocol.py` + `core/wiring.py`）**：所有适配器仅依赖最小结构协议 `AdapterHostPort`（`AdapterRegistryPort` + `MessageIngressPort`）与显式可选参数注入，全仓 `src/adapters/` 零导入 `core.brain`；`Actions` / `Skills` 装配集中于 `src/core/wiring.py` 并由 `src/main.py` 注入。
 - **多轮与纯时间序上下文**：固定 `chronological` 纯时间序上下文，支持原生 `user/model` 多轮轨迹、媒体描述过期自动隐藏、跨日 `--- MM-DD ---` 分隔线。
@@ -101,7 +101,7 @@ flowchart TB
 ### 3. 记忆系统、单向隐私膜与持久化（schema `v9`）
 - **有序增量迁移与安全备份**：`migrations.py` 统一管理 v5 → v9 增量 DDL，升级前统一经 `core/path_policy.py` 与 `sqlite3.Connection.backup()` 备份至 `backups/`（保留最近 3 份），库版本高于代码版本拒绝启动。v9 新增 `token_budget_daily`、`token_budget_claims`（独立 Token 预算持久化）与 `scheduler_runtime_state`（按命名空间 `state_key` 存窄 JSON，上限 8192 字节，预留 `cognitive:*` 供 v0.7.6 复用）。
 - **结构性单向隐私膜（`PrivacyMembrane`）**：按 `ChannelProfile.memory_read_scope` 严格裁剪上下文；公开渠道（`PUBLIC_READONLY`）对 `user_profiles`、`user_relations`、`owner_memories`、`deep_memories`、`prospective_notes`、`relation_state` 执行零查询、零注入；公域经历经脱敏单向回流至 `self_timeline`。
-- **活体记忆闭环与 6 类资产墓碑删除传播（v0.6.4 底座 + v0.7.3 待签收闭环）**：
+- **活体记忆闭环与 6 类资产墓碑删除传播（v0.6.4 底座 + v0.7.3 闭环）**：
   - **纯规则确定性生产与小纸条核销（`core/memory/memory_production.py` + `brain_dispatch.py` + `trigger_policy.py` + `reflection.py`）**：私域入站（私聊与非公域群聊）及夜间反思成功产出 `tomorrow_hook` 后（仅面向可写主人私聊，失败/非法 JSON 零脏写），经 `ChannelProfile.memory_write_scope` + `is_writable_private_session()` 双重门禁生成候选记忆与前瞻小纸条，标注来源枚举（`user_explicit` / `inferred` / `summary` / `external_media`）置信度封顶与轻量极性冲突状态（以脱敏窄 JSON 复用 `scheduler_runtime_state` 键 `cognitive:memory_candidate_meta`，≤8192 字节，终态自动回收）；无否定完成消息精准核销小纸条为 `done`，实际注入主回复的私域 `deep_memories` 单次递增 `recall_count`。
   - **单轨休眠巩固与有界 `needs_approval` 队列（`sleep_consolidation.py` + `living_memory_store.py`）**：彻底移除休眠巩固自动晋升路径，跨日多证据候选单轨路由至有界 `needs_approval` 队列（单实例全局上限 `20`、TTL 最长 `7` 天且不延长既有更早过期时间、满额留 `pending` 不丢证据），同步扫描清理过期的 `pending` 与 `needs_approval`；唯一正式晋升口为主人私聊审批指令 `/记忆 待审|通过 <ID>|拒绝 <ID>`（前置路由至 `SkillCommandContext` 构造之前，非主人、群聊主人与公域均实现 0 SQL 查询；拒绝原子落墓碑防复活并记脱敏 `INFO` 审计日志）。
   - **6 类记忆资产完整墓碑删除传播（解耦 `/总结`）**：统一覆盖 `deep_memories`、`memory_candidates`、`owner_memories`、`prospective_notes`、`self_timeline` 与 `knowledge/auto_learned`（`knowledge_notes`，仅只读屏蔽绝不物理删磁盘文件），`revoke_deep_memory()` 与 `delete_owner_memory()` 单事务执行 4 步级联撤回，经 `sqlite3.Connection.backup()` 备份恢复后仍保持全入口零召回、零复活；`/总结`（`summaries`）彻底不纳入记忆删除与去重循环，仅在管理员 `/清空上下文`（`clear_session_messages`）清流水时同事务清理该会话旧 `summaries` 并允许随时重新 `/总结`。
@@ -115,7 +115,7 @@ flowchart TB
 ### 4. 群聊门控、动态监听窗口与安全护栏
 - **三态 0 Token 省电监听窗口**：群聊在 `DORMANT`（静默环形纯文本微缓存）/ `RANDOM_WINDOW`（随机窥屏）/ `ACTIVE_DIRECT`（直呼 5 分钟常驻）间切换，按活力因子与占空比上限自动反推开窗概率。
 - **动态触发与友军熔断**：支持分群冷却、分群插话概率、冷场/主人/热聊倍率调制、注意力关键词唤醒，以及 `BOT_PEER_USERS` 友军机器人互聊轮数上限与强制冷却熔断。
-- **斜杠指令路由**：采用命名空间子命令与分级 `/帮助`（`/帮助` + `/帮助 管理`），覆盖普通指令（`/帮助`、`/搜索`、`/投喂`、`/看视频`、`/搜B站`、`/总结`、`/梗`、`/更新日志`）与 11 个管理员/主人主入口（`/静音`、`/恢复`、`/清空上下文`、`/状态 [详细]`、`/猫薄荷`、`/档案`（含快捷 `/记住`）、`/梗 [学/忘]`、`/白名单`、`/b站`、`/主人记忆`，以及 v0.7.3 待签收仅主人私聊可用的 `/记忆 待审|通过 <ID>|拒绝 <ID>`，兼容 `/记忆待审`、`/记忆通过`、`/记忆拒绝` 快捷别名）；显式指令不受休眠拦截，公开渠道一律跳过。
+- **斜杠指令路由**：采用命名空间子命令与分级 `/帮助`（`/帮助` + `/帮助 管理`），覆盖普通指令（`/帮助`、`/搜索`、`/投喂`、`/看视频`、`/搜B站`、`/总结`、`/梗`、`/更新日志`）与 11 个管理员/主人主入口（`/静音`、`/恢复`、`/清空上下文`、`/状态 [详细]`、`/猫薄荷`、`/档案`（含快捷 `/记住`）、`/梗 [学/忘]`、`/白名单`、`/b站`、`/主人记忆`，以及仅主人私聊可用的 `/记忆 待审|通过 <ID>|拒绝 <ID>`，兼容 `/记忆待审`、`/记忆通过`、`/记忆拒绝` 快捷别名）；显式指令不受休眠拦截，公开渠道一律跳过。
 
 ### 5. 主动陪伴、运行态解耦与后台长期学习
 - **`RuntimeContext` 协作者运行态收口与跨重启连续性**：`core/runtime_context.py` 集中承载四大协作者可变运行态，将 `learning_scheduler` / `reply_pipeline` / `trigger_policy` / `brain_dispatch` 对 `BotBrain` 私有运行态字段的白盒直取从 46 处清零至 0 处；启动时经 `scheduler_state_store` 按 `scheduler:proactive` / `scheduler:bili_browse` 恢复墙钟节奏（墙钟倒退钳制为零经过时间，保持 `TaskSchedule.due()` 纯 monotonic 语义），成功/失败/空结果边界单 key 原子写回。
@@ -152,7 +152,7 @@ flowchart TB
 ### 10. 离线工程护栏与开发工具链
 - **统一离线验收入口与 AST 架构守卫**：`tools/verify_offline.py`（支持 `--base origin/main` 对齐远端 CI 检查范围）自动为离线子进程合并回环 `NO_PROXY`，串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（675 项）并输出机器可读 `[SUMMARY]`；`tests/modules/test_architecture_contracts.py` 通过 AST 自动化锁死四层单向依赖、`core/` & `actions/` 仅 `core/llm_providers/gemini.py` 允许导入 `google.genai`，以及 `adapters/` 零导入 `core.brain`。
 - **只读全仓自检工具**：`tools/doctor.py`（`--json` / `--live` / `--bvid` / `--probe-send`）默认 100% 离线只读零写入，覆盖配置、跨平台路径、SQLite schema v9/WAL、磁盘、风控与能力、QQ、B 站凭证/视频及媒体可选依赖共 17 项检查，输出严格脱敏 JSON schema v1 与标准退出码（`0`/`1`/`2`）。
-- **自助调试与仿真工具**：`tools/dev_cli.py inspect-prompt`（v0.7.3 待签收已升级复用真实 `ExpressionPlanner` 与 `context_dedup.py`，输出 `fixed_prefix_sha256`、`dynamic_tail_chars`、`dynamic_tail_within_cap`、脱敏 `dedup_summary` 与 `privacy_check`）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（离线/受控回放评测）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（常驻运维全链路演练）。
+- **自助调试与仿真工具**：`tools/dev_cli.py inspect-prompt`（已升级复用真实 `ExpressionPlanner` 与 `context_dedup.py`，输出 `fixed_prefix_sha256`、`dynamic_tail_chars`、`dynamic_tail_within_cap`、脱敏 `dedup_summary` 与 `privacy_check`）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（离线/受控回放评测）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（常驻运维全链路演练）。
 
 ---
 
@@ -160,5 +160,5 @@ flowchart TB
 
 1. **长跑底座与运行态解耦已发布（v0.7.1，schema v9）**：独立日历日 Token 预算、`RuntimeContext` 与跨重启调度恢复、只读 `tools/doctor.py`、B 站 429 分类告警及统一 `path_policy` 已完成归档与发布留证。
 2. **内核四段认知管线与模型无关 Provider 组合层已发布（v0.7.2，schema 维持 v9）**：已落地 `core/cognition/` 四段不可变认知插槽与双道公域门禁、`core/protocol.py` 适配器窄接口、`core/wiring.py` 组合根、`core/llm_providers/router.py` 8 能力矩阵与显式主备故障切换、单 claim 预算语义，并彻底清理废弃 D2（留证见 [v0.7.2_release_report.md](release/v0.7.2_release_report.md)）。
-3. **活体记忆闭环与跨来源上下文减法（v0.7.3 待签收，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（待签收留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）；后续 v0.7.4 以可选插件接入 `bge-small-zh` + `RapidOCR` 本地轻量两件套，v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
+3. **活体记忆闭环与跨来源上下文减法已发布（v0.7.3，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）；后续 v0.7.4 以可选插件接入 `bge-small-zh` + `RapidOCR` 本地轻量两件套，v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 4. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。

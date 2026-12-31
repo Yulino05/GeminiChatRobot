@@ -1,6 +1,6 @@
 # MUAI · 暮暮（机器人本体）
 
-> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.7.2 · schema v9**）
+> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.7.3 · schema v9**）
 
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./pyproject.toml)
@@ -54,7 +54,7 @@ ChatRobot/
 ├── runtime/                    # 运行锁、凭证、共享向量库、遥测/数据集（默认关闭）
 ├── logs/                       # 三分流按天轮转日志（bot.log / error.log / http.log / llm_errors.log）
 ├── tools/                      # 常驻运维（muai_supervisor / alpha_panel / muai_ctl / muai_mcp_bridge）、doctor 自检与开发工具
-├── tests/                      # 模块化离线测试套件（675 项，含 v0.7.3 待签收增量，100% 离线，支持 unittest / pytest）
+├── tests/                      # 模块化离线测试套件（675 项，100% 离线，支持 unittest / pytest）
 └── src/                        # 四层单向解耦源码
     ├── main.py                 # 入口：三分流日志 + 单实例锁 + --control-stdio + 组合根装配启动
     ├── core/                   # 【大脑】brain / wiring / protocol(AdapterHostPort) / cognition(四段认知插槽) / runtime_context / token_budget / doctor / path_policy / reply_pipeline / persona / memory(v9) / simulation / llm_providers(router + 8能力协议) / commands / knowledge
@@ -140,7 +140,7 @@ python tools/reseal_persona.py
 | 指令 | 说明 |
 | :--- | :--- |
 | `暮暮 /主人记忆 [看\|记 [私密] <内容>\|忘 <ID或词>\|同步]` | 查看（群内自动隐藏 `[仅私聊]`）、写入（加 `私密` 严格仅限私聊）、删除或立即提炼主人全局深层记忆 |
-| `/记忆 [待审\|通过 <ID>\|拒绝 <ID>]` | **仅限主人私聊**（v0.7.3 待签收）：查看、晋升或拒绝待审活体记忆候选（拒绝原子落墓碑防复活；兼容快捷别名 `/记忆待审`、`/记忆通过 <ID>`、`/记忆拒绝 <ID>`；非主人/群聊/公域零 SQL 拦截） |
+| `/记忆 [待审\|通过 <ID>\|拒绝 <ID>]` | **仅限主人私聊**：查看、晋升或拒绝待审活体记忆候选（拒绝原子落墓碑防复活；兼容快捷别名 `/记忆待审`、`/记忆通过 <ID>`、`/记忆拒绝 <ID>`；非主人/群聊/公域零 SQL 拦截） |
 
 ---
 

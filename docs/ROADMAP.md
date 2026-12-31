@@ -1,13 +1,13 @@
-# MUAI 主路线图（v0.7.2 基线 → v1.0.0）
+# MUAI 主路线图（v0.7.3 基线 → v1.0.0）
 
-> **文档定位**：v0.7.2 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.7.2（内核四段认知管线、适配器窄接口与模型无关 Provider 组合层，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
+> **文档定位**：v0.7.3 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
+> **当前基线**：**v0.7.3（活体记忆完整闭环、主人私聊审批与跨来源上下文减法，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.7.2）
+## 一、已完成基线（✅ v0.6.1 – v0.7.3）
 
 实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
@@ -21,6 +21,7 @@
 | v0.7.0 | Soma（灵枢）收口：退役 `shadow`/`legacy` 过渡分支与开关、补齐 P1 巩固并发/迁移演练/回归门禁、补齐 QQ 主动分享 `outbound_intents` 防崩溃重发、清零全仓 `mypy` 与 Layer 0/平台常量耦合 | v8（不变） | `docs/archive/v0.7.0_soma_cleanup_plan.md` / `docs/release/v0.7.0_release_report.md` |
 | v0.7.1 | 长跑底座与运行态解耦：独立本地日历日 Token 预算门禁、`RuntimeContext` 协作者运行态收口与跨重启调度恢复、只读全仓自检 `tools/doctor.py`、B 站 429 分类告警与跨平台 `path_policy` | v9 | `docs/archive/v0.7.1_long_run_budget_plan.md` / `docs/release/v0.7.1_release_report.md` |
 | v0.7.2 | 内核四段认知管线、适配器窄接口与模型无关 Provider 组合层：深层只读 `PerceptionFrame` + 纯函数 `ExpressionPlanner` + 双道公域硬门禁、`AdapterHostPort` 与 `core/wiring.py` 组合根、8 能力 `ProviderRouter` 与单 claim 预算语义、清零非 Gemini SDK 泄漏与废弃 D2 | v9（不变） | `docs/archive/v0.7.2_provider_failover_plan.md` / `docs/release/v0.7.2_release_report.md` |
+| v0.7.3 | 活体记忆完整闭环与跨来源上下文减法：纯规则确定性生产与小纸条核销、单轨有界 `needs_approval`（20/7d）、主人私聊 `/记忆 待审\|通过\|拒绝` 前置零 SQL 审批、6 类记忆资产墓碑删除传播（解耦 `/总结`）、主回复四源去重与 2048 字符硬边界、`inspect-prompt` 升级 | v9（不变） | `docs/archive/v0.7.3_context_reduction_memory_plan.md` / `docs/release/v0.7.3_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -110,7 +111,7 @@ flowchart LR
 | **v0.7.0** | ✅ | Soma（灵枢）收口与发布留证 | v8 |
 | **v0.7.1** | ✅ | 长跑底座（独立 Token 预算、重启连续性、`doctor`、B 站 429）+ `BotBrain` 4 协作者运行态收口（详见 [docs/archive/v0.7.1_long_run_budget_plan.md](archive/v0.7.1_long_run_budget_plan.md) 与 [docs/release/v0.7.1_release_report.md](release/v0.7.1_release_report.md)） | **v9（已发布）** |
 | **v0.7.2** | ✅ | 内核四段认知管线定型（`PerceptionFrame` / `CognitionSnapshot` / 纯函数 `ExpressionPlanner` / 双道公域门禁）+ 适配器窄接口与组合根 + 8 能力模型无关 `ProviderRouter` + 清理废弃 D2（详见 [docs/archive/v0.7.2_provider_failover_plan.md](archive/v0.7.2_provider_failover_plan.md) 与 [docs/release/v0.7.2_release_report.md](release/v0.7.2_release_report.md)） | 不变（v9） |
-| **v0.7.3** | 📋 | 活体记忆完整闭环（纯规则生产、上下文减法、主人私聊审批、完整墓碑删除传播） | 不变 |
+| **v0.7.3** | ✅ | 活体记忆完整闭环（纯规则生产、四源上下文减法、主人私聊零 SQL 审批、6 类资产墓碑删除传播，解耦 `/总结`；详见 [docs/archive/v0.7.3_context_reduction_memory_plan.md](archive/v0.7.3_context_reduction_memory_plan.md) 与 [docs/release/v0.7.3_release_report.md](release/v0.7.3_release_report.md)） | 不变（v9） |
 | **v0.7.4** | 📋 | 本地轻量感知两件套可选插件（`bge-small-zh` INT8 + `RapidOCR` PP-OCRv4 Mobile INT8） | 不变 |
 | **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
 | **v0.7.6** | 📋 | **Reverie（心澜）**：泛化预期引擎（EMA 基线 + 有界预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊，`Anima` 纪元收官） | 不变（v10） |
@@ -150,8 +151,10 @@ flowchart LR
   - 顺手移除废弃的 D2（`ENABLE_BILI_HOT_COMMENT_COLLECTION` / `BILI_HOT_COMMENT_TTL_DAYS` 及对应被动采集代码与配置项）。
 - *(刻意减负：拆分 1,923 行 `adapters/bilibili/adapter.py` 不占本版预算，归属后续 B 站视频能力支线顺路完成。)*
 
-### v0.7.3　活体记忆完整闭环（纯规则基线，schema v9）
+### v0.7.3　活体记忆完整闭环（纯规则基线，schema v9，✅ 已发布）
 
+> 施工计划书已归档至 [docs/archive/v0.7.3_context_reduction_memory_plan.md](archive/v0.7.3_context_reduction_memory_plan.md)，完整离线发布留证见 [docs/release/v0.7.3_release_report.md](release/v0.7.3_release_report.md)。
+>
 > 目标：在**零 ONNX、纯规则**前提下一次性跑通「生产 → 有界待审 → 主人审批 → 召回强化 → 完整删除传播」，不再让 `needs_approval` 跨版本悬置（`/总结` 保持外挂工具指令定位，不纳入记忆循环）。
 
 - **确定性生产、来源监控与反馈**：私域对话和夜间反思按确定性门槛写入 `memory_candidates` 与 `prospective_notes`，公域物理禁写；在运行时与候选元数据中区分来源（用户明确陈述 / 推断候选 / 外部素材 / 摘要）、置信度与冲突状态（不扩 schema）；深层记忆实际进入私域上下文后递增 `recall_count`；前瞻小纸条命中明确完成信号置为 `done`、到期置为 `expired`。
