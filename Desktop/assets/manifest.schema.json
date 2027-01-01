@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muai.local/schemas/desktop-asset-manifest.v1.json",
+  "title": "MUAI Desktop Companion Asset Pack Manifest",
+  "description": "Frozen v1 schema for external desktop companion animation packs (spritesheet, webm, or static fallback).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "packId",
+    "displayName",
+    "assetKind",
+    "frameW",
+    "frameH",
+    "fallbackIdle",
+    "sounds",
+    "stateMapping",
+    "clips"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1,
+      "description": "Frozen manifest contract version."
+    },
+    "packId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$",
+      "description": "Neutral snake_case identifier for the imported asset pack (e.g. catgirl_default)."
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "description": "Human-readable display name of the asset pack."
+    },
+    "assetKind": {
+      "type": "string",
+      "enum": ["spritesheet", "webm", "static"],
+      "description": "Rendering asset format: baked transparent WebP spritesheets, passthrough VP9-Alpha WebM, or static fallback image."
+    },
+    "tier": {
+      "type": "string",
+      "enum": ["core", "full", "static"],
+      "description": "Imported clip coverage tier."
+    },
+    "frameW": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "description": "Nominal frame width in pixels."
+    },
+    "frameH": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "description": "Nominal frame height in pixels."
+    },
+    "fallbackIdle": {
+      "$ref": "#/$defs/relativePath",
+      "description": "Relative path to the static fallback idle image inside the pack."
+    },
+    "sounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alert", "bonk", "hiss", "land", "nom", "nya", "palm"],
+      "properties": {
+        "alert": { "$ref": "#/$defs/relativePath" },
+        "bonk": { "$ref": "#/$defs/relativePath" },
+        "hiss": { "$ref": "#/$defs/relativePath" },
+        "land": { "$ref": "#/$defs/relativePath" },
+        "nom": { "$ref": "#/$defs/relativePath" },
+        "nya": { "$ref": "#/$defs/relativePath" },
+        "palm": { "$ref": "#/$defs/relativePath" }
+      },
+      "description": "Relative paths for the 7 canonical interaction sound effects."
+    },
+    "stateMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activity_mode",
+        "affect_flavors",
+        "feed",
+        "touch",
+        "background_glint",
+        "edge_peek"
+      ],
+      "properties": {
+        "activity_mode": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["活跃", "摸鱼", "犯困", "休眠"],
+          "properties": {
+            "活跃": { "$ref": "#/$defs/stateMappingEntry" },
+            "摸鱼": { "$ref": "#/$defs/stateMappingEntry" },
+            "犯困": { "$ref": "#/$defs/stateMappingEntry" },
+            "休眠": { "$ref": "#/$defs/stateMappingEntry" }
+          }
+        },
+        "affect_flavors": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "joy_smug",
+            "warm_cozy",
+            "flustered",
+            "excited",
+            "hurt_chain",
+            "angry",
+            "worried",
+            "down_guilty"
+          ],
+          "properties": {
+            "joy_smug": { "$ref": "#/$defs/stateMappingEntry" },
+            "warm_cozy": { "$ref": "#/$defs/stateMappingEntry" },
+            "flustered": { "$ref": "#/$defs/stateMappingEntry" },
+            "excited": { "$ref": "#/$defs/stateMappingEntry" },
+            "hurt_chain": { "$ref": "#/$defs/stateMappingEntry" },
+            "angry": { "$ref": "#/$defs/stateMappingEntry" },
+            "worried": { "$ref": "#/$defs/stateMappingEntry" },
+            "down_guilty": { "$ref": "#/$defs/stateMappingEntry" }
+          }
+        },
+        "feed": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["default", "snack", "sound", "keywords"],
+          "properties": {
+            "default": { "$ref": "#/$defs/clipId" },
+            "snack": { "$ref": "#/$defs/clipId" },
+            "sound": { "$ref": "#/$defs/soundKey" },
+            "keywords": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/clipId" }
+            }
+          }
+        },
+        "touch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["drag", "tap", "double_tap", "stroke", "zones"],
+          "properties": {
+            "drag": { "$ref": "#/$defs/clipId" },
+            "tap": { "$ref": "#/$defs/clipId" },
+            "double_tap": { "$ref": "#/$defs/clipId" },
+            "stroke": { "$ref": "#/$defs/clipId" },
+            "zones": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["head", "cheek", "body"],
+              "properties": {
+                "head": { "$ref": "#/$defs/touchZoneBinding" },
+                "cheek": { "$ref": "#/$defs/touchZoneBinding" },
+                "body": { "$ref": "#/$defs/touchZoneBinding" }
+              }
+            },
+            "landSound": { "$ref": "#/$defs/soundKey" }
+          }
+        },
+        "background_glint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["think", "tool", "note", "code", "result"],
+          "properties": {
+            "think": { "$ref": "#/$defs/clipId" },
+            "tool": { "$ref": "#/$defs/clipId" },
+            "note": { "$ref": "#/$defs/clipId" },
+            "code": { "$ref": "#/$defs/clipId" },
+            "result": { "$ref": "#/$defs/clipId" }
+          }
+        },
+        "edge_peek": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["peek", "wave"],
+          "properties": {
+            "peek": { "$ref": "#/$defs/clipId" },
+            "wave": { "$ref": "#/$defs/clipId" }
+          }
+        }
+      }
+    },
+    "clips": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/clipId"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/clipSpec"
+      },
+      "description": "Map of clip identifiers to animation asset definitions."
+    }
+  },
+  "$defs": {
+    "clipId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$"
+    },
+    "soundKey": {
+      "type": "string",
+      "enum": ["alert", "bonk", "hiss", "land", "nom", "nya", "palm"]
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 260,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
+    },
+    "stateMappingEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["primary", "fallbacks"],
+      "properties": {
+        "primary": { "$ref": "#/$defs/clipId" },
+        "fallbacks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/clipId" }
+        },
+        "sound": { "$ref": "#/$defs/soundKey" }
+      }
+    },
+    "touchZoneBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clip", "sound"],
+      "properties": {
+        "clip": { "$ref": "#/$defs/clipId" },
+        "sound": { "$ref": "#/$defs/soundKey" }
+      }
+    },
+    "segmentSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["startFrame", "endFrame"],
+          "properties": {
+            "startFrame": { "type": "integer", "minimum": 0 },
+            "endFrame": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clip"],
+          "properties": {
+            "clip": { "$ref": "#/$defs/clipId" }
+          }
+        }
+      ]
+    },
+    "spritesheetSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cols", "rows", "frameCount", "frameW", "frameH"],
+      "properties": {
+        "cols": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "rows": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "frameCount": { "type": "integer", "minimum": 1 },
+        "frameW": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "frameH": { "type": "integer", "minimum": 1, "maximum": 4096 }
+      }
+    },
+    "clipSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files", "fps", "renderScale", "renderOffsetY", "loop", "tier"],
+      "properties": {
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/relativePath" }
+        },
+        "fps": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 120
+        },
+        "renderScale": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 4
+        },
+        "renderOffsetY": {
+          "type": "number",
+          "minimum": -1000,
+          "maximum": 1000
+        },
+        "loop": {
+          "type": "boolean"
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["core", "extended"]
+        },
+        "spritesheet": {
+          "$ref": "#/$defs/spritesheetSpec"
+        },
+        "segments": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": { "$ref": "#/$defs/segmentSpec" },
+            "loop": { "$ref": "#/$defs/segmentSpec" },
+            "end": { "$ref": "#/$defs/segmentSpec" }
+          }
+        }
+      }
+    }
+  }
+}

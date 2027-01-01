@@ -25,6 +25,12 @@ NapCat/start_napcat.bat
 # === Agent Team 看板运行态目录 ===
 .agent-team/
 
+# === Desktop 独立 Tauri v2 桌宠构建产物与本地导入素材包（严禁入库） ===
+Desktop/assets/packs/
+Desktop/node_modules/
+Desktop/dist/
+Desktop/src-tauri/target/
+
 # === Python 虚拟环境与缓存 ===
 **/.venv/
 **/__pycache__/
