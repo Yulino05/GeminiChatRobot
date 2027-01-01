@@ -590,6 +590,7 @@ class TestDesktopDTOsSanitizationAndMicroState(unittest.TestCase):
                     target_scope="owner",
                     stage="peak",
                     remaining_seconds=1500,
+                    intensity=0.684,
                 ),
             ),
             last_turn_closed_cleanly=True,
@@ -660,10 +661,58 @@ class TestDesktopDTOsSanitizationAndMicroState(unittest.TestCase):
         self.assertEqual(data["protocol_version"], 1)
         self.assertEqual(data["micro_state"]["pose_hint"], "click_happy")
         self.assertEqual(data["background_glint"], "approval")
+        self.assertAlmostEqual(data["affect"]["active_items"][0]["intensity"], 0.684)
         encoded = json.dumps(data, ensure_ascii=False, allow_nan=False)
         self.assertNotIn("MUST_BE_STRIPPED", encoded)
         self.assertNotIn("secret123456", encoded)
         self.assertNotIn(r"C:\Users\alice", encoded)
+
+    def test_affect_item_view_clamps_and_serializes_intensity(self) -> None:
+        item_high = DesktopAffectItemView.from_mapping(
+            {
+                "flavor_id": "excited",
+                "label_zh": "兴奋",
+                "polarity": "positive",
+                "target_scope": "owner",
+                "stage": "peak",
+                "remaining_seconds": 300,
+                "intensity": 1.85,
+            }
+        )
+        self.assertEqual(item_high.intensity, 1.0)
+        self.assertEqual(item_high.to_dict()["intensity"], 1.0)
+
+        item_low = DesktopAffectItemView.from_mapping(
+            {
+                "flavor_id": "worried",
+                "intensity": -0.4,
+            }
+        )
+        self.assertEqual(item_low.intensity, 0.0)
+
+        item_nan = DesktopAffectItemView.from_mapping(
+            {
+                "flavor_id": "angry",
+                "intensity": float("nan"),
+            }
+        )
+        self.assertEqual(item_nan.intensity, 0.0)
+
+        item_bool = DesktopAffectItemView.from_mapping(
+            {
+                "flavor_id": "warm_cozy",
+                "intensity": True,
+            }
+        )
+        self.assertEqual(item_bool.intensity, 0.0)
+
+        item_valid = DesktopAffectItemView.from_mapping(
+            {
+                "flavor_id": "flustered",
+                "intensity": 0.4567,
+            }
+        )
+        self.assertAlmostEqual(item_valid.intensity, 0.457)
 
     def test_touch_event_strict_validation(self) -> None:
         for zone in ("head", "cheek", "body"):

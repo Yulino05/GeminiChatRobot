@@ -950,11 +950,12 @@ export async function mountPanelWindow(
     );
     vitalsCard.append(vitalsHead, meters, subKv);
 
-    // 8-dim Affect card
+    // 8-dim Affect card (always renders all 8 dimensions: active with intensity % + idle at 0%)
     const affectCard = createEl("section", "panel-card");
     const affectHead = createEl("div", "panel-card-head");
+    const activeCount = snap.affect.active_items.length;
     affectHead.append(
-      createEl("h3", "panel-card-title", "8 维活跃情绪透视"),
+      createEl("h3", "panel-card-title", `8 维情绪实时强度（活跃 ${activeCount}/8）`),
       createPill(
         `主导极性：${POLARITY_LABELS[snap.affect.dominant_polarity] ?? snap.affect.dominant_polarity}`,
         snap.affect.dominant_polarity === "negative"
@@ -965,18 +966,30 @@ export async function mountPanelWindow(
       ),
     );
 
-    if (snap.affect.active_items.length === 0) {
-      affectCard.append(
-        affectHead,
-        createEl("div", "panel-empty", "当前情绪平稳，暂无活跃中的 8 维情绪味道。"),
-      );
-    } else {
-      const list = createEl("div", "affect-list");
-      for (const item of snap.affect.active_items) {
-        list.append(renderAffectItem(item));
-      }
-      affectCard.append(affectHead, list);
+    const activeByFlavor = new Map<string, DesktopAffectItemView>();
+    for (const item of snap.affect.active_items) {
+      activeByFlavor.set(item.flavor_id, item);
     }
+
+    const grid8 = createEl("div", "affect-grid-8");
+    const ALL_EIGHT_FLAVORS: ReadonlyArray<{
+      id: DesktopAffectItemView["flavor_id"];
+      label: string;
+      polarity: "positive" | "negative";
+    }> = [
+      { id: "joy_smug", label: "开心得意", polarity: "positive" },
+      { id: "warm_cozy", label: "温暖安心", polarity: "positive" },
+      { id: "flustered", label: "害羞慌张", polarity: "positive" },
+      { id: "excited", label: "兴奋雀跃", polarity: "positive" },
+      { id: "hurt_chain", label: "委屈受伤", polarity: "negative" },
+      { id: "angry", label: "生气恼火", polarity: "negative" },
+      { id: "worried", label: "担心焦虑", polarity: "negative" },
+      { id: "down_guilty", label: "低落愧疚", polarity: "negative" },
+    ];
+    for (const def of ALL_EIGHT_FLAVORS) {
+      grid8.append(renderAffectTile(def, activeByFlavor.get(def.id) ?? null));
+    }
+    affectCard.append(affectHead, grid8);
 
     const affectFoot = createEl("div", "kv-list");
     affectFoot.append(
@@ -1248,33 +1261,47 @@ export async function mountPanelWindow(
     main.append(cfgCard);
   }
 
-  function renderAffectItem(item: DesktopAffectItemView): HTMLDivElement {
-    const box = createEl("div", "affect-item");
-    const top = createEl("div", "affect-item-top");
-    top.append(createEl("span", "affect-item-name", item.label_zh || item.flavor_id));
-    const pills = createEl("div", "memory-badges");
-    pills.append(
-      createPill(
-        POLARITY_LABELS[item.polarity] ?? item.polarity,
-        item.polarity === "negative"
-          ? "danger"
-          : item.polarity === "positive"
-            ? "success"
-            : "info",
-      ),
-      createPill(item.target_scope === "owner" ? "归因：主人" : "归因：外部"),
-    );
-    top.append(pills);
-
-    const stageLabel = STAGE_LABELS[item.stage] ?? item.stage;
-    const meta = createEl("div", "affect-meta-row");
-    meta.append(
-      createEl("span", undefined, `阶段链：${stageLabel}`),
-      createEl("span", undefined, `· 剩余 TTL：${formatDurationSeconds(item.remaining_seconds)}`),
+  function renderAffectTile(
+    def: {
+      id: DesktopAffectItemView["flavor_id"];
+      label: string;
+      polarity: "positive" | "negative";
+    },
+    active: DesktopAffectItemView | null,
+  ): HTMLDivElement {
+    const isActive = active !== null;
+    const rawIntensity =
+      active && typeof active.intensity === "number" && Number.isFinite(active.intensity)
+        ? Math.max(0, Math.min(1, active.intensity))
+        : isActive
+          ? 0.5
+          : 0;
+    const pct = Math.round(rawIntensity * 100);
+    const polarityClass =
+      def.polarity === "negative" ? "affect-tile--negative" : "affect-tile--positive";
+    const tile = createEl(
+      "div",
+      `affect-tile ${polarityClass} ${isActive ? "affect-tile--active" : "affect-tile--idle"}`,
     );
 
-    box.append(top, meta);
-    return box;
+    const top = createEl("div", "affect-tile-top");
+    top.append(
+      createEl("span", "affect-tile-name", active?.label_zh || def.label),
+      createEl("span", "affect-tile-pct", `${pct}%`),
+    );
+
+    const track = createEl("div", "affect-tile-track");
+    const fill = createEl("div", "affect-tile-fill");
+    fill.style.width = `${pct}%`;
+    track.append(fill);
+
+    const metaText = active
+      ? `${STAGE_LABELS[active.stage] ?? active.stage} · ${active.target_scope === "owner" ? "主人" : "外部"} · ${formatDurationSeconds(active.remaining_seconds)}`
+      : "平静";
+    const meta = createEl("div", "affect-tile-meta", metaText);
+
+    tile.append(top, track, meta);
+    return tile;
   }
 
   // ==================== Tab 2: Memory Approval ====================

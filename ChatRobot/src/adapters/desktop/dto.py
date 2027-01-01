@@ -498,7 +498,7 @@ def derive_desktop_micro_state(
 
 @dataclass(frozen=True)
 class DesktopAffectItemView:
-    """单条活跃情绪味道的脱敏只读视图（严禁泄露内部浮点强度给提示词或前端）。"""
+    """单条活跃情绪味道的只读视图（仅面向本机主人控制面板只读观测，严禁注入 LLM Prompt）。"""
 
     flavor_id: str
     label_zh: str = ""
@@ -506,6 +506,7 @@ class DesktopAffectItemView:
     target_scope: str = "owner"
     stage: str = "active"
     remaining_seconds: int = 0
+    intensity: float = 0.0
 
     def __post_init__(self) -> None:
         fid = sanitize_desktop_text(self.flavor_id, max_chars=32).lower()
@@ -522,6 +523,8 @@ class DesktopAffectItemView:
             stage = "active"
         label = sanitize_desktop_text(self.label_zh, max_chars=48) or fid
         remaining = _non_negative_int(self.remaining_seconds, default=0)
+        raw_intensity = _finite_float(self.intensity, default=0.0)
+        clamped_intensity = round(max(0.0, min(1.0, raw_intensity)), 3)
 
         object.__setattr__(self, "flavor_id", fid)
         object.__setattr__(self, "label_zh", label)
@@ -529,6 +532,7 @@ class DesktopAffectItemView:
         object.__setattr__(self, "target_scope", scope)
         object.__setattr__(self, "stage", stage)
         object.__setattr__(self, "remaining_seconds", remaining)
+        object.__setattr__(self, "intensity", clamped_intensity)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> DesktopAffectItemView:
@@ -539,6 +543,7 @@ class DesktopAffectItemView:
             target_scope=str(data.get("target_scope", "owner")),
             stage=str(data.get("stage", "active")),
             remaining_seconds=_non_negative_int(data.get("remaining_seconds", 0), default=0),
+            intensity=_finite_float(data.get("intensity", 0.0), default=0.0),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -549,6 +554,7 @@ class DesktopAffectItemView:
             "target_scope": self.target_scope,
             "stage": self.stage,
             "remaining_seconds": self.remaining_seconds,
+            "intensity": self.intensity,
         }
 
 

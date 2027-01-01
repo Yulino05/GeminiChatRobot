@@ -92,7 +92,11 @@ from core.persona import (
     SealedSnapshot,
     StateEngine,
 )
-from core.persona.affect_flavors import AffectStimulus, apply_affect_stimuli
+from core.persona.affect_flavors import (
+    AffectStimulus,
+    advance_flavors,
+    apply_affect_stimuli,
+)
 from core.profile_growth import ProfileGrowthService
 from core.protocol import (
     ChannelAdapter,
@@ -997,6 +1001,24 @@ class BotBrain:
             "last_sleep_cause": episode.cause.value if episode is not None else "",
             "last_sleep_duration_sec": int(episode.duration_sec) if episode is not None else 0,
         }
+        intensity_by_id: dict[str, float] = {}
+        if affect_summary.enabled and affect_summary.active_items:
+            advanced_affect = advance_flavors(
+                self.state_engine.get_affect_flavors(),
+                now_ts,
+                offline_gap_detected=bool(lifecycle.offline_gap_detected),
+            )
+            for af in advanced_affect.active:
+                intensity_by_id[str(af.flavor_id)] = round(
+                    max(0.0, min(1.0, float(af.intensity))), 3
+                )
+        active_items_out = [
+            {
+                **dict(item),
+                "intensity": intensity_by_id.get(str(item.get("flavor_id", "")), 0.0),
+            }
+            for item in affect_summary.active_items
+        ]
         pending_count = self._count_needs_approval_readonly(now_ts=now_ts)
         return {
             "activity_mode": st.activity_mode,
@@ -1013,7 +1035,7 @@ class BotBrain:
                 "has_active": affect_summary.has_active,
                 "dominant_polarity": affect_summary.dominant_polarity,
                 "is_moderate_negative": affect_summary.is_moderate_negative,
-                "active_items": [dict(item) for item in affect_summary.active_items],
+                "active_items": active_items_out,
                 "last_turn_closed_cleanly": affect_summary.last_turn_closed_cleanly,
                 "offline_gap_detected": affect_summary.offline_gap_detected,
             },

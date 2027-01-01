@@ -75,6 +75,7 @@ export interface DesktopAffectItemView {
   target_scope: AffectTargetScope;
   stage: string;
   remaining_seconds: number;
+  intensity?: number;
 }
 
 export interface DesktopAffectView {
