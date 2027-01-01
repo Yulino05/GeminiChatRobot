@@ -590,6 +590,101 @@ class TestStateAndTimeline(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_affect_flavors_narrow_atomic_rw_preserves_water_levels_and_degrades_corrupt_json(
+        self,
+    ) -> None:
+        from core.persona.affect_flavors import (
+            MAX_AFFECT_JSON_BYTES,
+            AffectStimulus,
+            FlavorStateSnapshot,
+            apply_affect_stimuli,
+            serialize_flavor_snapshot,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            store, engine = self._make_engine(td)
+            try:
+                t0 = 1_768_100_000
+                # 1) 初始化常规水位并保存
+                st = engine.get_state()
+                st.mood_slow = 64.0
+                st.mood_fast = 5.5
+                st.energy = 73.0
+                st.social_battery = 61.0
+                st.satiety = 68.0
+                st.updated_at = t0
+                engine.save_state(st)
+
+                # 默认空快照
+                self.assertEqual(engine.get_affect_flavors().active, ())
+
+                # 2) 窄字段原子写入 affect_flavors_json，严禁覆写水位或 updated_at
+                snap = apply_affect_stimuli(
+                    FlavorStateSnapshot(),
+                    (AffectStimulus("joy_smug", delta=0.50),),
+                    now_ts=t0 + 100,
+                    owner_message_text="干得好真棒",
+                    is_owner_turn=True,
+                )
+                payload = serialize_flavor_snapshot(snap)
+                self.assertTrue(engine.save_affect_flavors_json(payload))
+
+                after_narrow = engine.get_state()
+                self.assertAlmostEqual(after_narrow.mood_slow, 64.0)
+                self.assertAlmostEqual(after_narrow.mood_fast, 5.5)
+                self.assertAlmostEqual(after_narrow.mood, 69.5)
+                self.assertAlmostEqual(after_narrow.energy, 73.0)
+                self.assertAlmostEqual(after_narrow.social_battery, 61.0)
+                self.assertAlmostEqual(after_narrow.satiety, 68.0)
+                self.assertEqual(after_narrow.updated_at, t0)
+
+                loaded = engine.get_affect_flavors()
+                self.assertEqual(len(loaded.active), 1)
+                self.assertEqual(loaded.active[0].flavor_id, "joy_smug")
+
+                # 3) save_state() 绝不覆写 affect_flavors_json
+                after_narrow.energy = 50.0
+                after_narrow.updated_at = t0 + 200
+                engine.save_state(after_narrow)
+                loaded_after_save_state = engine.get_affect_flavors()
+                self.assertEqual(len(loaded_after_save_state.active), 1)
+                self.assertEqual(loaded_after_save_state.active[0].flavor_id, "joy_smug")
+
+                # 4) 超 8192 字节与非法 JSON 拒绝落盘并保留原值
+                oversized = '{"v":1,"pad":"' + ("a" * (MAX_AFFECT_JSON_BYTES + 32)) + '"}'
+                with self.assertLogs("core.persona.state", level="WARNING"):
+                    self.assertFalse(engine.save_affect_flavors_json(oversized))
+                    self.assertFalse(engine.save_affect_flavors_json("{broken-json"))
+                self.assertEqual(len(engine.get_affect_flavors().active), 1)
+
+                # 5) get_affect_readonly_summary 透传 offline_gap_detected 且绝不写入数据库
+                summary = engine.get_affect_readonly_summary(
+                    now_ts=t0 + 120,
+                    enabled=True,
+                    offline_gap_detected=True,
+                )
+                self.assertTrue(summary.offline_gap_detected)
+                self.assertTrue(summary.has_active)
+                self.assertEqual(summary.dominant_polarity, "positive")
+                raw_db_json = str(
+                    store.db.conn.execute(
+                        "SELECT affect_flavors_json FROM global_state WHERE id = 1"
+                    ).fetchone()[0]
+                )
+                self.assertNotIn("offline_gap_detected", raw_db_json)
+
+                # 6) 数据库中出现损坏 JSON 时静默降级为空快照并记 WARNING
+                with store.db.lock, store.db.conn:
+                    store.db.conn.execute(
+                        "UPDATE global_state SET affect_flavors_json = ? WHERE id = 1",
+                        ("{corrupt-affect-json",),
+                    )
+                with self.assertLogs("core.persona.state", level="WARNING"):
+                    degraded = engine.get_affect_flavors()
+                self.assertEqual(degraded.active, ())
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

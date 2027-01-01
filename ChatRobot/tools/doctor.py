@@ -80,9 +80,10 @@ _QQ_TARGET_RE = re.compile(r"^(?:qq:)?(private|user|group):([0-9]{1,20})$")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DISK_FAIL_BYTES: int = 100 * 1024 * 1024
 _DISK_WARN_BYTES: int = 512 * 1024 * 1024
-_EXPECTED_V9_TABLES: frozenset[str] = frozenset(
+_EXPECTED_V10_TABLES: frozenset[str] = frozenset(
     {
         "schema_version",
+        "global_state",
         "scope_runtime_state",
         "token_budget_daily",
         "token_budget_claims",
@@ -411,15 +412,27 @@ def _inspect_sqlite_and_risk_readonly(
                     error_category="schema_upgrade_pending",
                     advice="start service once to run automatic backup and schema upgrade",
                 )
-            elif not _EXPECTED_V9_TABLES.issubset(table_names):
+            elif not _EXPECTED_V10_TABLES.issubset(table_names):
                 schema_check = DoctorCheckResult(
                     name="sqlite_schema",
                     status=DoctorStatus.FAIL,
                     error_category="schema_tables_incomplete",
-                    advice="inspect schema v9 tables or restore database from backup",
+                    advice="inspect schema v10 tables or restore database from backup",
                 )
             else:
-                schema_check = DoctorCheckResult(name="sqlite_schema", status=DoctorStatus.PASS)
+                gs_cols = {
+                    str(col_row[1])
+                    for col_row in conn.execute("PRAGMA table_info(global_state)").fetchall()
+                }
+                if "affect_flavors_json" not in gs_cols:
+                    schema_check = DoctorCheckResult(
+                        name="sqlite_schema",
+                        status=DoctorStatus.FAIL,
+                        error_category="schema_columns_incomplete",
+                        advice="inspect global_state.affect_flavors_json column or restore database from backup",
+                    )
+                else:
+                    schema_check = DoctorCheckResult(name="sqlite_schema", status=DoctorStatus.PASS)
 
         if wal_exists and not shm_exists:
             wal_check = DoctorCheckResult(

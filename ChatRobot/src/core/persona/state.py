@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 import random
 import time
@@ -16,11 +18,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
+import core.persona.affect_flavors as _affect_flavors
 import core.persona.cue_renderer as _cue_renderer
 import core.persona.state_math as _state_math
 from core.identifiers import SessionId, is_private_session_id
 from core.memory.database import SQLiteDatabase
 from core.persona.instance_manager import PresetKnobs
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -468,6 +473,78 @@ class StateEngine:
                 "UPDATE global_state SET last_drift_check_ts = ? WHERE id = 1",
                 (ts,),
             )
+
+    def get_affect_flavors(self) -> _affect_flavors.FlavorStateSnapshot:
+        """只读加载 `global_state.affect_flavors_json`；损坏 JSON 静默降级为空快照并记脱敏告警。"""
+        with self._db.lock:
+            row = self._db.conn.execute(
+                "SELECT affect_flavors_json FROM global_state WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            self._ensure_row()
+            return _affect_flavors.FlavorStateSnapshot()
+        raw = row["affect_flavors_json"]
+        snapshot, is_corrupt = _affect_flavors.parse_flavor_snapshot_strict(
+            raw if isinstance(raw, str) or raw is None else str(raw)
+        )
+        if is_corrupt:
+            logger.warning(
+                "global_state.affect_flavors_json 损坏或格式非法，已静默降级为空情绪快照"
+            )
+            return _affect_flavors.FlavorStateSnapshot()
+        return snapshot
+
+    def save_affect_flavors_json(self, payload_json: str) -> bool:
+        """窄字段原子更新 `global_state.affect_flavors_json`（严禁覆写其他水位列或 `updated_at`）。"""
+        if not isinstance(payload_json, str):
+            logger.warning("affect_flavors_json 非字符串，已拒绝落盘")
+            return False
+        byte_len = len(payload_json.encode("utf-8"))
+        if byte_len > _affect_flavors.MAX_AFFECT_JSON_BYTES:
+            logger.warning(
+                "affect_flavors_json 超过 %d 字节上限（实际 %d 字节），已拒绝落盘",
+                _affect_flavors.MAX_AFFECT_JSON_BYTES,
+                byte_len,
+            )
+            return False
+        try:
+            parsed = json.loads(payload_json)
+        except ValueError:
+            logger.warning("affect_flavors_json 非合法 JSON，已拒绝落盘")
+            return False
+        if not isinstance(parsed, dict):
+            logger.warning("affect_flavors_json 根节点必须为 JSON 对象，已拒绝落盘")
+            return False
+
+        self._ensure_row()
+        with self._db.lock, self._db.conn:
+            self._db.conn.execute(
+                "UPDATE global_state SET affect_flavors_json = ? WHERE id = 1",
+                (payload_json,),
+            )
+        return True
+
+    def save_affect_flavors(self, snapshot: _affect_flavors.FlavorStateSnapshot) -> bool:
+        """将 `FlavorStateSnapshot` 序列化并窄字段原子写入 `global_state.affect_flavors_json`。"""
+        payload = _affect_flavors.serialize_flavor_snapshot(snapshot)
+        return self.save_affect_flavors_json(payload)
+
+    def get_affect_readonly_summary(
+        self,
+        *,
+        now_ts: int | None = None,
+        enabled: bool = True,
+        offline_gap_detected: bool = False,
+    ) -> _affect_flavors.AffectReadonlySummary:
+        """返回脱敏只读 `AffectReadonlySummary`（透传本轮 `offline_gap_detected`，绝不写盘）。"""
+        ts = int(now_ts if now_ts is not None else self._now())
+        snapshot = self.get_affect_flavors()
+        return _affect_flavors.build_affect_readonly_summary(
+            snapshot,
+            now_ts=ts,
+            enabled=enabled,
+            offline_gap_detected=offline_gap_detected,
+        )
 
     def _apply_activity_mode_update(
         self,

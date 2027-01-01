@@ -544,6 +544,86 @@ class TestDoctorCliAndMatrix(unittest.TestCase):
                 "local_perception_deps_missing",
             )
 
+    def test_v10_schema_check_passes_and_detects_missing_affect_flavors_column_readonly(
+        self,
+    ) -> None:
+        from core.memory.migrations import LATEST_SCHEMA_VERSION, apply_migrations
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            cfg = _make_offline_settings(
+                root,
+                env_text=(
+                    "GEMINI_API_KEY=dummy_valid_key\n"
+                    "ALLOWED_GROUPS=10001\n"
+                    "NAPCAT_WS_URL=ws://127.0.0.1:3001\n"
+                    "NAPCAT_ACCESS_TOKEN=local_tok\n"
+                ),
+            )
+            db_path = cfg.active_instance_dir / "memory.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                self.assertEqual(apply_migrations(conn), LATEST_SCHEMA_VERSION)
+            finally:
+                conn.close()
+
+            before_snap = self._snapshot_tree(root)
+            report_ok = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg,
+                    db_path=db_path,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda _name: object(),
+                ),
+            )
+            self.assertEqual(self._snapshot_tree(root), before_snap)
+            by_name_ok = {c.name: c for c in report_ok.checks}
+            self.assertEqual(by_name_ok["sqlite_schema"].status, DoctorStatus.PASS)
+
+            # 模拟伪造 v10 版本号但缺失 affect_flavors_json 列 -> FAIL (schema_columns_incomplete)
+            broken_db = root / "broken_v10.db"
+            conn_broken = sqlite3.connect(str(broken_db))
+            try:
+                conn_broken.execute(
+                    "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, name TEXT, applied_at INTEGER)"
+                )
+                conn_broken.execute(
+                    "INSERT INTO schema_version VALUES (?, 'fake_v10', 1)",
+                    (LATEST_SCHEMA_VERSION,),
+                )
+                conn_broken.execute("CREATE TABLE global_state (id INTEGER PRIMARY KEY)")
+                conn_broken.execute(
+                    "CREATE TABLE scope_runtime_state (session_id TEXT PRIMARY KEY, breaker_open_until_ts INTEGER DEFAULT 0)"
+                )
+                conn_broken.execute("CREATE TABLE token_budget_daily (local_date TEXT PRIMARY KEY)")
+                conn_broken.execute("CREATE TABLE token_budget_claims (claim_id TEXT PRIMARY KEY)")
+                conn_broken.execute(
+                    "CREATE TABLE scheduler_runtime_state (state_key TEXT PRIMARY KEY)"
+                )
+                conn_broken.commit()
+            finally:
+                conn_broken.close()
+
+            report_broken = doctor_cli.run_doctor(
+                doctor_cli.DoctorOptions(),
+                env=doctor_cli.DoctorEnvironment(
+                    settings=cfg,
+                    db_path=broken_db,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=2 * 1024 * 1024 * 1024),
+                    which_fn=lambda _name: "/usr/bin/ffmpeg",
+                    find_spec_fn=lambda _name: object(),
+                ),
+            )
+            by_name_broken = {c.name: c for c in report_broken.checks}
+            self.assertEqual(by_name_broken["sqlite_schema"].status, DoctorStatus.FAIL)
+            self.assertEqual(
+                by_name_broken["sqlite_schema"].error_category,
+                "schema_columns_incomplete",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

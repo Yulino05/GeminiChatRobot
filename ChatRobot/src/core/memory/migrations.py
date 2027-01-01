@@ -500,6 +500,21 @@ def _apply_v9_long_run_budget(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_V10_GLOBAL_STATE_COLUMN_SPECS: tuple[tuple[str, str], ...] = (
+    ("affect_flavors_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
+
+def _apply_v10_affect_flavors_column(conn: sqlite3.Connection) -> None:
+    """执行 v10 8 维情绪味道窄字段增量迁移（幂等增列 `global_state.affect_flavors_json`）。"""
+    existing_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(global_state)").fetchall()
+    }
+    for col_name, col_ddl in _V10_GLOBAL_STATE_COLUMN_SPECS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE global_state ADD COLUMN {col_name} {col_ddl}")
+
+
 def validate_migration_steps(steps: Sequence[MigrationStep]) -> tuple[MigrationStep, ...]:
     """校验迁移步骤列表非空、名称有效且版本号严格单调递增（禁止重复或乱序）。"""
     normalized = tuple(steps)
@@ -547,6 +562,11 @@ _PRODUCTION_MIGRATION_STEPS: tuple[MigrationStep, ...] = (
         version=9,
         name="v9_token_budget_and_scheduler_state",
         apply=_apply_v9_long_run_budget,
+    ),
+    MigrationStep(
+        version=10,
+        name="v10_affect_flavors_column",
+        apply=_apply_v10_affect_flavors_column,
     ),
 )
 

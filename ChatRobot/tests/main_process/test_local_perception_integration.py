@@ -351,7 +351,7 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
                 write_valid_models=True,
             )
             self.assertEqual(get_schema_version(brain.memory.db.conn), LATEST_SCHEMA_VERSION)
-            self.assertEqual(LATEST_SCHEMA_VERSION, 9)
+            self.assertGreaterEqual(LATEST_SCHEMA_VERSION, 9)
             prefix_sha_before = hashlib.sha256(
                 brain.fixed_system_prefix.encode("utf-8")
             ).hexdigest()
@@ -1326,7 +1326,7 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
                 brain.memory.get_image_caption_cache(img_b.sha256),
                 "云端基线识图描述",
             )
-            self.assertEqual(get_schema_version(brain.memory.db.conn), 9)
+            self.assertEqual(get_schema_version(brain.memory.db.conn), LATEST_SCHEMA_VERSION)
         finally:
             if brain is not None:
                 await brain.shutdown()
