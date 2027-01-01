@@ -20,6 +20,7 @@ from typing import Any, Protocol, cast
 
 from adapters import ChannelAdapter
 from adapters.bilibili import BilibiliAdapter
+from adapters.desktop.factory import build_desktop_adapter
 from adapters.qq.factory import build_qq_adapter
 from core.brain import BotBrain
 from core.config import settings
@@ -416,6 +417,19 @@ async def main(*, control_stdio: bool = False) -> None:
             "已按配置挂载 B 站评论区外设（mode=%s, dry_run=%s）",
             settings.bili_comment_mode,
             settings.bili_dry_run,
+        )
+    if bool(getattr(settings, "enable_desktop_bridge", False)):
+        desktop_adapter = build_desktop_adapter(
+            brain,
+            config=settings.desktop_bridge_config,
+            runtime_dir=settings.runtime_dir,
+            bot_name=settings.bot_name,
+        )
+        adapters.append(desktop_adapter)
+        logger.info(
+            "已按配置挂载独立桌面陪伴回环桥接（host=%s, port=%d）",
+            settings.desktop_bridge_host,
+            settings.desktop_bridge_port,
         )
     try:
         await brain.start_background_services()
