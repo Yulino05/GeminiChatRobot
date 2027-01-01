@@ -1,13 +1,13 @@
-# MUAI 主路线图（v0.7.4 基线 → v1.0.0）
+# MUAI 主路线图（v0.7.4.1 基线 → v1.0.0）
 
-> **文档定位**：v0.7.4 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.7.4（本地轻量感知两件套可选插件与受控 ONNX 运行时，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
+> **文档定位**：v0.7.4.1 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
+> **当前基线**：**v0.7.4.1（桌面常态关机与休眠韧性补丁，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.7.4）
+## 一、已完成基线（✅ v0.6.1 – v0.7.4.1）
 
 实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
@@ -23,6 +23,7 @@
 | v0.7.2 | 内核四段认知管线、适配器窄接口与模型无关 Provider 组合层：深层只读 `PerceptionFrame` + 纯函数 `ExpressionPlanner` + 双道公域硬门禁、`AdapterHostPort` 与 `core/wiring.py` 组合根、8 能力 `ProviderRouter` 与单 claim 预算语义、清零非 Gemini SDK 泄漏与废弃 D2 | v9（不变） | `docs/archive/v0.7.2_provider_failover_plan.md` / `docs/release/v0.7.2_release_report.md` |
 | v0.7.3 | 活体记忆完整闭环与跨来源上下文减法：纯规则确定性生产与小纸条核销、单轨有界 `needs_approval`（20/7d）、主人私聊 `/记忆 待审\|通过\|拒绝` 前置零 SQL 审批、6 类记忆资产墓碑删除传播（解耦 `/总结`）、主回复四源去重与 2048 字符硬边界、`inspect-prompt` 升级 | v9（不变） | `docs/archive/v0.7.3_context_reduction_memory_plan.md` / `docs/release/v0.7.3_release_report.md` |
 | v0.7.4 | 本地轻量感知两件套可选插件（默认关闭）：`local-perception` 可选依赖组（`onnxruntime`、`tokenizers>=1.0`、`rapidocr>=3.0`）、`muai-local-onnx` 单 worker 受控 ONNX 执行器与 `manifest.py` SHA-256 校验、`similarity.py` 向量+词面回退、通用 `embedding`（当前 `bge-base-zh-v1.5-int8` 768 维）与 `ocr`（当前 `rapidocr-ppocrv6-small-onnx`，含 `CropRegion`）槽位、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 第 18 项检查与 `dev_cli.py verify-models` | v9（不变） | `docs/archive/v0.7.4_local_perception_plugins_plan.md` / `docs/release/v0.7.4_release_report.md` |
+| v0.7.4.1 | 桌面常态关机与休眠韧性补丁：`core/lifecycle_wake.py` 统一 `SleepEpisode` 与 45s 独立 `WakeProbe`、`scheduler:lifecycle_heartbeat` 先读后判再写、平台无关 2 态 Readiness Gate、未外发任务取消与 `wake_generation`、分段精力恢复、一次性私聊苏醒体感、结构化失败出口与发送三态（`SENT`/`FAILED`/`UNCONFIRMED`）、LLM 请求级超时与脱敏 cause 安全三元组、锁内 CAS 冷却回滚及 OneBot 正常关机降噪 | v9（不变） | `docs/archive/v0.7.4.1_desktop_sleep_resilience_plan.md` / `docs/release/v0.7.4.1_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -114,6 +115,7 @@ flowchart LR
 | **v0.7.2** | ✅ | 内核四段认知管线定型（`PerceptionFrame` / `CognitionSnapshot` / 纯函数 `ExpressionPlanner` / 双道公域门禁）+ 适配器窄接口与组合根 + 8 能力模型无关 `ProviderRouter` + 清理废弃 D2（详见 [docs/archive/v0.7.2_provider_failover_plan.md](archive/v0.7.2_provider_failover_plan.md) 与 [docs/release/v0.7.2_release_report.md](release/v0.7.2_release_report.md)） | 不变（v9） |
 | **v0.7.3** | ✅ | 活体记忆完整闭环（纯规则生产、四源上下文减法、主人私聊零 SQL 审批、6 类资产墓碑删除传播，解耦 `/总结`；详见 [docs/archive/v0.7.3_context_reduction_memory_plan.md](archive/v0.7.3_context_reduction_memory_plan.md) 与 [docs/release/v0.7.3_release_report.md](release/v0.7.3_release_report.md)） | 不变（v9） |
 | **v0.7.4** | ✅ | 本地轻量感知两件套可选插件（模型无关通用 `embedding` / `ocr` 槽位与受控 ONNX 运行时，当前权重 `bge-base-zh-v1.5-int8` + `rapidocr-ppocrv6-small-onnx`；详见 [docs/archive/v0.7.4_local_perception_plugins_plan.md](archive/v0.7.4_local_perception_plugins_plan.md) 与 [docs/release/v0.7.4_release_report.md](release/v0.7.4_release_report.md)） | 不变（v9） |
+| **v0.7.4.1** | ✅ | 桌面常态关机与休眠韧性补丁（统一 `SleepEpisode` / 45s `WakeProbe` / 2 态 Readiness Gate / 结构化失败出口与发送三态 / LLM 超时与脱敏根因 / OneBot 降噪；详见 [docs/archive/v0.7.4.1_desktop_sleep_resilience_plan.md](archive/v0.7.4.1_desktop_sleep_resilience_plan.md) 与 [docs/release/v0.7.4.1_release_report.md](release/v0.7.4.1_release_report.md)） | 不变（v9） |
 | **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
 | **v0.7.6** | 📋 | **Reverie（心澜）**：泛化预期引擎（EMA 基线 + 有界预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊，`Anima` 纪元收官） | 不变（v10） |
 | **v0.8.0** | 📋 | **Echo（映心）**：独立 `Desktop/` 生命载体 + 标准感官/插件边界（G4）+ 桌面看屏报错/看番字幕感知 + 预留重型多模态槽位 + 快通路 SN/轻量 ToM 雏形 + 按需运行时治理 | 视需要 |
@@ -278,7 +280,7 @@ flowchart LR
 | — | v0.9.0 | 不新增 schema，冻结核心契约 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |
 
-v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4、v0.7.6 均不改 schema（v0.7.6 复用 v0.7.1 `scheduler_state_store` 按 key 存窄 JSON）。
+v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4、v0.7.4.1、v0.7.6 均不改 schema（v0.7.4.1 与 v0.7.6 复用 v0.7.1 `scheduler_state_store` 按 key 存窄 JSON）。
 
 ---
 

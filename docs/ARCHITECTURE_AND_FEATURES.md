@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.4 基线 / v0.7.4.1 待签收）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.4.1 基线）
 
-> **统计基线**：`v0.7.4` 已正式发布 + `v0.7.4.1` 桌面常态关机与休眠韧性补丁已收口待签收（主库 schema 严格维持 **`v9` 不变**，复用 `scheduler_runtime_state` 窄 JSON 表；**802 项**离线单测全通过，全仓 `mypy src` **135 源文件 0 错误**）
+> **统计基线**：`v0.7.4.1` 正式发布基线（桌面常态关机与休眠韧性补丁已发布；主库 schema 严格维持 **`v9` 不变**，复用 `scheduler_runtime_state` 窄 JSON 表；**802 项**离线单测全通过，全仓 `mypy src` **135 源文件 0 错误**）
 >
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
@@ -86,7 +86,7 @@ flowchart TB
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.4 已发布）
+## 三、当前全部功能全景汇报（截至 v0.7.4.1 已发布）
 
 ### 1. 核心大脑、四段认知管线、四源上下文减法与组合根解耦
 - **四段单向认知管线（`core/cognition/` + `core/reply_pipeline.py`）**：`ReplyPipeline.flush_burst()` 固定按「① 感知（产出深层只读 `PerceptionFrame`，冻结 `PreparedImage`、`MappingProxyType` 包装 `sensor_signals`、只读包装 `ScopedMemoryContext` 且公域物理强制空）→ ② 认知演化（产出不可变 `CognitionSnapshot`，公域前置短路，私域执行四源上下文减法）→ ③ 表达规划（无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`，不持有任何可变服务/DB/LLM，并对 `dynamic_tail_cue` 施加 `MAX_DYNAMIC_TAIL_CHARS = 2048` 句/换行边界硬裁剪，未超限字节零变化）→ ④ 模型与执行（执行期二次公域门禁 Gate 2 + `ProviderRouter` + 工具回合 + 私域实际注入后 `record_deep_memory_recall()` + `PublishGate` + 发送落库）」单向推进。
@@ -127,7 +127,7 @@ flowchart TB
 ### 5. 主动陪伴、运行态解耦与后台长期学习
 - **`RuntimeContext` 协作者运行态收口与跨重启连续性**：`core/runtime_context.py` 集中承载四大协作者可变运行态，将 `learning_scheduler` / `reply_pipeline` / `trigger_policy` / `brain_dispatch` 对 `BotBrain` 私有运行态字段的白盒直取从 46 处清零至 0 处；启动时经 `scheduler_state_store` 按 `scheduler:proactive` / `scheduler:bili_browse` 恢复墙钟节奏（墙钟倒退钳制为零经过时间，保持 `TaskSchedule.due()` 纯 monotonic 语义），成功/失败/空结果边界单 key 原子写回。
 - **主动日常分享（`LifecycleScheduler`）**：7 项 0 Token 本地硬门禁 + 代码层 `hook_quality == "strong"` 二次复核 + 被忽略指数退避 + `watched_video` 硬锁定仅推主人 QQ 私聊；已接入 `outbound_intents` 发送前原子预占与重启 `pending -> aborted` 恢复（明确发送失败记 `failed` 保留 P0-1 重试，发送后崩溃绝不重发），并跨重启恢复错误退避截止时间（`proactive_error_until_ts`）。
-- **桌面常态关机与休眠韧性（`v0.7.4.1` 待签收）**：
+- **桌面常态关机与休眠韧性（`v0.7.4.1` 已发布）**：
   - **统一离线事实与独立 45s `WakeProbe`（`core/lifecycle_wake.py`）**：统一以不可变 `SleepEpisode(start_ts, end_ts, cause="os_sleep"|"shutdown", detection_source=...)` 封装跨关机重启（严格先读 `scheduler:lifecycle_heartbeat` 旧心跳 → 判定 → 追赶 → 最后写回）与进程内短/长休眠（45s 独立探针，双信号 `clock_drift` 优先 + `probe_gap` 兜底 Windows 1h 午休与过夜休眠）；离线追赶同步执行 `StateEngine.advance_time()` 15 分钟分段精力恢复、本地休眠巩固，并在离线 ≥30 分钟时通过 `CognitionSnapshot.wake_hint` → `ExpressionPlanner` 向非公域私聊动态尾部提供一次性短 TTL（25 分钟）苏醒时长线索（固定前缀零污染、公域零注入，仅 `SendStatus.SENT` 核销）。
   - **2 态 Readiness Gate 与未外发任务取消**：`LifecycleRuntimeState` 以平台无关 `local_ready` + `is_platform_ready(platform, now_mono, debounce=20s)` 隔离平台外发任务（如主动分享）与无平台依赖后台任务（仅受 `local_ready` + 30s 唤醒短防抖约束，单平台断线绝不阻塞无关任务）；唤醒递增 `wake_generation` 仅取消尚在 `track_pre_dispatch_task()` 内的未外发 LLM/只读任务（自动释放 `TokenBudget` 并经无状态 `should_notify_error` 谓词抑制过时告警），物理保护已进入发包阶段的 `send_*_with_outcome` 与 `outbound_intents`。
   - **结构化失败出口、发送三态与可观测性收口**：`ChatReplyResult(failed, error_fallback_text)` 将 LLM 失败从正常 `text` 物理分离，兜底提示走纯瞬态外发绕过记忆/情绪/拆泡/表情包/计数/冷却；发送统一区分 `SENT` / `FAILED` / `UNCONFIRMED`（`FAILED`/`UNCONFIRMED` 不写 `assistant` 历史且 `UNCONFIRMED` 严禁自动重发）；对话 `60s` / 后台 `90s` 请求级超时、未匹配异常归类 `unknown_error`、`LLMErrorReporter` 对 `ProviderError` 仅落盘脱敏 cause 安全三元组并支持锁内 CAS 并发安全冷却回滚；`OneBotClient` 正常关机降级 `INFO`、迟到 echo 脱敏输出、`NapCatQQGateway` 最大退避默认 `15.0s`（可配）。
@@ -177,5 +177,5 @@ flowchart TB
 1. **长跑底座与运行态解耦已发布（v0.7.1，schema v9）**：独立日历日 Token 预算、`RuntimeContext` 与跨重启调度恢复、只读 `tools/doctor.py`、B 站 429 分类告警及统一 `path_policy` 已完成归档与发布留证。
 2. **内核四段认知管线与模型无关 Provider 组合层已发布（v0.7.2，schema 维持 v9）**：已落地 `core/cognition/` 四段不可变认知插槽与双道公域门禁、`core/protocol.py` 适配器窄接口、`core/wiring.py` 组合根、`core/llm_providers/router.py` 8 能力矩阵与显式主备故障切换、单 claim 预算语义，并彻底清理废弃 D2（留证见 [v0.7.2_release_report.md](release/v0.7.2_release_report.md)）。
 3. **活体记忆闭环与跨来源上下文减法已发布（v0.7.3，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）。
-4. **本地轻量感知两件套可选插件已发布（v0.7.4，schema 维持 v9）**：已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-small-zh` INT8 Embedding、`RapidOCR` PP-OCRv4 Mobile INT8（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（归档施工书见 [v0.7.4_local_perception_plugins_plan.md](archive/v0.7.4_local_perception_plugins_plan.md)，留证见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)）；后续 v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
+4. **本地轻量感知两件套可选插件与桌面休眠韧性补丁已发布（v0.7.4 / v0.7.4.1，schema 维持 v9）**：`v0.7.4` 已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-small-zh` INT8 Embedding、`RapidOCR` PP-OCRv4 Mobile INT8（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（归档施工书见 [v0.7.4_local_perception_plugins_plan.md](archive/v0.7.4_local_perception_plugins_plan.md)，留证见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)）；`v0.7.4.1` 已前置落地 `core/lifecycle_wake.py`（`SleepEpisode` / 45s `WakeProbe` / `scheduler:lifecycle_heartbeat` / 平台无关 2 态 Readiness Gate / 未外发取消）、结构化失败出口、发送三态、LLM 请求级超时与脱敏 cause 三元组及 OneBot 正常关机降噪（归档施工书见 [v0.7.4.1_desktop_sleep_resilience_plan.md](archive/v0.7.4.1_desktop_sleep_resilience_plan.md)，留证见 [v0.7.4.1_release_report.md](release/v0.7.4.1_release_report.md)）；后续 v0.7.5 落地 8 维拟真情绪味道层与工具能力门禁，v0.7.6 在主人私聊补齐泛化预期引擎与 0-Token DMN 默认模式网（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 5. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩（直接复用 `v0.7.4` 冻结的 `CropRegion` / `recognize_region()` 与 `similarity.py`）；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。

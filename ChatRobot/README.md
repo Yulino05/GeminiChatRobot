@@ -1,8 +1,8 @@
 # MUAI · 暮暮（机器人本体）
 
-> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.7.4 · schema v9**）
+> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.7.4.1 · schema v9**）
 
-[![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
+[![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B(%3F%3A%5C.%5B0-9%5D%2B)%3F)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./pyproject.toml)
 
 基于 **Python 3.13+**、内核四段单向认知管线（`core/cognition/`）与供应商无关 `ProviderRouter`（默认 **Google Gemini `google-genai 3.x`**，支持显式 `LLM_FALLBACK_PROVIDER` 切至 **OpenAI-compatible** 兼容端点）构建的轻量级跨平台陪伴机器人。内置 **NapCatQQ OneBot v11** 与 **B 站评论区外设**，主打「自然活人感、双尺度情绪与作息节律、结构性隐私隔离与双道公域门禁、低 Token 成本长跑与本地无黑框常驻运维」。
@@ -54,10 +54,10 @@ ChatRobot/
 ├── runtime/                    # 运行锁、凭证、共享向量库、遥测/数据集（默认关闭）
 ├── logs/                       # 三分流按天轮转日志（bot.log / error.log / http.log / llm_errors.log）
 ├── tools/                      # 常驻运维（muai_supervisor / alpha_panel / muai_ctl / muai_mcp_bridge）、doctor 自检与开发工具
-├── tests/                      # 模块化离线测试套件（752 项，100% 离线，支持 unittest / pytest）
+├── tests/                      # 模块化离线测试套件（802 项，100% 离线，支持 unittest / pytest）
 └── src/                        # 四层单向解耦源码
     ├── main.py                 # 入口：三分流日志 + 单实例锁 + --control-stdio + 组合根装配启动
-    ├── core/                   # 【大脑】brain / wiring / protocol(AdapterHostPort) / cognition(四段认知插槽) / perception(可选本地 ONNX 两件套) / runtime_context / token_budget / doctor / path_policy / reply_pipeline / persona / memory(v9) / simulation / llm_providers(router + 8能力协议) / commands / knowledge
+    ├── core/                   # 【大脑】brain / wiring / protocol(AdapterHostPort + 三态发送) / cognition(四段认知插槽) / lifecycle_wake(SleepEpisode + WakeProbe + 2态就绪门) / perception(可选本地 ONNX 两件套) / runtime_context / token_budget / doctor / path_policy / reply_pipeline / persona / memory(v9) / simulation / llm_providers(router + 8能力协议) / commands / knowledge
     ├── integrations/           # 【协议层】common 凭证与只读执行器 / onebot_v11 / napcat / bilibili（零 core/adapters 依赖）
     ├── adapters/               # 【外设层】common 通用护栏 / qq / bilibili（零 core.brain 导入）
     ├── skills/                 # 【技能层】star_citizen_guide / video_watcher
