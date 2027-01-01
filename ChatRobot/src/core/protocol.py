@@ -84,6 +84,32 @@ class ExecutionResult[T]:
         return self.ok
 
 
+class SendStatus(StrEnum):
+    """底层消息发送三态结果（仅 SENT 允许写 assistant 记忆；UNCONFIRMED 严禁重发）。"""
+
+    SENT = "sent"
+    FAILED = "failed"
+    UNCONFIRMED = "unconfirmed"
+
+
+@dataclass(frozen=True)
+class SendOutcome:
+    """跨平台不可变发送三态结果快照。"""
+
+    status: SendStatus
+    message_id: ExternalMessageId | None = None
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "status", SendStatus(self.status))
+        object.__setattr__(self, "message_id", normalize_external_message_id(self.message_id))
+        object.__setattr__(self, "reason", str(self.reason or "").strip())
+
+    @property
+    def sent(self) -> bool:
+        return self.status is SendStatus.SENT
+
+
 @dataclass(frozen=True)
 class PublishDecision:
     """回复发布门禁的确定性决策。"""
@@ -413,6 +439,44 @@ class PlatformAdapter(ChannelAdapter):
         at_user_ids: Sequence[UserId] = (),
     ) -> ExternalMessageId | None:
         raise NotImplementedError
+
+    async def send_text_with_outcome(
+        self,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> SendOutcome:
+        """兼容默认三态文本发送包装：委托 `send_text()` 并将非空 message_id 映射为 SENT。"""
+        message_id = await self.send_text(
+            target_id=target_id,
+            text=text,
+            is_private=is_private,
+            reply_message_id=reply_message_id,
+        )
+        if message_id is not None:
+            return SendOutcome(status=SendStatus.SENT, message_id=message_id)
+        return SendOutcome(status=SendStatus.FAILED, reason="send_text_returned_none")
+
+    async def send_image_with_outcome(
+        self,
+        *,
+        target_id: str,
+        image_path: Path,
+        is_private: bool,
+        at_user_ids: Sequence[UserId] = (),
+    ) -> SendOutcome:
+        """兼容默认三态图片发送包装：委托 `send_image()` 并将非空 message_id 映射为 SENT。"""
+        message_id = await self.send_image(
+            target_id=target_id,
+            image_path=image_path,
+            is_private=is_private,
+            at_user_ids=at_user_ids,
+        )
+        if message_id is not None:
+            return SendOutcome(status=SendStatus.SENT, message_id=message_id)
+        return SendOutcome(status=SendStatus.FAILED, reason="send_image_returned_none")
 
     async def fetch_quoted_message(
         self,

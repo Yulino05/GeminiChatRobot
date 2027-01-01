@@ -24,6 +24,7 @@ class QQAdapterFactory(Protocol):
         *,
         impl: QQAdapterImpl,
         version_label_getter: Callable[[], str] | None = None,
+        on_connection_change: Callable[[str, bool], None] | None = None,
     ) -> ChannelAdapter: ...
 
 
@@ -35,6 +36,7 @@ class _DefaultQQAdapterFactory:
         *,
         impl: QQAdapterImpl,
         version_label_getter: Callable[[], str] | None = None,
+        on_connection_change: Callable[[str, bool], None] | None = None,
     ) -> ChannelAdapter:
         del impl
         gateway = NapCatQQGateway(
@@ -46,6 +48,7 @@ class _DefaultQQAdapterFactory:
             brain,
             gateway,
             version_label_getter=version_label_getter,
+            on_connection_change=on_connection_change,
         )
 
 
@@ -55,6 +58,7 @@ def build_qq_adapter(
     *,
     impl: QQAdapterImpl | None = None,
     version_label_getter: Callable[[], str] | None = None,
+    on_connection_change: Callable[[str, bool], None] | None = None,
 ) -> ChannelAdapter:
     """Build the configured QQ implementation through the single factory boundary."""
 
@@ -66,4 +70,5 @@ def build_qq_adapter(
         brain,
         impl="modular",
         version_label_getter=version_label_getter,
+        on_connection_change=on_connection_change,
     )

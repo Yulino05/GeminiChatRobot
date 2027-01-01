@@ -69,6 +69,7 @@ class CognitionSnapshot:
     is_question_mode: bool = False
     allow_pass: bool = False
     allow_tools: bool = False
+    wake_hint: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.skill_min_output_tokens, bool):
@@ -105,6 +106,11 @@ class CognitionSnapshot:
         object.__setattr__(self, "is_question_mode", bool(self.is_question_mode))
         object.__setattr__(self, "allow_pass", bool(self.allow_pass))
         object.__setattr__(self, "allow_tools", bool(self.allow_tools))
+        object.__setattr__(
+            self,
+            "wake_hint",
+            " ".join(str(self.wake_hint or "").split()).strip(),
+        )
 
 
 @dataclass(frozen=True)
@@ -324,6 +330,8 @@ def compose_dynamic_tail_cue(
     anti_repeat_hint: str = "",
     lore_context: str = "",
     living_memory_tail: str = "",
+    wake_hint: str = "",
+    is_private: bool = False,
     is_public_channel: bool = False,
     max_chars: int = MAX_DYNAMIC_TAIL_CHARS,
 ) -> str:
@@ -331,9 +339,10 @@ def compose_dynamic_tail_cue(
 
     拼接顺序严格锁定为：
     1. `rendered_base_tail`
-    2. `anti_repeat_hint`
-    3. `lore_context`（公域置空）
-    4. `living_memory_tail`（公域置空）
+    2. 一次性苏醒体感 `wake_hint`（仅非公域私聊 `is_private and not is_public_channel` 生效）
+    3. `anti_repeat_hint`
+    4. `lore_context`（公域置空）
+    5. `living_memory_tail`（公域置空）
     跳过空串后以单个 `"\\n"` 连接，绝不追加 `affect_cue` 或 `inner_thought_hint`。
 
     当总长度不超过 `max_chars`（默认 `MAX_DYNAMIC_TAIL_CHARS = 2048`）时输出与原拼接字节级完全一致；
@@ -343,42 +352,59 @@ def compose_dynamic_tail_cue(
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
         raise ValueError("max_chars 必须为正整数")
 
+    cleaned_wake = " ".join(str(wake_hint or "").split()).strip()
+    eff_wake = (
+        (cleaned_wake if cleaned_wake.startswith("[") else f"[苏醒体感] {cleaned_wake}")
+        if (cleaned_wake and is_private and not is_public_channel)
+        else ""
+    )
     eff_base = rendered_base_tail
     eff_anti = anti_repeat_hint
     eff_lore = "" if is_public_channel else lore_context
     eff_living = "" if is_public_channel else living_memory_tail
 
-    raw = _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
+    raw = _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
     if len(raw) <= max_chars:
         return raw
 
     # 1. 优先裁剪/丢弃最低优先级 lore_context
     if eff_lore:
-        other_without_lore = _join_nonempty(eff_base, eff_anti, eff_living)
+        other_without_lore = _join_nonempty(eff_base, eff_wake, eff_anti, eff_living)
         lore_budget = max_chars - len(other_without_lore) - (1 if other_without_lore else 0)
         eff_lore = _trim_from_tail_on_boundary(eff_lore, lore_budget)
-        candidate = _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
+        candidate = _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
         if len(candidate) <= max_chars:
             return candidate
 
     # 2. 其次从尾部裁剪/丢弃 living_memory_tail
     if eff_living:
-        other_without_living = _join_nonempty(eff_base, eff_anti)
+        other_without_living = _join_nonempty(eff_base, eff_wake, eff_anti)
         living_budget = max_chars - len(other_without_living) - (1 if other_without_living else 0)
         eff_living = _trim_from_tail_on_boundary(eff_living, living_budget)
-        candidate = _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
+        candidate = _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
         if len(candidate) <= max_chars:
             return candidate
 
     # 3. 最后裁剪 rendered_base_tail 中的较早行/较早句
-    base_budget = max_chars - len(eff_anti) - (1 if eff_anti else 0)
+    tail_reserved = _join_nonempty(eff_wake, eff_anti)
+    base_budget = max_chars - len(tail_reserved) - (1 if tail_reserved else 0)
     if base_budget <= 0:
         eff_base = ""
-        eff_anti = _trim_from_tail_on_boundary(eff_anti, max_chars)
+        if eff_wake and eff_anti:
+            wake_budget = max_chars - len(eff_anti) - 1
+            if wake_budget <= 0:
+                eff_wake = ""
+                eff_anti = _trim_from_tail_on_boundary(eff_anti, max_chars)
+            else:
+                eff_wake = _trim_from_tail_on_boundary(eff_wake, wake_budget)
+        elif eff_wake:
+            eff_wake = _trim_from_tail_on_boundary(eff_wake, max_chars)
+        else:
+            eff_anti = _trim_from_tail_on_boundary(eff_anti, max_chars)
     else:
         eff_base = _trim_older_lines_on_boundary(eff_base, base_budget)
 
-    return _join_nonempty(eff_base, eff_anti, eff_lore, eff_living)
+    return _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
 
 
 def _compose_effective_skill_guidance(
@@ -422,6 +448,8 @@ def plan_expression(
         anti_repeat_hint=anti_repeat_hint,
         lore_context=cognition.lore_context,
         living_memory_tail=living_memory_tail,
+        wake_hint=cognition.wake_hint,
+        is_private=frame.is_private,
         is_public_channel=is_public,
     )
 

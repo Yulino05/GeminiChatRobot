@@ -540,8 +540,46 @@ class StateEngine:
                 100.0,
             )
 
-            # 精力恢复：休眠时段快速恢复（+18/h），白天距上次实际互动静默 >= 5 分钟缓慢恢复（+5/h，上限 90；饿扁了轻微压低至 75）
-            if _state_math.is_in_sleep_hours(hour, self.knobs.sleep_hours):
+            # 精力恢复：跨度 > 15 分钟且未显式指定 local_hour 时按 15 分钟分段积分（上限 72h），
+            # 覆盖跨夜休眠与白天静默混合时段；显式传 local_hour 保持单点兼容路径不变。
+            if step_sec > 900.0 and local_hour is None:
+                capped_sec = min(int(now_ts - anchor_ts), 72 * 3600)
+                slice_sec = 900
+                cur = int(anchor_ts)
+                end = cur + capped_sec
+                daytime_cap = (
+                    75.0
+                    if (self.enable_satiety and state.satiety < _state_math.SATIETY_HUNGRY_THRESHOLD)
+                    else 90.0
+                )
+                while cur < end and state.energy < 100.0:
+                    step = min(slice_sec, end - cur)
+                    mid = cur + step // 2
+                    slice_hour = datetime.fromtimestamp(mid).hour
+                    slice_hours = step / 3600.0
+                    if _state_math.is_in_sleep_hours(slice_hour, self.knobs.sleep_hours):
+                        state.energy = _state_math._clamp(
+                            state.energy + slice_hours * 18.0 * self.knobs.energy_recover_rate,
+                            0.0,
+                            100.0,
+                        )
+                    else:
+                        slice_idle_sec = (
+                            float((cur + step) - state.last_active_ts)
+                            if state.last_active_ts > 0
+                            else float(step)
+                        )
+                        if slice_idle_sec >= 300.0 and state.energy < daytime_cap:
+                            state.energy = _state_math._clamp(
+                                min(
+                                    daytime_cap,
+                                    state.energy + slice_hours * 5.0 * self.knobs.energy_recover_rate,
+                                ),
+                                0.0,
+                                100.0,
+                            )
+                    cur += step
+            elif _state_math.is_in_sleep_hours(hour, self.knobs.sleep_hours):
                 state.energy = _state_math._clamp(
                     state.energy + step_hours * 18.0 * self.knobs.energy_recover_rate,
                     0.0,

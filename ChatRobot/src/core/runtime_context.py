@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.brain_runtime import BrainRuntime
 from core.identifiers import SessionId, UserId
+from core.lifecycle_wake import LifecycleRuntimeState
 from core.protocol import ChannelAdapter
 
 if TYPE_CHECKING:
@@ -182,6 +183,8 @@ class RuntimeContext:
 
     # 组合无平台底层运行时（事件去重缓存、会话锁、后台任务、发送消息 ID、proactive_schedule）
     runtime: BrainRuntime = field(default_factory=BrainRuntime)
+    # 组合平台无关生命周期运行态（2 态就绪门控、唤醒代次、未外发取消表与一次性苏醒体感）
+    lifecycle: LifecycleRuntimeState = field(default_factory=LifecycleRuntimeState)
 
     # 持久化调度运行态子对象（仅此两部分经 scheduler_state_repo 落盘）
     bili_browse: BiliBrowseRuntimeState = field(default_factory=BiliBrowseRuntimeState)
@@ -358,9 +361,15 @@ class RuntimeContext:
         learned_videos = getattr(host, "_learned_video_refs", None)
         memory = getattr(host, "memory", None)
         scheduler_repo = getattr(memory, "scheduler_state", None)
+        existing_lifecycle = getattr(host, "lifecycle", None)
 
         return cls(
             runtime=runtime,
+            lifecycle=(
+                existing_lifecycle
+                if isinstance(existing_lifecycle, LifecycleRuntimeState)
+                else LifecycleRuntimeState()
+            ),
             bili_browse=_LegacyHostBiliBrowseState(host),
             scheduler_state_repo=scheduler_repo,
             adapters=adapters if isinstance(adapters, dict) else {},

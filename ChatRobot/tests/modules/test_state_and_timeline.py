@@ -6,6 +6,7 @@ import random
 import re
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from core.config import DIALOGUE_CUE_TEMPLATE_PATH
@@ -508,6 +509,84 @@ class TestStateAndTimeline(unittest.TestCase):
                 clamped_low = engine.get_state()
                 self.assertAlmostEqual(clamped_low.mood_fast, -20.0)
                 self.assertAlmostEqual(clamped_low.mood_slow, 0.0)
+            finally:
+                store.close()
+
+    def test_advance_time_sliced_overnight_energy_recovery_and_daytime_caps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, engine = self._make_engine(td)
+            try:
+                # 1) 跨夜关机（23:00 -> 次日 09:00，未显式传 local_hour）：
+                # 即使醒来时刻 09:00 不在 sleep_hours，分段积分仍计入夜间休眠段并恢复至 100.0
+                sleep_start = int(datetime(2026, 6, 1, 23, 0, 0).timestamp())
+                wake_morning = int(datetime(2026, 6, 2, 9, 0, 0).timestamp())
+                st = engine.get_state()
+                st.energy = 20.0
+                st.satiety = 80.0
+                st.satiety_updated_at = sleep_start
+                st.last_active_ts = sleep_start
+                st.updated_at = sleep_start
+                engine.save_state(st)
+
+                morning_state = engine.advance_time(
+                    wake_morning,
+                    persist=True,
+                    update_last_active=False,
+                )
+                self.assertAlmostEqual(morning_state.energy, 100.0)
+
+                # 2) 纯白天静默长跨度（10:00 -> 20:00，非饥饿）：受白天上限 90.0 约束
+                day_start = int(datetime(2026, 6, 2, 10, 0, 0).timestamp())
+                day_end = int(datetime(2026, 6, 2, 20, 0, 0).timestamp())
+                st2 = engine.get_state()
+                st2.energy = 55.0
+                st2.satiety = 95.0
+                st2.satiety_updated_at = day_start
+                st2.last_active_ts = day_start
+                st2.updated_at = day_start
+                engine.save_state(st2)
+
+                day_non_hungry = engine.advance_time(
+                    day_end,
+                    persist=True,
+                    update_last_active=False,
+                )
+                self.assertAlmostEqual(day_non_hungry.energy, 90.0)
+
+                # 3) 纯白天静默长跨度（饥饿状态）：受饥饿白天上限 75.0 约束
+                st3 = engine.get_state()
+                st3.energy = 40.0
+                st3.satiety = 10.0
+                st3.satiety_updated_at = day_start
+                st3.last_active_ts = day_start
+                st3.updated_at = day_start
+                engine.save_state(st3)
+
+                day_hungry = engine.advance_time(
+                    day_end,
+                    persist=True,
+                    update_last_active=False,
+                )
+                self.assertAlmostEqual(day_hungry.energy, 75.0)
+
+                # 4) 显式传入 local_hour=15 保持旧单点兼容行为（不走跨夜分段积分）
+                st4 = engine.get_state()
+                st4.energy = 20.0
+                st4.satiety = 90.0
+                st4.satiety_updated_at = sleep_start
+                st4.last_active_ts = sleep_start
+                st4.updated_at = sleep_start
+                engine.save_state(st4)
+
+                explicit_hour_state = engine.advance_time(
+                    wake_morning,
+                    local_hour=15,
+                    persist=True,
+                    update_last_active=False,
+                )
+                # 10h * 5/h * rate <= 90.0，绝不因跨夜而直达 100.0
+                self.assertLessEqual(explicit_hour_state.energy, 90.0)
+                self.assertGreater(explicit_hour_state.energy, 20.0)
             finally:
                 store.close()
 

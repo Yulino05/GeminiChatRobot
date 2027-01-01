@@ -4,6 +4,7 @@ import asyncio
 import base64
 import tempfile
 import unittest
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,14 +12,25 @@ from adapters.qq.adapter import QQAdapter
 from adapters.qq.factory import build_qq_adapter
 from core.config import Settings
 from core.identifiers import make_user_id
+from core.lifecycle_wake import LifecycleRuntimeState
 from core.protocol import (
     AdapterHostPort,
     AdapterRegistryPort,
     ChannelAdapter,
     IncomingMessage,
     MessageIngressPort,
+    SendOutcome,
+    SendStatus,
 )
-from integrations.onebot_v11.protocols import OneBotEvent, OneBotMessage
+from integrations.napcat.gateway import NapCatQQGateway
+from integrations.onebot_v11.protocols import (
+    OneBotEvent,
+    OneBotMessage,
+    OneBotMessageId,
+    OneBotMessageIdInput,
+    OneBotSendOutcome,
+    OneBotSendStatus,
+)
 
 
 class _Brain:
@@ -66,24 +78,28 @@ class _Gateway:
         self,
         *,
         target_id: str,
-        message: list[dict[str, Any]],
+        message: Sequence[Mapping[str, Any]],
         is_private: bool,
-        reply_message_id: str | None = None,
-    ) -> str:
+        reply_message_id: OneBotMessageIdInput = None,
+    ) -> OneBotMessageId | None:
         self.sent.append(
             {
                 "target_id": target_id,
-                "message": message,
+                "message": list(message),
                 "is_private": is_private,
                 "reply_message_id": reply_message_id,
             }
         )
         return "9001"
 
-    async def fetch_message(self, message_id: str) -> OneBotMessage | None:
-        self.fetched.append(message_id)
+    async def fetch_message(
+        self,
+        message_id: OneBotMessageIdInput,
+    ) -> OneBotMessage | None:
+        normalized = str(message_id) if message_id is not None else ""
+        self.fetched.append(normalized)
         return OneBotMessage(
-            message_id=message_id,
+            message_id=normalized,
             message_segments=({"type": "text", "data": {"text": "被引用的内容"}},),
             sender_nickname="昵称",
             sender_card="群名片",
@@ -329,4 +345,257 @@ class TestQQAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(factory_host.adapters, [built])
         assert isinstance(built, QQAdapter)
         self.assertEqual(built._get_version_label(), "v0.7.2-factory-label")
+        self.assertIsInstance(built.gateway, NapCatQQGateway)
+        assert isinstance(built.gateway, NapCatQQGateway)
         self.assertEqual(built.gateway.reconnect_max_backoff_seconds, 12.0)
+
+    async def test_send_text_and_image_with_outcome_maps_three_states_and_legacy_fallback(
+        self,
+    ) -> None:
+        class _ThreeStateGateway(_Gateway):
+            def __init__(self) -> None:
+                super().__init__()
+                self.outcomes: list[OneBotSendOutcome] = []
+
+            async def send_message_with_outcome(
+                self,
+                *,
+                target_id: str,
+                message: Sequence[Mapping[str, Any]],
+                is_private: bool,
+                reply_message_id: OneBotMessageIdInput = None,
+            ) -> OneBotSendOutcome:
+                self.sent.append(
+                    {
+                        "target_id": target_id,
+                        "message": list(message),
+                        "is_private": is_private,
+                        "reply_message_id": reply_message_id,
+                    }
+                )
+                return self.outcomes.pop(0)
+
+        gateway = _ThreeStateGateway()
+        gateway.outcomes = [
+            OneBotSendOutcome(status=OneBotSendStatus.SENT, message_id="9001"),
+            OneBotSendOutcome(status=OneBotSendStatus.SENT, message_id=None),
+            OneBotSendOutcome(
+                status=OneBotSendStatus.FAILED,
+                message_id=None,
+                reason="status='failed',retcode=1400",
+            ),
+            OneBotSendOutcome(
+                status=OneBotSendStatus.UNCONFIRMED,
+                message_id=None,
+                reason="timeout",
+            ),
+            OneBotSendOutcome(status=OneBotSendStatus.SENT, message_id=None),
+            OneBotSendOutcome(
+                status=OneBotSendStatus.UNCONFIRMED,
+                message_id=None,
+                reason="timeout",
+            ),
+            OneBotSendOutcome(status=OneBotSendStatus.SENT, message_id="9002"),
+            OneBotSendOutcome(status=OneBotSendStatus.UNCONFIRMED, reason="timeout"),
+        ]
+        adapter = QQAdapter(_settings(), _Brain(), gateway)
+
+        self.assertEqual(
+            await adapter.send_text_with_outcome(
+                target_id="qq:dm:20001", text="hi", is_private=True
+            ),
+            SendOutcome(status=SendStatus.SENT, message_id="9001", reason=""),
+        )
+        self.assertEqual(
+            await adapter.send_text_with_outcome(
+                target_id="qq:dm:20001", text="ok-no-id", is_private=True
+            ),
+            SendOutcome(status=SendStatus.SENT, message_id=None, reason=""),
+        )
+        self.assertEqual(
+            await adapter.send_text_with_outcome(
+                target_id="qq:dm:20001", text="fail", is_private=True
+            ),
+            SendOutcome(
+                status=SendStatus.FAILED,
+                message_id=None,
+                reason="status='failed',retcode=1400",
+            ),
+        )
+        self.assertEqual(
+            await adapter.send_text_with_outcome(
+                target_id="qq:dm:20001", text="timeout", is_private=True
+            ),
+            SendOutcome(status=SendStatus.UNCONFIRMED, message_id=None, reason="timeout"),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            image = Path(td) / "img.bin"
+            image.write_bytes(b"img-bytes")
+            self.assertEqual(
+                await adapter.send_image_with_outcome(
+                    target_id="qq:group:100001",
+                    image_path=image,
+                    is_private=False,
+                ),
+                SendOutcome(status=SendStatus.SENT, message_id=None, reason=""),
+            )
+            self.assertEqual(
+                await adapter.send_image_with_outcome(
+                    target_id="qq:group:100001",
+                    image_path=image,
+                    is_private=False,
+                ),
+                SendOutcome(status=SendStatus.UNCONFIRMED, message_id=None, reason="timeout"),
+            )
+            missing_outcome = await adapter.send_image_with_outcome(
+                target_id="qq:group:100001",
+                image_path=Path(td) / "does-not-exist.bin",
+                is_private=False,
+            )
+            self.assertEqual(missing_outcome.status, SendStatus.FAILED)
+            self.assertIsNone(missing_outcome.message_id)
+
+        # Legacy send_text stays backward-compatible
+        self.assertEqual(
+            await adapter.send_text(target_id="qq:dm:20001", text="legacy-ok", is_private=True),
+            "9002",
+        )
+        self.assertIsNone(
+            await adapter.send_text(
+                target_id="qq:dm:20001", text="legacy-unconfirmed", is_private=True
+            )
+        )
+
+        # Fallback for legacy gateways without send_message_with_outcome
+        class _NoneLegacyGateway(_Gateway):
+            async def send_message(
+                self,
+                *,
+                target_id: str,
+                message: Sequence[Mapping[str, Any]],
+                is_private: bool,
+                reply_message_id: OneBotMessageIdInput = None,
+            ) -> OneBotMessageId | None:
+                del target_id, message, is_private, reply_message_id
+                return None
+
+        legacy_ok = QQAdapter(_settings(), _Brain(), _Gateway())
+        self.assertEqual(
+            await legacy_ok.send_text_with_outcome(
+                target_id="qq:group:100001", text="legacy", is_private=False
+            ),
+            SendOutcome(status=SendStatus.SENT, message_id="9001", reason=""),
+        )
+        legacy_none = QQAdapter(_settings(), _Brain(), _NoneLegacyGateway())
+        self.assertEqual(
+            await legacy_none.send_text_with_outcome(
+                target_id="qq:group:100001", text="legacy-none", is_private=False
+            ),
+            SendOutcome(
+                status=SendStatus.FAILED,
+                message_id=None,
+                reason="gateway_send_returned_none",
+            ),
+        )
+
+    async def test_connection_change_callback_through_adapter_and_factory(self) -> None:
+        class _CallbackGateway(_Gateway):
+            def __init__(self) -> None:
+                super().__init__()
+                self.cb: Any = None
+
+            def set_connection_change_callback(self, callback: Any) -> None:
+                self.cb = callback
+
+        events: list[tuple[str, bool]] = []
+        gateway = _CallbackGateway()
+        adapter = QQAdapter(
+            _settings(),
+            _Brain(),
+            gateway,
+            on_connection_change=lambda platform, connected: events.append((platform, connected)),
+        )
+        self.assertIsNotNone(gateway.cb)
+        gateway.cb(True)
+        # Meta lifecycle connect after gateway connect is deduplicated
+        await adapter._handle_event(
+            OneBotEvent(
+                post_type="meta_event",
+                event_type="lifecycle",
+                payload={
+                    "post_type": "meta_event",
+                    "meta_event_type": "lifecycle",
+                    "sub_type": "connect",
+                    "self_id": 99999,
+                },
+            )
+        )
+        gateway.cb(False)
+        gateway.cb(True)
+        await adapter.close()
+        await adapter.close()
+        self.assertEqual(
+            events,
+            [("qq", True), ("qq", False), ("qq", True), ("qq", False)],
+        )
+
+        # Legacy gateway without set_connection_change_callback still fires via meta_event & close
+        legacy_events: list[tuple[str, bool]] = []
+        legacy_adapter = QQAdapter(
+            _settings(),
+            _Brain(),
+            _Gateway(),
+            on_connection_change=lambda p, c: legacy_events.append((p, c)),
+        )
+        await legacy_adapter._handle_event(
+            OneBotEvent(
+                post_type="meta_event",
+                event_type="lifecycle",
+                payload={
+                    "post_type": "meta_event",
+                    "meta_event_type": "lifecycle",
+                    "sub_type": "connect",
+                    "self_id": 99999,
+                },
+            )
+        )
+        await legacy_adapter.close()
+        self.assertEqual(legacy_events, [("qq", True), ("qq", False)])
+
+        # Exception inside callback is isolated and logged
+        def _broken_cb(platform: str, connected: bool) -> None:
+            del platform, connected
+            raise RuntimeError("callback boom")
+
+        broken_gw = _CallbackGateway()
+        QQAdapter(_settings(), _Brain(), broken_gw, on_connection_change=_broken_cb)
+        with self.assertLogs("jiqimao.adapter.qq", level="WARNING") as captured:
+            broken_gw.cb(True)
+        self.assertTrue(any("QQ 连接状态回调异常" in line for line in captured.output))
+
+        # Factory forwards on_connection_change into NapCatQQGateway without expanding AdapterHostPort
+        lifecycle = LifecycleRuntimeState()
+        lifecycle.mark_local_ready()
+        factory_events: list[tuple[str, bool]] = []
+
+        def _on_conn(platform: str, connected: bool) -> None:
+            factory_events.append((platform, connected))
+            lifecycle.on_platform_connection_change(platform, connected, now_mono=100.0)
+
+        built = build_qq_adapter(
+            _settings(),
+            _Brain(),
+            on_connection_change=_on_conn,
+        )
+        self.assertIsInstance(built, QQAdapter)
+        assert isinstance(built, QQAdapter)
+        self.assertIsInstance(built.gateway, NapCatQQGateway)
+        assert isinstance(built.gateway, NapCatQQGateway)
+        built.gateway._set_connected_state(True)
+        self.assertEqual(factory_events, [("qq", True)])
+        self.assertFalse(lifecycle.is_platform_ready("qq", now_mono=119.0))
+        self.assertTrue(lifecycle.is_platform_ready("qq", now_mono=120.0))
+        await built.close()
+        self.assertEqual(factory_events, [("qq", True), ("qq", False)])
+        self.assertFalse(lifecycle.is_platform_ready("qq", now_mono=125.0))

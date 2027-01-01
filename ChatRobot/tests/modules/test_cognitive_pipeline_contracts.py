@@ -1167,6 +1167,90 @@ class TestDynamicTailCapContracts(unittest.TestCase):
         self.assertIn("[此刻体感] 正常状态", plan.dynamic_tail_cue)
         self.assertIn("喜欢热红茶", plan.dynamic_tail_cue)
 
+    def test_wake_hint_only_injects_into_private_non_public_dynamic_tail(self) -> None:
+        raw_hint = "  刚睡了约 7 小时醒来\n"
+
+        # 1) 非公域私聊：通过 CognitionSnapshot.wake_hint -> ExpressionPlanner 唯一出口注入动态尾部
+        priv_scope, priv_profile = _make_scope_and_profile(is_private=True)
+        priv_frame = PerceptionFrame(
+            scope=priv_scope,
+            channel_profile=priv_profile,
+            burst_sender="主人(ID:qq:user:20001)",
+            clean_text="早安",
+            query_text="早安",
+            is_direct=True,
+            is_private=True,
+            is_owner_dm=True,
+            current_sender_is_owner=True,
+        )
+        priv_cog = CognitionSnapshot(
+            burst_signal=PhysicalSignal(
+                session_id=priv_scope.session_id,
+                user_id="qq:user:20001",
+                text="早安",
+                now_ts=1700000100,
+                is_owner_dm=True,
+                is_direct_call=True,
+            ),
+            state_snapshot=FrozenGlobalStateSnapshot(),
+            wake_hint=raw_hint,
+        )
+        self.assertEqual(priv_cog.wake_hint, "刚睡了约 7 小时醒来")
+        priv_plan = ExpressionPlanner().plan(
+            priv_frame,
+            priv_cog,
+            rendered_base_tail="[此刻体感] 正常状态",
+        )
+        self.assertIn("[苏醒体感] 刚睡了约 7 小时醒来", priv_plan.dynamic_tail_cue)
+
+        # 2) 群聊（非私聊）：严禁注入苏醒体感
+        grp_scope, grp_profile = _make_scope_and_profile(is_private=False)
+        grp_frame = PerceptionFrame(
+            scope=grp_scope,
+            channel_profile=grp_profile,
+            burst_sender="群友甲",
+            clean_text="早安",
+            query_text="早安",
+            is_direct=True,
+            is_private=False,
+        )
+        grp_plan = ExpressionPlanner().plan(
+            grp_frame,
+            priv_cog,
+            rendered_base_tail="[此刻体感] 正常状态",
+        )
+        self.assertNotIn("刚睡了约 7 小时醒来", grp_plan.dynamic_tail_cue)
+        self.assertNotIn("[苏醒体感]", grp_plan.dynamic_tail_cue)
+
+        # 3) 公域渠道：严禁注入苏醒体感
+        pub_scope, pub_profile = _make_scope_and_profile(is_public_channel=True)
+        pub_frame = PerceptionFrame(
+            scope=pub_scope,
+            channel_profile=pub_profile,
+            burst_sender="观众",
+            clean_text="早安",
+            query_text="早安",
+            is_direct=True,
+            is_private=True,
+        )
+        pub_plan = ExpressionPlanner().plan(
+            pub_frame,
+            priv_cog,
+            rendered_base_tail="[此刻体感] 正常状态",
+        )
+        self.assertTrue(pub_frame.is_public_channel)
+        self.assertNotIn("刚睡了约 7 小时醒来", pub_plan.dynamic_tail_cue)
+        self.assertNotIn("[苏醒体感]", pub_plan.dynamic_tail_cue)
+
+        # 4) 固定前缀零污染：compose_dynamic_tail_cue 公域硬剥离
+        pub_tail = compose_dynamic_tail_cue(
+            rendered_base_tail="[此刻体感] 正常状态",
+            wake_hint="刚睡了约 7 小时醒来",
+            is_private=True,
+            is_public_channel=True,
+        )
+        self.assertEqual(pub_tail, "[此刻体感] 正常状态")
+
 
 if __name__ == "__main__":
     unittest.main()

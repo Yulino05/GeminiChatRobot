@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Protocol
 
 type OneBotMessageIdInput = str | int | None
@@ -55,7 +56,11 @@ class OneBotApiResponse:
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> OneBotApiResponse:
         raw_retcode = payload.get("retcode")
-        retcode = raw_retcode if isinstance(raw_retcode, int) and not isinstance(raw_retcode, bool) else None
+        retcode = (
+            raw_retcode
+            if isinstance(raw_retcode, int) and not isinstance(raw_retcode, bool)
+            else None
+        )
         raw_echo = payload.get("echo")
         echo = normalize_onebot_message_id(raw_echo) if isinstance(raw_echo, (str, int)) else None
         raw_data = payload.get("data")
@@ -66,6 +71,41 @@ class OneBotApiResponse:
             data=data,
             echo=echo,
         )
+
+
+class OneBotApiCallStatus(StrEnum):
+    """Detailed transport/protocol status for a single OneBot API call."""
+
+    OK = "ok"
+    FAILED = "failed"
+    DISCONNECTED = "disconnected"
+    TIMEOUT = "timeout"
+
+
+@dataclass(frozen=True, slots=True)
+class OneBotApiCallResult:
+    """Structured result returned by ``OneBotClient.call_api_detailed()``."""
+
+    status: OneBotApiCallStatus
+    payload: Mapping[str, Any] | None = None
+    reason: str = ""
+
+
+class OneBotSendStatus(StrEnum):
+    """Three-state send outcome at the OneBot integration boundary."""
+
+    SENT = "sent"
+    FAILED = "failed"
+    UNCONFIRMED = "unconfirmed"
+
+
+@dataclass(frozen=True, slots=True)
+class OneBotSendOutcome:
+    """Structured send result returned by ``NapCatQQGateway.send_message_with_outcome()``."""
+
+    status: OneBotSendStatus
+    message_id: OneBotMessageId | None = None
+    reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +139,7 @@ class OneBotTransport(Protocol):
 
 
 type EventHandler = Callable[[OneBotEvent], Awaitable[None]]
+type ConnectionStateCallback = Callable[[bool], Any]
 
 
 class QQGateway(Protocol):
@@ -117,7 +158,10 @@ class QQGateway(Protocol):
     async def stop_accepting(self) -> None: ...
 
     async def run_forever(
-        self, on_event: EventHandler, *, stop_event: asyncio.Event,
+        self,
+        on_event: EventHandler,
+        *,
+        stop_event: asyncio.Event,
     ) -> None: ...
 
     async def send_message(
@@ -130,7 +174,8 @@ class QQGateway(Protocol):
     ) -> OneBotMessageId | None: ...
 
     async def fetch_message(
-        self, message_id: OneBotMessageIdInput,
+        self,
+        message_id: OneBotMessageIdInput,
     ) -> OneBotMessage | None: ...
 
     async def close(self) -> None: ...

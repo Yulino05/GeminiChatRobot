@@ -15,7 +15,13 @@ from websockets.frames import Close
 import tests  # noqa: F401
 from integrations.napcat.gateway import NapCatQQGateway, NapCatTransport
 from integrations.onebot_v11.client import OneBotClient
-from integrations.onebot_v11.protocols import OneBotEvent
+from integrations.onebot_v11.protocols import (
+    OneBotApiCallResult,
+    OneBotApiCallStatus,
+    OneBotEvent,
+    OneBotSendOutcome,
+    OneBotSendStatus,
+)
 
 
 class _FakeTransport:
@@ -311,6 +317,113 @@ class TestOneBotClient(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(forbidden, joined)
         await client.close()
 
+    async def test_call_api_detailed_distinguishes_ok_timeout_disconnected_failed_and_cancel(
+        self,
+    ) -> None:
+        transport = _FakeTransport()
+        client = OneBotClient(transport)
+
+        # 1. OK
+        call_task = asyncio.create_task(
+            client.call_api_detailed("get_status", {"x": 1}, timeout=0.5)
+        )
+        while not transport.sent:
+            await asyncio.sleep(0)
+        request = json.loads(transport.sent[0])
+        await transport._incoming.put(
+            json.dumps(
+                {"status": "ok", "retcode": 0, "data": {"online": True}, "echo": request["echo"]}
+            )
+        )
+        ok_result = await call_task
+        self.assertEqual(ok_result.status, OneBotApiCallStatus.OK)
+        self.assertIsNotNone(ok_result.payload)
+        assert ok_result.payload is not None
+        self.assertEqual(ok_result.payload.get("status"), "ok")
+        self.assertEqual(ok_result.reason, "")
+        self.assertEqual(client.pending_count, 0)
+
+        # 2. TIMEOUT
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.WARNING):
+            timeout_result = await client.call_api_detailed("send_private_msg", {}, timeout=0.01)
+        self.assertEqual(
+            timeout_result,
+            OneBotApiCallResult(
+                status=OneBotApiCallStatus.TIMEOUT,
+                payload=None,
+                reason="timeout",
+            ),
+        )
+        self.assertEqual(client.pending_count, 0)
+
+        # 3. CancelledError must propagate
+        cancel_task = asyncio.create_task(client.call_api_detailed("get_status", {}, timeout=5.0))
+        while len(transport.sent) < 3:
+            await asyncio.sleep(0)
+        cancel_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await cancel_task
+        self.assertEqual(client.pending_count, 0)
+
+        # 4. Mid-call DISCONNECTED
+        disconnect_task = asyncio.create_task(
+            client.call_api_detailed("get_status", {}, timeout=1.0)
+        )
+        while len(transport.sent) < 4:
+            await asyncio.sleep(0)
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.WARNING):
+            await transport._incoming.put(ConnectionError("socket reset"))
+            disconnected_result = await disconnect_task
+        self.assertEqual(disconnected_result.status, OneBotApiCallStatus.DISCONNECTED)
+        self.assertIsNone(disconnected_result.payload)
+        self.assertEqual(disconnected_result.reason, "ConnectionError")
+        self.assertEqual(client.pending_count, 0)
+
+        # 5. Pre-call DISCONNECTED (transport not connected) + legacy call_api returns None
+        pre_disconnected = await client.call_api_detailed("get_status", {})
+        self.assertEqual(
+            pre_disconnected,
+            OneBotApiCallResult(
+                status=OneBotApiCallStatus.DISCONNECTED,
+                payload=None,
+                reason="transport_not_connected",
+            ),
+        )
+        self.assertIsNone(await client.call_api("get_status", {}))
+
+        # 6. Pre-call DISCONNECTED (client closed) + legacy call_api returns None
+        await client.close()
+        closed_result = await client.call_api_detailed("get_status", {})
+        self.assertEqual(
+            closed_result,
+            OneBotApiCallResult(
+                status=OneBotApiCallStatus.DISCONNECTED,
+                payload=None,
+                reason="client_closed",
+            ),
+        )
+        self.assertIsNone(await client.call_api("get_status", {}))
+
+        # 7. FAILED (unexpected send error)
+        class _SendErrorTransport(_FakeTransport):
+            async def send(self, payload: str) -> None:
+                del payload
+                raise RuntimeError("serialize error")
+
+        failing_client = OneBotClient(_SendErrorTransport())
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.WARNING):
+            failed_result = await failing_client.call_api_detailed("get_status", {})
+        self.assertEqual(
+            failed_result,
+            OneBotApiCallResult(
+                status=OneBotApiCallStatus.FAILED,
+                payload=None,
+                reason="RuntimeError",
+            ),
+        )
+        self.assertEqual(failing_client.pending_count, 0)
+        await failing_client.close()
+
 
 class TestNapCatTransportAndGateway(unittest.IsolatedAsyncioTestCase):
     def test_transport_kwargs_support_both_websocket_header_names(self) -> None:
@@ -551,6 +664,233 @@ class TestNapCatTransportAndGateway(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(observed_delays, [])
         await gateway.close()
+
+    async def test_gateway_send_message_with_outcome_maps_sent_failed_and_unconfirmed(
+        self,
+    ) -> None:
+        transport = _FakeTransport()
+        client = OneBotClient(transport)
+        gateway = NapCatQQGateway(
+            cast(NapCatTransport, transport),
+            client=client,
+        )
+
+        # 1. SENT with message_id
+        send_task = asyncio.create_task(
+            gateway.send_message_with_outcome(
+                target_id="12345",
+                message=[{"type": "text", "data": {"text": "hello"}}],
+                is_private=True,
+                reply_message_id="88",
+            )
+        )
+        while not transport.sent:
+            await asyncio.sleep(0)
+        req1 = json.loads(transport.sent[-1])
+        self.assertEqual(req1["action"], "send_private_msg")
+        self.assertEqual(req1["params"]["user_id"], 12345)
+        self.assertEqual(req1["params"]["message"][0], {"type": "reply", "data": {"id": "88"}})
+        await transport._incoming.put(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {"message_id": 777},
+                    "echo": req1["echo"],
+                }
+            )
+        )
+        self.assertEqual(
+            await send_task,
+            OneBotSendOutcome(status=OneBotSendStatus.SENT, message_id="777", reason=""),
+        )
+
+        # 2. SENT when status == "ok" WITHOUT message_id
+        send_no_id_task = asyncio.create_task(
+            gateway.send_message_with_outcome(
+                target_id="54321",
+                message=[{"type": "text", "data": {"text": "hi group"}}],
+                is_private=False,
+            )
+        )
+        while len(transport.sent) < 2:
+            await asyncio.sleep(0)
+        req2 = json.loads(transport.sent[-1])
+        self.assertEqual(req2["action"], "send_group_msg")
+        await transport._incoming.put(
+            json.dumps({"status": "ok", "retcode": 0, "data": {}, "echo": req2["echo"]})
+        )
+        self.assertEqual(
+            await send_no_id_task,
+            OneBotSendOutcome(status=OneBotSendStatus.SENT, message_id=None, reason=""),
+        )
+
+        # 3. FAILED when protocol status != "ok" (sanitized reason without message body/IDs)
+        send_fail_task = asyncio.create_task(
+            gateway.send_message_with_outcome(
+                target_id="54321",
+                message=[{"type": "text", "data": {"text": "secret_body"}}],
+                is_private=False,
+            )
+        )
+        while len(transport.sent) < 3:
+            await asyncio.sleep(0)
+        req3 = json.loads(transport.sent[-1])
+        await transport._incoming.put(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "retcode": 1400,
+                    "wording": "secret_wording",
+                    "data": {"user_id": 999888, "message": "secret_body"},
+                    "echo": req3["echo"],
+                }
+            )
+        )
+        failed_outcome = await send_fail_task
+        self.assertEqual(failed_outcome.status, OneBotSendStatus.FAILED)
+        self.assertIsNone(failed_outcome.message_id)
+        self.assertEqual(failed_outcome.reason, "status='failed',retcode=1400")
+        self.assertNotIn("secret_body", failed_outcome.reason)
+        self.assertNotIn("999888", failed_outcome.reason)
+
+        # 4. FAILED when disconnected
+        transport._connected = False
+        disconnected_outcome = await gateway.send_message_with_outcome(
+            target_id="54321",
+            message=[{"type": "text", "data": {"text": "offline"}}],
+            is_private=False,
+        )
+        self.assertEqual(
+            disconnected_outcome,
+            OneBotSendOutcome(
+                status=OneBotSendStatus.FAILED,
+                message_id=None,
+                reason="transport_not_connected",
+            ),
+        )
+
+        # 5. UNCONFIRMED on timeout
+        class _TimeoutClient(_FakeClient):
+            async def call_api_detailed(
+                self,
+                action: str,
+                params: dict[str, Any],
+                *,
+                timeout: float = 15.0,
+            ) -> OneBotApiCallResult:
+                del action, params, timeout
+                return OneBotApiCallResult(
+                    status=OneBotApiCallStatus.TIMEOUT,
+                    payload=None,
+                    reason="timeout",
+                )
+
+        timeout_gateway = NapCatQQGateway(
+            cast(NapCatTransport, _FakeTransport()),
+            client=cast(OneBotClient, _TimeoutClient([])),
+        )
+        unconfirmed_outcome = await timeout_gateway.send_message_with_outcome(
+            target_id="12345",
+            message=[{"type": "text", "data": {"text": "maybe sent"}}],
+            is_private=True,
+        )
+        self.assertEqual(
+            unconfirmed_outcome,
+            OneBotSendOutcome(
+                status=OneBotSendStatus.UNCONFIRMED,
+                message_id=None,
+                reason="timeout",
+            ),
+        )
+        await timeout_gateway.close()
+        await gateway.close()
+
+    async def test_gateway_connection_change_callback_deduplicates_and_isolates_errors(
+        self,
+    ) -> None:
+        class _FlakyTransport(_FakeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attempts = 0
+
+            async def connect(self) -> None:
+                self.attempts += 1
+                if self.attempts in (2, 3):
+                    raise OSError("temporary outage")
+                self._connected = True
+
+        transitions: list[bool] = []
+        transport = _FlakyTransport()
+        client = _FakeClient([])
+        gateway = NapCatQQGateway(
+            cast(NapCatTransport, transport),
+            client=cast(OneBotClient, client),
+            on_connection_change=transitions.append,
+        )
+        waits = 0
+
+        async def _fake_wait_for_stop(stop_event: asyncio.Event, delay: float) -> bool:
+            nonlocal waits
+            del stop_event, delay
+            waits += 1
+            return waits >= 4
+
+        gateway._wait_for_stop = _fake_wait_for_stop  # type: ignore[method-assign]
+        stop_event = asyncio.Event()
+
+        async def _on_event(event: OneBotEvent) -> None:
+            del event
+
+        await gateway.run_forever(_on_event, stop_event=stop_event)
+        await gateway.stop_accepting()
+        await gateway.close()
+        # Attempt 1 connects (True) -> ends (False); attempts 2 & 3 fail (deduped False);
+        # attempt 4 connects (True) -> ends (False); stop/close (deduped False).
+        self.assertEqual(transitions, [True, False, True, False])
+
+        # Callback exception isolation via set_connection_change_callback
+        seen: list[bool] = []
+
+        def _exploding_callback(connected: bool) -> None:
+            seen.append(connected)
+            raise RuntimeError("listener boom")
+
+        iso_transport = _FakeTransport()
+        iso_client = _FakeClient([])
+        iso_gateway = NapCatQQGateway(
+            cast(NapCatTransport, iso_transport),
+            client=cast(OneBotClient, iso_client),
+        )
+        iso_gateway.set_connection_change_callback(_exploding_callback)
+
+        async def _stop_immediately(stop_event: asyncio.Event, delay: float) -> bool:
+            del stop_event, delay
+            return True
+
+        iso_gateway._wait_for_stop = _stop_immediately  # type: ignore[method-assign]
+        with self.assertLogs("integrations.napcat.gateway", level=logging.WARNING) as captured:
+            await iso_gateway.run_forever(_on_event, stop_event=asyncio.Event())
+        self.assertEqual(seen, [True, False])
+        self.assertTrue(
+            any(
+                "NapCat connection change callback failed" in r.getMessage()
+                for r in captured.records
+            )
+        )
+        await iso_gateway.close()
+
+        # Direct stop_accepting emits False once and deduplicates repeated calls
+        direct_events: list[bool] = []
+        direct_gateway = NapCatQQGateway(
+            cast(NapCatTransport, _FakeTransport()),
+            client=cast(OneBotClient, _FakeClient([])),
+            on_connection_change=direct_events.append,
+        )
+        await direct_gateway.stop_accepting()
+        await direct_gateway.stop_accepting()
+        await direct_gateway.close()
+        self.assertEqual(direct_events, [False])
 
 
 if __name__ == "__main__":

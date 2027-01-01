@@ -19,10 +19,14 @@ import websockets
 from integrations.onebot_v11.client import OneBotClient
 from integrations.onebot_v11.events import message_from_payload
 from integrations.onebot_v11.protocols import (
+    ConnectionStateCallback,
     EventHandler,
+    OneBotApiCallStatus,
     OneBotMessage,
     OneBotMessageId,
     OneBotMessageIdInput,
+    OneBotSendOutcome,
+    OneBotSendStatus,
     normalize_onebot_message_id,
 )
 
@@ -126,6 +130,7 @@ class NapCatQQGateway:
         *,
         client: OneBotClient | None = None,
         reconnect_max_backoff_seconds: float = _RECONNECT_MAX_BACKOFF_SECONDS,
+        on_connection_change: ConnectionStateCallback | None = None,
     ) -> None:
         self._transport = transport
         self._client = client or OneBotClient(transport)
@@ -136,10 +141,38 @@ class NapCatQQGateway:
             _RECONNECT_INITIAL_BACKOFF_SECONDS,
             raw_max_backoff,
         )
+        self._on_connection_change = on_connection_change
+        self._last_reported_connected: bool | None = None
         self._stopped = False
         self._closed = False
         self._connected_event = asyncio.Event()
         self._internal_stop_event = asyncio.Event()
+
+    def set_connection_change_callback(
+        self,
+        callback: ConnectionStateCallback | None,
+    ) -> None:
+        self._on_connection_change = callback
+
+    def _set_connected_state(self, connected: bool) -> None:
+        if connected:
+            self._connected_event.set()
+        else:
+            self._connected_event.clear()
+        if self._last_reported_connected is connected:
+            return
+        self._last_reported_connected = connected
+        callback = self._on_connection_change
+        if callback is None:
+            return
+        try:
+            callback(connected)
+        except Exception as exc:
+            logger.warning(
+                "NapCat connection change callback failed: connected=%s error=%s",
+                connected,
+                type(exc).__name__,
+            )
 
     @property
     def is_stopped(self) -> bool:
@@ -165,7 +198,7 @@ class NapCatQQGateway:
             return
         self._stopped = True
         self._internal_stop_event.set()
-        self._connected_event.clear()
+        self._set_connected_state(False)
 
     async def run_forever(
         self,
@@ -179,7 +212,9 @@ class NapCatQQGateway:
                 end_reason: str | None = None
                 try:
                     await self._transport.connect()
-                    self._connected_event.set()
+                    if stop_event.is_set() or self._internal_stop_event.is_set():
+                        break
+                    self._set_connected_state(True)
                     backoff = _RECONNECT_INITIAL_BACKOFF_SECONDS
                     async for event in self._client.iter_events(stop_event):
                         if stop_event.is_set() or self._internal_stop_event.is_set():
@@ -190,7 +225,7 @@ class NapCatQQGateway:
                 except Exception as exc:
                     end_reason = type(exc).__name__
                 finally:
-                    self._connected_event.clear()
+                    self._set_connected_state(False)
                     await self._transport.close()
                 if stop_event.is_set() or self._internal_stop_event.is_set():
                     break
@@ -210,7 +245,57 @@ class NapCatQQGateway:
                     break
                 backoff = min(backoff * 2, self._reconnect_max_backoff_seconds)
         finally:
-            self._connected_event.clear()
+            self._set_connected_state(False)
+
+    async def send_message_with_outcome(
+        self,
+        *,
+        target_id: str,
+        message: Sequence[Mapping[str, Any]],
+        is_private: bool,
+        reply_message_id: OneBotMessageIdInput = None,
+    ) -> OneBotSendOutcome:
+        raw_target = str(target_id).strip()
+        target: str | int = int(raw_target) if raw_target.isdigit() else raw_target
+        segments = [dict(segment) for segment in message]
+        if reply_message_id is not None:
+            segments.insert(0, {"type": "reply", "data": {"id": str(reply_message_id)}})
+        action = "send_private_msg" if is_private else "send_group_msg"
+        target_key = "user_id" if is_private else "group_id"
+        result = await self._client.call_api_detailed(
+            action,
+            {target_key: target, "message": segments},
+        )
+        if result.status is OneBotApiCallStatus.TIMEOUT:
+            return OneBotSendOutcome(
+                status=OneBotSendStatus.UNCONFIRMED,
+                message_id=None,
+                reason="timeout",
+            )
+        if result.status is not OneBotApiCallStatus.OK:
+            return OneBotSendOutcome(
+                status=OneBotSendStatus.FAILED,
+                message_id=None,
+                reason=result.reason or result.status.value,
+            )
+        payload = result.payload or {}
+        if payload.get("status") != "ok":
+            return OneBotSendOutcome(
+                status=OneBotSendStatus.FAILED,
+                message_id=None,
+                reason=f"status={payload.get('status')!r},retcode={payload.get('retcode')!r}",
+            )
+        data = payload.get("data")
+        message_id = (
+            normalize_onebot_message_id(data.get("message_id"))
+            if isinstance(data, Mapping)
+            else None
+        )
+        return OneBotSendOutcome(
+            status=OneBotSendStatus.SENT,
+            message_id=message_id,
+            reason="",
+        )
 
     async def send_message(
         self,

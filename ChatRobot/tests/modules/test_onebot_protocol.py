@@ -13,9 +13,14 @@ from integrations.napcat.gateway import NapCatQQGateway
 from integrations.onebot_v11.client import OneBotClient
 from integrations.onebot_v11.events import event_from_payload, message_from_payload
 from integrations.onebot_v11.protocols import (
+    ConnectionStateCallback,
+    OneBotApiCallResult,
+    OneBotApiCallStatus,
     OneBotApiResponse,
     OneBotEvent,
     OneBotMessage,
+    OneBotSendOutcome,
+    OneBotSendStatus,
     OneBotTransport,
     QQGateway,
     normalize_onebot_message_id,
@@ -99,6 +104,38 @@ class TestOneBotProtocol(unittest.TestCase):
         param = init_sig.parameters["reconnect_max_backoff_seconds"]
         self.assertEqual(param.kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertEqual(param.default, 15.0)
+
+    def test_three_state_and_api_call_dtos_are_frozen_and_exported(self) -> None:
+        self.assertEqual(
+            [item.value for item in OneBotApiCallStatus],
+            ["ok", "failed", "disconnected", "timeout"],
+        )
+        self.assertEqual(
+            [item.value for item in OneBotSendStatus],
+            ["sent", "failed", "unconfirmed"],
+        )
+        api_result = OneBotApiCallResult(status=OneBotApiCallStatus.OK, payload={"status": "ok"})
+        self.assertEqual(api_result.reason, "")
+        send_outcome = OneBotSendOutcome(status=OneBotSendStatus.UNCONFIRMED, reason="timeout")
+        self.assertIsNone(send_outcome.message_id)
+        self.assertIsNotNone(ConnectionStateCallback)
+        with self.assertRaises(AttributeError):
+            api_result.reason = "mutated"  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            send_outcome.reason = "mutated"  # type: ignore[misc]
+
+    def test_gateway_and_client_expose_three_state_and_callback_contracts(self) -> None:
+        detailed_sig = inspect.signature(OneBotClient.call_api_detailed)
+        self.assertEqual(tuple(detailed_sig.parameters), ("self", "action", "params", "timeout"))
+        self.assertEqual(detailed_sig.parameters["timeout"].default, 15.0)
+
+        init_sig = inspect.signature(NapCatQQGateway.__init__)
+        self.assertIn("on_connection_change", init_sig.parameters)
+        callback_param = init_sig.parameters["on_connection_change"]
+        self.assertEqual(callback_param.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(callback_param.default)
+        self.assertTrue(callable(NapCatQQGateway.set_connection_change_callback))
+        self.assertTrue(callable(NapCatQQGateway.send_message_with_outcome))
 
 
 if __name__ == "__main__":

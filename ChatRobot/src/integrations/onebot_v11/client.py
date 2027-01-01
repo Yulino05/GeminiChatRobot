@@ -15,7 +15,12 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from .events import event_from_payload
-from .protocols import OneBotEvent, OneBotTransport
+from .protocols import (
+    OneBotApiCallResult,
+    OneBotApiCallStatus,
+    OneBotEvent,
+    OneBotTransport,
+)
 
 logger = logging.getLogger(__name__)
 _DEFAULT_API_TIMEOUT_SECONDS = 15.0
@@ -47,6 +52,73 @@ class OneBotClient:
 
         return len(self._pending)
 
+    async def call_api_detailed(
+        self,
+        action: str,
+        params: Mapping[str, Any],
+        *,
+        timeout: float = _DEFAULT_API_TIMEOUT_SECONDS,
+    ) -> OneBotApiCallResult:
+        """Send one API request and return a structured call outcome."""
+
+        if self._closed:
+            return OneBotApiCallResult(
+                status=OneBotApiCallStatus.DISCONNECTED,
+                payload=None,
+                reason="client_closed",
+            )
+        if not self._transport.connected:
+            return OneBotApiCallResult(
+                status=OneBotApiCallStatus.DISCONNECTED,
+                payload=None,
+                reason="transport_not_connected",
+            )
+        await self._ensure_reader()
+        if self._closed or not self._transport.connected:
+            return OneBotApiCallResult(
+                status=OneBotApiCallStatus.DISCONNECTED,
+                payload=None,
+                reason="client_closed" if self._closed else "transport_not_connected",
+            )
+        echo = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Mapping[str, Any]] = loop.create_future()
+        self._pending[echo] = future
+        request = {"action": action, "params": dict(params), "echo": echo}
+        try:
+            await self._transport.send(json.dumps(request, ensure_ascii=False))
+            response = await asyncio.wait_for(future, timeout=max(0.0, float(timeout)))
+            return OneBotApiCallResult(
+                status=OneBotApiCallStatus.OK,
+                payload=dict(response),
+                reason="",
+            )
+        except TimeoutError:
+            logger.warning("OneBot API call timed out: action=%s", action)
+            return OneBotApiCallResult(
+                status=OneBotApiCallStatus.TIMEOUT,
+                payload=None,
+                reason="timeout",
+            )
+        except ConnectionError as exc:
+            return OneBotApiCallResult(
+                status=OneBotApiCallStatus.DISCONNECTED,
+                payload=None,
+                reason=type(exc).__name__,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("OneBot API call failed: action=%s error=%s", action, type(exc).__name__)
+            return OneBotApiCallResult(
+                status=OneBotApiCallStatus.FAILED,
+                payload=None,
+                reason=type(exc).__name__,
+            )
+        finally:
+            if self._pending.get(echo) is future:
+                self._pending.pop(echo, None)
+
     async def call_api(
         self,
         action: str,
@@ -62,28 +134,12 @@ class OneBotClient:
 
         if self._closed or not self._transport.connected:
             return None
-        await self._ensure_reader()
-        echo = uuid.uuid4().hex
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[Mapping[str, Any]] = loop.create_future()
-        self._pending[echo] = future
-        request = {"action": action, "params": dict(params), "echo": echo}
-        try:
-            await self._transport.send(json.dumps(request, ensure_ascii=False))
-            return await asyncio.wait_for(future, timeout=max(0.0, float(timeout)))
-        except TimeoutError:
-            logger.warning("OneBot API call timed out: action=%s", action)
-            return None
-        except ConnectionError:
-            raise
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("OneBot API call failed: action=%s error=%s", action, type(exc).__name__)
-            return None
-        finally:
-            if self._pending.get(echo) is future:
-                self._pending.pop(echo, None)
+        result = await self.call_api_detailed(action, params, timeout=timeout)
+        if result.status is OneBotApiCallStatus.OK:
+            return result.payload
+        if result.status is OneBotApiCallStatus.DISCONNECTED:
+            raise ConnectionError("OneBot transport disconnected")
+        return None
 
     async def iter_events(self, stop_event: asyncio.Event) -> AsyncIterator[OneBotEvent]:
         """Yield parsed event envelopes until stopped or disconnected."""

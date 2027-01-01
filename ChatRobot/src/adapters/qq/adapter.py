@@ -26,7 +26,7 @@ from core.identifiers import (
     normalize_external_message_id,
 )
 from core.media import encode_file_to_base64
-from core.protocol import AdapterHostPort, IncomingMessage
+from core.protocol import AdapterHostPort, IncomingMessage, SendOutcome, SendStatus
 from integrations.onebot_v11.parser import (
     ParsedGroupEvent,
     ParsedPrivateEvent,
@@ -34,7 +34,12 @@ from integrations.onebot_v11.parser import (
     parse_private_message_event,
     parse_segments,
 )
-from integrations.onebot_v11.protocols import OneBotEvent, QQGateway
+from integrations.onebot_v11.protocols import (
+    OneBotEvent,
+    OneBotSendOutcome,
+    OneBotSendStatus,
+    QQGateway,
+)
 
 logger = logging.getLogger("jiqimao.adapter.qq")
 
@@ -57,15 +62,42 @@ class QQAdapter(PlatformAdapter):
         gateway: QQGateway,
         *,
         version_label_getter: Callable[[], str] | None = None,
+        on_connection_change: Callable[[str, bool], None] | None = None,
     ) -> None:
         self.cfg = cfg
         self.brain = brain
         self.gateway = gateway
         self._version_label_getter = version_label_getter
+        self._on_connection_change = on_connection_change
+        self._last_reported_connected: bool | None = None
         self._stop_event = asyncio.Event()
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
+        if on_connection_change is not None:
+            setter = getattr(gateway, "set_connection_change_callback", None)
+            if callable(setter):
+                setter(self._handle_gateway_connection_change)
         self.brain.register_adapter(self)
+
+    def _notify_connection_change(self, connected: bool) -> None:
+        state = bool(connected)
+        if self._last_reported_connected is state:
+            return
+        self._last_reported_connected = state
+        callback = self._on_connection_change
+        if callback is None:
+            return
+        try:
+            callback(self.platform_name, state)
+        except Exception as exc:
+            logger.warning(
+                "QQ 连接状态回调异常 (connected=%s): %s",
+                state,
+                type(exc).__name__,
+            )
+
+    def _handle_gateway_connection_change(self, connected: bool) -> None:
+        self._notify_connection_change(connected)
 
     @property
     def is_stopped(self) -> bool:
@@ -86,7 +118,86 @@ class QQAdapter(PlatformAdapter):
         if self._stop_event.is_set():
             return
         self._stop_event.set()
+        self._notify_connection_change(False)
         await self.gateway.stop_accepting()
+
+    async def _send_segments_with_outcome(
+        self,
+        *,
+        target_id: str,
+        segments: Sequence[Mapping[str, Any]],
+        is_private: bool,
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> SendOutcome:
+        raw_target = extract_raw_id(target_id)
+        normalized_reply_id = normalize_external_message_id(reply_message_id)
+        outcome_sender = getattr(self.gateway, "send_message_with_outcome", None)
+        if callable(outcome_sender):
+            onebot_outcome = await outcome_sender(
+                target_id=raw_target,
+                message=segments,
+                is_private=is_private,
+                reply_message_id=normalized_reply_id,
+            )
+            if isinstance(onebot_outcome, OneBotSendOutcome):
+                return _map_onebot_outcome(onebot_outcome)
+        result = await self.gateway.send_message(
+            target_id=raw_target,
+            message=segments,
+            is_private=is_private,
+            reply_message_id=normalized_reply_id,
+        )
+        normalized_id = normalize_external_message_id(result)
+        if normalized_id is not None:
+            return SendOutcome(status=SendStatus.SENT, message_id=normalized_id)
+        return SendOutcome(status=SendStatus.FAILED, reason="gateway_send_returned_none")
+
+    async def send_text_with_outcome(
+        self,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> SendOutcome:
+        """Send a text segment and preserve three-state outcome semantics."""
+
+        segments: list[dict[str, Any]] = [{"type": "text", "data": {"text": text}}]
+        return await self._send_segments_with_outcome(
+            target_id=target_id,
+            segments=segments,
+            is_private=is_private,
+            reply_message_id=reply_message_id,
+        )
+
+    async def send_image_with_outcome(
+        self,
+        *,
+        target_id: str,
+        image_path: Path,
+        is_private: bool,
+        at_user_ids: Sequence[UserId] = (),
+    ) -> SendOutcome:
+        """Encode a local image and send it with three-state outcome semantics."""
+
+        try:
+            encoded = await asyncio.to_thread(encode_file_to_base64, image_path)
+        except OSError as exc:
+            logger.warning("读取 QQ 图片失败 (%s): %s", image_path, type(exc).__name__)
+            return SendOutcome(status=SendStatus.FAILED, reason=type(exc).__name__)
+
+        segments: list[dict[str, Any]] = []
+        if not is_private:
+            for user_id in at_user_ids:
+                segments.append({"type": "at", "data": {"qq": extract_raw_id(user_id)}})
+            if at_user_ids:
+                segments.append({"type": "text", "data": {"text": " "}})
+        segments.append({"type": "image", "data": {"file": f"base64://{encoded}"}})
+        return await self._send_segments_with_outcome(
+            target_id=target_id,
+            segments=segments,
+            is_private=is_private,
+        )
 
     async def send_text(
         self,
@@ -98,14 +209,13 @@ class QQAdapter(PlatformAdapter):
     ) -> ExternalMessageId | None:
         """Send a text segment through the public gateway."""
 
-        segments: list[dict[str, Any]] = [{"type": "text", "data": {"text": text}}]
-        result = await self.gateway.send_message(
-            target_id=extract_raw_id(target_id),
-            message=segments,
+        outcome = await self.send_text_with_outcome(
+            target_id=target_id,
+            text=text,
             is_private=is_private,
-            reply_message_id=normalize_external_message_id(reply_message_id),
+            reply_message_id=reply_message_id,
         )
-        return normalize_external_message_id(result)
+        return outcome.message_id if outcome.sent else None
 
     async def send_image(
         self,
@@ -117,25 +227,13 @@ class QQAdapter(PlatformAdapter):
     ) -> ExternalMessageId | None:
         """Encode a local image and send it with optional group @ segments."""
 
-        try:
-            encoded = await asyncio.to_thread(encode_file_to_base64, image_path)
-        except OSError as exc:
-            logger.warning("读取 QQ 图片失败 (%s): %s", image_path, type(exc).__name__)
-            return None
-
-        segments: list[dict[str, Any]] = []
-        if not is_private:
-            for user_id in at_user_ids:
-                segments.append({"type": "at", "data": {"qq": extract_raw_id(user_id)}})
-            if at_user_ids:
-                segments.append({"type": "text", "data": {"text": " "}})
-        segments.append({"type": "image", "data": {"file": f"base64://{encoded}"}})
-        result = await self.gateway.send_message(
-            target_id=extract_raw_id(target_id),
-            message=segments,
+        outcome = await self.send_image_with_outcome(
+            target_id=target_id,
+            image_path=image_path,
             is_private=is_private,
+            at_user_ids=at_user_ids,
         )
-        return normalize_external_message_id(result)
+        return outcome.message_id if outcome.sent else None
 
     async def fetch_quoted_message(
         self,
@@ -212,6 +310,7 @@ class QQAdapter(PlatformAdapter):
     def _handle_meta_event(self, payload: Mapping[str, Any]) -> None:
         if payload.get("meta_event_type") != "lifecycle" or payload.get("sub_type") != "connect":
             return
+        self._notify_connection_change(True)
         logger.info("NapCat OneBot v11 握手成功，机器人 QQ=%s", payload.get("self_id"))
         logger.info(
             "%s 上岗啦喵~ 当前版本：%s",
@@ -231,6 +330,26 @@ class QQAdapter(PlatformAdapter):
         error = task.exception()
         if error is not None:
             logger.error("QQ 事件处理异常：%s", type(error).__name__)
+
+
+def _map_onebot_outcome(outcome: OneBotSendOutcome) -> SendOutcome:
+    if outcome.status is OneBotSendStatus.SENT:
+        return SendOutcome(
+            status=SendStatus.SENT,
+            message_id=normalize_external_message_id(outcome.message_id),
+            reason=outcome.reason,
+        )
+    if outcome.status is OneBotSendStatus.UNCONFIRMED:
+        return SendOutcome(
+            status=SendStatus.UNCONFIRMED,
+            message_id=None,
+            reason=outcome.reason or "timeout",
+        )
+    return SendOutcome(
+        status=SendStatus.FAILED,
+        message_id=None,
+        reason=outcome.reason or "failed",
+    )
 
 
 def _raw_numeric_id(value: str | int) -> int:
