@@ -1,9 +1,8 @@
 {
   "identifier": "default",
-  "description": "Default capability for MUAI Desktop Companion windows (pet, popover, panel)",
+  "description": "Default capability for MUAI Desktop Companion 2-window architecture (pet, panel)",
   "windows": [
     "pet",
-    "popover",
     "panel"
   ],
   "permissions": [

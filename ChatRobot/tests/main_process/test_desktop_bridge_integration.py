@@ -30,6 +30,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 from websockets.asyncio.client import connect as ws_connect
@@ -1069,6 +1070,115 @@ class TestDesktopBridgeIntegration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(post_text.status, SendStatus.FAILED)
         self.assertEqual(post_text.reason, "desktop_bridge_not_running")
+
+    async def test_concurrent_async_outbound_does_not_leak_into_chat_capture(self) -> None:
+        """聊天请求挂起期间，其他并发协程调用 send_text_with_outcome 绝不并入本轮聊天回复。"""
+        brain, adapter, _ = _make_brain_and_adapter(self.root)
+        self._track(brain, adapter)
+        await adapter.start()
+
+        entered_chat = asyncio.Event()
+        release_chat = asyncio.Event()
+
+        async def _slow_handle_incoming(msg: Any, adp: Any) -> None:
+            del msg
+            entered_chat.set()
+            await release_chat.wait()
+            await adp.send_text_with_outcome(
+                target_id="owner",
+                text="这是本轮聊天专属回复",
+                is_private=True,
+            )
+
+        base = f"http://127.0.0.1:{adapter.bound_port}"
+        headers = {"Authorization": f"Bearer {adapter.auth_token}"}
+        ws_url = f"ws://127.0.0.1:{adapter.bound_port}/api/v1/events"
+
+        with patch.object(brain, "handle_incoming", side_effect=_slow_handle_incoming):
+            async with (
+                ws_connect(ws_url, additional_headers=headers, proxy=None) as ws,
+                httpx.AsyncClient(base_url=base, timeout=10.0, trust_env=False) as client,
+            ):
+                chat_task = asyncio.create_task(
+                    client.post("/api/v1/chat/send", json={"text": "在吗"}, headers=headers)
+                )
+                await asyncio.wait_for(entered_chat.wait(), timeout=3.0)
+
+                # 独立并发协程发送的异步推送不应被当前聊天 capture 吞并
+                async def _background_push() -> None:
+                    await adapter.send_text_with_outcome(
+                        target_id="owner",
+                        text="后台异步提醒消息",
+                        is_private=True,
+                    )
+
+                bg_task = asyncio.create_task(_background_push())
+                await bg_task
+                release_chat.set()
+
+                resp = await chat_task
+                self.assertEqual(resp.status_code, 200)
+                body = resp.json()
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["bubbles"], ["这是本轮聊天专属回复"])
+                self.assertEqual(body["reply_text"], "这是本轮聊天专属回复")
+                self.assertNotIn("后台异步提醒消息", body["reply_text"])
+
+                # 两条消息均通过 WS 独立广播，异步推送未丢失
+                ws_bubbles: list[str] = []
+                while True:
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
+                    except TimeoutError:
+                        break
+                    ev = json.loads(raw)
+                    if ev.get("type") == "chat_bubble":
+                        ws_bubbles.append(str(ev["payload"].get("text", "")))
+                self.assertIn("后台异步提醒消息", ws_bubbles)
+                self.assertIn("这是本轮聊天专属回复", ws_bubbles)
+
+    async def test_affect_changed_then_state_updated_preserves_contiguous_event_seq_invariant(
+        self,
+    ) -> None:
+        """affect_changed 后紧跟 state_updated 时，序号严格连续且快照内层 event_seq 等于信封序号。"""
+        brain, adapter, _ = _make_brain_and_adapter(self.root)
+        self._track(brain, adapter)
+        await adapter.start()
+
+        base = f"http://127.0.0.1:{adapter.bound_port}"
+        headers = {"Authorization": f"Bearer {adapter.auth_token}"}
+        ws_url = f"ws://127.0.0.1:{adapter.bound_port}/api/v1/events"
+
+        async with (
+            ws_connect(ws_url, additional_headers=headers, proxy=None) as ws,
+            httpx.AsyncClient(base_url=base, timeout=10.0, trust_env=False) as client,
+        ):
+            r = await client.post(
+                "/api/v1/events/touch",
+                json={"zone": "head", "gesture": "stroke"},
+                headers=headers,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.json()["accepted"])
+
+            received: list[dict[str, Any]] = []
+            while True:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=0.6)
+                except TimeoutError:
+                    break
+                received.append(json.loads(raw))
+
+            affect_events = [ev for ev in received if ev.get("type") == "affect_changed"]
+            state_events = [ev for ev in received if ev.get("type") == "state_updated"]
+            self.assertTrue(affect_events, f"expected affect_changed event, got {received}")
+            self.assertTrue(state_events, f"expected state_updated event, got {received}")
+
+            affect_ev = affect_events[-1]
+            state_ev = state_events[-1]
+            self.assertEqual(state_ev["event_seq"], affect_ev["event_seq"] + 1)
+            self.assertEqual(state_ev["payload"]["event_seq"], state_ev["event_seq"])
+            self.assertEqual(state_ev["payload"]["boot_id"], state_ev["boot_id"])
 
 
 if __name__ == "__main__":

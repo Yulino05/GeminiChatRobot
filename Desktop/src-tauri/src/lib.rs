@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, State,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -28,14 +28,13 @@ use window_win::{
     logical_size_to_physical, move_window_no_activate, select_best_work_area,
     AutonomousStrollController, ClickThroughRecoveryState, NativeDragController, NativeDragStep,
     RectI32, StrollStep, WorkArea, EDGE_SNAP_THRESHOLD_PX, PANEL_WINDOW_HEIGHT, PANEL_WINDOW_WIDTH,
-    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, POPOVER_WINDOW_HEIGHT, POPOVER_WINDOW_WIDTH,
+    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH,
 };
 
 pub const EVENT_BRIDGE_EVENT: &str = "desktop://bridge-event";
 pub const EVENT_BRIDGE_CONNECTION: &str = "desktop://bridge-connection";
 pub const EVENT_POWER_STATE: &str = "desktop://power-state";
 pub const EVENT_PREFS_CHANGED: &str = "desktop://prefs-changed";
-pub const EVENT_POPOVER_OPEN: &str = "desktop://popover-open";
 
 const TRAY_ID_MAIN: &str = "muai-pet-tray";
 const TRAY_MENU_TOGGLE_VISIBLE: &str = "tray_toggle_visible";
@@ -53,16 +52,6 @@ pub struct EdgeDockToggleResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StealthToggleResult {
     pub stealth_active: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PopoverOpenPayload {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tab: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub anchor_x: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub anchor_y: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,8 +167,8 @@ fn toggle_stealth_internal(app: &AppHandle, state: &AppState) -> StealthToggleRe
     };
 
     if next_state.stealth_active {
-        if let Some(popover) = app.get_webview_window("popover") {
-            let _ = popover.hide();
+        if let Some(panel) = app.get_webview_window("panel") {
+            let _ = panel.hide();
         }
         if let Some(pet) = app.get_webview_window("pet") {
             let _ = pet.hide();
@@ -614,18 +603,15 @@ fn window_open_popover(
     _anchor_x: Option<i32>,
     _anchor_y: Option<i32>,
 ) -> Result<(), String> {
-    // Pure 2-window architecture: route legacy popover calls to the Hakimi Control Center.
+    // Frozen 22-command IPC compatibility alias: pure 2-window architecture routes directly to `panel`.
     open_panel_internal(&app, Some("interact".to_string()), false)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 fn window_close_popover(app: AppHandle) -> Result<(), String> {
-    // Reliably hides the floating control panel (and any legacy popover) directly in Rust.
+    // Frozen 22-command IPC compatibility alias: hides the floating `panel` window directly in Rust.
     if let Some(panel) = app.get_webview_window("panel") {
         let _ = panel.hide();
-    }
-    if let Some(popover) = app.get_webview_window("popover") {
-        let _ = popover.hide();
     }
     Ok(())
 }
@@ -1300,13 +1286,9 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
                     }
                 }
             } else {
-                // Autonomous 2D strolling when pet is visible, undocked, awake/unpaused, and overlays are closed.
+                // Autonomous 2D strolling when pet is visible, undocked, awake/unpaused, and panel is closed.
                 if let Some(pet) = app.get_webview_window("pet") {
                     let pet_visible = pet.is_visible().unwrap_or(false);
-                    let popover_visible = app
-                        .get_webview_window("popover")
-                        .map(|w| w.is_visible().unwrap_or(false))
-                        .unwrap_or(false);
                     let panel_visible = app
                         .get_webview_window("panel")
                         .map(|w| w.is_visible().unwrap_or(false))
@@ -1314,7 +1296,6 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
                     let prefs_snap = lock_or_recover(&state.prefs).clone();
                     let power_snap = lock_or_recover(&state.power_guard).state();
                     let can_stroll = pet_visible
-                        && !popover_visible
                         && !panel_visible
                         && !prefs_snap.docked
                         && !power_snap.stealth_active
@@ -1411,8 +1392,8 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
             if last_fullscreen_check.elapsed() >= Duration::from_millis(960) {
                 last_fullscreen_check = Instant::now();
                 cached_areas = enumerate_monitor_work_areas();
-                let mut own_hwnds: Vec<isize> = Vec::with_capacity(3);
-                for label in ["pet", "popover", "panel"] {
+                let mut own_hwnds: Vec<isize> = Vec::with_capacity(2);
+                for label in ["pet", "panel"] {
                     if let Some(win) = app.get_webview_window(label) {
                         if let Some(hwnd) = window_hwnd_isize(&win) {
                             own_hwnds.push(hwnd);
@@ -1531,30 +1512,6 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         let _ = pet_clone.hide();
-                    }
-                    _ => {}
-                });
-            }
-
-            // Configure independent focusable popover window (auto-hide on blur / close).
-            if let Some(popover) = app.get_webview_window("popover") {
-                if let Some(hwnd) = window_hwnd_isize(&popover) {
-                    apply_win11_transparent_dwm(hwnd);
-                }
-                let _ = popover.set_size(LogicalSize::new(
-                    f64::from(POPOVER_WINDOW_WIDTH),
-                    f64::from(POPOVER_WINDOW_HEIGHT),
-                ));
-                let _ = popover.set_position(LogicalPosition::new(0.0, 0.0));
-                let _ = popover.hide();
-                let popover_clone = popover.clone();
-                popover.on_window_event(move |event| match event {
-                    WindowEvent::Focused(false) => {
-                        let _ = popover_clone.hide();
-                    }
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = popover_clone.hide();
                     }
                     _ => {}
                 });

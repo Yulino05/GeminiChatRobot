@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -67,11 +68,18 @@ def _pick_first_not_none(*values: Any, default: Any) -> Any:
 
 @dataclass
 class _ChatTurnCapture:
-    """单轮 `/api/v1/chat/send` 气泡与发送三态捕获上下文。"""
+    """单轮 `/api/v1/chat/send` 气泡与发送三态捕获上下文（按 ContextVar 隔离并发任务）。"""
 
+    adapter_id: int
     bubbles: list[str] = field(default_factory=list)
     message_ids: list[str] = field(default_factory=list)
     statuses: list[SendStatus] = field(default_factory=list)
+
+
+_ACTIVE_TURN_CAPTURE: contextvars.ContextVar[_ChatTurnCapture | None] = contextvars.ContextVar(
+    "_muai_desktop_turn_capture",
+    default=None,
+)
 
 
 class DesktopAdapter(PlatformAdapter):
@@ -113,7 +121,6 @@ class DesktopAdapter(PlatformAdapter):
 
         self._msg_seq: int = 0
         self._chat_lock: asyncio.Lock = asyncio.Lock()
-        self._active_capture: _ChatTurnCapture | None = None
         self._background_activity: str = "none"
         self._last_affect_signature: tuple[tuple[str, str, str], ...] | None = None
         self._stop_event: asyncio.Event = asyncio.Event()
@@ -221,10 +228,16 @@ class DesktopAdapter(PlatformAdapter):
 
         msg_id = self._next_message_id()
         safe_text = sanitize_desktop_text(str(text or ""), max_chars=DESKTOP_MAX_CHAT_TEXT_CHARS)
-        if self._active_capture is not None:
-            self._active_capture.bubbles.append(safe_text)
-            self._active_capture.message_ids.append(msg_id)
-            self._active_capture.statuses.append(SendStatus.SENT)
+        active_capture = _ACTIVE_TURN_CAPTURE.get()
+        if (
+            active_capture is not None
+            and active_capture.adapter_id == id(self)
+            and is_private
+            and target_id == "owner"
+        ):
+            active_capture.bubbles.append(safe_text)
+            active_capture.message_ids.append(msg_id)
+            active_capture.statuses.append(SendStatus.SENT)
 
         self._safe_broadcast_event(
             "chat_bubble",
@@ -270,9 +283,15 @@ class DesktopAdapter(PlatformAdapter):
         msg_id = self._next_message_id()
         # 仅透传表情包名称，严禁透传宿主绝对路径
         sticker_label = sanitize_desktop_text(Path(image_path).stem, max_chars=64) or "sticker"
-        if self._active_capture is not None:
-            self._active_capture.message_ids.append(msg_id)
-            self._active_capture.statuses.append(SendStatus.SENT)
+        active_capture = _ACTIVE_TURN_CAPTURE.get()
+        if (
+            active_capture is not None
+            and active_capture.adapter_id == id(self)
+            and is_private
+            and target_id == "owner"
+        ):
+            active_capture.message_ids.append(msg_id)
+            active_capture.statuses.append(SendStatus.SENT)
         self._safe_broadcast_event(
             "chat_bubble",
             {
@@ -416,7 +435,9 @@ class DesktopAdapter(PlatformAdapter):
 
         snapshot = self._build_state_snapshot(self._server.boot_id, self._server.event_seq)
         try:
-            self._server.broadcast_state_updated(snapshot.to_dict(), force=force_state)
+            pushed_seq = self._server.broadcast_state_updated(snapshot.to_dict(), force=force_state)
+            if pushed_seq is not None and pushed_seq != snapshot.event_seq:
+                snapshot = self._build_state_snapshot(self._server.boot_id, pushed_seq)
         except Exception as exc:
             logger.debug(
                 "桌面 WS 广播 state_updated 失败（已忽略，不影响主链路）: %s",
@@ -427,8 +448,8 @@ class DesktopAdapter(PlatformAdapter):
     # === 桥接业务处理器（由 DesktopBridgeServer 鉴权后调用） ===
     async def _handle_chat_send(self, text: str) -> Mapping[str, Any]:
         async with self._chat_lock:
-            capture = _ChatTurnCapture()
-            self._active_capture = capture
+            capture = _ChatTurnCapture(adapter_id=id(self))
+            capture_token = _ACTIVE_TURN_CAPTURE.set(capture)
             self._background_activity = "thinking"
             self._safe_broadcast_event("background_activity", {"activity": "thinking"})
             try:
@@ -448,7 +469,7 @@ class DesktopAdapter(PlatformAdapter):
                 )
                 await self._host.handle_incoming(msg, self)
             finally:
-                self._active_capture = None
+                _ACTIVE_TURN_CAPTURE.reset(capture_token)
                 self._background_activity = "none"
                 self._safe_broadcast_event("background_activity", {"activity": "none"})
 

@@ -403,6 +403,16 @@ class DesktopBridgeServer:
             dict(payload) if isinstance(payload, Mapping) else {},
             max_str_chars=DESKTOP_MAX_CHAT_TEXT_CHARS,
         )
+        # 协议不变量：state_updated 快照内层 event_seq/boot_id 与外层信封严格由服务端原子对齐。
+        if (
+            event_type == "state_updated"
+            and isinstance(clean_payload, dict)
+            and not clean_payload.get("invalidated")
+            and "event_seq" in clean_payload
+        ):
+            clean_payload = dict(clean_payload)
+            clean_payload["event_seq"] = seq
+            clean_payload["boot_id"] = self._boot_id
         envelope: dict[str, Any] = {
             "protocol_version": DESKTOP_PROTOCOL_VERSION,
             "boot_id": self._boot_id,

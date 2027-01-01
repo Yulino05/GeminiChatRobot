@@ -3,16 +3,15 @@ import { DesktopIpcClient } from "./bridge";
 import { mountPanelWindow } from "./windows/panel/panel_view";
 import { resolvePanelTab } from "./windows/panel/panel_controller";
 import { mountPetWindow } from "./windows/pet/pet_view";
-import { mountPopoverWindow } from "./windows/popover/popover_view";
 
-export type WindowKind = "pet" | "popover" | "panel";
+export type WindowKind = "pet" | "panel";
 export { resolvePanelTab };
 
 export function resolveWindowKind(search: string = window.location.search): WindowKind {
   const params = new URLSearchParams(search);
   const raw = (params.get("window") ?? "pet").trim().toLowerCase();
-  if (raw === "popover" || raw === "panel") {
-    return raw;
+  if (raw === "panel") {
+    return "panel";
   }
   return "pet";
 }
@@ -25,9 +24,7 @@ async function bootstrap(): Promise<void> {
   const ipc = new DesktopIpcClient();
   const kind = resolveWindowKind();
 
-  if (kind === "popover") {
-    await mountPopoverWindow(container, ipc);
-  } else if (kind === "panel") {
+  if (kind === "panel") {
     await mountPanelWindow(container, ipc, {
       initialTab: resolvePanelTab(),
     });
