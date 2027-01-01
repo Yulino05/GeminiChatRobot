@@ -7,6 +7,7 @@ import base64
 import logging
 import random
 import time
+import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -49,6 +50,15 @@ from core.pacing import (
     split_human_bubbles,
 )
 from core.perception import format_ocr_quote_block, rerank_deep_memories
+from core.persona import is_in_sleep_hours
+from core.persona.affect_flavors import (
+    AFFECT_PROTOTYPE_ANCHORS,
+    AffectExpressionBundle,
+    FlavorStateSnapshot,
+    apply_affect_stimuli,
+    extract_affect_stimuli,
+    render_affect_expression,
+)
 from core.protocol import (
     ChannelAdapter,
     ChannelProfile,
@@ -313,6 +323,70 @@ class ReplyPipeline:
             int,
             tuple[object, dict[str, tuple[float, ...]] | None],
         ] = {}
+        self._last_affect_cue_id: str = ""
+        self._affect_and_search_by_cognition: dict[
+            int,
+            tuple[object, FlavorStateSnapshot | None, str],
+        ] = {}
+        self._affect_and_search_by_plan: dict[
+            int,
+            tuple[object, FlavorStateSnapshot | None, str, str],
+        ] = {}
+
+    @staticmethod
+    def _track_affect_and_search_for_cognition(
+        store: dict[int, tuple[object, FlavorStateSnapshot | None, str]],
+        owner_obj: object,
+        affect_snapshot: FlavorStateSnapshot | None,
+        web_search_context: str,
+    ) -> None:
+        key = id(owner_obj)
+        store.pop(key, None)
+        store[key] = (owner_obj, affect_snapshot, web_search_context)
+        while len(store) > _MAX_PENDING_STAGE_TRACKING:
+            oldest_key = next(iter(store))
+            store.pop(oldest_key, None)
+
+    @staticmethod
+    def _consume_affect_and_search_for_cognition(
+        store: dict[int, tuple[object, FlavorStateSnapshot | None, str]],
+        owner_obj: object,
+    ) -> tuple[FlavorStateSnapshot | None, str]:
+        entry = store.pop(id(owner_obj), None)
+        if entry is None:
+            return None, ""
+        tracked_obj, affect_snapshot, web_search_context = entry
+        if tracked_obj is not owner_obj:
+            return None, ""
+        return affect_snapshot, web_search_context
+
+    @staticmethod
+    def _track_affect_and_search_for_plan(
+        store: dict[int, tuple[object, FlavorStateSnapshot | None, str, str]],
+        owner_obj: object,
+        affect_snapshot: FlavorStateSnapshot | None,
+        web_search_context: str,
+        affect_cue_id: str,
+    ) -> None:
+        key = id(owner_obj)
+        store.pop(key, None)
+        store[key] = (owner_obj, affect_snapshot, web_search_context, affect_cue_id)
+        while len(store) > _MAX_PENDING_STAGE_TRACKING:
+            oldest_key = next(iter(store))
+            store.pop(oldest_key, None)
+
+    @staticmethod
+    def _consume_affect_and_search_for_plan(
+        store: dict[int, tuple[object, FlavorStateSnapshot | None, str, str]],
+        owner_obj: object,
+    ) -> tuple[FlavorStateSnapshot | None, str, str]:
+        entry = store.pop(id(owner_obj), None)
+        if entry is None:
+            return None, "", ""
+        tracked_obj, affect_snapshot, web_search_context, affect_cue_id = entry
+        if tracked_obj is not owner_obj:
+            return None, "", ""
+        return affect_snapshot, web_search_context, affect_cue_id
 
     @staticmethod
     def _track_sticker_vectors_for_cognition(
@@ -795,6 +869,10 @@ class ReplyPipeline:
         sticker_embeddings: Mapping[str, Sequence[float]] | None = None,
         wake_hint_used: bool = False,
         entry_generation: int | None = None,
+        affect_disables_split: bool = False,
+        bubble_delay_scale: float = 1.0,
+        affect_snapshot_to_persist: FlavorStateSnapshot | None = None,
+        affect_cue_id: str = "",
     ) -> bool:
         b = self._brain
         last_item = items[-1]
@@ -842,6 +920,7 @@ class ReplyPipeline:
             has_sticker=bool(sticker_path and sticker_category),
             split_enabled=b.cfg.split_reply_bubbles,
             skill_disables_split=resolved_skill_disables_split,
+            affect_disables_split=bool(affect_disables_split),
         )
         publish_decision = publish_result.value
         disable_split = not bool(publish_decision and publish_decision.split_bubbles)
@@ -860,7 +939,9 @@ class ReplyPipeline:
         send_aborted = False
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
-                await asyncio.sleep(compute_bubble_typing_delay(bubble))
+                await asyncio.sleep(
+                    compute_bubble_typing_delay(bubble, delay_scale=bubble_delay_scale)
+                )
             outcome = await self._send_text_with_outcome(
                 adapter,
                 target_id=target_id,
@@ -927,6 +1008,14 @@ class ReplyPipeline:
 
         if wake_hint_used:
             self._runtime_ctx.lifecycle.consume_wake_hint(expected_generation=entry_generation)
+
+        if affect_snapshot_to_persist is not None and not adapter.capabilities.is_public_channel:
+            try:
+                b.state_engine.save_affect_flavors(affect_snapshot_to_persist)
+                if affect_cue_id:
+                    self._last_affect_cue_id = affect_cue_id
+            except Exception as exc:
+                logger.debug("保存8维情绪味道失败（已静默降级）: %s", type(exc).__name__)
 
         global_attention = getattr(b, "global_attention", None)
         if global_attention is not None:
@@ -1588,6 +1677,81 @@ class ReplyPipeline:
             else ""
         )
 
+        # 仅主人私聊且非公域开启时在内存推进候选 8 维情绪味道（绝不在此处写盘，仅在 SendStatus.SENT 后落盘）
+        candidate_affect_snapshot: FlavorStateSnapshot | None = None
+        if frame.is_owner_dm and not is_public_scope and b.cfg.enable_affect_flavors:
+            try:
+                affect_now_ts = int(burst_signal.now_ts)
+                current_affect = b.state_engine.get_affect_flavors()
+                prototype_matches: Sequence[Any] = ()
+                if local_perception is not None:
+                    text_matcher = getattr(local_perception, "text_matcher", None)
+                    if text_matcher is not None:
+                        try:
+                            prototype_matches = await text_matcher.match_prototypes(
+                                frame.clean_text,
+                                AFFECT_PROTOTYPE_ANCHORS,
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "情绪原型匹配异常，回退词面规则: %s",
+                                type(exc).__name__,
+                            )
+                            prototype_matches = ()
+                sleep_hours = getattr(
+                    getattr(b.state_engine, "knobs", None),
+                    "sleep_hours",
+                    (0, 0),
+                )
+                in_sleep = is_in_sleep_hours(burst_signal.resolved_hour(), sleep_hours)
+                stimuli = extract_affect_stimuli(
+                    frame.clean_text,
+                    prototype_matches=prototype_matches,
+                    is_owner_dm=True,
+                    in_sleep_hours=in_sleep,
+                    frame_confidence=frame.confidence,
+                )
+                candidate_affect_snapshot = apply_affect_stimuli(
+                    current_affect,
+                    stimuli,
+                    now_ts=affect_now_ts,
+                    in_sleep_hours=in_sleep,
+                    offline_gap_detected=self._runtime_ctx.lifecycle.offline_gap_detected,
+                    habituation_window_seconds=b.cfg.affect_flavors_habituation_window_seconds,
+                    low_confidence_threshold=b.cfg.affect_flavors_low_confidence_threshold,
+                    owner_message_text=frame.clean_text,
+                    is_owner_turn=True,
+                )
+            except Exception as exc:
+                logger.debug("8维情绪味道内存推演异常（已静默降级）: %s", type(exc).__name__)
+                candidate_affect_snapshot = None
+
+        # 仅非公域且开启时执行 0-Token 规则触发自动联网搜索（失败/不支持通道静默降级）
+        web_search_context = ""
+        auto_web_search = getattr(b, "auto_web_search", None)
+        if not is_public_scope and b.cfg.enable_auto_web_search and auto_web_search is not None:
+            try:
+                search_res = await auto_web_search.maybe_search(
+                    frame.clean_text,
+                    scope=frame.scope,
+                    channel_profile=frame.channel_profile,
+                    is_direct=frame.is_direct,
+                    has_skill_mode=bool(
+                        skill_injection
+                        and (
+                            skill_injection.context_block
+                            or skill_injection.disable_stickers_and_tools
+                        )
+                    ),
+                    is_self_or_changelog_query=bool(raw_self_knowledge or changelog_context),
+                    current_sender_is_owner=frame.current_sender_is_owner,
+                )
+                if search_res.triggered and search_res.context_block:
+                    web_search_context = search_res.context_block
+            except Exception as exc:
+                logger.debug("自动联网搜索异常（已静默降级）: %s", type(exc).__name__)
+                web_search_context = ""
+
         cognition = CognitionSnapshot(
             burst_signal=burst_signal,
             state_snapshot=state_snapshot,
@@ -1622,6 +1786,13 @@ class ReplyPipeline:
                 cognition,
                 bucket_embeddings,
                 sticker_embeddings,
+            )
+        if candidate_affect_snapshot is not None or web_search_context:
+            self._track_affect_and_search_for_cognition(
+                self._affect_and_search_by_cognition,
+                cognition,
+                candidate_affect_snapshot,
+                web_search_context,
             )
         return cognition
 
@@ -1691,6 +1862,30 @@ class ReplyPipeline:
             self._sticker_vectors_by_cognition,
             cognition,
         )
+        candidate_affect_snapshot, web_search_context = (
+            self._consume_affect_and_search_for_cognition(
+                self._affect_and_search_by_cognition,
+                cognition,
+            )
+        )
+        affect_bundle: AffectExpressionBundle | None = None
+        if (
+            frame.is_owner_dm
+            and not is_public_scope
+            and b.cfg.enable_affect_flavors
+            and candidate_affect_snapshot is not None
+        ):
+            tone_level = (
+                cognition.tone_cue_result.level if cognition.tone_cue_result is not None else "P7"
+            )
+            affect_bundle = render_affect_expression(
+                candidate_affect_snapshot,
+                tone_cue_level=tone_level,
+                owner_message_chars=len(frame.clean_text),
+                last_cue_id=self._last_affect_cue_id,
+                cue_overrides=getattr(b.state_engine, "cue_overrides", None),
+            )
+
         if (
             is_public_scope
             or cognition.suppress_casual_extras
@@ -1717,6 +1912,17 @@ class ReplyPipeline:
                 query_embedding=_extract_query_embedding(frame),
                 bucket_embeddings=bucket_embeddings,
             )
+        if (
+            candidate_stickers
+            and frame.is_owner_dm
+            and not is_public_scope
+            and affect_bundle is not None
+            and affect_bundle.sticker_bucket_bias
+        ):
+            candidate_stickers = b.stickers.apply_affect_bucket_bias(
+                candidate_stickers,
+                affect_bundle.sticker_bucket_bias,
+            )
 
         rolled_catchphrase = (
             None
@@ -1734,6 +1940,11 @@ class ReplyPipeline:
             living_memory_tail=living_memory_tail,
             available_stickers=candidate_stickers,
             catchphrase_hint=catchphrase_hint,
+            affect_bundle=affect_bundle,
+            base_thinking_level=b.cfg.gemini_thinking_level,
+            enable_adaptive_thinking=b.cfg.enable_adaptive_thinking,
+            is_direct=frame.is_direct,
+            is_question_mode=cognition.is_question_mode,
         )
         if not is_public_scope:
             actually_injected = self._resolve_actually_injected_deep_memories(
@@ -1750,6 +1961,14 @@ class ReplyPipeline:
                     self._sticker_vectors_by_plan,
                     plan,
                     sticker_embeddings,
+                )
+            if candidate_affect_snapshot is not None or web_search_context:
+                self._track_affect_and_search_for_plan(
+                    self._affect_and_search_by_plan,
+                    plan,
+                    candidate_affect_snapshot,
+                    web_search_context,
+                    (affect_bundle.cue_id if affect_bundle is not None else ""),
                 )
         return plan
 
@@ -1774,26 +1993,41 @@ class ReplyPipeline:
             self._sticker_vectors_by_plan,
             plan,
         )
+        candidate_affect_snapshot, web_search_context, planned_affect_cue_id = (
+            self._consume_affect_and_search_for_plan(
+                self._affect_and_search_by_plan,
+                plan,
+            )
+        )
         is_public_scope = bool(
             frame.is_public_channel
             or adapter.capabilities.is_public_channel
             or frame.channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
             or frame.memory_snapshot.read_scope is MemoryReadScope.PUBLIC_READONLY
         )
+        if is_public_scope:
+            candidate_affect_snapshot = None
+            web_search_context = ""
+            planned_affect_cue_id = ""
         slim_prompt = str(getattr(b.cfg, "prompt_profile", "full")).lower() == "slim"
 
-        # 第二道公域硬门禁（Gate 2）：组装模型请求前对照权威 SessionScope 复核并剥离绕过规划器的私域提示
+        # 第二道公域硬门禁（Gate 2）：组装模型请求前对照权威 SessionScope 复核并剥离绕过规划器的私域/思考提示
         guard_result = guard_expression_plan_for_execution(
             plan,
             scope=frame.scope,
             channel_profile=frame.channel_profile,
             is_owner_dm=frame.is_owner_dm,
+            base_thinking_level=b.cfg.gemini_thinking_level,
         )
         if guard_result.violated:
             logger.warning(
                 "%s",
                 guard_result.format_sanitized_warning(session_id=session_id),
             )
+        if guard_result.is_public_channel:
+            candidate_affect_snapshot = None
+            web_search_context = ""
+            planned_affect_cue_id = ""
         effective_plan = guard_result.plan
 
         resolved_items = (
@@ -1865,6 +2099,7 @@ class ReplyPipeline:
                 slim=slim_prompt,
             )
 
+        turn_id = uuid.uuid4().hex
         tool_executor = None
         if b.cfg.enable_memory_pull_tools and ai_tool_decls:
             from actions import MEMORY_RECALL_TOOL_NAMES
@@ -1883,11 +2118,35 @@ class ReplyPipeline:
                 has_images=bool(frame.prepared_images),
                 is_direct_signal=frame.is_direct,
             )
+            filtered_target_uids = tuple(
+                dict.fromkeys(uid for uid in frame.at_user_ids if uid and uid != frame.self_id)
+            )
 
             async def _execute_pull_tool(call: Any) -> dict[str, Any] | None:
                 if call.name not in MEMORY_RECALL_TOOL_NAMES:
                     return {"_defer": True}
-                return await b.actions.execute_ai_tool(call.name, call.args, tool_ctx)
+                guard = getattr(b, "execution_guard", None)
+                if guard is None:
+                    return {"ok": False, "error": "execution_guard_unavailable"}
+                req = guard.build_request(
+                    tool_name=call.name,
+                    args=call.args,
+                    scope=frame.scope,
+                    channel_profile=frame.channel_profile,
+                    actor_user_id=frame.primary_user_id,
+                    target_session_id=session_id,
+                    target_user_ids=filtered_target_uids,
+                )
+                exec_res = await guard.execute(
+                    req,
+                    executor=b.actions,
+                    ctx=tool_ctx,
+                    turn_id=turn_id,
+                    self_id=frame.self_id,
+                )
+                if exec_res.ok and isinstance(exec_res.value, dict):
+                    return exec_res.value
+                return {"ok": False, "error": exec_res.error or "execution_guard_denied"}
 
             tool_executor = _execute_pull_tool
 
@@ -1934,6 +2193,10 @@ class ReplyPipeline:
                 max_tool_rounds=2,
                 session_id=session_id,
                 should_notify_error=lambda: lifecycle.wake_generation == effective_entry_gen,
+                thinking_level_override=effective_plan.thinking_level,
+                affect_length_guidance=effective_plan.affect_length_guidance,
+                affect_max_output_tokens=effective_plan.affect_max_output_tokens,
+                web_search_context=web_search_context,
             )
 
         if lifecycle.wake_generation != effective_entry_gen:
@@ -1980,6 +2243,7 @@ class ReplyPipeline:
             is_followup=frame.is_followup,
             has_images=bool(frame.prepared_images),
             started_at=frame.started_at,
+            turn_id=turn_id,
         ):
             self._record_flush_telemetry(
                 session_id=session_id,
@@ -2022,6 +2286,16 @@ class ReplyPipeline:
             sticker_embeddings=(None if is_public_scope else sticker_embeddings),
             wake_hint_used=wake_hint_used,
             entry_generation=effective_entry_gen,
+            affect_disables_split=effective_plan.affect_disables_split,
+            bubble_delay_scale=effective_plan.bubble_delay_scale,
+            affect_snapshot_to_persist=(
+                candidate_affect_snapshot
+                if (
+                    frame.is_owner_dm and not is_public_scope and not guard_result.is_public_channel
+                )
+                else None
+            ),
+            affect_cue_id=planned_affect_cue_id,
         )
         self._record_flush_telemetry(
             session_id=session_id,

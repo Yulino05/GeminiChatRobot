@@ -17,6 +17,13 @@ from adapters.bilibili import BilibiliAdapter
 from core.brain import BotBrain
 from core.commands import CommandContext
 from core.config import Settings
+from core.memory.runtime_state_store import ScopeRuntimeState, make_risk_global_session_id
+from core.persona.affect_flavors import (
+    ActiveFlavor,
+    FlavorKind,
+    FlavorPolarity,
+    FlavorStateSnapshot,
+)
 from integrations.bilibili import BiliAuthManager, BilibiliClient, BiliCredentials
 from skills.video_watcher import VideoWatcherReader, VideoWatcherSkill
 from tests.support import (
@@ -458,6 +465,283 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await commands.handle(harness.ctx("暮暮 /b站 刷", uid="qq:user:10001")))
             self.assertEqual(len(harness.owner_dms), 1)
             self.assertIn("https://www.bilibili.com/video/BV1SRCH00001", harness.owner_dms[0])
+
+    async def test_owner_dm_dashboard_five_sections_and_strict_zero_sql_rejection(self) -> None:
+        async with self._commands_harness() as harness:
+            brain = harness.brain
+            commands = brain.commands
+            now_ts = int(brain.state_engine.get_state().updated_at or 1_750_000_000)
+
+            # Seed owner DM affect flavor, prospective note, needs_approval & pending candidates, and public risk state
+            brain.state_engine.save_affect_flavors(
+                FlavorStateSnapshot(
+                    active=(
+                        ActiveFlavor(
+                            flavor_id="warm_cozy",
+                            kind=FlavorKind.TIDAL,
+                            polarity=FlavorPolarity.POSITIVE,
+                            stage="active",
+                            target_scope="owner",
+                            started_at=now_ts,
+                            updated_at=now_ts,
+                            expires_at=now_ts + 3600,
+                            tau_seconds=1900.0,
+                            intensity=0.58,
+                        ),
+                    ),
+                    last_turn_closed_cleanly=True,
+                    last_closed_at=now_ts,
+                    silence_anchor_ts=now_ts,
+                )
+            )
+            brain.memory.living.add_prospective_note(
+                "qq:dm:10001",
+                "记得提醒主人明天下午去拿快递",
+                target_user_id="qq:user:10001",
+                topic_hint="快递",
+                ttl_seconds=86400,
+                now_ts=now_ts,
+            )
+            cand1 = brain.memory.living.upsert_memory_candidate(
+                "qq:dm:10001",
+                "主人最近改喝低因拿铁",
+                subject_user_id="qq:user:10001",
+                category="preference",
+                now_ts=now_ts,
+            )
+            assert cand1 is not None
+            brain.memory.living.mark_candidate_needs_approval(cand1, now_ts=now_ts)
+            brain.memory.living.upsert_memory_candidate(
+                "qq:dm:10001",
+                "主人周末打算整理书架",
+                subject_user_id="qq:user:10001",
+                category="fact",
+                now_ts=now_ts,
+            )
+            brain.memory.runtime_state.save_state(
+                ScopeRuntimeState(
+                    session_id=make_risk_global_session_id("bilibili"),
+                    consecutive_failures=1,
+                    daily_quota_used=3,
+                ),
+                now_ts=now_ts,
+            )
+
+            # 1) Non-owner DM, group chat (INCLUDING owner in group!), and public channel MUST be rejected with 0 SQL queries
+            traced_sql: list[str] = []
+            brain.memory.db.conn.set_trace_callback(traced_sql.append)
+            try:
+                for cmd_text in ("/看板", "暮暮 /看板", "暮暮 /状态 看板", "/看板 extra"):
+                    # Group chat as owner -> rejected with 0 SQL
+                    traced_sql.clear()
+                    handled = await commands.handle(
+                        harness.ctx(cmd_text, uid="qq:user:10001", is_private=False)
+                    )
+                    self.assertTrue(handled)
+                    self.assertIn("仅限主人在私聊", harness.replies[-1])
+                    self.assertEqual(traced_sql, [], f"Owner in group ran SQL for {cmd_text}")
+
+                    # Non-owner DM -> rejected with 0 SQL
+                    traced_sql.clear()
+                    handled = await commands.handle(
+                        harness.ctx(cmd_text, uid="qq:user:20001", is_private=True)
+                    )
+                    self.assertTrue(handled)
+                    self.assertIn("仅限主人在私聊", harness.replies[-1])
+                    self.assertEqual(traced_sql, [], f"Non-owner DM ran SQL for {cmd_text}")
+
+                    # Public channel -> ignored with 0 SQL
+                    traced_sql.clear()
+                    handled = await commands.handle(
+                        harness.ctx(cmd_text, uid="qq:user:10001", is_private=False, is_public=True)
+                    )
+                    self.assertFalse(handled)
+                    self.assertEqual(traced_sql, [], f"Public channel ran SQL for {cmd_text}")
+
+                # Group chat /状态 as owner MUST NOT query dashboard private tables or render dashboard sections
+                traced_sql.clear()
+                self.assertTrue(
+                    await commands.handle(
+                        harness.ctx("暮暮 /状态", uid="qq:user:10001", is_private=False)
+                    )
+                )
+                group_status_reply = harness.replies[-1]
+                self.assertNotIn("【活跃情绪味道（8 维）】", group_status_reply)
+                self.assertNotIn("【待跟进小纸条】", group_status_reply)
+                self.assertNotIn("【记忆待审队列】", group_status_reply)
+                joined_sql = "\n".join(traced_sql).lower()
+                self.assertNotIn("prospective_notes", joined_sql)
+                self.assertNotIn("memory_candidates", joined_sql)
+                self.assertNotIn("affect_flavors_json", joined_sql)
+            finally:
+                brain.memory.db.conn.set_trace_callback(None)
+
+            # 2) Owner DM /看板 MUST be strictly read-only (0 INSERT/UPDATE/DELETE/REPLACE SQL writes)
+            owner_dashboard_sql: list[str] = []
+            brain.memory.db.conn.set_trace_callback(owner_dashboard_sql.append)
+            try:
+                self.assertTrue(
+                    await commands.handle(
+                        harness.ctx("/看板", uid="qq:user:10001", is_private=True)
+                    )
+                )
+            finally:
+                brain.memory.db.conn.set_trace_callback(None)
+            write_sql = [
+                stmt
+                for stmt in owner_dashboard_sql
+                if stmt.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
+            ]
+            self.assertEqual(write_sql, [], f"/看板 must be strictly read-only, got: {write_sql}")
+
+            # 3) Owner DM /看板, /状态 看板, /状态, /状态 详细 -> all 5 sections rendered without secret leaks
+            for owner_cmd in ("/看板", "/状态 看板", "/状态", "/状态 详细"):
+                self.assertTrue(
+                    await commands.handle(
+                        harness.ctx(owner_cmd, uid="qq:user:10001", is_private=True)
+                    )
+                )
+                reply = harness.replies[-1]
+                for header in (
+                    "【情绪基调】",
+                    "【活跃情绪味道（8 维）】",
+                    "【待跟进小纸条】",
+                    "【记忆待审队列】",
+                    "【风控与运行治理】",
+                ):
+                    self.assertIn(header, reply, f"Missing {header} in {owner_cmd}")
+                self.assertIn("安心 / 亲近依赖", reply)
+                self.assertIn("已自然道别", reply)
+                self.assertIn("记得提醒主人明天下午去拿快递", reply)
+                self.assertIn("待主人审批：1 条", reply)
+                self.assertIn("/记忆 待审", reply)
+                self.assertIn("后台待巩固候选：1 条", reply)
+                self.assertIn("今日公域配额已用 3", reply)
+                self.assertIn("自适应思考", reply)
+                self.assertIn("自动联网搜索", reply)
+                for secret in ("SECRET_KEY_MUST_NOT_LEAK", "SECRET_SESS", "SECRET_CSRF"):
+                    self.assertNotIn(secret, reply)
+
+            # 4) Queue counts MUST NOT truncate at 100 or 200 and MUST filter invisible needs_approval rows with 0 SQL writes
+            with brain.memory.db.lock, brain.memory.db.conn:
+                brain.memory.db.conn.executemany(
+                    """
+                    INSERT INTO memory_candidates (
+                        session_id, subject_user_id, category, content,
+                        source_message_ids, source_memory_ids, evidence_count,
+                        first_seen_at, last_seen_at, confidence, affect_intensity,
+                        status, expires_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, '[]', '[]', 1, ?, ?, 0.5, 0.0, 'pending', NULL, ?, ?)
+                    """,
+                    [
+                        (
+                            "qq:dm:10001",
+                            "qq:user:10001",
+                            "fact",
+                            f"待巩固测试候选项_{idx}",
+                            now_ts,
+                            now_ts,
+                            now_ts,
+                            now_ts,
+                        )
+                        for idx in range(205)
+                    ],
+                )
+                # Seed 105 valid needs_approval rows (total 106 visible with initial cand1)
+                brain.memory.db.conn.executemany(
+                    """
+                    INSERT INTO memory_candidates (
+                        session_id, subject_user_id, category, content,
+                        source_message_ids, source_memory_ids, evidence_count,
+                        first_seen_at, last_seen_at, confidence, affect_intensity,
+                        status, expires_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, '[]', '[]', 1, ?, ?, 0.8, 0.0, 'needs_approval', NULL, ?, ?)
+                    """,
+                    [
+                        (
+                            "qq:dm:10001",
+                            "qq:user:10001",
+                            "preference",
+                            f"待审批有效候选项_{idx}",
+                            now_ts,
+                            now_ts,
+                            now_ts,
+                            now_ts,
+                        )
+                        for idx in range(105)
+                    ],
+                )
+                # Seed 4 invisible needs_approval rows: expired, tombstoned, source-tombstoned, non-private
+                brain.memory.db.conn.execute(
+                    """
+                    INSERT INTO memory_candidates (
+                        session_id, subject_user_id, category, content,
+                        source_message_ids, source_memory_ids, evidence_count,
+                        first_seen_at, last_seen_at, confidence, affect_intensity,
+                        status, expires_at, created_at, updated_at
+                    ) VALUES ('qq:dm:10001', 'qq:user:10001', 'fact', '已过期审批项', '[]', '[]', 1, ?, ?, 0.8, 0.0, 'needs_approval', ?, ?, ?)
+                    """,
+                    (now_ts - 7200, now_ts - 7200, now_ts - 60, now_ts - 7200, now_ts - 7200),
+                )
+                tomb_cur = brain.memory.db.conn.execute(
+                    """
+                    INSERT INTO memory_candidates (
+                        session_id, subject_user_id, category, content,
+                        source_message_ids, source_memory_ids, evidence_count,
+                        first_seen_at, last_seen_at, confidence, affect_intensity,
+                        status, expires_at, created_at, updated_at
+                    ) VALUES ('qq:dm:10001', 'qq:user:10001', 'fact', '已墓碑审批项', '[]', '[]', 1, ?, ?, 0.8, 0.0, 'needs_approval', NULL, ?, ?)
+                    """,
+                    (now_ts, now_ts, now_ts, now_ts),
+                )
+                tomb_cand_id = int(tomb_cur.lastrowid or 0)
+                brain.memory.db.conn.execute(
+                    """
+                    INSERT INTO memory_candidates (
+                        session_id, subject_user_id, category, content,
+                        source_message_ids, source_memory_ids, evidence_count,
+                        first_seen_at, last_seen_at, confidence, affect_intensity,
+                        status, expires_at, created_at, updated_at
+                    ) VALUES ('qq:dm:10001', 'qq:user:10001', 'fact', '来源已墓碑审批项', '[]', '[987654]', 1, ?, ?, 0.8, 0.0, 'needs_approval', NULL, ?, ?)
+                    """,
+                    (now_ts, now_ts, now_ts, now_ts),
+                )
+                brain.memory.db.conn.execute(
+                    """
+                    INSERT INTO memory_candidates (
+                        session_id, subject_user_id, category, content,
+                        source_message_ids, source_memory_ids, evidence_count,
+                        first_seen_at, last_seen_at, confidence, affect_intensity,
+                        status, expires_at, created_at, updated_at
+                    ) VALUES ('bilibili:thread:999', 'bilibili:user:999', 'fact', '公域非私密审批项', '[]', '[]', 1, ?, ?, 0.8, 0.0, 'needs_approval', NULL, ?, ?)
+                    """,
+                    (now_ts, now_ts, now_ts, now_ts),
+                )
+            brain.memory.living.add_tombstone(
+                "memory_candidates", str(tomb_cand_id), reason="test_tomb", now_ts=now_ts
+            )
+            brain.memory.living.add_tombstone(
+                "deep_memories", "987654", reason="test_source_tomb", now_ts=now_ts
+            )
+
+            count_sql: list[str] = []
+            brain.memory.db.conn.set_trace_callback(count_sql.append)
+            try:
+                self.assertTrue(
+                    await commands.handle(
+                        harness.ctx("/看板", uid="qq:user:10001", is_private=True)
+                    )
+                )
+            finally:
+                brain.memory.db.conn.set_trace_callback(None)
+            count_write_sql = [
+                stmt
+                for stmt in count_sql
+                if stmt.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
+            ]
+            self.assertEqual(count_write_sql, [])
+            self.assertIn("待主人审批：106 条", harness.replies[-1])
+            self.assertIn("后台待巩固候选：206 条", harness.replies[-1])
 
 
 if __name__ == "__main__":

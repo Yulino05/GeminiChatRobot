@@ -26,6 +26,12 @@ from core.lifecycle_wake import (
 from core.memory.living_memory_store import CandidateSourceKind
 from core.perception import OcrLine, OcrResult
 from core.persona import REFLECTION_SCHEMA, ReflectionService
+from core.persona.affect_flavors import (
+    ActiveFlavor,
+    FlavorKind,
+    FlavorPolarity,
+    FlavorStateSnapshot,
+)
 from core.runtime_context import RuntimeContext
 from skills.video_watcher import BrowseOutcome, BrowseStatus, VideoReport
 from tests.support import StubChannelAdapter, make_test_env
@@ -660,6 +666,72 @@ class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
             deferred = await asyncio.wait_for(cycle_task, timeout=2.0)
             self.assertTrue(child_cancelled)
             self.assertTrue(deferred)
+
+    async def test_sleep_episode_decays_affect_resets_silence_anchor_and_never_triggers_hurt(
+        self,
+    ) -> None:
+        with make_test_env(seed=39) as env:
+            env_path = env.root / ".env"
+            env_path.write_text("ENABLE_AFFECT_FLAVORS=true\n", encoding="utf-8")
+            cfg = Settings(env_path=env_path)
+            ctx = RuntimeContext(scheduler_state_repo=env.store.scheduler_state)
+
+            t0 = 1_750_000_000
+            initial_snap = FlavorStateSnapshot(
+                active=(
+                    ActiveFlavor(
+                        flavor_id="joy_smug",
+                        kind=FlavorKind.TIDAL,
+                        polarity=FlavorPolarity.POSITIVE,
+                        stage="active",
+                        target_scope="owner",
+                        started_at=t0,
+                        updated_at=t0,
+                        expires_at=t0 + 1800,
+                        tau_seconds=950.0,
+                        intensity=0.60,
+                    ),
+                ),
+                last_turn_closed_cleanly=False,
+                silence_anchor_ts=t0,
+            )
+            self.assertTrue(env.engine.save_affect_flavors(initial_snap))
+
+            fake_brain = SimpleNamespace(
+                cfg=cfg,
+                memory=env.store,
+                state_engine=env.engine,
+                runtime_ctx=ctx,
+            )
+            scheduler = LearningScheduler(cast(Any, fake_brain), runtime_ctx=ctx)
+
+            # 8h offline gap without farewell closure -> decay old tidal flavor, reset silence_anchor_ts,
+            # NEVER trigger hurt_chain / down_guilty(loss), NEVER write offline_gap_detected into JSON
+            wake_ts = t0 + 8 * 3600
+            ep = SleepEpisode(
+                start_ts=t0,
+                end_ts=wake_ts,
+                cause=SleepEpisodeCause.OS_SLEEP,
+                offline_gap_detected=True,
+                detection_source=SleepDetectionSource.CLOCK_DRIFT,
+            )
+            await scheduler.handle_sleep_episode(ep, now_ts=wake_ts, now_mono=200.0)
+
+            self.assertTrue(ctx.lifecycle.offline_gap_detected)
+            after_snap = env.engine.get_affect_flavors()
+            self.assertEqual(after_snap.active, ())
+            self.assertEqual(after_snap.silence_anchor_ts, wake_ts)
+            self.assertFalse(
+                any(f.flavor_id in {"hurt_chain", "down_guilty"} for f in after_snap.active)
+            )
+
+            row = env.store.db.conn.execute(
+                "SELECT affect_flavors_json FROM global_state WHERE id = 1"
+            ).fetchone()
+            assert row is not None
+            raw_json = str(row["affect_flavors_json"])
+            self.assertNotIn("offline_gap_detected", raw_json)
+            self.assertIn(f'"silence_anchor_ts":{wake_ts}', raw_json)
 
 
 if __name__ == "__main__":

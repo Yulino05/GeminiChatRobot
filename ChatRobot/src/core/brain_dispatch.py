@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from core.commands import CommandContext
@@ -27,6 +28,10 @@ from core.memory.living_memory_store import (
 from core.memory.memory_production import (
     match_completed_prospective_notes,
     produce_from_private_message,
+)
+from core.persona.affect_flavors import (
+    advance_flavors,
+    detect_farewell_closure,
 )
 from core.protocol import (
     ChannelAdapter,
@@ -305,6 +310,32 @@ async def dispatch_private_message(
             )
     if is_owner_dm(session_id, brain.cfg.owner_users):
         brain.lifecycle_scheduler.on_user_reply(msg.created_at)
+        if not is_public and not is_peer_bot and getattr(brain.cfg, "enable_affect_flavors", True):
+            raw_text = msg.text if (msg.text or "").strip() else msg.display_content
+            if detect_farewell_closure(raw_text):
+                try:
+                    raw_ts = msg.created_at
+                    farewell_ts = (
+                        int(raw_ts)
+                        if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0
+                        else int(time.time())
+                    )
+                    current_affect = brain.state_engine.get_affect_flavors()
+                    advanced_affect = advance_flavors(
+                        current_affect,
+                        farewell_ts,
+                        offline_gap_detected=ctx.lifecycle.offline_gap_detected,
+                        habituation_window_seconds=brain.cfg.affect_flavors_habituation_window_seconds,
+                    )
+                    closed_affect = replace(
+                        advanced_affect,
+                        last_turn_closed_cleanly=True,
+                        last_closed_at=farewell_ts,
+                        silence_anchor_ts=farewell_ts,
+                    )
+                    brain.state_engine.save_affect_flavors(closed_affect)
+                except Exception as exc:
+                    logger.debug("主人私聊记录告别闭合态失败（已静默降级）: %s", exc)
     global_attention = getattr(brain, "global_attention", None)
     if global_attention is not None:
         global_attention.record_activity(session_id, weight=0.35, hold_seconds=60.0)

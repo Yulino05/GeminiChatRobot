@@ -36,6 +36,10 @@ class TestInspectPrompt(unittest.TestCase):
             )
             self.assertGreater(report["wire_json_chars"], report["text_chars"])
             self.assertEqual(report["fixed_prefix_sha256"], _BASELINE_FIXED_PREFIX_SHA256)
+            expected_thinking = "medium" if scenario == "owner_dm_low_battery" else "low"
+            self.assertEqual(report["thinking_level"], expected_thinking)
+            self.assertIsInstance(report["affect_cue_chars"], int)
+            self.assertGreaterEqual(report["affect_cue_chars"], 0)
             self.assertEqual(
                 report["dynamic_tail_chars"],
                 report["segments"]["dynamic_tail"]["chars"],
@@ -94,12 +98,19 @@ class TestInspectPrompt(unittest.TestCase):
             self.assertEqual(result, 0)
             stdout_text = output.getvalue()
             self.assertIn("固定前缀 SHA-256：", stdout_text)
+            self.assertIn("思考档位：", stdout_text)
+            self.assertIn("情绪味道字符数：", stdout_text)
             self.assertIn("纯文本字符数", stdout_text)
             self.assertIn("隐私边界自检：通过", stdout_text)
             json_start = stdout_text.index("{")
             payload = json.loads(stdout_text[json_start:])
             self.assertEqual(payload["scenario"], scenario)
             self.assertEqual(payload["fixed_prefix_sha256"], _BASELINE_FIXED_PREFIX_SHA256)
+            self.assertEqual(
+                payload["thinking_level"],
+                "medium" if scenario == "owner_dm_low_battery" else "low",
+            )
+            self.assertIsInstance(payload["affect_cue_chars"], int)
             self.assertTrue(payload["dynamic_tail_within_cap"])
             self.assertTrue(payload["privacy_check"]["ok"])
 

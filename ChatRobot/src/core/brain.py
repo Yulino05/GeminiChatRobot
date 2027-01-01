@@ -11,6 +11,7 @@ import inspect
 import logging
 import random
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from actions import (
     ActionRegistry,
     FeedBotAction,
 )
+from core.auto_web_search import AutoWebSearchCoordinator
 from core.brain_dispatch import dispatch_private_message
 from core.brain_runtime import BrainRuntime
 from core.changelog_tool import ChangelogManager
@@ -38,6 +40,7 @@ from core.content_assets import (
     extract_sticker_tag,
 )
 from core.context_attention import AttentionKeywordManager, ContextAttentionEngine
+from core.execution_guard import ExecutionGuard
 from core.identifiers import (
     ExternalMessageId,
     ExternalMessageIdInput,
@@ -45,6 +48,7 @@ from core.identifiers import (
     UserId,
     extract_platform,
     extract_raw_id,
+    is_owner_dm,
     normalize_user_id,
 )
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
@@ -72,8 +76,16 @@ from core.persona import (
     SealedSnapshot,
     StateEngine,
 )
+from core.persona.affect_flavors import AffectStimulus, apply_affect_stimuli
 from core.profile_growth import ProfileGrowthService
-from core.protocol import ChannelAdapter, IncomingMessage, SendOutcome, SendStatus
+from core.protocol import (
+    ChannelAdapter,
+    IncomingMessage,
+    SendOutcome,
+    SendStatus,
+    SessionScope,
+    derive_channel_profile,
+)
 from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
 from core.runtime_context import RuntimeContext
 from core.simulation import GlobalAttentionTracker
@@ -266,6 +278,22 @@ class BotBrain:
                 )
             )
 
+        self.execution_guard = ExecutionGuard(
+            outbound_intents=self.memory.runtime_state,
+            max_calls_per_turn=cfg.tool_execution_max_calls_per_turn,
+            cooldown_seconds=cfg.tool_execution_cooldown_seconds,
+            allowed_groups=cfg.allowed_groups,
+            allowed_private_users=cfg.allowed_private_users,
+            is_muted=lambda sid: sid in self.runtime_ctx.muted_sessions,
+        )
+        self.auto_web_search = AutoWebSearchCoordinator(
+            self.llm,
+            enabled=cfg.enable_auto_web_search,
+            cooldown_seconds=cfg.auto_web_search_cooldown_seconds,
+            daily_limit_per_session=cfg.auto_web_search_daily_limit_per_session,
+            timeout_seconds=cfg.auto_web_search_timeout_seconds,
+        )
+
         self.expression_planner = ExpressionPlanner()
         self._reply_pipeline = ReplyPipeline(
             self,
@@ -344,6 +372,8 @@ class BotBrain:
             trigger_bili_browse=lambda: self.run_bili_auto_browse_tick(force=True),
             notify_owners_text=self.notify_owners_text,
             listening_window=self.listening_window,
+            auto_web_search=self.auto_web_search,
+            get_offline_gap_detected=lambda: self.runtime_ctx.lifecycle.offline_gap_detected,
         )
 
     def _make_bg_structured_caller(
@@ -700,6 +730,18 @@ class BotBrain:
             ttl_days=self.cfg.telemetry_ttl_days,
         )
         self.local_perception.update_config(self.cfg)
+        self.execution_guard.update_config(
+            max_calls_per_turn=self.cfg.tool_execution_max_calls_per_turn,
+            cooldown_seconds=self.cfg.tool_execution_cooldown_seconds,
+            allowed_groups=self.cfg.allowed_groups,
+            allowed_private_users=self.cfg.allowed_private_users,
+        )
+        self.auto_web_search.update_config(
+            enabled=self.cfg.enable_auto_web_search,
+            cooldown_seconds=self.cfg.auto_web_search_cooldown_seconds,
+            daily_limit_per_session=self.cfg.auto_web_search_daily_limit_per_session,
+            timeout_seconds=self.cfg.auto_web_search_timeout_seconds,
+        )
         if self.cfg.enable_satiety and "feed_bot_ai" not in self.actions.list_tool_names():
             self.actions.register(
                 FeedBotAction(
@@ -767,6 +809,33 @@ class BotBrain:
                 )
             except Exception as exc:
                 logger.debug("记录自然语言投喂时间线失败（已忽略）: %s", exc)
+            if (
+                self.cfg.enable_affect_flavors
+                and is_owner_dm(session_id, self.cfg.owner_users)
+                and entry.mood_delta >= 0
+            ):
+                try:
+                    current_affect = self.state_engine.get_affect_flavors()
+                    next_affect = apply_affect_stimuli(
+                        current_affect,
+                        (
+                            AffectStimulus(
+                                flavor_id="joy_smug",
+                                delta=0.35,
+                                target_scope="owner",
+                                confidence=1.0,
+                                source="feed",
+                            ),
+                        ),
+                        now_ts=now_ts,
+                        offline_gap_detected=self.runtime_ctx.lifecycle.offline_gap_detected,
+                        habituation_window_seconds=self.cfg.affect_flavors_habituation_window_seconds,
+                        low_confidence_threshold=self.cfg.affect_flavors_low_confidence_threshold,
+                        is_owner_turn=True,
+                    )
+                    self.state_engine.save_affect_flavors(next_affect)
+                except Exception as exc:
+                    logger.debug("主人私聊投喂更新情绪味道失败（已忽略）: %s", exc)
         return {
             "accepted": res.accepted,
             "rejected_reason": res.rejected_reason,
@@ -849,12 +918,25 @@ class BotBrain:
         is_followup: bool,
         has_images: bool,
         started_at: float,
+        turn_id: str = "",
     ) -> bool:
         if not reply_result.tool_calls:
             return False
         await self._trigger_policy.wait_reply_delay(started_at, is_followup=is_followup)
         last_item = items[-1]
         burst_at_uids = [uid for it in items for uid in it.at_user_ids]
+        filtered_target_uids = tuple(
+            dict.fromkeys(uid for uid in burst_at_uids if uid and uid != last_item.self_id)
+        )
+        scope = SessionScope(
+            platform=last_item.platform,
+            session_id=last_item.session_id,
+            target_id=last_item.target_id,
+            is_private=is_private,
+            is_public_channel=bool(adapter.capabilities.is_public_channel),
+        )
+        channel_profile = derive_channel_profile(adapter.capabilities, scope)
+        effective_turn_id = str(turn_id or "").strip() or uuid.uuid4().hex
         fallback_comment, _ = extract_sticker_tag(
             reply_result.text, [], sticker_manager=self.stickers
         )
@@ -874,13 +956,24 @@ class BotBrain:
         )
         handled = False
         for idx, call in enumerate(reply_result.tool_calls[:MAX_TOOL_ROUNDS]):
+            request = self.execution_guard.build_request(
+                tool_name=call.name,
+                args=call.args,
+                scope=scope,
+                channel_profile=channel_profile,
+                actor_user_id=last_item.user_id,
+                target_session_id=last_item.session_id,
+                target_user_ids=filtered_target_uids,
+            )
             try:
-                res = await asyncio.wait_for(
-                    self.actions.execute_ai_tool(
-                        call.name,
-                        call.args,
-                        tool_ctx,
+                exec_result = await asyncio.wait_for(
+                    self.execution_guard.execute(
+                        request,
+                        executor=self.actions,
+                        ctx=tool_ctx,
                         fallback_text=(fallback_comment if idx == 0 else ""),
+                        turn_id=effective_turn_id,
+                        self_id=last_item.self_id,
                     ),
                     timeout=8.0,
                 )
@@ -889,14 +982,15 @@ class BotBrain:
                     "[%s] Function Calling 工具 %s 超时，静默降级", last_item.session_id, call.name
                 )
                 continue
-            if not isinstance(res, dict) or not res:
+            if not exec_result.ok or not isinstance(exec_result.value, dict):
                 logger.warning(
-                    "[%s] Function Calling 工具 %s 返回空结果，静默降级",
+                    "[%s] Function Calling 工具 %s 未通过门禁或执行失败 (reason=%s)，静默降级",
                     last_item.session_id,
                     call.name,
+                    exec_result.error or "denied",
                 )
                 continue
-            if res.get("ok"):
+            if exec_result.value.get("ok"):
                 handled = True
         return handled
 

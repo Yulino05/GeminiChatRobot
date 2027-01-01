@@ -1054,6 +1054,29 @@ class LivingMemoryRepository(BaseRepository):
                 ).fetchall()
         return [self._row_to_candidate(r) for r in rows]
 
+    def count_pending_candidates(
+        self,
+        *,
+        now_ts: int | None = None,
+    ) -> int:
+        """只读统计活跃 `pending` 候选总数（无上限截断、零 SQL 写入）。"""
+        with self._lock:
+            if now_ts is None:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM memory_candidates WHERE status = 'pending'"
+                ).fetchone()
+            else:
+                ts = self._resolve_ts(now_ts)
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM memory_candidates
+                    WHERE status = 'pending'
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (ts,),
+                ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def _is_visible_needs_approval_row_unlocked(self, row: sqlite3.Row) -> bool:
         if not is_writable_private_session(str(row["session_id"])):
             return False
@@ -1068,6 +1091,29 @@ class LivingMemoryRepository(BaseRepository):
         return not self._has_tombstoned_source_ids_unlocked(
             _parse_int_tuple(row["source_memory_ids"])
         )
+
+    def count_needs_approval_candidates(
+        self,
+        *,
+        now_ts: int | None = None,
+    ) -> int:
+        """只读统计可见的活跃 `needs_approval` 候选总数（无上限截断、零 SQL 写入，与列表可见性口径一致）。"""
+        ts = self._resolve_ts(now_ts)
+        count = 0
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                SELECT id, session_id, content, source_memory_ids
+                FROM memory_candidates
+                WHERE status = 'needs_approval'
+                  AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (ts,),
+            )
+            for row in cursor:
+                if self._is_visible_needs_approval_row_unlocked(row):
+                    count += 1
+        return count
 
     def list_needs_approval_candidates(
         self,

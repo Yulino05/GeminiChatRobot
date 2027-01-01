@@ -30,6 +30,10 @@ from core.lifecycle_wake import (
 from core.memory import StoredMessage
 from core.memory.living_memory_store import is_writable_private_session
 from core.persona import ProactiveDecision, is_in_sleep_hours
+from core.persona.affect_flavors import (
+    HABITUATION_WINDOW_SECONDS_DEFAULT,
+    advance_flavors,
+)
 from core.runtime_context import RuntimeContext
 from core.simulation import ConsolidationReport, run_sleep_consolidation_batch
 from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
@@ -828,6 +832,34 @@ class LearningScheduler:
                 )
             except Exception as exc:
                 logger.warning("离线追赶[生理分段推进] 异常（已静默降级）: %s", exc)
+
+        cfg = getattr(b, "cfg", None)
+        affect_enabled = bool(getattr(cfg, "enable_affect_flavors", True))
+        if (
+            state_engine is not None
+            and affect_enabled
+            and ctx.lifecycle.offline_gap_detected
+            and callable(getattr(state_engine, "get_affect_flavors", None))
+            and callable(getattr(state_engine, "save_affect_flavors", None))
+        ):
+            try:
+                hab_window = int(
+                    getattr(
+                        cfg,
+                        "affect_flavors_habituation_window_seconds",
+                        HABITUATION_WINDOW_SECONDS_DEFAULT,
+                    )
+                )
+                current_affect = state_engine.get_affect_flavors()
+                decayed_affect = advance_flavors(
+                    current_affect,
+                    ts,
+                    offline_gap_detected=True,
+                    habituation_window_seconds=hab_window,
+                )
+                state_engine.save_affect_flavors(decayed_affect)
+            except Exception as exc:
+                logger.warning("离线追赶[情绪味道自然衰减] 异常（已静默降级）: %s", exc)
 
         report: ConsolidationReport | None = None
         living_repo = getattr(getattr(b, "memory", None), "living", None)

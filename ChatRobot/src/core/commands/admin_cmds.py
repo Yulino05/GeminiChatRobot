@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import time
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from core.identifiers import (
@@ -13,7 +15,9 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from platform_constants import DEFAULT_IM_PLATFORM, QQ_PLATFORM_NAME
+from core.memory.runtime_state_store import make_risk_global_session_id
+from core.persona.affect_flavors import AffectReadonlySummary
+from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM, QQ_PLATFORM_NAME
 
 if TYPE_CHECKING:
     from core.commands.handler import CommandContext
@@ -26,6 +30,8 @@ _ADMIN_CMDS: tuple[str, ...] = (
     "/恢复",
     "/状态",
     "/status",
+    "/看板",
+    "/dashboard",
     "/猫薄荷",
     "/清空上下文",
     "/档案",
@@ -33,6 +39,183 @@ _ADMIN_CMDS: tuple[str, ...] = (
     "/白名单",
     "/b站",
 )
+
+_DASHBOARD_NOTE_PREVIEW_CHARS: int = 56
+_POLARITY_ZH: dict[str, str] = {
+    "positive": "积极",
+    "negative": "消极",
+}
+_TARGET_SCOPE_ZH: dict[str, str] = {
+    "owner": "对主人",
+    "external": "对外界",
+}
+
+
+def _format_duration_compact(seconds: int) -> str:
+    remain = max(0, int(seconds))
+    if remain == 0:
+        return "即将消散"
+    if remain < 60:
+        return f"剩 {remain} 秒"
+    if remain < 3600:
+        mins = max(1, (remain + 59) // 60)
+        return f"剩 {mins} 分钟"
+    hours, rem = divmod(remain, 3600)
+    mins = rem // 60
+    if hours >= 24:
+        days, rem_hours = divmod(hours, 24)
+        return f"剩 {days} 天 {rem_hours} 小时" if rem_hours else f"剩 {days} 天"
+    return f"剩 {hours} 小时 {mins} 分钟" if mins else f"剩 {hours} 小时"
+
+
+def _format_note_ttl(expires_at: int | None, now_ts: int) -> str:
+    if expires_at is None:
+        return "无期限"
+    remain = max(0, int(expires_at) - int(now_ts))
+    if remain == 0:
+        return "即将过期"
+    return _format_duration_compact(remain)
+
+
+def format_owner_dashboard(
+    *,
+    state_snapshot: Any | None,
+    affect_summary: AffectReadonlySummary | None,
+    prospective_notes: Sequence[Any] = (),
+    needs_approval_count: int = 0,
+    pending_candidates_count: int = 0,
+    public_risk_state: Any | None = None,
+    token_budget_summary: Mapping[str, Any] | None = None,
+    adaptive_thinking_enabled: bool = True,
+    base_thinking_level: str = "low",
+    auto_web_search_summary: Mapping[str, Any] | None = None,
+    now_ts: int | None = None,
+    command_prefix: str = "",
+) -> str:
+    """纯函数渲染主人私聊 5 段文本看板（零 SQL、零敏感路径/凭证、零内部强度浮点）。"""
+    ts = int(now_ts if now_ts is not None else time.time())
+    pfx = f"{command_prefix.strip()} " if (command_prefix or "").strip() else ""
+    lines: list[str] = []
+
+    # 1. 【情绪基调】
+    lines.append("【情绪基调】")
+    if state_snapshot is not None:
+        activity_mode = str(getattr(state_snapshot, "activity_mode", "未知") or "未知")
+        mood = float(getattr(state_snapshot, "mood", 60.0))
+        mood_slow = float(getattr(state_snapshot, "mood_slow", mood))
+        mood_fast = float(getattr(state_snapshot, "mood_fast", 0.0))
+        energy = float(getattr(state_snapshot, "energy", 0.0))
+        social_battery = float(getattr(state_snapshot, "social_battery", 0.0))
+        satiety = float(getattr(state_snapshot, "satiety", 0.0))
+        owner_signal_note = str(getattr(state_snapshot, "owner_signal_note", "") or "").strip()
+        lines.append(
+            f"- 活动模式：{activity_mode} | 心情：{mood:.0f}（慢 {mood_slow:.0f} / 快 {mood_fast:+.1f}）"
+        )
+        lines.append(
+            f"- 精力：{energy:.0f}/100 | 社交电量：{social_battery:.0f}/100 | 饱食度：{satiety:.0f}/100"
+        )
+        if owner_signal_note:
+            lines.append(f"- 主人反思线索：{owner_signal_note}")
+    else:
+        lines.append("- 状态机未初始化")
+
+    # 2. 【活跃情绪味道（8 维）】
+    lines.append("【活跃情绪味道（8 维）】")
+    if affect_summary is None:
+        lines.append("- 开关：未初始化 | 当前：平静 / 中立")
+    elif not affect_summary.enabled:
+        lines.append("- 开关：已关闭 | 当前：平静 / 中立")
+    else:
+        closure_text = (
+            "已自然道别" if affect_summary.last_turn_closed_cleanly else "进行中 / 未道别"
+        )
+        lines.append(f"- 开关：开启 | 告别闭合：{closure_text}")
+        if not affect_summary.active_items:
+            lines.append("- 当前状态：平静 / 中立")
+        else:
+            for item in affect_summary.active_items:
+                label_zh = str(item.get("label_zh") or item.get("flavor_id") or "情绪波动")
+                polarity = _POLARITY_ZH.get(str(item.get("polarity") or ""), "中立")
+                target_scope = _TARGET_SCOPE_ZH.get(
+                    str(item.get("target_scope") or "owner"), "对主人"
+                )
+                stage = str(item.get("stage") or "active")
+                rem_sec = int(item.get("remaining_seconds", 0) or 0)
+                lines.append(
+                    f"- {label_zh}（{polarity} / {target_scope} / 阶段:{stage} / {_format_duration_compact(rem_sec)}）"
+                )
+
+    # 3. 【待跟进小纸条】
+    lines.append("【待跟进小纸条】")
+    note_list = list(prospective_notes)
+    lines.append(f"- 本会话活跃：{len(note_list)} 条")
+    if note_list:
+        for idx, note in enumerate(note_list[:3], start=1):
+            raw_content = re.sub(r"\s+", " ", str(getattr(note, "content", "") or "").strip())
+            preview = (
+                raw_content
+                if len(raw_content) <= _DASHBOARD_NOTE_PREVIEW_CHARS
+                else raw_content[: _DASHBOARD_NOTE_PREVIEW_CHARS - 1] + "…"
+            )
+            ttl_desc = _format_note_ttl(getattr(note, "expires_at", None), ts)
+            lines.append(f"  {idx}. {preview}（{ttl_desc}）")
+    else:
+        lines.append("- 暂无待跟进小纸条")
+
+    # 4. 【记忆待审队列】
+    lines.append("【记忆待审队列】")
+    safe_approval = max(0, int(needs_approval_count))
+    safe_pending = max(0, int(pending_candidates_count))
+    lines.append(f"- 待主人审批：{safe_approval} 条（发送 {pfx}/记忆 待审 查看与审批）")
+    lines.append(f"- 后台待巩固候选：{safe_pending} 条")
+
+    # 5. 【风控与运行治理】
+    lines.append("【风控与运行治理】")
+    if public_risk_state is not None:
+        breaker_until = int(getattr(public_risk_state, "breaker_open_until_ts", 0) or 0)
+        cooldown_until = int(getattr(public_risk_state, "cooldown_until_ts", 0) or 0)
+        failures = int(getattr(public_risk_state, "consecutive_failures", 0) or 0)
+        quota_used = int(getattr(public_risk_state, "daily_quota_used", 0) or 0)
+        trip_reason = str(getattr(public_risk_state, "last_trip_reason", "") or "").strip()
+        if breaker_until > ts:
+            reason_part = f"，原因:{trip_reason}" if trip_reason else ""
+            risk_desc = f"熔断中（{_format_duration_compact(breaker_until - ts)}{reason_part}）"
+        elif cooldown_until > ts:
+            risk_desc = f"冷却中（{_format_duration_compact(cooldown_until - ts)}）"
+        else:
+            risk_desc = f"正常（连续失败 {failures} 次 | 今日公域配额已用 {quota_used}）"
+    else:
+        risk_desc = "正常（尚无公域风控记录）"
+    lines.append(f"- 公域风控状态：{risk_desc}")
+
+    if isinstance(token_budget_summary, Mapping) and token_budget_summary:
+        used = int(token_budget_summary.get("used_tokens", 0) or 0)
+        reserved = int(token_budget_summary.get("reserved_tokens", 0) or 0)
+        daily_limit = int(token_budget_summary.get("daily_limit", 0) or 0)
+        owner_reserve = int(token_budget_summary.get("owner_reserve", 0) or 0)
+        budget_desc = (
+            f"已用 {used} / 预留 {reserved} / 日上限 {daily_limit}（主人保底 {owner_reserve}）"
+        )
+    else:
+        budget_desc = "暂无今日用量记录"
+    lines.append(f"- 今日 Token 预算：{budget_desc}")
+
+    adaptive_flag = "开" if adaptive_thinking_enabled else "关"
+    clean_base_level = str(base_thinking_level or "low").strip() or "low"
+    if isinstance(auto_web_search_summary, Mapping):
+        aws_enabled = bool(auto_web_search_summary.get("enabled", False))
+        aws_supported = bool(auto_web_search_summary.get("supported", False))
+        aws_desc = (
+            f"{'开' if aws_enabled else '关'}"
+            f"（通道能力：{'支持' if aws_supported else '未支持/降级'}）"
+        )
+    else:
+        aws_desc = "关"
+    lines.append(
+        f"- 治理开关：自适应思考 {adaptive_flag}（基准 {clean_base_level}） | 自动联网搜索 {aws_desc}"
+    )
+
+    return "\n".join(lines)
 
 
 class AdminCommandsMixin:
@@ -88,7 +271,14 @@ class AdminCommandsMixin:
             if rest.lower() in {"详细", "detail", "full"}:
                 await self._handle_detailed_status(ctx)
                 return True
-            await self._reply(ctx, f"用法：{pfx}/状态 [详细]")
+            if rest.lower() in {"看板", "dashboard"}:
+                await self._handle_owner_dashboard(ctx, pfx)
+                return True
+            await self._reply(ctx, f"用法：{pfx}/状态 [详细|看板]")
+            return True
+
+        if head in {"/看板", "/dashboard"}:
+            await self._handle_owner_dashboard(ctx, pfx)
             return True
 
         if head == "/猫薄荷" and not rest:
@@ -265,7 +455,136 @@ class AdminCommandsMixin:
             self._format_interjection_line(ctx),
             f"（发送 {pfx}/状态 详细 查看完整面板）",
         ]
+        if self._is_owner_private_dashboard_allowed(ctx):
+            dashboard_text = self._render_owner_dashboard_for_ctx(ctx)
+            lines.extend(["", dashboard_text])
         await self._reply(ctx, "\n".join(lines))
+
+    def _is_owner_private_dashboard_allowed(self, ctx: CommandContext) -> bool:
+        """严格前置门禁：仅主人私聊且非公域允许查询并渲染个人看板。"""
+        return bool(ctx.is_private and not ctx.is_public_channel and self._is_owner(ctx.user_id))
+
+    def _render_owner_dashboard_for_ctx(self, ctx: CommandContext) -> str:
+        """收集主人私聊看板所需只读摘要并交由纯函数 `format_owner_dashboard` 渲染。"""
+        now_ts = int(time.time())
+        state_snapshot: Any | None = None
+        affect_summary: AffectReadonlySummary | None = None
+        offline_gap_getter = getattr(self, "_get_offline_gap_detected", None)
+        offline_gap = bool(offline_gap_getter()) if callable(offline_gap_getter) else False
+
+        if self._state_engine is not None:
+            state_snapshot = self._state_engine.get_state()
+            if callable(getattr(self._state_engine, "get_affect_readonly_summary", None)):
+                affect_summary = self._state_engine.get_affect_readonly_summary(
+                    now_ts=now_ts,
+                    enabled=bool(getattr(self.cfg, "enable_affect_flavors", True)),
+                    offline_gap_detected=offline_gap,
+                )
+
+        prospective_notes: list[Any] = []
+        needs_approval_count = 0
+        pending_candidates_count = 0
+        living_repo = getattr(self.memory, "living", None)
+        if living_repo is not None:
+            prospective_notes = list(
+                living_repo.get_active_prospective_notes(ctx.session_id, now_ts=now_ts)
+            )
+            count_needs_approval = getattr(living_repo, "count_needs_approval_candidates", None)
+            if callable(count_needs_approval):
+                needs_approval_count = int(count_needs_approval(now_ts=now_ts))
+            elif callable(getattr(living_repo, "list_needs_approval_candidates", None)):
+                needs_approval_count = len(
+                    living_repo.list_needs_approval_candidates(
+                        limit=sys.maxsize,
+                        now_ts=now_ts,
+                        lazy_expire=False,
+                    )
+                )
+
+            count_pending = getattr(living_repo, "count_pending_candidates", None)
+            if callable(count_pending):
+                pending_candidates_count = int(count_pending(now_ts=now_ts))
+            elif callable(getattr(living_repo, "list_pending_candidates", None)):
+                pending_candidates_count = len(
+                    living_repo.list_pending_candidates(limit=sys.maxsize, now_ts=now_ts)
+                )
+
+        public_risk_state: Any | None = None
+        runtime_state_repo = getattr(self.memory, "runtime_state", None)
+        if runtime_state_repo is not None and callable(
+            getattr(runtime_state_repo, "get_state", None)
+        ):
+            public_risk_state = runtime_state_repo.get_state(
+                make_risk_global_session_id(BILI_PLATFORM_NAME)
+            )
+
+        token_budget_summary: dict[str, Any] | None = None
+        token_budget = getattr(self.llm, "token_budget", None)
+        if token_budget is not None and callable(getattr(token_budget, "get_daily_usage", None)):
+            daily_usage = token_budget.get_daily_usage()
+            if daily_usage is not None:
+                token_budget_summary = {
+                    "used_tokens": daily_usage.used_tokens,
+                    "reserved_tokens": daily_usage.reserved_tokens,
+                    "daily_limit": getattr(self.cfg, "token_budget_daily_limit", 0),
+                    "owner_reserve": getattr(self.cfg, "token_budget_owner_reserve", 0),
+                }
+            else:
+                token_budget_summary = {
+                    "used_tokens": 0,
+                    "reserved_tokens": 0,
+                    "daily_limit": getattr(self.cfg, "token_budget_daily_limit", 0),
+                    "owner_reserve": getattr(self.cfg, "token_budget_owner_reserve", 0),
+                }
+
+        auto_web_search = getattr(self, "_auto_web_search", None)
+        if auto_web_search is not None and callable(
+            getattr(auto_web_search, "get_status_summary", None)
+        ):
+            auto_web_search_summary = auto_web_search.get_status_summary()
+        else:
+            auto_web_search_summary = {
+                "enabled": bool(getattr(self.cfg, "enable_auto_web_search", False)),
+                "supported": False,
+            }
+
+        return format_owner_dashboard(
+            state_snapshot=state_snapshot,
+            affect_summary=affect_summary,
+            prospective_notes=prospective_notes,
+            needs_approval_count=needs_approval_count,
+            pending_candidates_count=pending_candidates_count,
+            public_risk_state=public_risk_state,
+            token_budget_summary=token_budget_summary,
+            adaptive_thinking_enabled=bool(getattr(self.cfg, "enable_adaptive_thinking", True)),
+            base_thinking_level=str(getattr(self.cfg, "gemini_thinking_level", "low") or "low"),
+            auto_web_search_summary=auto_web_search_summary,
+            now_ts=now_ts,
+            command_prefix=self.cfg.command_prefix,
+        )
+
+    async def _handle_owner_dashboard(self, ctx: CommandContext, pfx: str = "") -> None:
+        del pfx
+        if not self._is_owner_private_dashboard_allowed(ctx):
+            await self._reply(ctx, "呜喵，个人状态看板仅限主人在私聊中查看哦~")
+            return
+        await self._reply(ctx, self._render_owner_dashboard_for_ctx(ctx))
+
+    async def _handle_owner_dashboard_command(
+        self,
+        ctx: CommandContext,
+        cmd: str,
+        pfx: str,
+    ) -> bool:
+        """前置拦截 `/看板` 与 `/状态 看板`（严禁在权限校验前触发任何私密表或档案 SQL 查询）。"""
+        head, rest = self._split_cmd(cmd)
+        is_dashboard_cmd = head in {"/看板", "/dashboard"} or (
+            head in {"/状态", "/status"} and rest.lower() in {"看板", "dashboard"}
+        )
+        if not is_dashboard_cmd:
+            return False
+        await self._handle_owner_dashboard(ctx, pfx)
+        return True
 
     async def _handle_detailed_status(self, ctx: CommandContext) -> None:
         total_stickers, daily_buckets, rule_buckets = self.stickers.count_stickers()
@@ -348,6 +667,8 @@ class AdminCommandsMixin:
             # 群聊严格隐藏 owner_signal_note 等私密字段，仅主人私聊可见
             if ctx.is_private and self._is_owner(ctx.user_id) and st.owner_signal_note:
                 lines.append(f"- 近期反思线索（仅私聊可见）：{st.owner_signal_note}")
+        if self._is_owner_private_dashboard_allowed(ctx):
+            lines.extend(["", self._render_owner_dashboard_for_ctx(ctx)])
         await self._reply(ctx, "\n".join(lines))
 
     @staticmethod

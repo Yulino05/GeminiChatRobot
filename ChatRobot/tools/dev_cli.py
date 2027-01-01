@@ -482,10 +482,16 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
             slim_prompt=True,
             rendered_base_tail=rendered_base_tail,
             living_memory_tail=living_memory_tail,
+            base_thinking_level=settings.gemini_thinking_level,
+            enable_adaptive_thinking=settings.enable_adaptive_thinking,
+            is_direct=frame.is_direct,
+            is_question_mode=cognition.is_question_mode,
         )
         dynamic_tail = expression_plan.dynamic_tail_cue
         dynamic_tail_chars = len(dynamic_tail)
         dynamic_tail_within_cap = dynamic_tail_chars <= MAX_DYNAMIC_TAIL_CHARS
+        effective_thinking_level = expression_plan.thinking_level or settings.gemini_thinking_level
+        affect_cue_chars = len(expression_plan.affect_cue)
 
         prompt_data = build_chat_prompt(
             settings=settings,
@@ -520,6 +526,9 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
             dynamic_tail_cue=dynamic_tail,
             function_declarations=(),
             native_contents=None,
+            thinking_level_override=expression_plan.thinking_level,
+            affect_length_guidance=expression_plan.affect_length_guidance,
+            affect_max_output_tokens=expression_plan.affect_max_output_tokens,
         )
         history_text = format_history(history)
         contents_text = "\n\n".join(str(item) for item in prompt_data.contents)
@@ -577,6 +586,8 @@ def _inspect_prompt_report(scenario: str) -> tuple[dict[str, Any], bool]:
         report: dict[str, Any] = {
             "scenario": scenario,
             "fixed_prefix_sha256": fixed_prefix_sha256,
+            "thinking_level": effective_thinking_level,
+            "affect_cue_chars": affect_cue_chars,
             "dynamic_tail_chars": dynamic_tail_chars,
             "dynamic_tail_within_cap": dynamic_tail_within_cap,
             "dedup_summary": dedup_summary,
@@ -613,6 +624,8 @@ def run_inspect_prompt(argv: list[str]) -> int:
 
     print(f"场景：{report['scenario']}")
     print(f"固定前缀 SHA-256：{report['fixed_prefix_sha256']}")
+    print(f"思考档位：{report['thinking_level']}")
+    print(f"情绪味道字符数：{report['affect_cue_chars']}")
     print(
         f"动态尾部字符数：{report['dynamic_tail_chars']}"
         f"（上限内：{'是' if report['dynamic_tail_within_cap'] else '否'}）"

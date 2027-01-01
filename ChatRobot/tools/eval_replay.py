@@ -30,6 +30,11 @@ from actions.base import ActionRegistry  # noqa: E402
 from actions.memory_recall import MemoryRecallAction  # noqa: E402
 from core.config_values import read_env_file  # noqa: E402
 from core.context_attention import ContextAttentionEngine  # noqa: E402
+from core.eval_metrics import (  # noqa: E402
+    OFFLINE_EVAL_METRIC_DIRECTIONS,
+    AffectLengthSample,
+    compute_offline_eval_metrics,
+)
 from core.identifiers import normalize_external_message_id  # noqa: E402
 from core.llm_providers import (  # noqa: E402
     LLMProvider,
@@ -64,6 +69,7 @@ METRIC_DIRECTIONS = {
     "tool_trigger_accuracy": "higher_is_better",
     "length_compliance": "higher_is_better",
     "opener_repeat_rate": "lower_is_better",
+    **OFFLINE_EVAL_METRIC_DIRECTIONS,
 }
 SWITCHES = (
     "CONTEXT_MODE",
@@ -739,11 +745,82 @@ def render_report(results: list[ReplayResult], *, live: bool, blind: bool) -> st
     return "\n".join(lines) + "\n"
 
 
-def _report_metrics(results: list[ReplayResult], scores: list[LiveCaseScore]) -> dict[str, Any]:
+def _extract_payload_context_segments(payload: Mapping[str, Any]) -> list[str]:
+    segments: list[str] = []
+    for item in payload.get("contents", []):
+        if not isinstance(item, Mapping):
+            continue
+        for part in item.get("parts", []):
+            if not isinstance(part, Mapping):
+                continue
+            text = str(part.get("text") or "").strip()
+            if not text:
+                continue
+            for line in text.splitlines():
+                cleaned = line.strip()
+                if cleaned:
+                    segments.append(cleaned)
+    return segments
+
+
+def _resolve_case_affect_band(case: Mapping[str, Any]) -> str:
+    expected = case.get("expected", {})
+    if isinstance(expected, Mapping):
+        explicit = str(expected.get("affect_band") or expected.get("target_band") or "").strip()
+        if explicit:
+            return explicit
+    scene_id = str(case.get("scene_id") or "").strip().lower()
+    if scene_id == "sleep_boundary":
+        return "P1"
+    if scene_id == "question_mode":
+        return "2-5"
+    return "1-3"
+
+
+def _report_metrics(
+    results: list[ReplayResult],
+    scores: list[LiveCaseScore],
+    *,
+    cases: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     total = len(scores)
     replies = [score.reply for score in scores]
     openers = [reply.strip()[:8] for reply in replies if reply.strip()]
     repeats = len(openers) - len(set(openers))
+
+    case_by_id = {
+        str(case.get("case_id") or ""): case for case in (cases or []) if isinstance(case, dict)
+    }
+    context_segments_list = [
+        _extract_payload_context_segments(payload)
+        for result in results
+        for payload in result.payloads
+    ]
+    question_modes = [
+        str(case_by_id.get(score.case_id, {}).get("scene_id") or "").strip().lower()
+        == "question_mode"
+        for score in scores
+    ]
+    affect_samples = [
+        AffectLengthSample(
+            reply=score.reply,
+            target_band=_resolve_case_affect_band(case_by_id.get(score.case_id, {})),
+            owner_message_chars=len(
+                str(
+                    case_by_id.get(score.case_id, {}).get("trigger_message", {}).get("content", "")
+                    or ""
+                )
+            ),
+        )
+        for score in scores
+        if score.reply.strip()
+    ]
+    offline_metrics = compute_offline_eval_metrics(
+        context_segments_list=context_segments_list,
+        replies=replies,
+        question_modes=question_modes,
+        affect_length_samples=affect_samples,
+    )
     return {
         "system_text_chars": sum(item.system_text_chars for item in results),
         "contents_text_chars": sum(item.contents_text_chars for item in results),
@@ -762,6 +839,7 @@ def _report_metrics(results: list[ReplayResult], scores: list[LiveCaseScore]) ->
         "cached_tokens": sum(score.cached_tokens for score in scores),
         "output_tokens": sum(score.output_tokens for score in scores),
         "latency_ms": sum(score.latency_ms for score in scores),
+        **offline_metrics,
     }
 
 
@@ -773,6 +851,7 @@ def _report_document(
     live: bool,
     provider: str,
     scores: list[LiveCaseScore],
+    cases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -782,7 +861,7 @@ def _report_document(
         "context_mode": context_mode,
         "thresholds": COMPARISON_THRESHOLDS,
         "metric_directions": METRIC_DIRECTIONS,
-        "metrics": _report_metrics(results, scores),
+        "metrics": _report_metrics(results, scores, cases=cases),
         "cases": [
             {
                 "case_id": score.case_id,
@@ -1009,6 +1088,7 @@ def run(
                 live=live,
                 provider=provider_name,
                 scores=scores,
+                cases=cases,
             ),
         )
     return report_path
