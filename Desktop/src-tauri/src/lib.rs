@@ -1462,4 +1462,18 @@ mod tests {
         assert!(shared.is_poisoned());
         assert_eq!(*lock_or_recover(&shared), 99);
     }
+
+    #[test]
+    fn cargo_toml_enables_custom_protocol_by_default() {
+        let cargo_toml = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .expect("read Cargo.toml");
+        assert!(
+            cargo_toml.contains("default = [\"custom-protocol\"]"),
+            "Desktop Cargo.toml must enable custom-protocol by default so release binaries embed Desktop/dist"
+        );
+        assert!(
+            cargo_toml.contains("custom-protocol = [\"tauri/custom-protocol\"]"),
+            "custom-protocol feature must forward tauri/custom-protocol"
+        );
+    }
 }
