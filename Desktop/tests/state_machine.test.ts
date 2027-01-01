@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createOfflineMockSnapshot } from "../src/bridge/tauri_ipc";
 import {
   PetActionStateMachine,
+  pickGentleStrokeClip,
   resolveClipForState,
 } from "../src/renderer/state_machine";
 import {
@@ -248,7 +249,29 @@ describe("resolveClipForState (Core 24 + Extended slot)", () => {
         touchZone: "body",
         touchGesture: "tap",
       }),
-    ).toMatchObject({ clipId: "click_tickle", sound: "bonk" });
+    ).toMatchObject({ clipId: "click_shy", sound: "bonk" });
+    expect(
+      resolveClipForState(manifest, snap, {
+        touchZone: "head",
+        touchGesture: "stroke",
+      }).clipId,
+    ).not.toBe("click_tickle");
+
+    // Gentle stroke pool rotates without immediate repeats and degrades cleanly on Core-24
+    const strokeA = pickGentleStrokeClip(manifest, "", () => 0);
+    const strokeB = pickGentleStrokeClip(manifest, strokeA, () => 0);
+    expect(["click_shy", "click_happy"]).toContain(strokeA);
+    expect(["click_shy", "click_happy"]).toContain(strokeB);
+    expect(strokeB).not.toBe(strokeA);
+
+    const fullManifest = makeTestManifest();
+    fullManifest.clips.act_hum = { ...fullManifest.clips.idle };
+    fullManifest.clips.act_tail_pat = { ...fullManifest.clips.idle };
+    const seen = new Set<string>();
+    for (const r of [0, 0.3, 0.6, 0.9]) {
+      seen.add(pickGentleStrokeClip(fullManifest, "", () => r));
+    }
+    expect(seen).toEqual(new Set(["click_shy", "act_hum", "act_tail_pat", "click_happy"]));
     expect(
       resolveClipForState(manifest, snap, { dragging: true }).clipId,
     ).toBe("drag");

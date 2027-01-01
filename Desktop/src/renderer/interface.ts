@@ -1,6 +1,7 @@
 import type {
   AssetKind,
   AssetPackBundle,
+  AssetPackManifest,
   DesktopStateSnapshot,
   EdgeDockSide,
   TouchGesture,
@@ -20,6 +21,7 @@ export interface RendererMountOptions {
   stageCanvas: HTMLCanvasElement;
   contactCanvas: HTMLCanvasElement;
   hitCanvas: HTMLCanvasElement;
+  fxCanvas?: HTMLCanvasElement;
   width: number;
   height: number;
   stagePaddingTop?: number;
@@ -60,8 +62,18 @@ export interface PetRenderer {
   setEdgeDock(docked: boolean, side?: EdgeDockSide): void;
   setPaused(paused: boolean, reason?: string): void;
   setNightDim(enabled: boolean): void;
+  setHoverFocus?(normX: number, normY: number, active: boolean): void;
+  setStrollState?(
+    active: boolean,
+    facingLeft: boolean,
+    bouncedSide?: "left" | "right" | "top" | "bottom" | null,
+  ): void;
   applyImpulse(vx: number, vy: number, squash?: number): void;
   sampleHitAlpha(stageX: number, stageY: number): number;
+  getHeadAnchorY?(): number;
+  getLoadedManifest?(): AssetPackManifest;
+  noteInteraction?(): void;
+  setOnAmbientClip?(handler: ((clipId: string) => void) | null): void;
   getMetrics(): RenderMetrics;
   dispose(): void;
 }

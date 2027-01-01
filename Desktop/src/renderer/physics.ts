@@ -6,6 +6,9 @@ export interface SpringConfig {
   maxOffset: number;
   squashStiffness: number;
   squashDamping: number;
+  tiltStiffness: number;
+  tiltDamping: number;
+  maxTiltDeg: number;
 }
 
 export interface SpringState {
@@ -15,6 +18,8 @@ export interface SpringState {
   velY: number;
   scaleX: number;
   scaleY: number;
+  tiltDeg: number;
+  tiltVel: number;
 }
 
 const DEFAULT_SPRING_CONFIG: SpringConfig = {
@@ -23,6 +28,9 @@ const DEFAULT_SPRING_CONFIG: SpringConfig = {
   maxOffset: 42,
   squashStiffness: 260,
   squashDamping: 13,
+  tiltStiffness: 195,
+  tiltDamping: 14,
+  maxTiltDeg: 22,
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -43,6 +51,9 @@ export class SpringDamper2D {
   private targetY = 0;
   private squash = 0;
   private squashVel = 0;
+  private tiltDeg = 0;
+  private tiltVel = 0;
+  private targetTiltDeg = 0;
 
   constructor(config: Partial<SpringConfig> = {}) {
     this.cfg = { ...DEFAULT_SPRING_CONFIG, ...config };
@@ -51,6 +62,22 @@ export class SpringDamper2D {
   setTarget(x: number, y: number): void {
     this.targetX = clamp(x, -this.cfg.maxOffset, this.cfg.maxOffset);
     this.targetY = clamp(y, -this.cfg.maxOffset, this.cfg.maxOffset);
+  }
+
+  setTiltTarget(deg: number): void {
+    if (Number.isFinite(deg)) {
+      this.targetTiltDeg = clamp(
+        deg,
+        -this.cfg.maxTiltDeg,
+        this.cfg.maxTiltDeg,
+      );
+    }
+  }
+
+  tiltImpulse(velDegPerSec: number): void {
+    if (Number.isFinite(velDegPerSec)) {
+      this.tiltVel = clamp(this.tiltVel + velDegPerSec, -420, 420);
+    }
   }
 
   impulse(vx: number, vy: number, squashImpulse = 0): void {
@@ -95,6 +122,16 @@ export class SpringDamper2D {
         this.cfg.squashDamping * this.squashVel;
       this.squashVel += aSquash * dt;
       this.squash = clamp(this.squash + this.squashVel * dt, -0.22, 0.22);
+
+      const aTilt =
+        -this.cfg.tiltStiffness * (this.tiltDeg - this.targetTiltDeg) -
+        this.cfg.tiltDamping * this.tiltVel;
+      this.tiltVel += aTilt * dt;
+      this.tiltDeg = clamp(
+        this.tiltDeg + this.tiltVel * dt,
+        -this.cfg.maxTiltDeg,
+        this.cfg.maxTiltDeg,
+      );
     }
 
     return this.getState();
@@ -110,6 +147,8 @@ export class SpringDamper2D {
       velY: this.velY,
       scaleX,
       scaleY,
+      tiltDeg: this.tiltDeg,
+      tiltVel: this.tiltVel,
     };
   }
 
@@ -120,7 +159,9 @@ export class SpringDamper2D {
       Math.abs(this.velX) < epsilon &&
       Math.abs(this.velY) < epsilon &&
       Math.abs(this.squash) < 0.002 &&
-      Math.abs(this.squashVel) < 0.01
+      Math.abs(this.squashVel) < 0.01 &&
+      Math.abs(this.tiltDeg - this.targetTiltDeg) < 0.08 &&
+      Math.abs(this.tiltVel) < 0.2
     );
   }
 
@@ -133,12 +174,17 @@ export class SpringDamper2D {
     this.targetY = 0;
     this.squash = 0;
     this.squashVel = 0;
+    this.tiltDeg = 0;
+    this.tiltVel = 0;
+    this.targetTiltDeg = 0;
   }
 }
 
 export interface BreathingBlinkSample {
   breathScaleY: number;
   breathOffsetY: number;
+  breathOffsetX: number;
+  breathWave: number;
   blinkWeight: number;
 }
 
@@ -146,12 +192,14 @@ export class BreathingBlinkController {
   private elapsed = 0;
   private blinkTimer = 0;
   private nextBlinkInterval: number;
-  private readonly blinkDuration = 0.14;
+  private doubleBlinkActive = false;
+  private readonly blinkDuration = 0.16;
+  private readonly doubleBlinkTotal = 0.39;
   private readonly intervalProvider: () => number;
 
   constructor(intervalProvider?: () => number) {
     this.intervalProvider =
-      intervalProvider ?? (() => 3.4 + Math.random() * 2.2);
+      intervalProvider ?? (() => 3.2 + Math.random() * 2.8);
     this.nextBlinkInterval = Math.max(1.0, this.intervalProvider());
   }
 
@@ -164,32 +212,55 @@ export class BreathingBlinkController {
       : 0;
     const isSleeping = Boolean(options.isSleeping);
     const isLow = options.energyBand === "low";
-    const speed = isSleeping ? 1.15 : isLow ? 1.5 : 2.1;
-    const amp = isSleeping ? 0.018 : isLow ? 0.014 : 0.012;
+    const speed = isSleeping ? 1.3 : isLow ? 1.55 : 1.95;
+    const amp = isSleeping ? 0.018 : isLow ? 0.014 : 0.015;
 
     this.elapsed += dt * speed;
     const wave = Math.sin(this.elapsed);
     const breathScaleY = 1 + wave * amp;
-    const breathOffsetY = -wave * (isSleeping ? 1.6 : 1.1);
+    const breathOffsetY = -wave * (isSleeping ? 1.9 : 1.4);
+    const breathOffsetX = Math.sin(this.elapsed * 0.5) * (isSleeping ? 0.5 : 0.85);
 
     if (isSleeping) {
-      return { breathScaleY, breathOffsetY, blinkWeight: 0 };
+      return {
+        breathScaleY,
+        breathOffsetY,
+        breathOffsetX,
+        breathWave: wave,
+        blinkWeight: 0,
+      };
     }
 
     this.blinkTimer += dt;
     let blinkWeight = 0;
     if (this.blinkTimer >= this.nextBlinkInterval) {
       const blinkElapsed = this.blinkTimer - this.nextBlinkInterval;
-      if (blinkElapsed >= this.blinkDuration) {
+      const totalDur = this.doubleBlinkActive
+        ? this.doubleBlinkTotal
+        : this.blinkDuration;
+      if (blinkElapsed >= totalDur) {
         this.blinkTimer = 0;
         this.nextBlinkInterval = Math.max(1.0, this.intervalProvider());
-      } else {
-        const phase = blinkElapsed / this.blinkDuration;
-        blinkWeight = Math.sin(phase * Math.PI);
+        this.doubleBlinkActive = Math.random() < 0.2;
+      } else if (blinkElapsed < this.blinkDuration) {
+        blinkWeight = Math.sin((blinkElapsed / this.blinkDuration) * Math.PI);
+      } else if (
+        this.doubleBlinkActive &&
+        blinkElapsed >= this.doubleBlinkTotal - this.blinkDuration
+      ) {
+        const secondElapsed =
+          blinkElapsed - (this.doubleBlinkTotal - this.blinkDuration);
+        blinkWeight = Math.sin((secondElapsed / this.blinkDuration) * Math.PI);
       }
     }
 
-    return { breathScaleY, breathOffsetY, blinkWeight };
+    return {
+      breathScaleY,
+      breathOffsetY,
+      breathOffsetX,
+      breathWave: wave,
+      blinkWeight,
+    };
   }
 }
 

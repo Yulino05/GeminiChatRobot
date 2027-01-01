@@ -19,10 +19,12 @@ import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -41,6 +43,12 @@ SPRITESHEET_WEBP_QUALITY = 85
 SPRITESHEET_WEBP_METHOD = 4
 FFMPEG_TIMEOUT_SECONDS = 120
 MAX_BAKED_FRAMES = 2400
+DEFAULT_BAKE_WORKERS = 4
+ALPHA_BBOX_THRESHOLD = 24
+NORM_SCALE_MIN = 0.78
+NORM_SCALE_MAX = 1.25
+NORM_OFFSET_Y_LIMIT = 24.0
+NOMINAL_STAGE_HEIGHT_PX = 240.0
 
 WEBM_FRAME_W = 1280
 WEBM_FRAME_H = 720
@@ -448,12 +456,17 @@ def build_state_mapping(available_clips: Mapping[str, Any]) -> dict[str, Any]:
             "drag": "drag",
             "tap": "click_wave",
             "double_tap": "click_happy",
-            "stroke": "click_tickle",
+            "stroke": "click_shy",
             "landSound": "land",
             "zones": {
                 "head": {"clip": "click_wave", "sound": "palm"},
                 "cheek": {"clip": "click_shy", "sound": "nya"},
-                "body": {"clip": "click_tickle", "sound": "bonk"},
+                "body": {
+                    "clip": "click_tsundere"
+                    if "click_tsundere" in available_clips
+                    else "click_shy",
+                    "sound": "bonk",
+                },
             },
         },
         "background_glint": {
@@ -499,12 +512,62 @@ def _frame_sort_key(path: Path) -> int:
     return int(parts[1])
 
 
-def _bake_clip_to_spritesheets(
+@dataclass(frozen=True)
+class _ClipVisualBounds:
+    median_height: float
+    median_bottom: float
+
+
+def _measure_rgba_vertical_bounds(rgba: Image.Image) -> tuple[int, int] | None:
+    """Return ``(height, bottom)`` of opaque body pixels (alpha >= 24) in a frame."""
+    alpha = rgba.getchannel("A")
+    mask = alpha.point(lambda a: 255 if a >= ALPHA_BBOX_THRESHOLD else 0)
+    bbox = mask.getbbox()
+    if not bbox:
+        return None
+    _left, top, _right, bottom = bbox
+    height = bottom - top
+    if height < 16:
+        return None
+    return height, bottom
+
+
+def _compute_normalized_render_metrics(
+    bounds_by_clip: Mapping[str, _ClipVisualBounds],
+    frame_h: int,
+) -> dict[str, tuple[float, float]]:
+    """Normalize per-clip ``(renderScale, renderOffsetY)`` against ``idle`` height & foot baseline."""
+    ref = bounds_by_clip.get("idle")
+    if ref is None or ref.median_height < 16:
+        return {clip_id: (1.0, 0.0) for clip_id in bounds_by_clip}
+
+    stage_ratio = NOMINAL_STAGE_HEIGHT_PX / max(1.0, float(frame_h))
+    results: dict[str, tuple[float, float]] = {}
+    for clip_id, b in bounds_by_clip.items():
+        if clip_id == "idle" or b.median_height < 16:
+            results[clip_id] = (1.0, 0.0)
+            continue
+        raw_scale = ref.median_height / b.median_height
+        clamped_scale = max(NORM_SCALE_MIN, min(NORM_SCALE_MAX, raw_scale))
+        if abs(clamped_scale - 1.0) < 0.03:
+            clamped_scale = 1.0
+        # Renderer anchors bottom edge of frame at footY; compensate per-clip transparent bottom pad.
+        ref_bottom_pad = float(frame_h) - ref.median_bottom
+        clip_bottom_pad_scaled = (float(frame_h) - b.median_bottom) * clamped_scale
+        offset_y_px = (clip_bottom_pad_scaled - ref_bottom_pad) * stage_ratio
+        offset_y_px = max(-NORM_OFFSET_Y_LIMIT, min(NORM_OFFSET_Y_LIMIT, offset_y_px))
+        if abs(offset_y_px) < 1.5:
+            offset_y_px = 0.0
+        results[clip_id] = (round(clamped_scale, 3), round(offset_y_px, 1))
+    return results
+
+
+def _bake_clip_with_bounds(
     ffmpeg_bin: str,
     src_webm: Path,
     out_root: Path,
     clip_id: str,
-) -> tuple[list[str], dict[str, int]]:
+) -> tuple[list[str], dict[str, int], _ClipVisualBounds | None]:
     """Decode a VP9-Alpha WebM via ffmpeg and tile into 8x6 transparent WebP sheets."""
     clip_dir_rel = f"clips/{clip_id}"
     clip_dir = _resolve_contained_path(out_root, clip_dir_rel)
@@ -605,16 +668,25 @@ def _bake_clip_to_spritesheets(
         sheet_w = SPRITESHEET_COLS * SPRITESHEET_FRAME_W
         sheet_h = SPRITESHEET_ROWS * SPRITESHEET_FRAME_H
         rel_files: list[str] = []
+        sampled_heights: list[int] = []
+        sampled_bottoms: list[int] = []
+        sample_stride = max(1, frame_count // 12)
 
         for sheet_idx in range(sheet_count):
             sheet = Image.new("RGBA", (sheet_w, sheet_h), (0, 0, 0, 0))
             start_i = sheet_idx * SPRITESHEET_FRAMES_PER_SHEET
             end_i = min(start_i + SPRITESHEET_FRAMES_PER_SHEET, frame_count)
             for local_i, frame_path in enumerate(frame_paths[start_i:end_i]):
+                global_i = start_i + local_i
                 col = local_i % SPRITESHEET_COLS
                 row = local_i // SPRITESHEET_COLS
                 with Image.open(frame_path) as frame_img:
                     rgba = frame_img.convert("RGBA")
+                    if global_i % sample_stride == 0:
+                        vb = _measure_rgba_vertical_bounds(rgba)
+                        if vb is not None:
+                            sampled_heights.append(vb[0])
+                            sampled_bottoms.append(vb[1])
                     sheet.paste(
                         rgba, (col * SPRITESHEET_FRAME_W, row * SPRITESHEET_FRAME_H)
                     )
@@ -628,6 +700,14 @@ def _bake_clip_to_spritesheets(
             )
             rel_files.append(rel_file)
 
+    visual_bounds = (
+        _ClipVisualBounds(
+            median_height=float(statistics.median(sampled_heights)),
+            median_bottom=float(statistics.median(sampled_bottoms)),
+        )
+        if sampled_heights and sampled_bottoms
+        else None
+    )
     spritesheet_meta = {
         "cols": SPRITESHEET_COLS,
         "rows": SPRITESHEET_ROWS,
@@ -635,6 +715,22 @@ def _bake_clip_to_spritesheets(
         "frameW": SPRITESHEET_FRAME_W,
         "frameH": SPRITESHEET_FRAME_H,
     }
+    return rel_files, spritesheet_meta, visual_bounds
+
+
+def _bake_clip_to_spritesheets(
+    ffmpeg_bin: str,
+    src_webm: Path,
+    out_root: Path,
+    clip_id: str,
+) -> tuple[list[str], dict[str, int]]:
+    """Backwards-compatible 2-tuple wrapper over ``_bake_clip_with_bounds``."""
+    rel_files, spritesheet_meta, _bounds = _bake_clip_with_bounds(
+        ffmpeg_bin=ffmpeg_bin,
+        src_webm=src_webm,
+        out_root=out_root,
+        clip_id=clip_id,
+    )
     return rel_files, spritesheet_meta
 
 
@@ -1062,6 +1158,7 @@ def import_asset_pack(
     mode: str = "auto",
     tier: str = "core",
     ffmpeg_path: str | None = None,
+    workers: int = DEFAULT_BAKE_WORKERS,
 ) -> ImportSummary:
     """Import an external asset pack into ``out_dir`` and emit a validated manifest."""
     validate_clip_id(pack_id)
@@ -1121,6 +1218,19 @@ def import_asset_pack(
         idle_rel = "sprites/idle.png"
         shutil.copy2(idle_png, _resolve_contained_path(staging_dir, idle_rel))
 
+        # Preserve optional pre-baked side_peek.webp if present in source or existing output pack.
+        optional_side_peek_rel = "sprites/side_peek.webp"
+        for candidate_side_peek in (
+            source_root / "assets" / "sprites" / "side_peek.webp",
+            out_root / "sprites" / "side_peek.webp",
+        ):
+            if candidate_side_peek.is_file() and not candidate_side_peek.is_symlink():
+                shutil.copy2(
+                    candidate_side_peek,
+                    _resolve_contained_path(staging_dir, optional_side_peek_rel),
+                )
+                break
+
         sounds_manifest: dict[str, str] = {}
         for sound_name in CANONICAL_SOUNDS:
             sound_rel = f"sounds/{sound_name}.wav"
@@ -1131,28 +1241,66 @@ def import_asset_pack(
             sounds_manifest[sound_name] = sound_rel
 
         clips_manifest: dict[str, dict[str, Any]] = {}
-        for clip_id, src_webm in selected_clips.items():
-            clip_tier = "core" if clip_id in CORE_24_SET else "extended"
-            segments = _build_clip_segments(clip_id, selected_clips)
+        if effective_kind == "spritesheet":
+            assert ffmpeg_bin is not None
+            max_workers = max(1, min(8, int(workers)))
+            baked_results: dict[
+                str, tuple[list[str], dict[str, int], _ClipVisualBounds | None]
+            ] = {}
 
-            if effective_kind == "spritesheet":
-                assert ffmpeg_bin is not None
-                files_rel, sheet_meta = _bake_clip_to_spritesheets(
+            def _bake_one(
+                item: tuple[str, Path],
+            ) -> tuple[str, list[str], dict[str, int], _ClipVisualBounds | None]:
+                cid, webm_path = item
+                files_rel, sheet_meta, bounds = _bake_clip_with_bounds(
                     ffmpeg_bin=ffmpeg_bin,
-                    src_webm=src_webm,
+                    src_webm=webm_path,
                     out_root=staging_dir,
-                    clip_id=clip_id,
+                    clip_id=cid,
                 )
+                return cid, files_rel, sheet_meta, bounds
+
+            if max_workers == 1 or len(selected_clips) <= 2:
+                for item in selected_clips.items():
+                    cid, files_rel, sheet_meta, bounds = _bake_one(item)
+                    baked_results[cid] = (files_rel, sheet_meta, bounds)
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    for cid, files_rel, sheet_meta, bounds in pool.map(
+                        _bake_one, selected_clips.items()
+                    ):
+                        baked_results[cid] = (files_rel, sheet_meta, bounds)
+
+            bounds_map = {
+                cid: bounds
+                for cid, (_files, _meta, bounds) in baked_results.items()
+                if bounds is not None
+            }
+            norm_metrics = _compute_normalized_render_metrics(
+                bounds_map, SPRITESHEET_FRAME_H
+            )
+
+            for clip_id in selected_clips:
+                clip_tier = "core" if clip_id in CORE_24_SET else "extended"
+                segments = _build_clip_segments(clip_id, selected_clips)
+                files_rel, sheet_meta, _bounds = baked_results[clip_id]
+                render_scale, render_offset_y = norm_metrics.get(clip_id, (1.0, 0.0))
                 clip_entry: dict[str, Any] = {
                     "files": files_rel,
                     "fps": SPRITESHEET_FPS,
-                    "renderScale": 1.0,
-                    "renderOffsetY": 0.0,
+                    "renderScale": render_scale,
+                    "renderOffsetY": render_offset_y,
                     "loop": clip_id in LOOPING_CLIPS,
                     "tier": clip_tier,
                     "spritesheet": sheet_meta,
                 }
-            else:
+                if segments is not None:
+                    clip_entry["segments"] = segments
+                clips_manifest[clip_id] = clip_entry
+        else:
+            for clip_id, src_webm in selected_clips.items():
+                clip_tier = "core" if clip_id in CORE_24_SET else "extended"
+                segments = _build_clip_segments(clip_id, selected_clips)
                 clip_rel = f"clips/{clip_id}.webm"
                 shutil.copy2(src_webm, _resolve_contained_path(staging_dir, clip_rel))
                 clip_entry = {
@@ -1163,10 +1311,9 @@ def import_asset_pack(
                     "loop": clip_id in LOOPING_CLIPS,
                     "tier": clip_tier,
                 }
-
-            if segments is not None:
-                clip_entry["segments"] = segments
-            clips_manifest[clip_id] = clip_entry
+                if segments is not None:
+                    clip_entry["segments"] = segments
+                clips_manifest[clip_id] = clip_entry
 
         manifest: dict[str, Any] = {
             "schemaVersion": SCHEMA_VERSION,
@@ -1282,6 +1429,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional explicit path to ffmpeg executable.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_BAKE_WORKERS,
+        help=f"Parallel ffmpeg baking workers (default: {DEFAULT_BAKE_WORKERS}).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1296,6 +1449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode=args.mode,
             tier=args.tier,
             ffmpeg_path=args.ffmpeg,
+            workers=args.workers,
         )
     except AssetPackError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

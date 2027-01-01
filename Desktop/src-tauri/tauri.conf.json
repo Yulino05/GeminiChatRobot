@@ -16,8 +16,8 @@
         "title": "MUAI Pet",
         "url": "index.html?window=pet",
         "useHttpsScheme": true,
-        "width": 340,
-        "height": 380,
+        "width": 432,
+        "height": 344,
         "resizable": false,
         "maximizable": false,
         "minimizable": false,
@@ -30,12 +30,12 @@
         "visible": true
       },
       {
-        "label": "popover",
-        "title": "MUAI Quick Card",
-        "url": "index.html?window=popover",
+        "label": "panel",
+        "title": "MUAI 控制中心",
+        "url": "index.html?window=panel&tab=interact",
         "useHttpsScheme": true,
-        "width": 340,
-        "height": 430,
+        "width": 444,
+        "height": 428,
         "resizable": false,
         "maximizable": false,
         "minimizable": false,
@@ -44,6 +44,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false,
+        "center": false,
         "focus": true,
         "visible": false
       }

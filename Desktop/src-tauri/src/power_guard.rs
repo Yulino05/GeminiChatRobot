@@ -54,7 +54,28 @@ pub fn is_ignored_shell_class(class_name: &str) -> bool {
     )
 }
 
-/// Probes Windows foreground window against its monitor bounds, ignoring shell & own HWNDs.
+/// Pure style classifier: returns `false` for standard maximized or framed desktop windows
+/// (e.g. maximized Chrome/Electron/IDE windows when the taskbar auto-hides), and `true`
+/// only for borderless / popup fullscreen surfaces such as games or F11 fullscreen video.
+pub fn is_window_style_fullscreen_eligible(style: isize) -> bool {
+    const WS_MAXIMIZE: isize = 0x0100_0000;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+
+    if (style & WS_MAXIMIZE) != 0 {
+        return false;
+    }
+    if (style & WS_THICKFRAME) != 0 {
+        return false;
+    }
+    if (style & WS_CAPTION) == WS_CAPTION {
+        return false;
+    }
+    true
+}
+
+/// Probes Windows foreground window against its monitor bounds, ignoring shell, framed/maximized
+/// desktop apps, and own HWNDs.
 #[cfg(windows)]
 pub fn detect_foreground_fullscreen(own_hwnds: &[isize]) -> bool {
     use windows_sys::Win32::Foundation::RECT;
@@ -62,7 +83,8 @@ pub fn detect_foreground_fullscreen(own_hwnds: &[isize]) -> bool {
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+        GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+        IsWindowVisible, GWL_STYLE,
     };
 
     unsafe {
@@ -75,6 +97,11 @@ pub fn detect_foreground_fullscreen(own_hwnds: &[isize]) -> bool {
             return false;
         }
         if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+            return false;
+        }
+
+        let style = GetWindowLongPtrW(fg, GWL_STYLE);
+        if !is_window_style_fullscreen_eligible(style) {
             return false;
         }
 
@@ -322,6 +349,14 @@ mod tests {
         assert!(is_ignored_shell_class("WorkerW"));
         assert!(is_ignored_shell_class("Shell_TrayWnd"));
         assert!(!is_ignored_shell_class("Chrome_WidgetWin_1"));
+
+        // Maximized Electron/Chrome window (auto-hidden taskbar) must NEVER trigger fullscreen pause
+        assert!(!is_window_style_fullscreen_eligible(0x15C7_0000));
+        // Standard framed/resizable window must not trigger fullscreen pause
+        assert!(!is_window_style_fullscreen_eligible(0x14CF_0000));
+        // True borderless popup fullscreen game / F11 video surface IS eligible
+        assert!(is_window_style_fullscreen_eligible(0x1600_0000));
+        assert!(is_window_style_fullscreen_eligible(0x9400_0000u32 as isize));
     }
 
     #[test]

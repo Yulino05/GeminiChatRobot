@@ -104,12 +104,62 @@ export async function mountPopoverWindow(
 
   header.append(tabsWrap, closeBtn);
 
+  const moodBar = document.createElement("div");
+  moodBar.className = "popover-mood-bar";
+  moodBar.setAttribute("aria-label", "实时心情摘要");
+
   const body = document.createElement("div");
   body.className = "popover-body";
 
-  card.append(header, body);
+  card.append(header, moodBar, body);
   root.append(card);
   container.replaceChildren(root);
+
+  function renderMoodBar(): void {
+    if (isDisposed()) {
+      return;
+    }
+    moodBar.replaceChildren();
+    if (!snapshot) {
+      const wait = document.createElement("span");
+      wait.className = "popover-mood-wait";
+      wait.textContent = "等待连接后端生命体状态…";
+      moodBar.append(wait);
+      return;
+    }
+
+    const modeBadge = document.createElement("span");
+    modeBadge.className = "popover-mood-mode";
+    modeBadge.textContent = snapshot.activity_mode;
+
+    const metrics = document.createElement("div");
+    metrics.className = "popover-mood-metrics";
+    const pairs: readonly [string, number][] = [
+      ["心情", snapshot.levels.mood],
+      ["精力", snapshot.levels.energy],
+      ["饱食", snapshot.levels.satiety],
+      ["社交", snapshot.levels.social_battery],
+    ];
+    for (const [label, raw] of pairs) {
+      const chip = document.createElement("span");
+      chip.className = "popover-mood-stat";
+      const lbl = document.createElement("span");
+      lbl.textContent = label;
+      const num = document.createElement("strong");
+      num.textContent = String(
+        Math.max(0, Math.min(100, Number.isFinite(raw) ? Math.round(raw) : 0)),
+      );
+      chip.append(lbl, num);
+      metrics.append(chip);
+    }
+
+    const active = snapshot.affect.active_items[0];
+    const flavorChip = document.createElement("span");
+    flavorChip.className = `popover-mood-flavor popover-mood-flavor--${active?.polarity ?? "neutral"}`;
+    flavorChip.textContent = active ? active.label_zh || active.flavor_id : "平稳";
+
+    moodBar.append(modeBadge, metrics, flavorChip);
+  }
 
   function syncTheme(): void {
     if (isDisposed()) {
@@ -337,19 +387,6 @@ export async function mountPopoverWindow(
   }
 
   function renderMenuTab(): void {
-    const vitals = document.createElement("div");
-    vitals.className = "vital-strip";
-    if (snapshot) {
-      const activeFlavor = snapshot.affect.active_items[0]?.label_zh ?? "平稳";
-      vitals.innerHTML =
-        `<span>状态 <span class="vital-chip">${escapeHtml(snapshot.activity_mode)}</span></span>` +
-        `<span>精力 <span class="vital-chip">${Math.round(snapshot.levels.energy)}</span></span>` +
-        `<span>饱食 <span class="vital-chip">${Math.round(snapshot.levels.satiety)}</span></span>` +
-        `<span>情绪 <span class="vital-chip">${escapeHtml(activeFlavor)}</span></span>`;
-    } else {
-      vitals.textContent = "等待连接桌面桥接状态…";
-    }
-
     const list = document.createElement("div");
     list.className = "menu-list";
 
@@ -383,13 +420,29 @@ export async function mountPopoverWindow(
         },
       },
       {
-        label: "打开主人控制中心",
+        label: "打开主人控制中心（心情与审批）",
         onClick: () => {
           if (isDisposed()) {
             return;
           }
-          void ipc.windowOpenPanel("overview");
-          void ipc.windowClosePopover();
+          void ipc.windowClosePopover().finally(() => {
+            if (!isDisposed()) {
+              void ipc.windowOpenPanel("overview");
+            }
+          });
+        },
+      },
+      {
+        label: "模型与 Token 预算监控",
+        onClick: () => {
+          if (isDisposed()) {
+            return;
+          }
+          void ipc.windowClosePopover().finally(() => {
+            if (!isDisposed()) {
+              void ipc.windowOpenPanel("models");
+            }
+          });
         },
       },
       {
@@ -398,8 +451,11 @@ export async function mountPopoverWindow(
           if (isDisposed()) {
             return;
           }
-          void ipc.windowToggleStealth();
-          void ipc.windowClosePopover();
+          void ipc.windowClosePopover().finally(() => {
+            if (!isDisposed()) {
+              void ipc.windowToggleStealth();
+            }
+          });
         },
       },
     ];
@@ -413,7 +469,7 @@ export async function mountPopoverWindow(
       list.append(btn);
     }
 
-    body.append(vitals, list);
+    body.append(list);
   }
 
   const onKeyDown = (ev: KeyboardEvent): void => {
@@ -464,6 +520,7 @@ export async function mountPopoverWindow(
     return { dispose: cleanup };
   }
   syncTheme();
+  renderMoodBar();
   renderBody();
 
   unsubSync = syncStore.subscribe((state) => {
@@ -471,6 +528,7 @@ export async function mountPopoverWindow(
       return;
     }
     snapshot = state.snapshot;
+    renderMoodBar();
     if (activeTab === "menu") {
       renderBody();
     }
@@ -518,13 +576,4 @@ export async function mountPopoverWindow(
   return {
     dispose: cleanup,
   };
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }

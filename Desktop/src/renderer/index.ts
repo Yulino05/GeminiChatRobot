@@ -2,6 +2,8 @@ export * from "./interface";
 export * from "./lru_cache";
 export * from "./decode_client";
 export * from "./physics";
+export * from "./fx_layer";
 export * from "./audio";
+export * from "./activity_catalog";
 export * from "./state_machine";
 export * from "./sprite_renderer";

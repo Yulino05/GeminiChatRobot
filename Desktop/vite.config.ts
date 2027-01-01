@@ -7,6 +7,9 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: "localhost",
+    watch: {
+      ignored: ["**/src-tauri/**", "**/assets/packs/**"],
+    },
   },
   build: {
     outDir: "dist",

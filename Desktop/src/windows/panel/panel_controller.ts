@@ -89,7 +89,9 @@ export interface PanelControllerOptions {
 export type PanelStateListener = (state: PanelState) => void;
 
 const VALID_PANEL_TABS = new Set<PanelTab>([
+  "interact",
   "overview",
+  "models",
   "memory",
   "config",
   "logs",
@@ -495,8 +497,14 @@ export class PanelController {
     }
     if (tab === "memory") {
       await this.refreshMemories();
-    } else if (tab === "config") {
+    } else if (tab === "models") {
       await this.refreshConfigAndStatus();
+    } else if (tab === "config") {
+      await Promise.all([
+        this.refreshConfigAndStatus(),
+        this.refreshLogs(),
+        this.refreshDoctor(),
+      ]);
     } else if (tab === "logs") {
       await Promise.all([this.refreshLogs(), this.refreshDoctor()]);
     } else if (tab === "settings") {

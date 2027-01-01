@@ -1,149 +1,468 @@
-/* ==================== Starlight Companion Control Center ==================== */
+/* ==================== Starlight Crystal / Daylight Control Center ==================== */
 
 :root {
-  --panel-canvas: #faf3ec;
-  --panel-sidebar-bg: rgba(255, 247, 240, 0.96);
-  --panel-card-bg: rgba(255, 255, 255, 0.9);
-  --panel-card-subtle: rgba(255, 246, 238, 0.72);
-  --panel-input-bg: #ffffff;
-  --panel-code-bg: #261f29;
-  --panel-code-text: #f5ebf0;
-  --panel-success: #2f8f63;
-  --panel-success-soft: rgba(47, 143, 99, 0.14);
-  --panel-warn: #c47a1c;
+  --panel-canvas: radial-gradient(
+      circle at 12% 8%,
+      rgba(128, 178, 255, 0.2),
+      transparent 42%
+    ),
+    radial-gradient(
+      circle at 88% 92%,
+      rgba(244, 160, 218, 0.2),
+      transparent 44%
+    ),
+    linear-gradient(135deg, #f3f6ff 0%, #f5f1ff 52%, #fdf2fa 100%);
+  --panel-sidebar-bg: linear-gradient(
+    180deg,
+    rgba(247, 250, 255, 0.88),
+    rgba(246, 242, 255, 0.86) 56%,
+    rgba(253, 244, 252, 0.88)
+  );
+  --panel-card-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.82),
+    rgba(248, 246, 255, 0.78)
+  );
+  --panel-card-subtle: linear-gradient(
+    145deg,
+    rgba(126, 170, 255, 0.09),
+    rgba(188, 158, 255, 0.07) 52%,
+    rgba(244, 160, 216, 0.09)
+  );
+  --panel-input-bg: rgba(255, 255, 255, 0.88);
+  --panel-code-bg: #151833;
+  --panel-code-text: #eef1ff;
+  --panel-success: #289a6c;
+  --panel-success-soft: rgba(40, 154, 108, 0.14);
+  --panel-warn: #c77b16;
   --panel-warn-soft: rgba(235, 165, 58, 0.18);
-  --panel-danger: #c84b4b;
-  --panel-danger-soft: rgba(200, 75, 75, 0.14);
-  --panel-info: #4b73b5;
-  --panel-info-soft: rgba(75, 115, 181, 0.14);
-  --panel-track: rgba(118, 100, 110, 0.16);
+  --panel-danger: #cf4c68;
+  --panel-danger-soft: rgba(207, 76, 104, 0.14);
+  --panel-info: #4f79dc;
+  --panel-info-soft: rgba(79, 121, 220, 0.14);
+  --panel-track: rgba(114, 134, 198, 0.18);
+
+  /* Daylight frost shell, titlebar, tabs & cards (light mode default) */
+  --panel-shell-shadow:
+    0 4px 12px -2px rgba(42, 54, 118, 0.14),
+    0 12px 26px -4px rgba(52, 62, 128, 0.16),
+    inset 0 0 0 3px rgba(255, 255, 255, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88),
+    inset 0 -10px 22px rgba(132, 152, 224, 0.1);
+  --panel-diamond-bg: #f6f4ff;
+  --panel-diamond-border: rgba(206, 158, 72, 0.78);
+  --panel-brand-bg: linear-gradient(135deg, #6894ff 0%, #a57ef8 55%, #e87ec4 100%);
+  --panel-brand-border: rgba(116, 148, 240, 0.45);
+  --panel-brand-color: #ffffff;
+  --panel-conn-bg: rgba(255, 255, 255, 0.78);
+  --panel-conn-border: rgba(128, 154, 226, 0.34);
+  --panel-conn-text: #3d426c;
+  --panel-conn-online-bg: rgba(40, 154, 108, 0.12);
+  --panel-conn-online-border: rgba(40, 154, 108, 0.34);
+  --panel-conn-online-text: #1c7b54;
+  --panel-nav-bg: rgba(124, 146, 214, 0.14);
+  --panel-nav-border: rgba(132, 158, 232, 0.28);
+  --panel-nav-shadow: inset 0 1px 2px rgba(56, 72, 138, 0.08);
+  --panel-nav-btn-hover-bg: rgba(255, 255, 255, 0.46);
+  --panel-nav-active-bg: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(246, 242, 255, 0.94) 55%,
+    rgba(254, 244, 252, 0.96) 100%
+  );
+  --panel-nav-active-color: #3f52c8;
+  --panel-nav-active-shadow:
+    0 2px 8px rgba(72, 92, 178, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --panel-nav-active-badge-bg: rgba(102, 140, 246, 0.18);
+  --panel-nav-active-badge-color: #3f52c8;
+  --panel-surface-card-bg: rgba(255, 255, 255, 0.76);
+  --panel-surface-card-border: rgba(128, 154, 226, 0.28);
+  --panel-surface-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --panel-qp-input-bg: rgba(255, 255, 255, 0.92);
+  --panel-qp-input-border: rgba(128, 154, 226, 0.36);
+  --panel-sup-border: rgba(128, 154, 226, 0.28);
+  --panel-sup-hover-border: rgba(102, 140, 246, 0.56);
+  --panel-footer-border: rgba(132, 158, 232, 0.24);
+  --panel-scroll-thumb: rgba(114, 134, 198, 0.34);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --panel-canvas: #1f1a24;
-    --panel-sidebar-bg: rgba(28, 23, 33, 0.98);
-    --panel-card-bg: rgba(43, 36, 49, 0.94);
-    --panel-card-subtle: rgba(54, 45, 62, 0.75);
-    --panel-input-bg: rgba(31, 26, 37, 0.95);
-    --panel-code-bg: #17131c;
-    --panel-code-text: #efe4ea;
-    --panel-success: #5bd198;
-    --panel-success-soft: rgba(91, 209, 152, 0.16);
-    --panel-warn: #f5be5b;
-    --panel-warn-soft: rgba(245, 190, 91, 0.18);
-    --panel-danger: #f07878;
-    --panel-danger-soft: rgba(240, 120, 120, 0.18);
-    --panel-info: #85b0f5;
-    --panel-info-soft: rgba(133, 176, 245, 0.16);
-    --panel-track: rgba(255, 255, 255, 0.12);
+    --panel-canvas: radial-gradient(
+        circle at 10% 6%,
+        rgba(110, 162, 255, 0.2),
+        transparent 44%
+      ),
+      radial-gradient(
+        circle at 90% 94%,
+        rgba(240, 136, 206, 0.18),
+        transparent 46%
+      ),
+      linear-gradient(135deg, #0d1633 0%, #191538 52%, #291636 100%);
+    --panel-sidebar-bg: linear-gradient(
+      180deg,
+      rgba(15, 24, 58, 0.9),
+      rgba(25, 20, 56, 0.88) 54%,
+      rgba(42, 20, 54, 0.9)
+    );
+    --panel-card-bg: linear-gradient(
+      135deg,
+      rgba(20, 32, 74, 0.72),
+      rgba(34, 26, 70, 0.68) 56%,
+      rgba(50, 26, 66, 0.7)
+    );
+    --panel-card-subtle: linear-gradient(
+      145deg,
+      rgba(132, 174, 255, 0.11),
+      rgba(188, 158, 255, 0.08) 52%,
+      rgba(244, 160, 216, 0.1)
+    );
+    --panel-input-bg: rgba(14, 20, 48, 0.78);
+    --panel-code-bg: #0c1026;
+    --panel-code-text: #eaf0ff;
+    --panel-success: #5ce0a8;
+    --panel-success-soft: rgba(92, 224, 168, 0.16);
+    --panel-warn: #ffd06d;
+    --panel-warn-soft: rgba(255, 208, 109, 0.18);
+    --panel-danger: #ff82a0;
+    --panel-danger-soft: rgba(255, 130, 160, 0.18);
+    --panel-info: #8cb8ff;
+    --panel-info-soft: rgba(140, 184, 255, 0.16);
+    --panel-track: rgba(180, 202, 255, 0.14);
+
+    /* Starlight Crystal dark shell, titlebar, tabs & cards */
+    --panel-shell-shadow:
+      0 3px 8px -1px rgba(4, 6, 20, 0.36),
+      0 8px 16px -3px rgba(6, 8, 28, 0.4),
+      inset 0 0 0 4px rgba(12, 16, 40, 0.26),
+      inset 0 0 0 5px rgba(224, 234, 255, 0.08),
+      inset 0 -16px 26px rgba(10, 8, 28, 0.3),
+      inset 0 -1px 0 rgba(248, 172, 222, 0.2);
+    --panel-diamond-bg: rgba(10, 12, 26, 0.95);
+    --panel-diamond-border: rgba(242, 222, 174, 0.72);
+    --panel-brand-bg: linear-gradient(135deg, rgba(132, 178, 255, 0.32), rgba(246, 166, 220, 0.28));
+    --panel-brand-border: rgba(164, 202, 255, 0.55);
+    --panel-brand-color: rgba(244, 222, 174, 0.96);
+    --panel-conn-bg: rgba(4, 7, 18, 0.42);
+    --panel-conn-border: rgba(210, 222, 255, 0.16);
+    --panel-conn-text: var(--starlight-muted);
+    --panel-conn-online-bg: rgba(4, 7, 18, 0.42);
+    --panel-conn-online-border: rgba(92, 224, 168, 0.28);
+    --panel-conn-online-text: #d6f7e8;
+    --panel-nav-bg: rgba(8, 12, 30, 0.44);
+    --panel-nav-border: rgba(208, 218, 255, 0.14);
+    --panel-nav-shadow: inset 0 1px 4px rgba(4, 6, 20, 0.42);
+    --panel-nav-btn-hover-bg: rgba(220, 232, 255, 0.06);
+    --panel-nav-active-bg: linear-gradient(
+      135deg,
+      rgba(124, 170, 255, 0.34) 0%,
+      rgba(192, 156, 255, 0.28) 55%,
+      rgba(246, 160, 216, 0.32) 100%
+    );
+    --panel-nav-active-color: #ffffff;
+    --panel-nav-active-shadow:
+      0 2px 6px rgba(6, 8, 28, 0.36),
+      inset 0 1px 0 rgba(236, 242, 255, 0.26);
+    --panel-nav-active-badge-bg: rgba(255, 255, 255, 0.26);
+    --panel-nav-active-badge-color: #ffffff;
+    --panel-surface-card-bg: rgba(10, 14, 36, 0.44);
+    --panel-surface-card-border: rgba(208, 218, 255, 0.14);
+    --panel-surface-card-shadow: inset 0 1px 0 rgba(236, 242, 255, 0.08);
+    --panel-qp-input-bg: rgba(8, 10, 26, 0.56);
+    --panel-qp-input-border: rgba(208, 218, 255, 0.2);
+    --panel-sup-border: rgba(208, 218, 255, 0.16);
+    --panel-sup-hover-border: rgba(224, 234, 255, 0.36);
+    --panel-footer-border: rgba(208, 218, 255, 0.12);
+    --panel-scroll-thumb: rgba(206, 218, 255, 0.24);
   }
 }
 
 :root[data-theme="dark"] {
-  --panel-canvas: #1f1a24;
-  --panel-sidebar-bg: rgba(28, 23, 33, 0.98);
-  --panel-card-bg: rgba(43, 36, 49, 0.94);
-  --panel-card-subtle: rgba(54, 45, 62, 0.75);
-  --panel-input-bg: rgba(31, 26, 37, 0.95);
-  --panel-code-bg: #17131c;
-  --panel-code-text: #efe4ea;
-  --panel-success: #5bd198;
-  --panel-success-soft: rgba(91, 209, 152, 0.16);
-  --panel-warn: #f5be5b;
-  --panel-warn-soft: rgba(245, 190, 91, 0.18);
-  --panel-danger: #f07878;
-  --panel-danger-soft: rgba(240, 120, 120, 0.18);
-  --panel-info: #85b0f5;
-  --panel-info-soft: rgba(133, 176, 245, 0.16);
-  --panel-track: rgba(255, 255, 255, 0.12);
+  --panel-canvas: radial-gradient(
+      circle at 10% 6%,
+      rgba(110, 162, 255, 0.2),
+      transparent 44%
+    ),
+    radial-gradient(
+      circle at 90% 94%,
+      rgba(240, 136, 206, 0.18),
+      transparent 46%
+    ),
+    linear-gradient(135deg, #0d1633 0%, #191538 52%, #291636 100%);
+  --panel-sidebar-bg: linear-gradient(
+    180deg,
+    rgba(15, 24, 58, 0.9),
+    rgba(25, 20, 56, 0.88) 54%,
+    rgba(42, 20, 54, 0.9)
+  );
+  --panel-card-bg: linear-gradient(
+    135deg,
+    rgba(20, 32, 74, 0.72),
+    rgba(34, 26, 70, 0.68) 56%,
+    rgba(50, 26, 66, 0.7)
+  );
+  --panel-card-subtle: linear-gradient(
+    145deg,
+    rgba(132, 174, 255, 0.11),
+    rgba(188, 158, 255, 0.08) 52%,
+    rgba(244, 160, 216, 0.1)
+  );
+  --panel-input-bg: rgba(14, 20, 48, 0.78);
+  --panel-code-bg: #0c1026;
+  --panel-code-text: #eaf0ff;
+  --panel-success: #5ce0a8;
+  --panel-success-soft: rgba(92, 224, 168, 0.16);
+  --panel-warn: #ffd06d;
+  --panel-warn-soft: rgba(255, 208, 109, 0.18);
+  --panel-danger: #ff82a0;
+  --panel-danger-soft: rgba(255, 130, 160, 0.18);
+  --panel-info: #8cb8ff;
+  --panel-info-soft: rgba(140, 184, 255, 0.16);
+  --panel-track: rgba(180, 202, 255, 0.14);
+
+  /* Starlight Crystal dark shell, titlebar, tabs & cards */
+  --panel-shell-shadow:
+    0 3px 8px -1px rgba(4, 6, 20, 0.36),
+    0 8px 16px -3px rgba(6, 8, 28, 0.4),
+    inset 0 0 0 4px rgba(12, 16, 40, 0.26),
+    inset 0 0 0 5px rgba(224, 234, 255, 0.08),
+    inset 0 -16px 26px rgba(10, 8, 28, 0.3),
+    inset 0 -1px 0 rgba(248, 172, 222, 0.2);
+  --panel-diamond-bg: rgba(10, 12, 26, 0.95);
+  --panel-diamond-border: rgba(242, 222, 174, 0.72);
+  --panel-brand-bg: linear-gradient(135deg, rgba(132, 178, 255, 0.32), rgba(246, 166, 220, 0.28));
+  --panel-brand-border: rgba(164, 202, 255, 0.55);
+  --panel-brand-color: rgba(244, 222, 174, 0.96);
+  --panel-conn-bg: rgba(4, 7, 18, 0.42);
+  --panel-conn-border: rgba(210, 222, 255, 0.16);
+  --panel-conn-text: var(--starlight-muted);
+  --panel-conn-online-bg: rgba(4, 7, 18, 0.42);
+  --panel-conn-online-border: rgba(92, 224, 168, 0.28);
+  --panel-conn-online-text: #d6f7e8;
+  --panel-nav-bg: rgba(8, 12, 30, 0.44);
+  --panel-nav-border: rgba(208, 218, 255, 0.14);
+  --panel-nav-shadow: inset 0 1px 4px rgba(4, 6, 20, 0.42);
+  --panel-nav-btn-hover-bg: rgba(220, 232, 255, 0.06);
+  --panel-nav-active-bg: linear-gradient(
+    135deg,
+    rgba(124, 170, 255, 0.34) 0%,
+    rgba(192, 156, 255, 0.28) 55%,
+    rgba(246, 160, 216, 0.32) 100%
+  );
+  --panel-nav-active-color: #ffffff;
+  --panel-nav-active-shadow:
+    0 2px 6px rgba(6, 8, 28, 0.36),
+    inset 0 1px 0 rgba(236, 242, 255, 0.26);
+  --panel-nav-active-badge-bg: rgba(255, 255, 255, 0.26);
+  --panel-nav-active-badge-color: #ffffff;
+  --panel-surface-card-bg: rgba(10, 14, 36, 0.44);
+  --panel-surface-card-border: rgba(208, 218, 255, 0.14);
+  --panel-surface-card-shadow: inset 0 1px 0 rgba(236, 242, 255, 0.08);
+  --panel-qp-input-bg: rgba(8, 10, 26, 0.56);
+  --panel-qp-input-border: rgba(208, 218, 255, 0.2);
+  --panel-sup-border: rgba(208, 218, 255, 0.16);
+  --panel-sup-hover-border: rgba(224, 234, 255, 0.36);
+  --panel-footer-border: rgba(208, 218, 255, 0.12);
+  --panel-scroll-thumb: rgba(206, 218, 255, 0.24);
 }
 
-.panel-shell {
+.panel-frame {
   width: 100%;
   height: 100%;
-  display: grid;
-  grid-template-columns: 214px minmax(0, 1fr);
-  background: var(--panel-canvas);
+  padding: 22px 28px 34px 28px;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Exact Hakimi #quick-panel Star-Orbit Crystal Shell (visible glass card = 388x372 inside 444x428) */
+.panel-shell {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 15px;
+  padding: 4px 2px 2px;
+  background-image:
+    radial-gradient(
+      280px circle at var(--gh-mx, -999px) var(--gh-my, -999px),
+      rgba(220, 234, 255, 0.14),
+      rgba(246, 180, 226, 0.06) 44%,
+      transparent 72%
+    ),
+    linear-gradient(
+      90deg,
+      transparent 8%,
+      rgba(184, 218, 255, 0.5) 34%,
+      rgba(250, 228, 180, 0.56) 50%,
+      rgba(250, 178, 226, 0.48) 66%,
+      transparent 92%
+    ),
+    linear-gradient(180deg, rgba(226, 238, 255, 0.085) 0%, transparent 22%),
+    radial-gradient(ellipse 68% 52% at 6% 0%, rgba(122, 174, 255, 0.26), transparent 70%),
+    radial-gradient(ellipse 64% 52% at 94% 100%, rgba(248, 158, 218, 0.24), transparent 70%),
+    linear-gradient(145deg, var(--glass-panel-a) 0%, var(--glass-panel-b) 54%, var(--glass-panel-c) 100%);
+  background-size: 100% 100%, 100% 1px, 100% 100%, 100% 100%, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  background-position: 0 0, top center, 0 0, 0 0, 0 0, 0 0;
+  backdrop-filter: blur(34px) saturate(190%);
+  -webkit-backdrop-filter: blur(34px) saturate(190%);
+  border: 1px solid transparent;
+  box-shadow: var(--panel-shell-shadow);
   color: var(--starlight-text);
   overflow: hidden;
   transition: filter 0.2s ease;
+}
+
+.panel-shell::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 15px;
+  padding: 1px;
+  background: linear-gradient(
+    132deg,
+    rgba(158, 200, 255, 0.66) 0%,
+    rgba(246, 224, 176, 0.42) 28%,
+    rgba(204, 170, 255, 0.38) 56%,
+    rgba(250, 170, 222, 0.62) 90%,
+    rgba(142, 174, 240, 0.32) 100%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .panel-shell[data-night-dim="true"] {
   filter: brightness(0.92);
 }
 
-/* ==================== Sidebar ==================== */
+/* ==================== Exact Hakimi .qp-head Titlebar ==================== */
 
-.panel-sidebar {
+.panel-titlebar {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  padding: 16px 12px 14px;
-  background: var(--panel-sidebar-bg);
-  border-right: 1px solid var(--starlight-border);
-  gap: 14px;
-  min-height: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px 7px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  user-select: none;
+  cursor: grab;
+  flex-shrink: 0;
 }
 
-.panel-brand {
+.panel-titlebar::after {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(144, 182, 255, 0.3) 28%,
+    rgba(242, 220, 172, 0.46) 50%,
+    rgba(242, 166, 216, 0.3) 72%,
+    transparent 100%
+  );
+}
+
+.panel-titlebar::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -2px;
+  width: 4px;
+  height: 4px;
+  transform: translateX(-50%) rotate(45deg);
+  background: var(--panel-diamond-bg);
+  border: 1px solid var(--panel-diamond-border);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.panel-titlebar:active {
+  cursor: grabbing;
+}
+
+.panel-titlebar-left {
   display: flex;
-  flex-direction: column;
+  align-items: center;
   gap: 8px;
-  padding: 2px 6px 10px;
-  border-bottom: 1px solid var(--starlight-border);
+  min-width: 0;
 }
 
 .panel-brand-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .panel-brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
-  background: var(--starlight-accent-soft);
-  color: var(--starlight-accent);
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--panel-brand-bg);
+  border: 1px solid var(--panel-brand-border);
+  color: var(--panel-brand-color);
   display: grid;
   place-items: center;
-  font-size: 15px;
+  font-size: 11px;
   font-weight: 700;
   flex-shrink: 0;
 }
 
+.panel-brand-titles {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
 .panel-brand-title {
   margin: 0;
-  font-size: 14.5px;
-  font-weight: 700;
+  font-size: 12.5px;
+  font-weight: 600;
   line-height: 1.2;
 }
 
 .panel-brand-sub {
-  margin: 2px 0 0;
-  font-size: 11px;
-  color: var(--starlight-muted);
+  display: none;
 }
 
 .panel-conn-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 9px;
+  gap: 5px;
+  padding: 1.5px 8px;
   border-radius: var(--radius-pill);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 10px;
+  font-weight: 500;
   width: fit-content;
-  border: 1px solid var(--starlight-border);
-  background: var(--panel-card-bg);
+  color: var(--panel-conn-text);
+  border: 1px solid var(--panel-conn-border);
+  background: var(--panel-conn-bg);
 }
 
 .panel-conn-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--starlight-muted);
+}
+
+.panel-conn-pill.is-online {
+  background: var(--panel-conn-online-bg);
+  border-color: var(--panel-conn-online-border);
+  color: var(--panel-conn-online-text);
 }
 
 .panel-conn-pill.is-online .panel-conn-dot {
@@ -155,55 +474,117 @@
   background: var(--panel-warn);
 }
 
-.panel-nav {
+.panel-titlebar-actions {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.panel-win-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--starlight-muted);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.panel-win-btn:hover {
+  background: var(--glass-surface-hover);
+  border-color: var(--starlight-border);
+  color: var(--starlight-text);
+}
+
+.panel-win-btn--close:hover {
+  background: rgba(242, 102, 134, 0.28);
+  border-color: rgba(255, 130, 160, 0.65);
+  color: #ffffff;
+}
+
+/* ==================== Exact Hakimi 6-Slot .qp-tabs Bar ==================== */
+
+.panel-nav-wrap {
+  padding: 7px 12px 4px;
+  flex-shrink: 0;
+}
+
+.panel-nav {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--panel-nav-bg);
+  border: 1px solid var(--panel-nav-border);
+  box-shadow: var(--panel-nav-shadow);
 }
 
 .panel-nav-btn {
-  display: flex;
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  border: 1px solid transparent;
+  justify-content: center;
+  gap: 3px;
+  border: none;
   background: transparent;
-  color: var(--starlight-text);
+  color: var(--starlight-muted);
   font-family: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  padding: 9px 11px;
-  border-radius: 11px;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 5px 3px;
+  border-radius: 6px;
   cursor: pointer;
-  text-align: left;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .panel-nav-btn:hover {
-  background: var(--starlight-accent-soft);
+  color: var(--starlight-text);
+  background: var(--panel-nav-btn-hover-bg);
 }
 
 .panel-nav-btn.is-active {
-  background: var(--starlight-accent);
-  color: #ffffff;
-  box-shadow: 0 4px 12px rgba(229, 122, 92, 0.25);
+  background: var(--panel-nav-active-bg);
+  color: var(--panel-nav-active-color);
+  font-weight: 600;
+  box-shadow: var(--panel-nav-active-shadow);
+}
+
+.panel-nav-btn.is-active::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  width: 18px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    rgba(144, 186, 255, 0.8),
+    rgba(244, 224, 174, 0.9),
+    rgba(246, 168, 220, 0.8)
+  );
 }
 
 .panel-nav-badge {
-  min-width: 20px;
-  height: 18px;
-  padding: 0 6px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3.5px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
+  font-size: 9px;
   font-weight: 700;
   display: inline-grid;
   place-items: center;
   background: var(--starlight-glint);
-  color: #2d1f16;
+  color: #261a12;
 }
 
 .panel-nav-badge--danger {
@@ -212,96 +593,216 @@
 }
 
 .panel-nav-btn.is-active .panel-nav-badge {
-  background: rgba(255, 255, 255, 0.24);
-  color: #ffffff;
+  background: var(--panel-nav-active-badge-bg);
+  color: var(--panel-nav-active-badge-color);
 }
 
-.panel-sidebar-footer {
-  padding: 9px 10px;
-  border-radius: 10px;
-  background: var(--panel-card-subtle);
-  border: 1px solid var(--starlight-border);
-  font-size: 11px;
-  line-height: 1.45;
+.panel-footer {
+  padding: 5px 12px 6px;
+  border-top: 1px solid var(--panel-footer-border);
+  font-size: 10px;
   color: var(--starlight-muted);
+  text-align: center;
+  flex-shrink: 0;
 }
 
-/* ==================== Main Stage ==================== */
+/* ==================== Main Stage (.qp-body Compact Rhythm) ==================== */
 
 .panel-main {
+  flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 22px 24px;
-  gap: 16px;
+  padding: 5px 10px 8px;
+  gap: 6px;
+}
+
+.panel-main > * {
+  flex-shrink: 0;
+}
+
+.panel-main::-webkit-scrollbar {
+  width: 4px;
+}
+
+.panel-main::-webkit-scrollbar-thumb {
+  background: var(--panel-scroll-thumb);
+  border-radius: 4px;
 }
 
 .panel-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .panel-header h2 {
   margin: 0;
-  font-size: 18px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .panel-header-desc {
-  margin: 4px 0 0;
-  font-size: 12.5px;
+  margin: 2px 0 0;
+  font-size: 10.5px;
   color: var(--starlight-muted);
 }
 
 .panel-actions-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
-/* ==================== Shared Cards & Controls ==================== */
+/* ==================== Shared Cards & Hakimi Compact Controls ==================== */
 
 .panel-grid-2 {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+@media (min-width: 660px) {
+  .panel-grid-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .panel-grid-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  gap: 6px;
 }
 
 .panel-card {
-  background: var(--panel-card-bg);
-  border: 1px solid var(--starlight-border);
-  border-radius: var(--radius-card);
-  padding: 14px 16px;
+  position: relative;
+  background: var(--panel-surface-card-bg);
+  border: 1px solid var(--panel-surface-card-border);
+  border-radius: 10px;
+  padding: 9px 11px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
-  box-shadow: 0 4px 16px rgba(46, 30, 36, 0.05);
+  gap: 7px;
+  box-shadow: var(--panel-surface-card-shadow);
 }
 
 .panel-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
 .panel-card-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* Compact Hakimi Quick Chat & Supply Cards inside Overview */
+.qp-chat-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.qp-chat-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--panel-qp-input-border);
+  background: var(--panel-qp-input-bg);
+  color: var(--starlight-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.qp-chat-input:focus {
+  border-color: rgba(144, 184, 255, 0.65);
+  box-shadow: 0 0 0 2px rgba(124, 166, 255, 0.25);
+}
+
+.qp-chat-hint {
+  font-size: 10.5px;
+  color: var(--starlight-muted);
+}
+
+.qp-supply-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.qp-sup-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--panel-sup-border);
+  background: var(--glass-surface-soft);
+  color: var(--starlight-text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.13s ease, border-color 0.13s ease, transform 0.1s ease;
+}
+
+.qp-sup-btn:hover:not(:disabled) {
+  background: var(--glass-surface-hover);
+  border-color: var(--panel-sup-hover-border);
+}
+
+.qp-sup-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.qp-sup-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.qp-sup-tag {
+  font-size: 9.5px;
+  color: var(--starlight-muted);
+}
+
+.qp-pomo-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.qp-pomo-active {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.qp-pomo-clock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qp-pomo-clock {
+  font-size: 20px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  line-height: 1.1;
 }
 
 .panel-card-sub {
@@ -368,12 +869,13 @@
 
 .panel-btn--primary {
   border-color: transparent;
-  background: var(--starlight-accent);
+  background: var(--starlight-accent-grad);
   color: #ffffff;
+  box-shadow: 0 4px 14px rgba(108, 148, 255, 0.3);
 }
 
 .panel-btn--primary:hover:not(:disabled) {
-  background: var(--starlight-accent-strong);
+  filter: brightness(1.07);
   border-color: transparent;
 }
 
@@ -474,7 +976,7 @@
 .vital-meter-fill {
   height: 100%;
   border-radius: var(--radius-pill);
-  background: var(--starlight-accent);
+  background: var(--starlight-accent-grad);
   transition: width 0.25s ease;
 }
 
@@ -834,23 +1336,7 @@
 }
 
 @media (max-width: 760px) {
-  .panel-shell {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-  .panel-sidebar {
-    border-right: none;
-    border-bottom: 1px solid var(--starlight-border);
-  }
-  .panel-nav {
-    flex-direction: row;
-    overflow-x: auto;
-  }
-  .panel-nav-btn {
-    width: auto;
-    white-space: nowrap;
-  }
-  .panel-sidebar-footer {
+  .panel-brand-sub {
     display: none;
   }
   .panel-grid-2,

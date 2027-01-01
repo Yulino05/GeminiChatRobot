@@ -1157,4 +1157,131 @@ describe("PanelController & mountPanelWindow lifecycle, polling & abort safety",
       (globalThis as unknown as { window: unknown }).window = originalWin;
     }
   });
+
+  it("isolates Token Budget & Model Config into dedicated models tab while keeping runtime keys in config tab", async () => {
+    expect(normalizePanelTab("models")).toBe("models");
+    expect(resolvePanelTab("?window=panel&tab=models")).toBe("models");
+
+    interface MiniNode {
+      className: string;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      textContent: string;
+      title: string;
+      type: string;
+      value: string;
+      checked: boolean;
+      disabled: boolean;
+      children: MiniNode[];
+      classList: { add: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn>; toggle: ReturnType<typeof vi.fn> };
+      setAttribute: ReturnType<typeof vi.fn>;
+      append: (...nodes: unknown[]) => void;
+      replaceChildren: (...nodes: unknown[]) => void;
+      addEventListener: ReturnType<typeof vi.fn>;
+      removeEventListener: ReturnType<typeof vi.fn>;
+    }
+
+    const makeNode = (): MiniNode => {
+      const node: MiniNode = {
+        className: "",
+        dataset: {},
+        style: {},
+        textContent: "",
+        title: "",
+        type: "",
+        value: "",
+        checked: false,
+        disabled: false,
+        children: [],
+        classList: { add: vi.fn(), remove: vi.fn(), toggle: vi.fn() },
+        setAttribute: vi.fn(),
+        append: (...items: unknown[]) => {
+          for (const item of items) {
+            if (item && typeof item === "object") {
+              node.children.push(item as MiniNode);
+            }
+          }
+        },
+        replaceChildren: (...items: unknown[]) => {
+          node.children = [];
+          for (const item of items) {
+            if (item && typeof item === "object") {
+              node.children.push(item as MiniNode);
+            }
+          }
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      return node;
+    };
+
+    const originalDoc = globalThis.document;
+    const originalWin = globalThis.window;
+    try {
+      (globalThis as unknown as { document: unknown }).document = {
+        documentElement: { setAttribute: vi.fn(), removeAttribute: vi.fn() },
+        createElement: () => makeNode(),
+      };
+      (globalThis as unknown as { window: unknown }).window = {
+        location: { search: "?window=panel&tab=models" },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+
+      const harness = createPanelHarness({
+        supervisorHandler: async (method) => {
+          if (method === "status") {
+            return {
+              ok: true,
+              result: {
+                state: "RUNNING",
+                pid: 1001,
+                child_pid: 2002,
+                crash_count: 0,
+                pending_restart: false,
+              },
+            };
+          }
+          if (method === "config.get") {
+            return {
+              ok: true,
+              result: { schema: SAMPLE_SCHEMA, values: SAMPLE_VALUES },
+            };
+          }
+          return { ok: true, result: {} };
+        },
+      });
+
+      const rootStub = makeNode();
+      const handle = await mountPanelWindow(
+        rootStub as unknown as HTMLElement,
+        harness.ipc,
+        { initialTab: "models" },
+      );
+
+      const collectText = (node: MiniNode): string =>
+        [node.textContent, ...node.children.map(collectText)].join(" ");
+
+      const modelsText = collectText(rootStub);
+      expect(modelsText).toContain("当日 Token 预算门禁");
+      expect(modelsText).toContain("模型通道健康与熔断");
+      expect(modelsText).toContain("LLM_PROVIDER");
+      expect(modelsText).toContain("GEMINI_API_KEY");
+      expect(modelsText).not.toContain("NAPCAT_WS_URL");
+
+      handle.setActiveTab("config");
+      await Promise.resolve();
+      await Promise.resolve();
+      const configText = collectText(rootStub);
+      expect(configText).toContain("NAPCAT_WS_URL");
+      expect(configText).not.toContain("LLM_PROVIDER");
+      expect(configText).not.toContain("GEMINI_API_KEY");
+
+      handle.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = originalDoc;
+      (globalThis as unknown as { window: unknown }).window = originalWin;
+    }
+  });
 });

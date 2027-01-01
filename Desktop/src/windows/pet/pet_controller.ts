@@ -22,16 +22,42 @@ export interface StageBounds {
 const DRAG_THRESHOLD_PX = 5;
 const TAP_MAX_DRIFT_PX = 5;
 const DOUBLE_TAP_WINDOW_MS = 340;
-const HOVER_STROKE_MIN_STEP_PX = 4;
+const HOVER_STROKE_MIN_STEP_PX = 2.5;
+const HOVER_STROKE_MAX_STEP_PX = 64;
 const HOVER_STROKE_MIN_TRAVEL_PX = 36;
 const HOVER_STROKE_MIN_REVERSALS = 2;
-const HOVER_STROKE_IDLE_RESET_MS = 600;
-const HOVER_STROKE_COOLDOWN_MS = 900;
+const HOVER_STROKE_HAIR_DISTANCE_PX = 32;
+const HOVER_STROKE_IDLE_RESET_MS = 650;
+const HOVER_STROKE_COOLDOWN_MS = 850;
+
+/**
+ * Hair/head petting region spanning ears, crown, bangs, and twin side hair strands
+ * (plus full exposed head/hair in side-docked peek mode).
+ */
+export function isInHairStrokeRegion(
+  normX: number,
+  normY: number,
+  docked = false,
+): boolean {
+  if (normY < 0 || normX < 0 || normX > 1) {
+    return false;
+  }
+  if (docked) {
+    return normY <= 0.72;
+  }
+  if (normY <= 0.52) {
+    return true;
+  }
+  if (normY <= 0.69 && (normX <= 0.45 || normX >= 0.55)) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Distinguishes `tap`, `double_tap`, `drag` (left button >= 5px), and
- * pointer-up hover rubbing `stroke` (hovering back-and-forth without holding left button)
- * so dragging starts immediately with zero conflict.
+ * pointer-up hover rubbing/brushing `stroke` (supports both back-and-forth rubbing
+ * and smooth downward hair stroking without holding the left button).
  */
 export class PetGestureDetector {
   private pointerDown = false;
@@ -48,6 +74,7 @@ export class PetGestureDetector {
   private hoverDirection = 0;
   private hoverReversals = 0;
   private hoverTravelX = 0;
+  private hoverHairDist = 0;
   private lastStrokeAtMs = -Infinity;
 
   onPointerDown(sample: GestureSample): void {
@@ -79,12 +106,13 @@ export class PetGestureDetector {
   }
 
   /**
-   * Tracks unpressed hover rubbing across the sprite (especially head/cheek)
-   * so hair/head stroking is completely decoupled from left-button drag.
+   * Tracks unpressed hover rubbing or smooth hair brushing across the sprite
+   * so petting feels responsive and is completely decoupled from left-button drag.
    */
   onHoverMove(
     sample: GestureSample,
     bounds: StageBounds,
+    docked = false,
   ): DetectedGesture | null {
     if (this.pointerDown) {
       return null;
@@ -100,6 +128,7 @@ export class PetGestureDetector {
       this.hoverDirection = 0;
       this.hoverReversals = 0;
       this.hoverTravelX = 0;
+      this.hoverHairDist = 0;
       return null;
     }
 
@@ -109,30 +138,53 @@ export class PetGestureDetector {
     this.hoverLastY = sample.y;
     this.hoverLastAtMs = sample.timeMs;
 
-    if (
-      Math.abs(dx) >= HOVER_STROKE_MIN_STEP_PX &&
-      Math.abs(dx) > Math.abs(dy) * 1.15
-    ) {
+    const step = Math.hypot(dx, dy);
+    if (step < HOVER_STROKE_MIN_STEP_PX || step > HOVER_STROKE_MAX_STEP_PX) {
+      return null;
+    }
+
+    const normX = (sample.x - bounds.left) / Math.max(1, bounds.width);
+    const normY = (sample.y - bounds.top) / Math.max(1, bounds.height);
+    const zone = classifyHitZone(normX, normY);
+
+    // 1. Back-and-forth horizontal rubbing anywhere on the character
+    if (Math.abs(dx) >= 4 && Math.abs(dx) > Math.abs(dy) * 1.15) {
       const dir = dx > 0 ? 1 : -1;
       this.hoverTravelX += Math.abs(dx);
       if (this.hoverDirection !== 0 && dir !== this.hoverDirection) {
         this.hoverReversals += 1;
       }
       this.hoverDirection = dir;
-      if (
-        this.hoverReversals >= HOVER_STROKE_MIN_REVERSALS &&
-        this.hoverTravelX >= HOVER_STROKE_MIN_TRAVEL_PX &&
-        sample.timeMs - this.lastStrokeAtMs >= HOVER_STROKE_COOLDOWN_MS
-      ) {
-        this.lastStrokeAtMs = sample.timeMs;
-        this.hoverDirection = 0;
-        this.hoverReversals = 0;
-        this.hoverTravelX = 0;
-        return {
-          kind: "stroke",
-          zone: this.computeZone(sample.x, sample.y, bounds),
-        };
-      }
+    }
+
+    // 2. Smooth continuous hair brushing across crown, ears, bangs, and side hair strands
+    // (downward strokes earn a 1.25x bonus; pure horizontal cheek rubs stay on path #1).
+    const inHairRegion = isInHairStrokeRegion(normX, normY, docked);
+    const isHairBrushMotion =
+      zone === "head" || dy > 1.5 || Math.abs(dy) >= Math.abs(dx) * 0.45;
+    if (inHairRegion && isHairBrushMotion) {
+      const weight = dy > 0 ? 1.25 : 1.0;
+      this.hoverHairDist += step * weight;
+    }
+
+    const horizontalRubReady =
+      this.hoverReversals >= HOVER_STROKE_MIN_REVERSALS &&
+      this.hoverTravelX >= HOVER_STROKE_MIN_TRAVEL_PX;
+    const hairBrushReady = this.hoverHairDist >= HOVER_STROKE_HAIR_DISTANCE_PX;
+
+    if (
+      (horizontalRubReady || hairBrushReady) &&
+      sample.timeMs - this.lastStrokeAtMs >= HOVER_STROKE_COOLDOWN_MS
+    ) {
+      this.lastStrokeAtMs = sample.timeMs;
+      this.hoverDirection = 0;
+      this.hoverReversals = 0;
+      this.hoverTravelX = 0;
+      this.hoverHairDist = 0;
+      return {
+        kind: "stroke",
+        zone: hairBrushReady && !horizontalRubReady ? "head" : zone,
+      };
     }
 
     return null;
@@ -170,6 +222,13 @@ export class PetGestureDetector {
     };
   }
 
+  /** Marks that the native Win32 host promoted this press into a drag, preventing false tap on release. */
+  markExternalDrag(): void {
+    if (this.pointerDown) {
+      this.dragStarted = true;
+    }
+  }
+
   cancel(): void {
     this.pointerDown = false;
     this.dragStarted = false;
@@ -183,6 +242,7 @@ export class PetGestureDetector {
     this.hoverDirection = 0;
     this.hoverReversals = 0;
     this.hoverTravelX = 0;
+    this.hoverHairDist = 0;
   }
 
   private computeZone(x: number, y: number, bounds: StageBounds): TouchZone {

@@ -1,18 +1,27 @@
 use serde::{Deserialize, Serialize};
 
-pub const PET_WINDOW_WIDTH: i32 = 340;
-pub const PET_WINDOW_HEIGHT: i32 = 380;
+pub const PET_WINDOW_WIDTH: i32 = 432;
+pub const PET_WINDOW_HEIGHT: i32 = 344;
 pub const POPOVER_WINDOW_WIDTH: i32 = 340;
 pub const POPOVER_WINDOW_HEIGHT: i32 = 430;
-pub const PANEL_WINDOW_WIDTH: i32 = 920;
-pub const PANEL_WINDOW_HEIGHT: i32 = 640;
+pub const PANEL_WINDOW_WIDTH: i32 = 444;
+pub const PANEL_WINDOW_HEIGHT: i32 = 428;
 
 const EDGE_UNDOCK_NUDGE: i32 = 24;
+pub const EDGE_SNAP_THRESHOLD_PX: i32 = 28;
+const MAGNET_SNAP_IN_PX: i32 = 26;
+const MAGNET_BREAK_OUT_PX: i32 = 34;
+const MAGNET_REARM_CLEAR_PX: i32 = 48;
 const POPOVER_GAP: i32 = 12;
 const REENTRY_MOVE_THRESHOLD_PX: i32 = 6;
 pub const NATIVE_DRAG_THRESHOLD_PX: i32 = 5;
 const UIPI_ARMED_IDLE_TIMEOUT_MS: u64 = 450;
 const UIPI_DRAGGING_IDLE_TIMEOUT_MS: u64 = 1_200;
+const LAND_COAST_MAX_MS: u64 = 135;
+const LAND_COAST_MIN_VX: f64 = 1.6;
+const SHAKE_FLIP_WINDOW_MS: u64 = 1_500;
+const SHAKE_FLIP_MIN_SPEED: f64 = 6.0;
+const SHAKE_FLIP_TRIGGER_COUNT: u32 = 5;
 
 /// Inclusive-exclusive 2D integer rectangle in screen coordinates (physical or logical).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +188,64 @@ pub fn compute_edge_dock_position(
     clamp_window_to_work_area(target_x, current_y, width, height, work_area)
 }
 
+/// Checks whether another monitor `WorkArea` borders `area` on the given horizontal `side`
+/// (`"left"` or `"right"`) overlapping vertically with `[win_y, win_y + height)`.
+fn has_adjacent_monitor_on_side(
+    area: WorkArea,
+    side: &str,
+    win_y: i32,
+    height: i32,
+    areas: &[WorkArea],
+) -> bool {
+    let win_bottom = win_y.saturating_add(height.max(1));
+    let tol = 32;
+    for other in areas {
+        if !other.is_valid() || *other == area {
+            continue;
+        }
+        let vertical_overlap = other.top < win_bottom && other.bottom > win_y;
+        if !vertical_overlap {
+            continue;
+        }
+        if side == "left" && (other.right - area.left).abs() <= tol {
+            return true;
+        }
+        if side == "right" && (other.left - area.right).abs() <= tol {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects whether a finished drag near the outer left/right edge of its monitor should
+/// magnetically snap into edge-dock mode. Never snaps across shared multi-monitor seams.
+pub fn detect_edge_dock_snap(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    areas: &[WorkArea],
+    threshold_px: i32,
+) -> Option<(String, i32, i32)> {
+    let area = select_best_work_area(x, y, width, height, areas)?;
+    let safe_w = width.max(0);
+    let safe_h = height.max(0);
+    let thresh = threshold_px.max(0);
+    let (_, clamped_y) = clamp_window_to_work_area(x, y, safe_w, safe_h, area);
+
+    let near_left = x <= area.left.saturating_add(thresh);
+    let near_right = x.saturating_add(safe_w) >= area.right.saturating_sub(thresh);
+
+    if near_left && !has_adjacent_monitor_on_side(area, "left", clamped_y, safe_h, areas) {
+        return Some(("left".to_string(), area.left, clamped_y));
+    }
+    if near_right && !has_adjacent_monitor_on_side(area, "right", clamped_y, safe_h, areas) {
+        let right_x = area.right.saturating_sub(safe_w).max(area.left);
+        return Some(("right".to_string(), right_x, clamped_y));
+    }
+    None
+}
+
 /// Computes a safe `WorkArea`-clamped position for the independent `popover` window adjacent to `pet`
 /// (or anchored near an explicit screen point `(anchor_x, anchor_y)`).
 pub fn compute_popover_position(
@@ -335,6 +402,7 @@ enum NativeDragPhase {
     Inactive,
     Armed,
     Dragging,
+    Coasting,
 }
 
 /// Pure, testable state machine for Win32 120Hz `GetCursorPos` + `GetAsyncKeyState(VK_LBUTTON)`
@@ -342,10 +410,11 @@ enum NativeDragPhase {
 ///
 /// Handles:
 /// - 5px arm-to-drag upgrade even when WebView2 drops DOM `pointermove` events;
+/// - Live outer-edge magnetic snap-in (26px) / break-out (34px) hysteresis (never snaps across multi-monitor seams);
+/// - Smoothed drag velocity `(vx, vy)` for frontend pendulum tilt, plus shake-to-dizzy detection;
+/// - 135ms exponential horizontal landing coast on fast horizontal release;
 /// - Multi-monitor `WorkArea` clamping on every tick;
-/// - Normal release on `VK_LBUTTON` up (`saw_button_down == true`);
-/// - UIPI fallback when foreground is an elevated admin window (`GetAsyncKeyState` always 0):
-///   never aborts on frame 1; releases cleanly after cursor idle timeout.
+/// - Normal release on `VK_LBUTTON` up (`saw_button_down == true`) and UIPI fallback timeout.
 #[derive(Debug, Clone)]
 pub struct NativeDragController {
     phase: NativeDragPhase,
@@ -356,6 +425,19 @@ pub struct NativeDragController {
     win_size: (i32, i32),
     saw_button_down: bool,
     last_motion_ms: u64,
+    last_poll_ms: u64,
+    smooth_vx: f64,
+    smooth_vy: f64,
+    magnet_side: Option<&'static str>,
+    broke_out_side: Option<&'static str>,
+    shake_last_dir: i8,
+    shake_flips: u32,
+    shake_window_start_ms: u64,
+    shake_dizzy_pending: bool,
+    coast_x: f64,
+    coast_y: f64,
+    coast_vx: f64,
+    coast_elapsed_ms: u64,
 }
 
 impl Default for NativeDragController {
@@ -369,6 +451,19 @@ impl Default for NativeDragController {
             win_size: (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT),
             saw_button_down: false,
             last_motion_ms: 0,
+            last_poll_ms: 0,
+            smooth_vx: 0.0,
+            smooth_vy: 0.0,
+            magnet_side: None,
+            broke_out_side: None,
+            shake_last_dir: 0,
+            shake_flips: 0,
+            shake_window_start_ms: 0,
+            shake_dizzy_pending: false,
+            coast_x: 0.0,
+            coast_y: 0.0,
+            coast_vx: 0.0,
+            coast_elapsed_ms: 0,
         }
     }
 }
@@ -380,6 +475,24 @@ impl NativeDragController {
 
     pub fn is_dragging(&self) -> bool {
         matches!(self.phase, NativeDragPhase::Dragging)
+    }
+
+    pub fn is_coasting(&self) -> bool {
+        matches!(self.phase, NativeDragPhase::Coasting)
+    }
+
+    pub fn smoothed_velocity(&self) -> (f64, f64) {
+        (self.smooth_vx, self.smooth_vy)
+    }
+
+    pub fn magnet_side(&self) -> Option<&'static str> {
+        self.magnet_side
+    }
+
+    pub fn take_shake_dizzy(&mut self) -> bool {
+        let pending = self.shake_dizzy_pending;
+        self.shake_dizzy_pending = false;
+        pending
     }
 
     /// Arms a potential drag on `pointerdown` without moving the window until cursor moves >= 5px.
@@ -399,11 +512,53 @@ impl NativeDragController {
         self.win_size = (win_size.0.max(1), win_size.1.max(1));
         self.saw_button_down = left_button_down;
         self.last_motion_ms = now_ms;
+        self.last_poll_ms = now_ms;
+        self.smooth_vx = 0.0;
+        self.smooth_vy = 0.0;
+        self.magnet_side = None;
+        self.broke_out_side = None;
+        self.shake_last_dir = 0;
+        self.shake_flips = 0;
+        self.shake_window_start_ms = now_ms;
+        self.shake_dizzy_pending = false;
+        self.coast_vx = 0.0;
+        self.coast_elapsed_ms = 0;
     }
 
     pub fn cancel(&mut self) {
         self.phase = NativeDragPhase::Inactive;
         self.saw_button_down = false;
+        self.magnet_side = None;
+        self.broke_out_side = None;
+        self.smooth_vx = 0.0;
+        self.smooth_vy = 0.0;
+        self.coast_vx = 0.0;
+        self.coast_elapsed_ms = 0;
+    }
+
+    fn finish_or_coast(&mut self, was_dragging: bool, now_ms: u64) -> NativeDragStep {
+        let final_pos = self.last_win_pos;
+        let recently_moving = now_ms.saturating_sub(self.last_motion_ms) <= 60;
+        if was_dragging
+            && recently_moving
+            && self.magnet_side.is_none()
+            && self.smooth_vx.abs() >= LAND_COAST_MIN_VX
+        {
+            self.phase = NativeDragPhase::Coasting;
+            self.coast_x = f64::from(final_pos.0);
+            self.coast_y = f64::from(final_pos.1);
+            self.coast_vx = self.smooth_vx.clamp(-36.0, 36.0);
+            self.coast_elapsed_ms = 0;
+            self.last_poll_ms = now_ms;
+            self.saw_button_down = false;
+            return NativeDragStep::Idle;
+        }
+        self.cancel();
+        if was_dragging {
+            NativeDragStep::FinishedMoved(final_pos.0, final_pos.1)
+        } else {
+            NativeDragStep::CancelledUnmoved
+        }
     }
 
     /// Advances the 120Hz native drag loop by one sample.
@@ -418,25 +573,52 @@ impl NativeDragController {
             return NativeDragStep::Idle;
         }
 
+        let dt_ms = now_ms.saturating_sub(self.last_poll_ms).clamp(1, 50);
+        self.last_poll_ms = now_ms;
+
+        // Exponentially decaying horizontal landing coast after a brisk toss.
+        if matches!(self.phase, NativeDragPhase::Coasting) {
+            self.coast_elapsed_ms = self.coast_elapsed_ms.saturating_add(dt_ms);
+            let dt_sec = (dt_ms as f64) / 1000.0;
+            self.coast_x += self.coast_vx * (dt_ms as f64 / 8.0);
+            self.coast_vx *= (-dt_sec * 18.0).exp();
+            let (cx, cy) = clamp_window_across_monitors(
+                self.coast_x.round() as i32,
+                self.coast_y.round() as i32,
+                self.win_size.0,
+                self.win_size.1,
+                areas,
+            );
+            self.last_win_pos = (cx, cy);
+            if self.coast_elapsed_ms >= LAND_COAST_MAX_MS || self.coast_vx.abs() < 0.35 {
+                self.cancel();
+                return NativeDragStep::FinishedMoved(cx, cy);
+            }
+            return NativeDragStep::MoveTo(cx, cy);
+        }
+
         if left_button_down {
             self.saw_button_down = true;
         }
 
+        let step_dx = f64::from(cursor.0.saturating_sub(self.last_cursor.0));
+        let step_dy = f64::from(cursor.1.saturating_sub(self.last_cursor.1));
         if cursor != self.last_cursor {
             self.last_cursor = cursor;
             self.last_motion_ms = now_ms;
         }
 
+        // Normalize cursor velocity to ~60Hz logical pixel-per-frame feel.
+        let frame_scale = 16.0 / (dt_ms as f64);
+        let inst_vx = (step_dx * frame_scale).clamp(-45.0, 45.0);
+        let inst_vy = (step_dy * frame_scale).clamp(-45.0, 45.0);
+        self.smooth_vx = self.smooth_vx * 0.65 + inst_vx * 0.35;
+        self.smooth_vy = self.smooth_vy * 0.65 + inst_vy * 0.35;
+
         // Normal Win32 release: button was observed down and is now released.
         if self.saw_button_down && !left_button_down {
             let was_dragging = matches!(self.phase, NativeDragPhase::Dragging);
-            let final_pos = self.last_win_pos;
-            self.cancel();
-            return if was_dragging {
-                NativeDragStep::FinishedMoved(final_pos.0, final_pos.1)
-            } else {
-                NativeDragStep::CancelledUnmoved
-            };
+            return self.finish_or_coast(was_dragging, now_ms);
         }
 
         // UIPI elevated-window fallback: GetAsyncKeyState stays 0, so release on idle timeout.
@@ -449,13 +631,7 @@ impl NativeDragController {
             };
             if idle_ms >= timeout {
                 let was_dragging = matches!(self.phase, NativeDragPhase::Dragging);
-                let final_pos = self.last_win_pos;
-                self.cancel();
-                return if was_dragging {
-                    NativeDragStep::FinishedMoved(final_pos.0, final_pos.1)
-                } else {
-                    NativeDragStep::CancelledUnmoved
-                };
+                return self.finish_or_coast(was_dragging, now_ms);
             }
         }
 
@@ -472,11 +648,29 @@ impl NativeDragController {
             self.phase = NativeDragPhase::Dragging;
         }
 
+        // Shake-to-dizzy detection: rapid horizontal direction flips during drag.
+        if self.smooth_vx.abs() >= SHAKE_FLIP_MIN_SPEED {
+            let dir: i8 = if self.smooth_vx > 0.0 { 1 } else { -1 };
+            if now_ms.saturating_sub(self.shake_window_start_ms) > SHAKE_FLIP_WINDOW_MS {
+                self.shake_window_start_ms = now_ms;
+                self.shake_flips = 0;
+            }
+            if self.shake_last_dir != 0 && dir != self.shake_last_dir {
+                self.shake_flips = self.shake_flips.saturating_add(1);
+                if self.shake_flips >= SHAKE_FLIP_TRIGGER_COUNT {
+                    self.shake_dizzy_pending = true;
+                    self.shake_flips = 0;
+                    self.shake_window_start_ms = now_ms;
+                }
+            }
+            self.shake_last_dir = dir;
+        }
+
         let raw_x = (i64::from(self.win_start.0) + dx)
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let raw_y = (i64::from(self.win_start.1) + dy)
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        let (clamped_x, clamped_y) = clamp_window_across_monitors(
+        let (mut clamped_x, clamped_y) = clamp_window_across_monitors(
             raw_x,
             raw_y,
             self.win_size.0,
@@ -484,11 +678,287 @@ impl NativeDragController {
             areas,
         );
 
+        // Live outer-edge magnetic snap-in / break-out hysteresis during active drag.
+        if let Some(area) =
+            select_best_work_area(clamped_x, clamped_y, self.win_size.0, self.win_size.1, areas)
+        {
+            let right_edge_x = area.right.saturating_sub(self.win_size.0).max(area.left);
+            let dist_left = raw_x.saturating_sub(area.left);
+            let dist_right = right_edge_x.saturating_sub(raw_x);
+            let outer_left = !has_adjacent_monitor_on_side(
+                area,
+                "left",
+                clamped_y,
+                self.win_size.1,
+                areas,
+            );
+            let outer_right = !has_adjacent_monitor_on_side(
+                area,
+                "right",
+                clamped_y,
+                self.win_size.1,
+                areas,
+            );
+
+            if self.broke_out_side == Some("left") && dist_left > MAGNET_REARM_CLEAR_PX {
+                self.broke_out_side = None;
+            }
+            if self.broke_out_side == Some("right") && dist_right > MAGNET_REARM_CLEAR_PX {
+                self.broke_out_side = None;
+            }
+
+            match self.magnet_side {
+                Some("left") => {
+                    if !outer_left || dist_left > MAGNET_BREAK_OUT_PX {
+                        self.magnet_side = None;
+                        self.broke_out_side = Some("left");
+                    } else {
+                        clamped_x = area.left;
+                    }
+                }
+                Some("right") => {
+                    if !outer_right || dist_right > MAGNET_BREAK_OUT_PX {
+                        self.magnet_side = None;
+                        self.broke_out_side = Some("right");
+                    } else {
+                        clamped_x = right_edge_x;
+                    }
+                }
+                _ => {
+                    if outer_left
+                        && self.broke_out_side != Some("left")
+                        && dist_left <= MAGNET_SNAP_IN_PX
+                    {
+                        self.magnet_side = Some("left");
+                        clamped_x = area.left;
+                    } else if outer_right
+                        && self.broke_out_side != Some("right")
+                        && dist_right <= MAGNET_SNAP_IN_PX
+                    {
+                        self.magnet_side = Some("right");
+                        clamped_x = right_edge_x;
+                    }
+                }
+            }
+        } else {
+            self.magnet_side = None;
+        }
+
         if (clamped_x, clamped_y) != self.last_win_pos {
             self.last_win_pos = (clamped_x, clamped_y);
             NativeDragStep::MoveTo(clamped_x, clamped_y)
         } else {
             NativeDragStep::Idle
+        }
+    }
+}
+
+/// Output emitted by `AutonomousStrollController::tick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrollStep {
+    Idle,
+    MoveTo {
+        x: i32,
+        y: i32,
+        facing_left: bool,
+        bounced_side: Option<&'static str>,
+    },
+    Stopped {
+        x: i32,
+        y: i32,
+    },
+}
+
+/// Minimum idle cooldown between autonomous stroll evaluations (2 minutes).
+pub const STROLL_COOLDOWN_MIN_MS: u64 = 120_000;
+/// Random extra cooldown window added on top of `STROLL_COOLDOWN_MIN_MS` (up to 4 minutes total).
+pub const STROLL_COOLDOWN_SPAN_MS: u64 = 120_000;
+/// Probability of actually starting a stroll once the idle cooldown elapses (~25%).
+pub const STROLL_TRIGGER_PROBABILITY: f64 = 0.25;
+
+/// Pure, testable 2D autonomous desktop strolling controller with 4-border bounce reflection.
+/// Runs only when the pet is awake, undocked, unpaused, and idle (all popovers/panels closed).
+#[derive(Debug, Clone)]
+pub struct AutonomousStrollController {
+    active: bool,
+    sub_x: f64,
+    sub_y: f64,
+    vx: f64,
+    vy: f64,
+    remaining_ms: u64,
+    idle_cooldown_ms: u64,
+    last_tick_ms: u64,
+    rng_state: u64,
+}
+
+impl Default for AutonomousStrollController {
+    fn default() -> Self {
+        Self {
+            active: false,
+            sub_x: 0.0,
+            sub_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            remaining_ms: 0,
+            idle_cooldown_ms: STROLL_COOLDOWN_MIN_MS,
+            last_tick_ms: 0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+}
+
+impl AutonomousStrollController {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn idle_cooldown_ms(&self) -> u64 {
+        self.idle_cooldown_ms
+    }
+
+    pub fn pause_and_reset_cooldown(&mut self, cooldown_ms: u64) -> bool {
+        let was_active = self.active;
+        self.active = false;
+        self.remaining_ms = 0;
+        self.idle_cooldown_ms = cooldown_ms.max(8_000);
+        was_active
+    }
+
+    fn next_idle_cooldown_ms(&mut self) -> u64 {
+        STROLL_COOLDOWN_MIN_MS + ((self.next_unit_f64() * (STROLL_COOLDOWN_SPAN_MS as f64)) as u64)
+    }
+
+    fn next_unit_f64(&mut self) -> f64 {
+        // Simple deterministic xorshift64* for gentle direction jitter (non-crypto).
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((v >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    /// Starts a stroll immediately (used internally after cooldown or in tests).
+    pub fn start_stroll(&mut self, origin: (i32, i32), now_ms: u64, scale_factor: f64) {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let speed = 68.0 * scale;
+        let angle = (self.next_unit_f64() - 0.5) * 0.85
+            + if self.next_unit_f64() < 0.5 { 0.0 } else { std::f64::consts::PI };
+        self.active = true;
+        self.sub_x = f64::from(origin.0);
+        self.sub_y = f64::from(origin.1);
+        self.vx = angle.cos() * speed;
+        self.vy = angle.sin() * speed * 0.45;
+        self.remaining_ms = 4_800 + ((self.next_unit_f64() * 3_400.0) as u64);
+        self.last_tick_ms = now_ms;
+    }
+
+    pub fn tick(
+        &mut self,
+        can_stroll: bool,
+        win_origin: (i32, i32),
+        win_size: (i32, i32),
+        areas: &[WorkArea],
+        scale_factor: f64,
+        now_ms: u64,
+    ) -> StrollStep {
+        if self.last_tick_ms == 0 {
+            self.last_tick_ms = now_ms;
+        }
+        let dt_ms = now_ms.saturating_sub(self.last_tick_ms).clamp(1, 120);
+        self.last_tick_ms = now_ms;
+
+        if !can_stroll {
+            if self.active {
+                self.active = false;
+                self.remaining_ms = 0;
+                self.idle_cooldown_ms = self.next_idle_cooldown_ms();
+                return StrollStep::Stopped {
+                    x: win_origin.0,
+                    y: win_origin.1,
+                };
+            }
+            return StrollStep::Idle;
+        }
+
+        if !self.active {
+            if self.idle_cooldown_ms <= dt_ms {
+                // Roll a ~25% trigger chance; on miss, quietly re-enter a full 120-240s cooldown.
+                if self.next_unit_f64() < STROLL_TRIGGER_PROBABILITY {
+                    self.start_stroll(win_origin, now_ms, scale_factor);
+                } else {
+                    self.idle_cooldown_ms = self.next_idle_cooldown_ms();
+                    return StrollStep::Idle;
+                }
+            } else {
+                self.idle_cooldown_ms = self.idle_cooldown_ms.saturating_sub(dt_ms);
+                return StrollStep::Idle;
+            }
+        }
+
+        if self.remaining_ms <= dt_ms {
+            self.active = false;
+            self.remaining_ms = 0;
+            self.idle_cooldown_ms = self.next_idle_cooldown_ms();
+            return StrollStep::Stopped {
+                x: self.sub_x.round() as i32,
+                y: self.sub_y.round() as i32,
+            };
+        }
+        self.remaining_ms = self.remaining_ms.saturating_sub(dt_ms);
+
+        let dt_sec = (dt_ms as f64) / 1000.0;
+        self.sub_x += self.vx * dt_sec;
+        self.sub_y += self.vy * dt_sec;
+
+        let mut bounced_side: Option<&'static str> = None;
+        if let Some(area) = select_best_work_area(
+            self.sub_x.round() as i32,
+            self.sub_y.round() as i32,
+            win_size.0,
+            win_size.1,
+            areas,
+        ) {
+            let min_x = f64::from(area.left);
+            let max_x = f64::from(area.right.saturating_sub(win_size.0).max(area.left));
+            let min_y = f64::from(area.top);
+            let max_y = f64::from(area.bottom.saturating_sub(win_size.1).max(area.top));
+
+            if self.sub_x <= min_x {
+                self.sub_x = min_x;
+                self.vx = self.vx.abs().max(48.0);
+                bounced_side = Some("left");
+            } else if self.sub_x >= max_x {
+                self.sub_x = max_x;
+                self.vx = -(self.vx.abs().max(48.0));
+                bounced_side = Some("right");
+            }
+
+            if self.sub_y <= min_y {
+                self.sub_y = min_y;
+                self.vy = self.vy.abs().max(16.0);
+                if bounced_side.is_none() {
+                    bounced_side = Some("top");
+                }
+            } else if self.sub_y >= max_y {
+                self.sub_y = max_y;
+                self.vy = -(self.vy.abs().max(16.0));
+                if bounced_side.is_none() {
+                    bounced_side = Some("bottom");
+                }
+            }
+        }
+
+        StrollStep::MoveTo {
+            x: self.sub_x.round() as i32,
+            y: self.sub_y.round() as i32,
+            facing_left: self.vx < 0.0,
+            bounced_side,
         }
     }
 }
@@ -721,6 +1191,43 @@ pub fn move_window_no_activate(_hwnd_raw: isize, _x: i32, _y: i32) -> bool {
     false
 }
 
+/// Removes Win11 DWM 1px ghost border and rounded corner clipping on borderless transparent
+/// Tauri WebView2 windows. Intentionally does NOT set `DWMNCRP_DISABLED`, which would force
+/// Windows to fall back to the legacy Windows Classic grey titlebar & frame on tao HWNDs.
+#[cfg(windows)]
+pub fn apply_win11_transparent_dwm(hwnd_raw: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DONOTROUND,
+    };
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        let no_round: i32 = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&no_round as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        // DWMWA_COLOR_NONE = 0xFFFFFFFE
+        let no_border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&no_border as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_win11_transparent_dwm(_hwnd_raw: isize) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,11 +1415,11 @@ mod tests {
         assert_eq!(logical_point_to_physical(-100, 50, 2.0), (-200, 100));
         assert_eq!(
             logical_size_to_physical(PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, 1.5),
-            (510, 570)
+            (648, 516)
         );
         assert_eq!(
             logical_size_to_physical(PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, 2.0),
-            (680, 760)
+            (864, 688)
         );
         // Non-finite or zero scale safely falls back to 1.0
         assert_eq!(logical_point_to_physical(120, 80, f64::NAN), (120, 80));
@@ -1017,5 +1524,183 @@ mod tests {
             NativeDragStep::FinishedMoved(430, 220)
         );
         assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn detect_edge_dock_snap_latches_outer_edges_and_skips_shared_monitor_seams() {
+        let left_mon = RectI32::new(-1920, 0, 0, 1040);
+        let right_mon = RectI32::new(0, 0, 1920, 1040);
+        let dual = [left_mon, right_mon];
+
+        // Outer left edge of left monitor -> snap left
+        let snap_left = detect_edge_dock_snap(
+            -1910,
+            300,
+            PET_WINDOW_WIDTH,
+            PET_WINDOW_HEIGHT,
+            &dual,
+            EDGE_SNAP_THRESHOLD_PX,
+        );
+        assert_eq!(snap_left, Some(("left".to_string(), -1920, 300)));
+
+        // Outer right edge of right monitor -> snap right
+        let snap_right = detect_edge_dock_snap(
+            1920 - PET_WINDOW_WIDTH - 12,
+            300,
+            PET_WINDOW_WIDTH,
+            PET_WINDOW_HEIGHT,
+            &dual,
+            EDGE_SNAP_THRESHOLD_PX,
+        );
+        assert_eq!(
+            snap_right,
+            Some(("right".to_string(), 1920 - PET_WINDOW_WIDTH, 300))
+        );
+
+        // Shared seam between left_mon and right_mon (x = 8 on right_mon) -> MUST NOT snap
+        let seam = detect_edge_dock_snap(
+            8,
+            300,
+            PET_WINDOW_WIDTH,
+            PET_WINDOW_HEIGHT,
+            &dual,
+            EDGE_SNAP_THRESHOLD_PX,
+        );
+        assert_eq!(seam, None);
+
+        // Center of screen -> no snap
+        let center = detect_edge_dock_snap(
+            800,
+            300,
+            PET_WINDOW_WIDTH,
+            PET_WINDOW_HEIGHT,
+            &dual,
+            EDGE_SNAP_THRESHOLD_PX,
+        );
+        assert_eq!(center, None);
+    }
+
+    #[test]
+    fn native_drag_live_magnet_hysteresis_and_shake_dizzy_trigger() {
+        let work = [RectI32::new(0, 0, 1920, 1040)];
+        let mut ctrl = NativeDragController::default();
+
+        ctrl.arm((200, 300), (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT), (300, 400), true, 100);
+        // Drag near outer left edge (raw_x = 18 <= 26px) -> snaps live to x = 0 with magnet_side = "left"
+        assert_eq!(
+            ctrl.poll((118, 400), true, &work, 116),
+            NativeDragStep::MoveTo(0, 300)
+        );
+        assert_eq!(ctrl.magnet_side(), Some("left"));
+
+        // Pulling slightly right (raw_x = 28 <= 34px break-out) stays magnetized at x = 0
+        assert_eq!(ctrl.poll((128, 400), true, &work, 132), NativeDragStep::Idle);
+        assert_eq!(ctrl.magnet_side(), Some("left"));
+
+        // Pulling past 34px break-out (raw_x = 40) detaches cleanly
+        assert_eq!(
+            ctrl.poll((140, 400), true, &work, 148),
+            NativeDragStep::MoveTo(40, 300)
+        );
+        assert_eq!(ctrl.magnet_side(), None);
+
+        // Rapid alternating horizontal swings trigger shake-to-dizzy
+        let mut t = 200u64;
+        let mut triggered = false;
+        let mut cx = 500;
+        for step in 0..10 {
+            cx += if step % 2 == 0 { 80 } else { -80 };
+            t += 32;
+            let _ = ctrl.poll((cx, 400), true, &work, t);
+            if ctrl.take_shake_dizzy() {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "rapid horizontal shaking should trigger dizzy event");
+    }
+
+    #[test]
+    fn autonomous_stroll_moves_reflects_on_bounds_and_pauses_cleanly() {
+        let work = [RectI32::new(0, 0, 1000, 800)];
+        let mut stroll = AutonomousStrollController::default();
+
+        // Start stroll right near left boundary with leftward velocity
+        stroll.start_stroll((2, 200), 1000, 1.0);
+        stroll.vx = -120.0;
+        stroll.vy = 20.0;
+        let step = stroll.tick(true, (2, 200), (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT), &work, 1.0, 1050);
+        match step {
+            StrollStep::MoveTo {
+                x,
+                facing_left,
+                bounced_side,
+                ..
+            } => {
+                assert_eq!(x, 0);
+                assert!(!facing_left, "should reflect rightward after hitting left edge");
+                assert_eq!(bounced_side, Some("left"));
+            }
+            other => panic!("expected MoveTo bounce, got {other:?}"),
+        }
+
+        // Disabling can_stroll stops cleanly
+        let stop_step = stroll.tick(false, (10, 200), (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT), &work, 1.0, 1080);
+        assert!(matches!(stop_step, StrollStep::Stopped { .. }));
+        assert!(!stroll.is_active());
+    }
+
+    #[test]
+    fn autonomous_stroll_respects_long_cooldown_and_low_probability() {
+        let work = [RectI32::new(0, 0, 1920, 1040)];
+        let mut stroll = AutonomousStrollController::default();
+
+        // Default initial cooldown is at least 120 seconds
+        assert!(stroll.idle_cooldown_ms() >= STROLL_COOLDOWN_MIN_MS);
+
+        // Ticking briefly during cooldown must remain idle
+        let early = stroll.tick(
+            true,
+            (400, 300),
+            (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT),
+            &work,
+            1.0,
+            1_050,
+        );
+        assert_eq!(early, StrollStep::Idle);
+        assert!(!stroll.is_active());
+
+        // Across 400 cooldown expirations, trigger rate should sit comfortably around ~25%
+        // and misses must reset into the [120s, 240s] quiet window.
+        let mut triggered = 0usize;
+        let mut missed = 0usize;
+        let mut now_ms = 10_000u64;
+        for _ in 0..400 {
+            stroll.active = false;
+            stroll.idle_cooldown_ms = 10;
+            now_ms += 50;
+            let step = stroll.tick(
+                true,
+                (400, 300),
+                (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT),
+                &work,
+                1.0,
+                now_ms,
+            );
+            if matches!(step, StrollStep::MoveTo { .. }) {
+                triggered += 1;
+            } else {
+                missed += 1;
+                assert!(stroll.idle_cooldown_ms() >= STROLL_COOLDOWN_MIN_MS);
+                assert!(
+                    stroll.idle_cooldown_ms() <= STROLL_COOLDOWN_MIN_MS + STROLL_COOLDOWN_SPAN_MS
+                );
+            }
+        }
+        assert!(
+            triggered >= 60 && triggered <= 150,
+            "expected ~25% stroll trigger rate out of 400 rolls, got {triggered} triggers / {missed} misses"
+        );
+        assert!(missed > triggered * 2);
     }
 }

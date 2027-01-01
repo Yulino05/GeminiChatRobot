@@ -99,6 +99,36 @@ function resolveFoodClip(
   return pickExistingClip(manifest, [feed.default, feed.snack]);
 }
 
+export const GENTLE_STROKE_POOL = [
+  "click_shy",
+  "act_hum",
+  "act_tail_pat",
+  "click_happy",
+] as const;
+
+/**
+ * Picks a gentle petting reaction from available clips in `GENTLE_STROKE_POOL`,
+ * avoiding immediate repeats and never selecting `click_tickle`.
+ */
+export function pickGentleStrokeClip(
+  manifest: AssetPackManifest,
+  lastClipId?: string,
+  rng: () => number = Math.random,
+): string {
+  const available = GENTLE_STROKE_POOL.filter((id) => id in manifest.clips);
+  if (available.length === 0) {
+    return pickExistingClip(manifest, ["click_shy", "click_happy"]);
+  }
+  const nonRepeating =
+    available.length > 1 && lastClipId
+      ? available.filter((id) => id !== lastClipId)
+      : available;
+  const pool = nonRepeating.length > 0 ? nonRepeating : available;
+  const raw = rng();
+  const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(0.999999, raw)) : 0;
+  return pool[Math.floor(clamped * pool.length)] ?? pool[0];
+}
+
 function getDominantAffect(
   snapshot: DesktopStateSnapshot | null,
 ): { flavorId: AffectFlavorId; stage: string } | null {
@@ -209,10 +239,13 @@ export function resolveClipForState(
       };
     }
     if (context.touchGesture === "stroke") {
+      const preferredStroke =
+        sm.touch.stroke === "click_tickle" ? "click_shy" : sm.touch.stroke;
       return {
         clipId: pickExistingClip(manifest, [
-          sm.touch.stroke,
-          zoneBinding.clip,
+          preferredStroke,
+          "click_shy",
+          "click_happy",
         ]),
         sound: zone === "cheek" ? "nya" : zoneBinding.sound,
         reason: "touch",

@@ -22,12 +22,13 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::{watch, Notify};
 use window_win::{
-    apply_pet_win32_styles, clamp_window_across_monitors, compute_edge_dock_position,
-    compute_popover_position, enumerate_monitor_work_areas, get_cursor_pos, get_window_rect,
-    is_left_mouse_button_down, logical_point_to_physical, logical_size_to_physical,
-    move_window_no_activate, select_best_work_area, ClickThroughRecoveryState, NativeDragController,
-    NativeDragStep, RectI32, WorkArea, PANEL_WINDOW_HEIGHT, PANEL_WINDOW_WIDTH, PET_WINDOW_HEIGHT,
-    PET_WINDOW_WIDTH, POPOVER_WINDOW_HEIGHT, POPOVER_WINDOW_WIDTH,
+    apply_pet_win32_styles, apply_win11_transparent_dwm, clamp_window_across_monitors,
+    compute_edge_dock_position, compute_popover_position, detect_edge_dock_snap,
+    enumerate_monitor_work_areas, get_cursor_pos, get_window_rect, is_left_mouse_button_down,
+    logical_size_to_physical, move_window_no_activate, select_best_work_area,
+    AutonomousStrollController, ClickThroughRecoveryState, NativeDragController, NativeDragStep,
+    RectI32, StrollStep, WorkArea, EDGE_SNAP_THRESHOLD_PX, PANEL_WINDOW_HEIGHT, PANEL_WINDOW_WIDTH,
+    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, POPOVER_WINDOW_HEIGHT, POPOVER_WINDOW_WIDTH,
 };
 
 pub const EVENT_BRIDGE_EVENT: &str = "desktop://bridge-event";
@@ -81,6 +82,7 @@ pub struct AppState {
     pub power_guard: Mutex<PowerGuardController>,
     pub click_through_recovery: Mutex<ClickThroughRecoveryState>,
     pub native_drag: Mutex<NativeDragController>,
+    pub stroll: Mutex<AutonomousStrollController>,
     pub drag_notify: Arc<Notify>,
     pub assets_dir: PathBuf,
     pub shutdown_tx: watch::Sender<bool>,
@@ -102,6 +104,7 @@ impl AppState {
             power_guard: Mutex::new(power_guard),
             click_through_recovery: Mutex::new(ClickThroughRecoveryState::default()),
             native_drag: Mutex::new(NativeDragController::default()),
+            stroll: Mutex::new(AutonomousStrollController::default()),
             drag_notify: Arc::new(Notify::new()),
             assets_dir: resolve_desktop_assets_dir(),
             shutdown_tx,
@@ -148,19 +151,6 @@ fn scaled_pet_size_px(window: &WebviewWindow) -> (i32, i32) {
     (
         (f64::from(PET_WINDOW_WIDTH) * scale).round() as i32,
         (f64::from(PET_WINDOW_HEIGHT) * scale).round() as i32,
-    )
-}
-
-fn scaled_popover_size_px(window: &WebviewWindow) -> (i32, i32) {
-    if let Ok(outer) = window.outer_size() {
-        if outer.width > 0 && outer.height > 0 {
-            return (outer.width as i32, outer.height as i32);
-        }
-    }
-    let scale = window.scale_factor().unwrap_or(1.0);
-    (
-        (f64::from(POPOVER_WINDOW_WIDTH) * scale).round() as i32,
-        (f64::from(POPOVER_WINDOW_HEIGHT) * scale).round() as i32,
     )
 }
 
@@ -272,16 +262,75 @@ fn toggle_edge_dock_internal(
     })
 }
 
-fn open_panel_internal(app: &AppHandle, tab: Option<String>) -> Result<(), String> {
+fn scaled_panel_size_px(window: &WebviewWindow) -> (i32, i32) {
+    if let Ok(outer) = window.outer_size() {
+        if outer.width > 0 && outer.height > 0 {
+            return (outer.width as i32, outer.height as i32);
+        }
+    }
+    let scale = window.scale_factor().unwrap_or(1.0);
+    (
+        (f64::from(PANEL_WINDOW_WIDTH) * scale).round() as i32,
+        (f64::from(PANEL_WINDOW_HEIGHT) * scale).round() as i32,
+    )
+}
+
+fn position_panel_near_pet(app: &AppHandle, panel: &WebviewWindow) {
+    let scale = panel.scale_factor().unwrap_or(1.0);
+    let areas = enumerate_monitor_work_areas();
+    let pet_rect = app.get_webview_window("pet").and_then(|pet| {
+        let pos = pet.outer_position().ok()?;
+        let (pw, ph) = scaled_pet_size_px(&pet);
+        Some(RectI32::from_pos_size(pos.x, pos.y, pw, ph))
+    });
+    let Some(pet_rect) = pet_rect else {
+        return;
+    };
+    let (panel_w, panel_h) = scaled_panel_size_px(panel);
+    let best_area = select_best_work_area(
+        pet_rect.left,
+        pet_rect.top,
+        pet_rect.width(),
+        pet_rect.height(),
+        &areas,
+    )
+    .unwrap_or_else(|| {
+        let (fw, fh) = logical_size_to_physical(1920, 1040, scale);
+        WorkArea::new(0, 0, fw, fh)
+    });
+    let (px, py) = compute_popover_position(pet_rect, panel_w, panel_h, None, best_area);
+    let _ = panel.set_position(PhysicalPosition::new(px, py));
+}
+
+fn open_panel_internal(
+    app: &AppHandle,
+    tab: Option<String>,
+    toggle_if_visible: bool,
+) -> Result<(), String> {
+    if let Some(popover) = app.get_webview_window("popover") {
+        let _ = popover.hide();
+    }
+
     let valid_tab = match tab.as_deref() {
+        Some("interact") => "interact",
+        Some("overview") => "overview",
+        Some("models") => "models",
         Some("memory") => "memory",
         Some("config") => "config",
         Some("logs") => "logs",
         Some("settings") => "settings",
-        _ => "overview",
+        _ => "interact",
     };
 
     if let Some(panel) = app.get_webview_window("panel") {
+        let already_visible = panel.is_visible().unwrap_or(false);
+        if toggle_if_visible && already_visible {
+            let _ = panel.hide();
+            return Ok(());
+        }
+        if !already_visible {
+            position_panel_near_pet(app, &panel);
+        }
         let _ = panel.unminimize();
         let _ = panel.show();
         let _ = panel.set_focus();
@@ -299,12 +348,19 @@ fn open_panel_internal(app: &AppHandle, tab: Option<String>) -> Result<(), Strin
         .use_https_scheme(true)
         .inner_size(f64::from(PANEL_WINDOW_WIDTH), f64::from(PANEL_WINDOW_HEIGHT))
         .resizable(true)
-        .decorations(true)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .shadow(false)
         .skip_taskbar(false)
-        .center()
         .visible(true)
         .build()
         .map_err(|_| "failed to open control center window".to_string())?;
+
+    if let Some(hwnd) = window_hwnd_isize(&panel) {
+        apply_win11_transparent_dwm(hwnd);
+    }
+    position_panel_near_pet(app, &panel);
 
     let panel_clone = panel.clone();
     panel.on_window_event(move |event| {
@@ -478,6 +534,9 @@ fn window_start_drag(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<
     let Some(pet) = app.get_webview_window("pet") else {
         return Ok(());
     };
+    if lock_or_recover(&state.stroll).pause_and_reset_cooldown(120_000) {
+        let _ = pet.eval("window.__muaiNativeStroll?.(false, false, null);");
+    }
     let _ = apply_pet_click_through(&pet, &state, false);
 
     #[cfg(windows)]
@@ -550,69 +609,21 @@ fn window_toggle_edge_dock(
 #[tauri::command(rename_all = "snake_case")]
 fn window_open_popover(
     app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    tab: Option<String>,
-    anchor_x: Option<i32>,
-    anchor_y: Option<i32>,
+    _state: State<'_, Arc<AppState>>,
+    _tab: Option<String>,
+    _anchor_x: Option<i32>,
+    _anchor_y: Option<i32>,
 ) -> Result<(), String> {
-    let valid_tab = match tab.as_deref() {
-        Some("feed") => "feed",
-        Some("menu") => "menu",
-        _ => "chat",
-    };
-
-    let Some(popover) = app.get_webview_window("popover") else {
-        return Err("popover window not initialized".to_string());
-    };
-
-    // Never resize `pet`; compute popover placement cleanly in physical pixels inside WorkArea.
-    let scale = popover.scale_factor().unwrap_or(1.0);
-    let areas = enumerate_monitor_work_areas();
-    let pet_rect = app
-        .get_webview_window("pet")
-        .and_then(|pet| {
-            let pos = pet.outer_position().ok()?;
-            let (pw, ph) = scaled_pet_size_px(&pet);
-            Some(RectI32::from_pos_size(pos.x, pos.y, pw, ph))
-        })
-        .unwrap_or_else(|| {
-            let prefs = lock_or_recover(&state.prefs);
-            let (fallback_w, fallback_h) =
-                logical_size_to_physical(PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, scale);
-            RectI32::from_pos_size(prefs.x, prefs.y, fallback_w, fallback_h)
-        });
-
-    let (pop_w, pop_h) = scaled_popover_size_px(&popover);
-    let best_area = select_best_work_area(
-        pet_rect.left,
-        pet_rect.top,
-        pet_rect.width(),
-        pet_rect.height(),
-        &areas,
-    )
-    .unwrap_or_else(|| WorkArea::new(0, 0, 1920, 1040));
-
-    // Convert CSS logical screenX/screenY anchor into physical pixels before WorkArea clamping.
-    let anchor = match (anchor_x, anchor_y) {
-        (Some(ax), Some(ay)) => Some(logical_point_to_physical(ax, ay, scale)),
-        _ => None,
-    };
-    let (px, py) = compute_popover_position(pet_rect, pop_w, pop_h, anchor, best_area);
-    let _ = popover.set_position(PhysicalPosition::new(px, py));
-    let _ = popover.show();
-    let _ = popover.set_focus();
-
-    let payload = PopoverOpenPayload {
-        tab: Some(valid_tab.to_string()),
-        anchor_x,
-        anchor_y,
-    };
-    let _ = app.emit(EVENT_POPOVER_OPEN, &payload);
-    Ok(())
+    // Pure 2-window architecture: route legacy popover calls to the Hakimi Control Center.
+    open_panel_internal(&app, Some("interact".to_string()), false)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 fn window_close_popover(app: AppHandle) -> Result<(), String> {
+    // Reliably hides the floating control panel (and any legacy popover) directly in Rust.
+    if let Some(panel) = app.get_webview_window("panel") {
+        let _ = panel.hide();
+    }
     if let Some(popover) = app.get_webview_window("popover") {
         let _ = popover.hide();
     }
@@ -620,8 +631,9 @@ fn window_close_popover(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn window_open_panel(app: AppHandle, tab: Option<String>) -> Result<(), String> {
-    open_panel_internal(&app, tab)
+async fn window_open_panel(app: AppHandle, tab: Option<String>) -> Result<(), String> {
+    let toggle = tab.is_none();
+    open_panel_internal(&app, tab, toggle)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -987,12 +999,12 @@ pub fn build_fallback_static_manifest() -> Value {
                 "drag": "drag",
                 "tap": "click_wave",
                 "double_tap": "click_happy",
-                "stroke": "click_tickle",
+                "stroke": "click_shy",
                 "landSound": "land",
                 "zones": {
                     "head": { "clip": "click_wave", "sound": "palm" },
                     "cheek": { "clip": "click_shy", "sound": "nya" },
-                    "body": { "clip": "click_tickle", "sound": "bonk" }
+                    "body": { "clip": "click_shy", "sound": "bonk" }
                 }
             },
             "background_glint": {
@@ -1079,7 +1091,7 @@ fn build_system_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()>
                 let _ = toggle_edge_dock_internal(app_handle, &state_menu, None);
             }
             TRAY_MENU_OPEN_PANEL => {
-                let _ = open_panel_internal(app_handle, Some("overview".to_string()));
+                let _ = open_panel_internal(app_handle, Some("interact".to_string()), false);
             }
             TRAY_MENU_TOGGLE_MUTE => {
                 let current = lock_or_recover(&state_menu.prefs).clone();
@@ -1155,12 +1167,21 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         let mut last_recovery_check = Instant::now();
         let mut last_fullscreen_check = Instant::now();
+        let mut last_drag_eval = Instant::now();
         let mut cached_areas = enumerate_monitor_work_areas();
         let mut was_drag_active = false;
+        let mut last_stroll_facing_left: Option<bool> = None;
 
         loop {
             let drag_active = lock_or_recover(&state.native_drag).is_active();
-            let step_ms = if drag_active { 8 } else { 60 };
+            let stroll_active = lock_or_recover(&state.stroll).is_active();
+            let step_ms = if drag_active {
+                8
+            } else if stroll_active {
+                16
+            } else {
+                60
+            };
 
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
@@ -1184,12 +1205,40 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
                     if let (Some(hwnd), Some(cursor)) = (window_hwnd_isize(&pet), get_cursor_pos())
                     {
                         let btn_down = is_left_mouse_button_down();
-                        let step = lock_or_recover(&state.native_drag).poll(
-                            cursor,
-                            btn_down,
-                            &cached_areas,
-                            unix_now_millis_u64(),
-                        );
+                        let (step, vel, magnet, dizzy, is_dragging) = {
+                            let mut guard = lock_or_recover(&state.native_drag);
+                            let step = guard.poll(
+                                cursor,
+                                btn_down,
+                                &cached_areas,
+                                unix_now_millis_u64(),
+                            );
+                            let vel = guard.smoothed_velocity();
+                            let magnet = guard.magnet_side();
+                            let dizzy = guard.take_shake_dizzy();
+                            let is_dragging = guard.is_dragging();
+                            (step, vel, magnet, dizzy, is_dragging)
+                        };
+
+                        if dizzy {
+                            let _ = pet.eval("window.__muaiNativeShakeDizzy?.();");
+                        }
+
+                        if is_dragging && last_drag_eval.elapsed() >= Duration::from_millis(16) {
+                            last_drag_eval = Instant::now();
+                            let vx = if vel.0.is_finite() { vel.0 } else { 0.0 };
+                            let vy = if vel.1.is_finite() { vel.1 } else { 0.0 };
+                            let magnet_js = match magnet {
+                                Some("left") => "'left'",
+                                Some("right") => "'right'",
+                                _ => "null",
+                            };
+                            let script = format!(
+                                "window.__muaiNativeDragFrame?.({vx:.2}, {vy:.2}, {magnet_js});"
+                            );
+                            let _ = pet.eval(&script);
+                        }
+
                         match step {
                             NativeDragStep::MoveTo(nx, ny) => {
                                 if !move_window_no_activate(hwnd, nx, ny) {
@@ -1198,10 +1247,43 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
                             }
                             NativeDragStep::FinishedMoved(fx, fy) => {
                                 was_drag_active = false;
+                                let vx = if vel.0.is_finite() { vel.0 } else { 0.0 };
+                                let vy = if vel.1.is_finite() { vel.1 } else { 0.0 };
+                                let end_script = format!(
+                                    "window.__muaiNativeDragEnd?.({vx:.2}, {vy:.2});"
+                                );
+                                let _ = pet.eval(&end_script);
+
+                                let (pw, ph) = scaled_pet_size_px(&pet);
+                                let scale = pet.scale_factor().unwrap_or(1.0);
+                                let snap_thresh =
+                                    (f64::from(EDGE_SNAP_THRESHOLD_PX) * scale).round() as i32;
+                                let snap = detect_edge_dock_snap(
+                                    fx,
+                                    fy,
+                                    pw,
+                                    ph,
+                                    &cached_areas,
+                                    snap_thresh,
+                                );
                                 let updated = {
                                     let mut guard = lock_or_recover(&state.prefs);
-                                    guard.x = fx;
-                                    guard.y = fy;
+                                    if let Some((side, sx, sy)) = snap {
+                                        if sx != fx || sy != fy {
+                                            if !move_window_no_activate(hwnd, sx, sy) {
+                                                let _ = pet
+                                                    .set_position(PhysicalPosition::new(sx, sy));
+                                            }
+                                        }
+                                        guard.x = sx;
+                                        guard.y = sy;
+                                        guard.docked = true;
+                                        guard.dock_side = side;
+                                    } else {
+                                        guard.x = fx;
+                                        guard.y = fy;
+                                        guard.docked = false;
+                                    }
                                     guard.clone()
                                 };
                                 // Bump move_save_gen so any earlier WindowEvent::Moved debounce skips duplicate writes.
@@ -1217,25 +1299,107 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
                         }
                     }
                 }
-            } else if last_recovery_check.elapsed() >= Duration::from_millis(55) {
-                last_recovery_check = Instant::now();
-                // Cursor re-entry recovery for `WS_EX_TRANSPARENT` pet window.
+            } else {
+                // Autonomous 2D strolling when pet is visible, undocked, awake/unpaused, and overlays are closed.
                 if let Some(pet) = app.get_webview_window("pet") {
-                    if pet.is_visible().unwrap_or(false) {
-                        if let (Some(hwnd), Some(cursor)) =
-                            (window_hwnd_isize(&pet), get_cursor_pos())
-                        {
-                            if let Some(pet_rect) = get_window_rect(hwnd) {
-                                let force_untransparent = is_left_mouse_button_down()
-                                    && lock_or_recover(&state.click_through_recovery)
-                                        .click_through_enabled;
-                                let needs_recover = force_untransparent
-                                    || lock_or_recover(&state.click_through_recovery)
-                                        .needs_recovery_for_cursor(cursor, pet_rect);
-                                if needs_recover
-                                    && apply_pet_click_through(&pet, &state, false).is_ok()
-                                {
-                                    lock_or_recover(&state.click_through_recovery).mark_recovered();
+                    let pet_visible = pet.is_visible().unwrap_or(false);
+                    let popover_visible = app
+                        .get_webview_window("popover")
+                        .map(|w| w.is_visible().unwrap_or(false))
+                        .unwrap_or(false);
+                    let panel_visible = app
+                        .get_webview_window("panel")
+                        .map(|w| w.is_visible().unwrap_or(false))
+                        .unwrap_or(false);
+                    let prefs_snap = lock_or_recover(&state.prefs).clone();
+                    let power_snap = lock_or_recover(&state.power_guard).state();
+                    let can_stroll = pet_visible
+                        && !popover_visible
+                        && !panel_visible
+                        && !prefs_snap.docked
+                        && !power_snap.stealth_active
+                        && !(prefs_snap.auto_pause_fullscreen && power_snap.fullscreen_active)
+                        && !is_left_mouse_button_down();
+
+                    if let Some(hwnd) = window_hwnd_isize(&pet) {
+                        if let Some(pet_rect) = get_window_rect(hwnd) {
+                            let scale = pet.scale_factor().unwrap_or(1.0);
+                            let step = lock_or_recover(&state.stroll).tick(
+                                can_stroll,
+                                (pet_rect.left, pet_rect.top),
+                                (pet_rect.width(), pet_rect.height()),
+                                &cached_areas,
+                                scale,
+                                unix_now_millis_u64(),
+                            );
+                            match step {
+                                StrollStep::MoveTo {
+                                    x,
+                                    y,
+                                    facing_left,
+                                    bounced_side,
+                                } => {
+                                    if !move_window_no_activate(hwnd, x, y) {
+                                        let _ = pet.set_position(PhysicalPosition::new(x, y));
+                                    }
+                                    if last_stroll_facing_left != Some(facing_left)
+                                        || bounced_side.is_some()
+                                    {
+                                        last_stroll_facing_left = Some(facing_left);
+                                        let side_js = match bounced_side {
+                                            Some("left") => "'left'",
+                                            Some("right") => "'right'",
+                                            Some("top") => "'top'",
+                                            Some("bottom") => "'bottom'",
+                                            _ => "null",
+                                        };
+                                        let script = format!(
+                                            "window.__muaiNativeStroll?.(true, {facing_left}, {side_js});"
+                                        );
+                                        let _ = pet.eval(&script);
+                                    }
+                                }
+                                StrollStep::Stopped { x, y } => {
+                                    last_stroll_facing_left = None;
+                                    let _ = pet.eval(
+                                        "window.__muaiNativeStroll?.(false, false, null);",
+                                    );
+                                    let updated = {
+                                        let mut guard = lock_or_recover(&state.prefs);
+                                        guard.x = x;
+                                        guard.y = y;
+                                        guard.clone()
+                                    };
+                                    state.move_save_gen.fetch_add(1, Ordering::SeqCst);
+                                    let _ = state.prefs_store.save_atomic(&updated);
+                                }
+                                StrollStep::Idle => {}
+                            }
+                        }
+                    }
+                }
+
+                if last_recovery_check.elapsed() >= Duration::from_millis(55) {
+                    last_recovery_check = Instant::now();
+                    // Cursor re-entry recovery for `WS_EX_TRANSPARENT` pet window.
+                    if let Some(pet) = app.get_webview_window("pet") {
+                        if pet.is_visible().unwrap_or(false) {
+                            if let (Some(hwnd), Some(cursor)) =
+                                (window_hwnd_isize(&pet), get_cursor_pos())
+                            {
+                                if let Some(pet_rect) = get_window_rect(hwnd) {
+                                    let force_untransparent = is_left_mouse_button_down()
+                                        && lock_or_recover(&state.click_through_recovery)
+                                            .click_through_enabled;
+                                    let needs_recover = force_untransparent
+                                        || lock_or_recover(&state.click_through_recovery)
+                                            .needs_recovery_for_cursor(cursor, pet_rect);
+                                    if needs_recover
+                                        && apply_pet_click_through(&pet, &state, false).is_ok()
+                                    {
+                                        lock_or_recover(&state.click_through_recovery)
+                                            .mark_recovered();
+                                    }
                                 }
                             }
                         }
@@ -1246,6 +1410,7 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
             // Fullscreen foreground app check every ~960ms.
             if last_fullscreen_check.elapsed() >= Duration::from_millis(960) {
                 last_fullscreen_check = Instant::now();
+                cached_areas = enumerate_monitor_work_areas();
                 let mut own_hwnds: Vec<isize> = Vec::with_capacity(3);
                 for label in ["pet", "popover", "panel"] {
                     if let Some(win) = app.get_webview_window(label) {
@@ -1322,6 +1487,9 @@ pub fn run() {
                     &areas,
                 );
                 let _ = pet.set_position(PhysicalPosition::new(clamped_x, clamped_y));
+                if let Some(hwnd) = window_hwnd_isize(&pet) {
+                    apply_win11_transparent_dwm(hwnd);
+                }
                 let _ = apply_pet_click_through(&pet, &state_for_setup, false);
 
                 let pet_clone = pet.clone();
@@ -1370,6 +1538,9 @@ pub fn run() {
 
             // Configure independent focusable popover window (auto-hide on blur / close).
             if let Some(popover) = app.get_webview_window("popover") {
+                if let Some(hwnd) = window_hwnd_isize(&popover) {
+                    apply_win11_transparent_dwm(hwnd);
+                }
                 let _ = popover.set_size(LogicalSize::new(
                     f64::from(POPOVER_WINDOW_WIDTH),
                     f64::from(POPOVER_WINDOW_HEIGHT),
@@ -1386,6 +1557,22 @@ pub fn run() {
                         let _ = popover_clone.hide();
                     }
                     _ => {}
+                });
+            }
+
+            // Configure pre-created frameless glass control center window (zero runtime WebView2 COM deadlock).
+            if let Some(panel) = app.get_webview_window("panel") {
+                if let Some(hwnd) = window_hwnd_isize(&panel) {
+                    apply_win11_transparent_dwm(hwnd);
+                }
+                let _ = panel.hide();
+                let panel_clone = panel.clone();
+                panel.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        // Hide instead of destroying so reopening is instantaneous and never affects backend.
+                        api.prevent_close();
+                        let _ = panel_clone.hide();
+                    }
                 });
             }
 

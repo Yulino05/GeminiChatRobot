@@ -888,12 +888,12 @@ export function createFallbackStaticManifest(
         drag: "drag",
         tap: "click_wave",
         double_tap: "click_happy",
-        stroke: "click_tickle",
+        stroke: "click_shy",
         landSound: "land",
         zones: {
           head: { clip: "click_wave", sound: "palm" },
           cheek: { clip: "click_shy", sound: "nya" },
-          body: { clip: "click_tickle", sound: "bonk" },
+          body: { clip: "click_shy", sound: "bonk" },
         },
       },
       background_glint: {

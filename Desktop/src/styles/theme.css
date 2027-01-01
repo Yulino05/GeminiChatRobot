@@ -1,55 +1,180 @@
+/* ==================== MUAI Starlight Crystal / Daylight Glass Theme ==================== */
+/* Aligned with Hakimi Star-Orbit glassmorphism (Crystal dark / Daylight frost). */
+
 :root {
   --font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
-  --starlight-bg: rgba(255, 250, 245, 0.94);
-  --starlight-surface: rgba(255, 255, 255, 0.86);
-  --starlight-surface-hover: rgba(255, 243, 232, 0.95);
-  --starlight-border: rgba(224, 178, 150, 0.42);
-  --starlight-text: #2e242a;
-  --starlight-muted: #76646e;
-  --starlight-accent: #e57a5c;
-  --starlight-accent-strong: #d46346;
-  --starlight-accent-soft: rgba(229, 122, 92, 0.14);
-  --starlight-glint: #f5b951;
-  --starlight-shadow: 0 12px 32px rgba(46, 30, 36, 0.16);
-  --starlight-bubble-bg: rgba(255, 251, 247, 0.94);
+
+  /* Daylight frost (light mode) */
+  --glass-panel-a: rgba(246, 249, 255, 0.88);
+  --glass-panel-b: rgba(247, 243, 255, 0.86);
+  --glass-panel-c: rgba(254, 244, 252, 0.88);
+  --glass-prism-line: linear-gradient(
+    90deg,
+    transparent 6%,
+    #79a4f4 30%,
+    #e2b25c 50%,
+    #e089c4 70%,
+    transparent 94%
+  );
+  --glass-surface-soft: linear-gradient(
+    145deg,
+    rgba(120, 166, 252, 0.14) 0%,
+    rgba(176, 146, 250, 0.11) 52%,
+    rgba(240, 152, 214, 0.14) 100%
+  );
+  --glass-surface-hover: linear-gradient(
+    135deg,
+    rgba(118, 166, 252, 0.24) 0%,
+    rgba(182, 150, 252, 0.22) 55%,
+    rgba(238, 148, 212, 0.24) 100%
+  );
+  --glass-surface-active: linear-gradient(
+    135deg,
+    rgba(104, 154, 252, 0.34) 0%,
+    rgba(176, 142, 252, 0.3) 52%,
+    rgba(236, 138, 206, 0.32) 100%
+  );
+  --glass-spec-top: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.78),
+    transparent 42%
+  );
+
+  --starlight-bg: linear-gradient(
+    135deg,
+    var(--glass-panel-a),
+    var(--glass-panel-b) 55%,
+    var(--glass-panel-c)
+  );
+  --starlight-surface: rgba(255, 255, 255, 0.74);
+  --starlight-surface-hover: rgba(242, 246, 255, 0.92);
+  --starlight-border: rgba(132, 158, 232, 0.34);
+  --starlight-border-strong: rgba(124, 158, 248, 0.56);
+  --starlight-text: #1c193f;
+  --starlight-muted: #5b5984;
+  --starlight-accent: #668cf6;
+  --starlight-accent-strong: #5378ea;
+  --starlight-accent-grad: linear-gradient(135deg, #6894ff 0%, #a57ef8 54%, #e87ec4 100%);
+  --starlight-accent-soft: rgba(114, 152, 248, 0.16);
+  --starlight-glint: #eab24c;
+  --starlight-shadow:
+    0 14px 36px rgba(42, 48, 108, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --starlight-bubble-bg: rgba(250, 251, 255, 0.9);
   --radius-card: 16px;
   --radius-pill: 999px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --starlight-bg: rgba(34, 29, 38, 0.94);
-    --starlight-surface: rgba(48, 41, 54, 0.88);
-    --starlight-surface-hover: rgba(62, 52, 70, 0.95);
-    --starlight-border: rgba(235, 182, 152, 0.24);
-    --starlight-text: #f6eef2;
-    --starlight-muted: #baaab4;
-    --starlight-accent: #f29677;
-    --starlight-accent-strong: #ffab8e;
-    --starlight-accent-soft: rgba(242, 150, 119, 0.18);
-    --starlight-glint: #ffd06b;
-    --starlight-shadow: 0 14px 36px rgba(8, 6, 12, 0.48);
-    --starlight-bubble-bg: rgba(40, 34, 46, 0.94);
+    --glass-panel-a: rgba(15, 27, 64, 0.84);
+    --glass-panel-b: rgba(28, 22, 60, 0.82);
+    --glass-panel-c: rgba(48, 22, 58, 0.84);
+    --glass-prism-line: linear-gradient(
+      90deg,
+      transparent 6%,
+      #84b4ff 28%,
+      #ffd97d 50%,
+      #f59cd8 72%,
+      transparent 94%
+    );
+    --glass-surface-soft: linear-gradient(
+      145deg,
+      rgba(132, 174, 255, 0.13) 0%,
+      rgba(188, 158, 255, 0.1) 52%,
+      rgba(244, 160, 216, 0.12) 100%
+    );
+    --glass-surface-hover: linear-gradient(
+      135deg,
+      rgba(132, 174, 255, 0.25) 0%,
+      rgba(194, 158, 255, 0.21) 55%,
+      rgba(246, 162, 218, 0.23) 100%
+    );
+    --glass-surface-active: linear-gradient(
+      135deg,
+      rgba(126, 170, 255, 0.36) 0%,
+      rgba(194, 156, 255, 0.3) 52%,
+      rgba(246, 162, 218, 0.34) 100%
+    );
+    --glass-spec-top: linear-gradient(
+      180deg,
+      rgba(220, 234, 255, 0.16),
+      transparent 44%
+    );
+
+    --starlight-surface: rgba(24, 29, 64, 0.72);
+    --starlight-surface-hover: rgba(42, 46, 92, 0.86);
+    --starlight-border: rgba(164, 192, 255, 0.24);
+    --starlight-border-strong: rgba(176, 198, 255, 0.44);
+    --starlight-text: #f3f5ff;
+    --starlight-muted: #b2bce2;
+    --starlight-accent: #8cb4ff;
+    --starlight-accent-strong: #a5c4ff;
+    --starlight-accent-grad: linear-gradient(135deg, #6b9cff 0%, #ad84ff 52%, #f086cb 100%);
+    --starlight-accent-soft: rgba(132, 174, 255, 0.2);
+    --starlight-glint: #ffd778;
+    --starlight-shadow:
+      0 16px 40px rgba(6, 10, 28, 0.56),
+      inset 0 1px 0 rgba(220, 234, 255, 0.18);
+    --starlight-bubble-bg: rgba(18, 24, 56, 0.86);
   }
 }
 
 :root[data-theme="dark"] {
-  --starlight-bg: rgba(34, 29, 38, 0.94);
-  --starlight-surface: rgba(48, 41, 54, 0.88);
-  --starlight-surface-hover: rgba(62, 52, 70, 0.95);
-  --starlight-border: rgba(235, 182, 152, 0.24);
-  --starlight-text: #f6eef2;
-  --starlight-muted: #baaab4;
-  --starlight-accent: #f29677;
-  --starlight-accent-strong: #ffab8e;
-  --starlight-accent-soft: rgba(242, 150, 119, 0.18);
-  --starlight-glint: #ffd06b;
-  --starlight-shadow: 0 14px 36px rgba(8, 6, 12, 0.48);
-  --starlight-bubble-bg: rgba(40, 34, 46, 0.94);
+  --glass-panel-a: rgba(15, 27, 64, 0.84);
+  --glass-panel-b: rgba(28, 22, 60, 0.82);
+  --glass-panel-c: rgba(48, 22, 58, 0.84);
+  --glass-prism-line: linear-gradient(
+    90deg,
+    transparent 6%,
+    #84b4ff 28%,
+    #ffd97d 50%,
+    #f59cd8 72%,
+    transparent 94%
+  );
+  --glass-surface-soft: linear-gradient(
+    145deg,
+    rgba(132, 174, 255, 0.13) 0%,
+    rgba(188, 158, 255, 0.1) 52%,
+    rgba(244, 160, 216, 0.12) 100%
+  );
+  --glass-surface-hover: linear-gradient(
+    135deg,
+    rgba(132, 174, 255, 0.25) 0%,
+    rgba(194, 158, 255, 0.21) 55%,
+    rgba(246, 162, 218, 0.23) 100%
+  );
+  --glass-surface-active: linear-gradient(
+    135deg,
+    rgba(126, 170, 255, 0.36) 0%,
+    rgba(194, 156, 255, 0.3) 52%,
+    rgba(246, 162, 218, 0.34) 100%
+  );
+  --glass-spec-top: linear-gradient(
+    180deg,
+    rgba(220, 234, 255, 0.16),
+    transparent 44%
+  );
+
+  --starlight-surface: rgba(24, 29, 64, 0.72);
+  --starlight-surface-hover: rgba(42, 46, 92, 0.86);
+  --starlight-border: rgba(164, 192, 255, 0.24);
+  --starlight-border-strong: rgba(176, 198, 255, 0.44);
+  --starlight-text: #f3f5ff;
+  --starlight-muted: #b2bce2;
+  --starlight-accent: #8cb4ff;
+  --starlight-accent-strong: #a5c4ff;
+  --starlight-accent-grad: linear-gradient(135deg, #6b9cff 0%, #ad84ff 52%, #f086cb 100%);
+  --starlight-accent-soft: rgba(132, 174, 255, 0.2);
+  --starlight-glint: #ffd778;
+  --starlight-shadow:
+    0 16px 40px rgba(6, 10, 28, 0.56),
+    inset 0 1px 0 rgba(220, 234, 255, 0.18);
+  --starlight-bubble-bg: rgba(18, 24, 56, 0.86);
 }
 
 :root[data-night-dim="true"] {
-  --starlight-bubble-bg: rgba(34, 29, 40, 0.9);
+  --starlight-bubble-bg: rgba(16, 20, 48, 0.84);
 }
 
 * {
@@ -74,12 +199,35 @@ body {
   height: 100%;
 }
 
+/* Slim Star-Orbit Glass Scrollbars (replaces bulky default Windows scrollbars) */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(164, 188, 255, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(186, 174, 255, 0.52);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 /* ==================== Pet Window ==================== */
 
 .pet-root {
   position: relative;
-  width: 340px;
-  height: 380px;
+  width: 432px;
+  height: 344px;
   user-select: none;
   background: transparent;
   overflow: hidden;
@@ -94,23 +242,16 @@ body {
   position: relative;
   width: 100%;
   height: 100%;
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.pet-root[data-docked="true"][data-dock-side="right"] .pet-stage-wrap {
-  transform: translateX(34px);
+.pet-root[data-magnet="left"] .pet-stage-wrap {
+  filter: drop-shadow(-4px 0 12px rgba(143, 184, 255, 0.78))
+    drop-shadow(0 0 8px rgba(245, 166, 216, 0.48));
 }
 
-.pet-root[data-docked="true"][data-dock-side="right"]:hover .pet-stage-wrap {
-  transform: translateX(6px);
-}
-
-.pet-root[data-docked="true"][data-dock-side="left"] .pet-stage-wrap {
-  transform: translateX(-34px);
-}
-
-.pet-root[data-docked="true"][data-dock-side="left"]:hover .pet-stage-wrap {
-  transform: translateX(-6px);
+.pet-root[data-magnet="right"] .pet-stage-wrap {
+  filter: drop-shadow(4px 0 12px rgba(143, 184, 255, 0.78))
+    drop-shadow(0 0 8px rgba(245, 166, 216, 0.48));
 }
 
 .pet-canvas {
@@ -128,52 +269,397 @@ body {
   z-index: 2;
 }
 
+.pet-canvas--fx {
+  z-index: 4;
+}
+
 .pet-canvas--hit {
   display: none;
 }
 
+/* Exact Hakimi Star-Orbit Crystal Speech Bubble (anchored directly above pet head) */
 .pet-bubble {
   position: absolute;
-  top: 10px;
+  bottom: 274px;
   left: 50%;
-  transform: translateX(-50%) translateY(-4px);
-  z-index: 10;
-  max-width: 280px;
-  padding: 8px 13px;
-  border-radius: 14px;
-  background: var(--starlight-bubble-bg);
+  transform: translateX(-50%) translateY(4px);
+  box-sizing: border-box;
+  width: max-content;
+  max-width: calc(100% - 28px);
+  padding: 5px 13px;
+  border-radius: 10px;
+  background-image:
+    linear-gradient(
+      90deg,
+      transparent 8%,
+      rgba(184, 220, 255, 0.46) 34%,
+      rgba(250, 228, 180, 0.5) 50%,
+      rgba(250, 176, 226, 0.42) 66%,
+      transparent 92%
+    ),
+    linear-gradient(180deg, rgba(226, 238, 255, 0.08) 0%, transparent 40%),
+    radial-gradient(ellipse 70% 75% at 10% 0%, rgba(128, 178, 255, 0.24), transparent 72%),
+    radial-gradient(ellipse 70% 75% at 92% 100%, rgba(248, 160, 218, 0.22), transparent 72%),
+    linear-gradient(135deg, var(--glass-panel-a) 0%, var(--glass-panel-b) 55%, var(--glass-panel-c) 100%);
+  background-size: 100% 1px, 100% 100%, 100% 100%, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  background-position: top center, 0 0, 0 0, 0 0, 0 0;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--starlight-border);
-  box-shadow: var(--starlight-shadow);
   color: var(--starlight-text);
-  font-size: 12.5px;
-  line-height: 1.45;
-  text-align: center;
-  opacity: 0;
+  font-size: 11.5px;
+  font-weight: 450;
+  line-height: 1.42;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   pointer-events: none;
-  transition: opacity 0.2s ease, transform 0.2s ease;
-  cursor: pointer;
-  word-break: break-word;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s linear 0.2s;
+  box-shadow:
+    0 3px 7px -1px rgba(4, 6, 20, 0.4),
+    0 6px 12px -2px rgba(8, 10, 32, 0.34),
+    inset 0 -1px 0 rgba(248, 172, 222, 0.18),
+    inset 0 0 0 1px rgba(228, 238, 255, 0.07);
+  z-index: 14;
+  white-space: normal;
+  overflow: hidden;
+}
+
+.pet-bubble::before,
+.pet-bubble::after {
+  content: "";
+  width: 3px;
+  height: 3px;
+  transform: rotate(45deg);
+  flex: none;
+  opacity: 0.72;
+}
+
+.pet-bubble::before {
+  background: linear-gradient(135deg, #8fb8ff, #d4b8ff);
+}
+
+.pet-bubble::after {
+  background: linear-gradient(135deg, #f5a6d8, #ffd98e);
 }
 
 .pet-bubble.is-visible {
   opacity: 1;
+  visibility: visible;
   transform: translateX(-50%) translateY(0);
-  pointer-events: auto;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s;
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
 }
 
+.pet-bubble[data-tone="egg"] {
+  border-color: rgba(248, 224, 166, 0.6);
+  box-shadow:
+    0 3px 8px -1px rgba(4, 6, 20, 0.44),
+    0 7px 14px -2px rgba(8, 10, 32, 0.42),
+    0 2px 9px -1px rgba(248, 218, 148, 0.24),
+    inset 0 1px 0 rgba(255, 240, 200, 0.34);
+}
+
+.pet-bubble[data-tone="permission"] {
+  border-color: rgba(251, 191, 36, 0.62);
+  box-shadow:
+    0 3px 8px -1px rgba(4, 6, 20, 0.44),
+    0 7px 14px -2px rgba(8, 10, 32, 0.42),
+    0 2px 10px -1px rgba(251, 191, 36, 0.24),
+    inset 0 1px 0 rgba(254, 243, 199, 0.3);
+}
+
+.pet-bubble[data-tone="question"] {
+  border-color: rgba(196, 181, 253, 0.64);
+  box-shadow:
+    0 3px 8px -1px rgba(4, 6, 20, 0.44),
+    0 7px 14px -2px rgba(8, 10, 32, 0.42),
+    0 2px 10px -1px rgba(196, 181, 253, 0.24),
+    inset 0 1px 0 rgba(237, 233, 254, 0.3);
+}
+
+.pet-root[data-docked="true"][data-dock-side="right"] .pet-bubble {
+  left: auto;
+  right: 12px;
+  max-width: calc(100% - 24px);
+  transform: translateY(4px);
+}
+
+.pet-root[data-docked="true"][data-dock-side="right"] .pet-bubble.is-visible {
+  transform: translateY(0);
+}
+
+.pet-root[data-docked="true"][data-dock-side="left"] .pet-bubble {
+  left: 12px;
+  right: auto;
+  max-width: calc(100% - 24px);
+  transform: translateY(4px);
+}
+
+.pet-root[data-docked="true"][data-dock-side="left"] .pet-bubble.is-visible {
+  transform: translateY(0);
+}
+
+.pet-bubble-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+  display: none;
+}
+
+.pet-bubble[data-tone="work"] .pet-bubble-dot {
+  display: inline-block;
+  background: #93c5fd;
+  box-shadow: 0 0 6px #93c5fd;
+}
+
+.pet-bubble[data-tone="permission"] .pet-bubble-dot {
+  display: inline-block;
+  background: #fbbf24;
+  box-shadow: 0 0 8px #fbbf24;
+}
+
+.pet-bubble[data-tone="question"] .pet-bubble-dot {
+  display: inline-block;
+  background: #c4b5fd;
+  box-shadow: 0 0 8px #c4b5fd;
+}
+
+.pet-bubble[data-tone="success"] .pet-bubble-dot {
+  display: inline-block;
+  background: #6ee7b7;
+  box-shadow: 0 0 6px #6ee7b7;
+}
+
+.pet-bubble[data-tone="error"] .pet-bubble-dot {
+  display: inline-block;
+  background: #fda4af;
+  box-shadow: 0 0 6px #fda4af;
+}
+
+.pet-bubble[data-tone="egg"] .pet-bubble-dot {
+  display: inline-block;
+  background: #fde68a;
+  box-shadow: 0 0 8px #fde68a;
+}
+
+.pet-bubble-viewport {
+  display: block;
+  min-width: 0;
+  max-height: 2.88em;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.pet-bubble-viewport.is-scrolling {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%);
+}
+
+.pet-bubble-text {
+  display: block;
+  text-align: left;
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+}
+
+.pet-bubble.is-typing .pet-bubble-text::after {
+  content: "";
+  display: inline-block;
+  width: 1.5px;
+  height: 0.92em;
+  margin-left: 2px;
+  vertical-align: -0.1em;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.72;
+  animation: pet-bubble-caret 0.65s steps(2, start) infinite;
+}
+
+@keyframes pet-bubble-caret {
+  0%,
+  100% {
+    opacity: 0.78;
+  }
+  50% {
+    opacity: 0.12;
+  }
+}
+
+/* Star-Orbit Mood & Vitals HUD Pill */
+.pet-mood-hud {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-6px) scale(0.96);
+  z-index: 15;
+  width: 244px;
+  padding: 10px 12px 11px;
+  border-radius: 16px;
+  background-image:
+    var(--glass-prism-line),
+    var(--glass-spec-top),
+    linear-gradient(135deg, var(--glass-panel-a), var(--glass-panel-b) 54%, var(--glass-panel-c));
+  background-size: 100% 1.5px, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  background-position: top center, top center, center;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--starlight-border-strong);
+  box-shadow: var(--starlight-shadow);
+  color: var(--starlight-text);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pet-mood-hud.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+  pointer-events: auto;
+  backdrop-filter: blur(20px) saturate(155%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
+}
+
+.pet-mood-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pet-mood-hud-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.pet-mood-mode-chip {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-surface-active);
+  border: 1px solid var(--starlight-border);
+  color: var(--starlight-text);
+}
+
+.pet-mood-empty {
+  font-size: 11.5px;
+  color: var(--starlight-muted);
+  text-align: center;
+  padding: 4px 0;
+}
+
+.pet-mood-meters {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pet-mood-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 24px;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.pet-mood-label {
+  color: var(--starlight-muted);
+  font-weight: 600;
+}
+
+.pet-mood-track {
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(140, 160, 220, 0.2);
+  overflow: hidden;
+}
+
+.pet-mood-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  transition: width 0.28s ease;
+}
+
+.pet-mood-fill--mood {
+  background: linear-gradient(90deg, #f490c8, #b58cff);
+}
+
+.pet-mood-fill--energy {
+  background: linear-gradient(90deg, #6ba4ff, #7ce2ff);
+}
+
+.pet-mood-fill--satiety {
+  background: linear-gradient(90deg, #5fd8a4, #a8e878);
+}
+
+.pet-mood-fill--social {
+  background: linear-gradient(90deg, #ffd16e, #f79d7c);
+}
+
+.pet-mood-val {
+  text-align: right;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.pet-mood-flavors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pet-mood-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--starlight-border);
+  background: var(--glass-surface-soft);
+}
+
+.pet-mood-chip--positive {
+  border-color: rgba(102, 224, 168, 0.55);
+  background: rgba(88, 214, 158, 0.16);
+}
+
+.pet-mood-chip--negative {
+  border-color: rgba(245, 136, 156, 0.55);
+  background: rgba(242, 126, 150, 0.16);
+}
+
+.pet-mood-chip--mixed {
+  border-color: rgba(195, 155, 255, 0.55);
+  background: rgba(186, 146, 255, 0.16);
+}
+
+/* Corner Glint Badge */
 .pet-glint-badge {
   position: absolute;
   top: 66px;
-  right: 26px;
+  right: 22px;
   z-index: 12;
   display: none;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
+  padding: 4px 10px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--starlight-border);
-  background: var(--starlight-bubble-bg);
-  box-shadow: 0 4px 14px rgba(245, 185, 81, 0.28);
+  border: 1px solid var(--starlight-border-strong);
+  background: linear-gradient(135deg, var(--glass-panel-a), var(--glass-panel-c));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 6px 18px rgba(108, 146, 252, 0.28);
   color: var(--starlight-text);
   font-size: 11px;
   font-weight: 600;
@@ -192,33 +678,274 @@ body {
   box-shadow: 0 0 8px var(--starlight-glint);
 }
 
-.pet-quick-trigger {
+/* Hakimi-style Star-Orbit Pomodoro Pill (only visible while running/paused) */
+.pet-pomo-pill {
   position: absolute;
   bottom: 14px;
-  right: 22px;
-  z-index: 12;
+  left: 50%;
+  transform: translateX(-50%) translateY(4px) scale(0.96);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--starlight-border-strong);
+  background-image:
+    var(--glass-prism-line),
+    var(--glass-spec-top),
+    linear-gradient(135deg, var(--glass-panel-a), var(--glass-panel-b) 55%, var(--glass-panel-c));
+  background-size: 100% 1.5px, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  background-position: top center, top center, center;
+  box-shadow: var(--starlight-shadow);
+  color: var(--starlight-text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    bottom 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.18s ease,
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.18s;
+}
+
+.pet-pomo-pill.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0) scale(1);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  transition:
+    bottom 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.18s ease,
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s;
+}
+
+.pet-root.is-cat-hovered .pet-pomo-pill.is-visible,
+.pet-root:has(.pet-controls:hover) .pet-pomo-pill.is-visible,
+.pet-root:has(.pet-controls:focus-within) .pet-pomo-pill.is-visible {
+  bottom: 50px;
+}
+
+.pet-root[data-docked="true"][data-dock-side="right"] .pet-pomo-pill {
+  left: auto;
+  right: 12px;
+  transform: translateY(4px) scale(0.96);
+}
+
+.pet-root[data-docked="true"][data-dock-side="right"] .pet-pomo-pill.is-visible {
+  transform: translateY(0) scale(1);
+}
+
+.pet-root[data-docked="true"][data-dock-side="left"] .pet-pomo-pill {
+  left: 12px;
+  right: auto;
+  transform: translateY(4px) scale(0.96);
+}
+
+.pet-root[data-docked="true"][data-dock-side="left"] .pet-pomo-pill.is-visible {
+  transform: translateY(0) scale(1);
+}
+
+.pet-pomo-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: #84b4ff;
+  box-shadow: 0 0 8px rgba(132, 180, 255, 0.85);
+  flex: none;
+  animation: pet-pomo-pulse 1.8s ease-in-out infinite;
+}
+
+.pet-pomo-pill[data-kind="break"] .pet-pomo-dot {
+  background: #ffd97d;
+  box-shadow: 0 0 8px rgba(255, 217, 125, 0.9);
+}
+
+.pet-pomo-pill[data-status="paused"] .pet-pomo-dot {
+  background: var(--starlight-muted);
+  box-shadow: none;
+  animation: none;
+}
+
+.pet-pomo-clock {
+  letter-spacing: 0.03em;
+}
+
+.pet-pomo-tag {
+  font-size: 10px;
+  color: var(--starlight-muted);
+  font-weight: 500;
+}
+
+@keyframes pet-pomo-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.84);
+  }
+}
+
+/* Custom Instant Frosted Tooltip for Capsule Controls */
+.pet-ctrl-tip {
+  position: absolute;
+  bottom: 52px;
+  left: 50%;
+  transform: translateX(-50%) translateY(4px) scale(0.96);
+  z-index: 16;
+  padding: 4px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--starlight-border-strong);
+  background: linear-gradient(135deg, var(--glass-panel-a), var(--glass-panel-b) 55%, var(--glass-panel-c));
+  box-shadow: 0 6px 18px rgba(8, 12, 32, 0.36);
+  color: var(--starlight-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pet-ctrl-tip.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+}
+
+/* Hakimi-style Frosted Bottom Control Capsule */
+.pet-controls {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%) translateY(6px) scale(0.96);
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 6px;
+  border-radius: var(--radius-pill);
+  background-image:
+    var(--glass-prism-line),
+    var(--glass-spec-top),
+    linear-gradient(135deg, var(--glass-panel-a), var(--glass-panel-b) 55%, var(--glass-panel-c));
+  background-size: 100% 1.5px, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  background-position: top center, top center, center;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--starlight-border);
+  box-shadow: var(--starlight-shadow);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pet-root.is-cat-hovered .pet-controls,
+.pet-controls:hover,
+.pet-controls:focus-within {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+  pointer-events: auto;
+  backdrop-filter: blur(20px) saturate(155%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
+}
+
+.pet-root[data-docked="true"][data-dock-side="right"] .pet-controls {
+  left: auto;
+  right: 10px;
+  transform: translateY(6px) scale(0.96);
+}
+
+.pet-root[data-docked="true"][data-dock-side="right"].is-cat-hovered .pet-controls,
+.pet-root[data-docked="true"][data-dock-side="right"] .pet-controls:hover,
+.pet-root[data-docked="true"][data-dock-side="right"] .pet-controls:focus-within {
+  transform: translateY(0) scale(1);
+}
+
+.pet-root[data-docked="true"][data-dock-side="left"] .pet-controls {
+  left: 10px;
+  right: auto;
+  transform: translateY(6px) scale(0.96);
+}
+
+.pet-root[data-docked="true"][data-dock-side="left"].is-cat-hovered .pet-controls,
+.pet-root[data-docked="true"][data-dock-side="left"] .pet-controls:hover,
+.pet-root[data-docked="true"][data-dock-side="left"] .pet-controls:focus-within {
+  transform: translateY(0) scale(1);
+}
+
+.pet-ctrl-btn {
+  position: relative;
   width: 28px;
   height: 28px;
+  border: 1px solid transparent;
   border-radius: 50%;
-  border: 1px solid var(--starlight-border);
-  background: var(--starlight-bubble-bg);
-  color: var(--starlight-accent);
-  font-size: 14px;
+  background: transparent;
+  color: var(--starlight-text);
   display: grid;
   place-items: center;
-  opacity: 0;
   cursor: pointer;
-  transition: opacity 0.18s ease, transform 0.18s ease;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  padding: 0;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
 }
 
-.pet-root:hover .pet-quick-trigger,
-.pet-quick-trigger:focus-visible {
-  opacity: 0.92;
+.pet-ctrl-btn:hover {
+  background: var(--glass-surface-hover);
+  border-color: var(--starlight-border);
+  transform: translateY(-1px);
 }
 
-.pet-quick-trigger:hover {
-  transform: scale(1.06);
+.pet-ctrl-btn:active {
+  transform: scale(0.91);
+}
+
+.pet-ctrl-btn.is-active {
+  background: var(--glass-surface-active);
+  border-color: var(--starlight-border-strong);
+  box-shadow: 0 0 10px rgba(132, 174, 255, 0.34);
+}
+
+.pet-ctrl-svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.pet-ctrl-icon {
+  font-size: 13.5px;
+  line-height: 1;
+  display: inline-block;
+}
+
+.pet-ctrl-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--starlight-glint);
+  box-shadow: 0 0 6px var(--starlight-glint);
+  display: none;
+}
+
+.pet-ctrl-dot.is-visible {
+  display: block;
 }
 
 /* ==================== Popover Window ==================== */
@@ -237,7 +964,15 @@ body {
   flex-direction: column;
   min-height: 0;
   border-radius: var(--radius-card);
-  background: var(--starlight-bg);
+  background-image:
+    var(--glass-prism-line),
+    var(--glass-spec-top),
+    linear-gradient(135deg, var(--glass-panel-a), var(--glass-panel-b) 55%, var(--glass-panel-c));
+  background-size: 100% 1.5px, 100% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  background-position: top center, top center, center;
+  backdrop-filter: blur(22px) saturate(150%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
   border: 1px solid var(--starlight-border);
   box-shadow: var(--starlight-shadow);
   overflow: hidden;
@@ -258,26 +993,27 @@ body {
 }
 
 .popover-tab {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--starlight-muted);
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   padding: 5px 10px;
-  border-radius: 9px;
+  border-radius: 10px;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .popover-tab:hover {
-  background: var(--starlight-accent-soft);
+  background: var(--glass-surface-hover);
   color: var(--starlight-text);
 }
 
 .popover-tab.is-active {
-  background: var(--starlight-accent);
+  background: var(--starlight-accent-grad);
   color: #fff;
+  box-shadow: 0 4px 14px rgba(114, 152, 255, 0.34);
 }
 
 .popover-close {
@@ -292,8 +1028,67 @@ body {
 }
 
 .popover-close:hover {
-  background: var(--starlight-surface-hover);
+  background: var(--glass-surface-hover);
   color: var(--starlight-text);
+}
+
+/* Compact Live Mood Strip inside Popover */
+.popover-mood-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--starlight-border);
+  background: var(--glass-surface-soft);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+
+.popover-mood-wait {
+  color: var(--starlight-muted);
+}
+
+.popover-mood-mode {
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-surface-active);
+  border: 1px solid var(--starlight-border);
+}
+
+.popover-mood-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--starlight-muted);
+}
+
+.popover-mood-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.popover-mood-stat strong {
+  color: var(--starlight-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.popover-mood-flavor {
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--starlight-border);
+  background: var(--glass-surface-soft);
+}
+
+.popover-mood-flavor--positive {
+  border-color: rgba(102, 224, 168, 0.55);
+}
+
+.popover-mood-flavor--negative {
+  border-color: rgba(245, 136, 156, 0.55);
 }
 
 .popover-body {
@@ -308,7 +1103,7 @@ body {
 
 .chat-log {
   flex: 1;
-  min-height: 110px;
+  min-height: 100px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -319,7 +1114,7 @@ body {
 .chat-msg {
   max-width: 88%;
   padding: 8px 11px;
-  border-radius: 12px;
+  border-radius: 13px;
   font-size: 12.5px;
   line-height: 1.45;
   word-break: break-word;
@@ -327,9 +1122,10 @@ body {
 
 .chat-msg--user {
   align-self: flex-end;
-  background: var(--starlight-accent);
+  background: var(--starlight-accent-grad);
   color: #fff;
   border-bottom-right-radius: 4px;
+  box-shadow: 0 4px 12px rgba(106, 146, 255, 0.28);
 }
 
 .chat-msg--bot {
@@ -356,8 +1152,8 @@ body {
 
 .chat-input {
   width: 100%;
-  min-height: 58px;
-  max-height: 110px;
+  min-height: 54px;
+  max-height: 106px;
   resize: vertical;
   padding: 8px 10px;
   border-radius: 11px;
@@ -389,17 +1185,18 @@ body {
 .btn-primary {
   border: none;
   border-radius: 10px;
-  background: var(--starlight-accent);
+  background: var(--starlight-accent-grad);
   color: #fff;
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   padding: 6px 14px;
   cursor: pointer;
+  box-shadow: 0 4px 14px rgba(108, 148, 255, 0.3);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--starlight-accent-strong);
+  filter: brightness(1.07);
 }
 
 .btn-primary:disabled {
@@ -417,20 +1214,21 @@ body {
 .menu-action {
   border: 1px solid var(--starlight-border);
   border-radius: 11px;
-  background: var(--starlight-surface);
+  background: var(--glass-surface-soft);
   color: var(--starlight-text);
   font-family: inherit;
   font-size: 12.5px;
   padding: 9px 11px;
   cursor: pointer;
   text-align: left;
-  transition: background 0.15s ease, border-color 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 
 .feed-pill:hover,
 .menu-action:hover {
-  background: var(--starlight-surface-hover);
-  border-color: var(--starlight-accent);
+  background: var(--glass-surface-hover);
+  border-color: var(--starlight-border-strong);
+  transform: translateY(-1px);
 }
 
 .feed-custom-row {
@@ -452,7 +1250,8 @@ body {
 .status-banner {
   padding: 8px 10px;
   border-radius: 10px;
-  background: var(--starlight-accent-soft);
+  background: var(--glass-surface-active);
+  border: 1px solid var(--starlight-border);
   color: var(--starlight-text);
   font-size: 12px;
   line-height: 1.4;
@@ -467,10 +1266,10 @@ body {
 .vital-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 6px 10px;
   padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--starlight-surface);
+  border-radius: 11px;
+  background: var(--glass-surface-soft);
   border: 1px solid var(--starlight-border);
   font-size: 11.5px;
   color: var(--starlight-muted);
@@ -478,10 +1277,10 @@ body {
 
 .vital-chip {
   color: var(--starlight-text);
-  font-weight: 600;
+  font-weight: 700;
 }
 
-/* ==================== Panel Placeholder (Phase 3 Slot) ==================== */
+/* ==================== Panel Placeholder ==================== */
 
 .panel-placeholder {
   width: 100%;

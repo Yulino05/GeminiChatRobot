@@ -275,7 +275,14 @@ export interface BridgeConnectionState {
 export type EdgeDockSide = "left" | "right";
 export type ThemeMode = "system" | "light" | "dark";
 export type PopoverTab = "chat" | "feed" | "menu";
-export type PanelTab = "overview" | "memory" | "config" | "logs" | "settings";
+export type PanelTab =
+  | "interact"
+  | "overview"
+  | "models"
+  | "memory"
+  | "config"
+  | "logs"
+  | "settings";
 
 export interface DesktopPrefs {
   x: number;

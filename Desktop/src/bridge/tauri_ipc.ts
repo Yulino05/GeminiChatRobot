@@ -258,7 +258,7 @@ export class OfflineMockTransport implements IpcTransport {
           cooldown_seconds: 20,
           cooldown_remaining_seconds: 0,
           affect_updated: true,
-          pose_hint: gesture === "stroke" ? "click_tickle" : "click_wave",
+          pose_hint: gesture === "stroke" ? "click_shy" : "click_wave",
         };
         return res as unknown as T;
       }

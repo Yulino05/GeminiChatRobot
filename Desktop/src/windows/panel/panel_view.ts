@@ -1,5 +1,22 @@
 import "./panel.css";
-import { DesktopIpcClient, type UnlistenFn } from "../../bridge";
+import {
+  DesktopIpcClient,
+  POMODORO_PRESETS,
+  emitPetWindowCue,
+  formatPomodoroClock,
+  getPomodoroRemainingSec,
+  isTauriRuntimeAvailable,
+  loadPomodoroState,
+  pausePomodoroState,
+  resumePomodoroState,
+  savePomodoroState,
+  startPomodoroState,
+  stopPomodoroState,
+  subscribePomodoroState,
+  tickPomodoroState,
+  type PomodoroState,
+  type UnlistenFn,
+} from "../../bridge";
 import type {
   SupervisorConfigSpec,
   SupervisorLogStreamFilter,
@@ -36,12 +53,26 @@ export interface MountPanelOptions {
 }
 
 const TAB_DEFINITIONS: readonly { id: PanelTab; label: string }[] = [
-  { id: "overview", label: "生命体与情绪" },
-  { id: "memory", label: "活体记忆审批" },
-  { id: "config", label: "安全配置与进程" },
-  { id: "logs", label: "日志与自检" },
-  { id: "settings", label: "桌面端设置" },
+  { id: "interact", label: "互动" },
+  { id: "overview", label: "心情" },
+  { id: "memory", label: "记忆" },
+  { id: "models", label: "模型" },
+  { id: "config", label: "运行" },
+  { id: "settings", label: "设置" },
 ];
+
+const QUICK_FEED_ITEMS: readonly { name: string; tag: string }[] = [
+  { name: "小鱼干", tag: "+饱食 · 经典" },
+  { name: "小零食", tag: "+心情 · 解馋" },
+  { name: "抹茶甜点", tag: "+精力 · 提神" },
+  { name: "星光饼干", tag: "+全项 · 稀有" },
+];
+
+const MODEL_CONFIG_KEYS = new Set<string>([
+  "LLM_PROVIDER",
+  "GEMINI_API_KEY",
+  "GEMINI_MODEL",
+]);
 
 const CONFIG_KEY_LABELS: Readonly<Record<string, string>> = {
   NAPCAT_WS_URL: "NapCat WebSocket 地址",
@@ -196,6 +227,15 @@ function createMeter(
 
 function computeTabRenderKey(state: PanelState): string {
   switch (state.activeTab) {
+    case "interact":
+      return JSON.stringify([
+        "interact",
+        state.sync.connected,
+        state.sync.resyncing,
+        state.sync.lastError,
+        state.sync.snapshot?.activity_mode,
+        state.sync.snapshot?.levels,
+      ]);
     case "overview":
       return JSON.stringify([
         "overview",
@@ -203,6 +243,25 @@ function computeTabRenderKey(state: PanelState): string {
         state.sync.resyncing,
         state.sync.lastError,
         state.sync.snapshot,
+      ]);
+    case "models":
+      return JSON.stringify([
+        "models",
+        state.sync.connected,
+        state.sync.resyncing,
+        state.sync.lastError,
+        state.sync.snapshot?.token_budget,
+        state.sync.snapshot?.provider_health,
+        state.supervisorStatus,
+        state.supervisorError,
+        state.supervisorBusy,
+        state.configSchema,
+        state.configValues,
+        state.configFieldErrors,
+        state.configLoading,
+        state.configSaving,
+        state.configBanner,
+        state.configNeedsRestartHint,
       ]);
     case "memory":
       return JSON.stringify([
@@ -228,6 +287,14 @@ function computeTabRenderKey(state: PanelState): string {
         state.configSaving,
         state.configBanner,
         state.configNeedsRestartHint,
+        state.logs,
+        state.logsLoading,
+        state.logsError,
+        state.logStreamFilter,
+        state.logAutoPoll,
+        state.doctorSummary,
+        state.doctorLoading,
+        state.doctorError,
       ]);
     case "logs":
       return JSON.stringify([
@@ -265,24 +332,82 @@ export async function mountPanelWindow(
 
   let disposed = false;
   let unsubController: UnlistenFn | null = null;
+  let unsubPomo: UnlistenFn | null = null;
   let nightTimer: ReturnType<typeof setInterval> | null = null;
+  let pomoRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let lastMainRenderKey = "";
+  let lastObservedTab: PanelTab | null = null;
+  let pomoState: PomodoroState = loadPomodoroState();
+  let pomoCardHost: HTMLElement | null = null;
 
   const isDisposed = (): boolean =>
     disposed || Boolean(signal?.aborted) || controller.isDisposed();
 
-  // ==================== Root Shell ====================
+  // ==================== Root Shell (Frameless Hakimi-Style Crystal Glass Card) ====================
 
+  async function runHostWindowAction(
+    action: "hide" | "minimize" | "startDragging",
+  ): Promise<void> {
+    if (!isTauriRuntimeAvailable()) {
+      return;
+    }
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const win = getCurrentWindow();
+      if (action === "hide") {
+        await win.hide();
+      } else if (action === "minimize") {
+        await win.minimize();
+      } else {
+        await win.startDragging();
+      }
+    } catch {
+      // Safe no-op outside Tauri host.
+    }
+  }
+
+  async function hidePanelReliable(): Promise<void> {
+    try {
+      // Primary: explicit Rust host command (never silently swallowed by frontend window capability).
+      await ipc.windowClosePopover();
+      return;
+    } catch {
+      // Fallback for non-Tauri / older hosts.
+    }
+    await runHostWindowAction("hide");
+  }
+
+  const frame = createEl("div", "panel-frame");
   const shell = createEl("div", "panel-shell");
 
-  const sidebar = createEl("aside", "panel-sidebar");
-  const brand = createEl("div", "panel-brand");
+  // Click on outer transparent shadow margin closes the floating panel like Hakimi Quick Panel.
+  frame.addEventListener("pointerdown", (ev) => {
+    if (!isDisposed() && ev.target === frame) {
+      void hidePanelReliable();
+    }
+  });
+
+  // Hakimi cursor-tracking specular glass highlight (--gh-mx / --gh-my).
+  shell.addEventListener("pointermove", (ev) => {
+    if (isDisposed()) {
+      return;
+    }
+    const rect = shell.getBoundingClientRect();
+    shell.style.setProperty("--gh-mx", `${Math.round(ev.clientX - rect.left)}px`);
+    shell.style.setProperty("--gh-my", `${Math.round(ev.clientY - rect.top)}px`);
+  });
+  shell.addEventListener("pointerleave", () => {
+    shell.style.setProperty("--gh-mx", "-999px");
+    shell.style.setProperty("--gh-my", "-999px");
+  });
+
+  const titlebar = createEl("header", "panel-titlebar");
   const brandRow = createEl("div", "panel-brand-row");
   brandRow.append(createEl("div", "panel-brand-mark", "✦"));
-  const brandTitles = createEl("div");
+  const brandTitles = createEl("div", "panel-brand-titles");
   brandTitles.append(
-    createEl("h1", "panel-brand-title", "MUAI 主人控制中心"),
-    createEl("p", "panel-brand-sub", "Starlight Companion"),
+    createEl("h1", "panel-brand-title", "MUAI 控制中心"),
+    createEl("span", "panel-brand-sub", "Star-Orbit Companion"),
   );
   brandRow.append(brandTitles);
 
@@ -290,8 +415,35 @@ export async function mountPanelWindow(
   const connDot = createEl("span", "panel-conn-dot");
   const connLabel = createEl("span", undefined, "等待桥接连接");
   connPill.append(connDot, connLabel);
-  brand.append(brandRow, connPill);
 
+  const titleLeft = createEl("div", "panel-titlebar-left");
+  titleLeft.append(brandRow, connPill);
+
+  const titleActions = createEl("div", "panel-titlebar-actions");
+  const closeBtn = createEl("button", "panel-win-btn panel-win-btn--close", "×");
+  closeBtn.type = "button";
+  closeBtn.title = "关闭控制中心（不停止后台核心 · Esc）";
+  closeBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (!isDisposed()) {
+      void hidePanelReliable();
+    }
+  });
+  titleActions.append(closeBtn);
+
+  titlebar.append(titleLeft, titleActions);
+  titlebar.addEventListener("pointerdown", (ev) => {
+    if (isDisposed() || ev.button !== 0) {
+      return;
+    }
+    const target = ev.target as HTMLElement | null;
+    if (target && typeof target.closest === "function" && target.closest("button")) {
+      return;
+    }
+    void runHostWindowAction("startDragging");
+  });
+
+  const navWrap = createEl("div", "panel-nav-wrap");
   const nav = createEl("nav", "panel-nav");
   nav.setAttribute("aria-label", "控制中心视图导航");
   const navButtons = new Map<PanelTab, HTMLButtonElement>();
@@ -313,17 +465,19 @@ export async function mountPanelWindow(
     navBadges.set(item.id, badge);
     nav.append(btn);
   }
-
-  const footerNote = createEl(
-    "div",
-    "panel-sidebar-footer",
-    "关闭控制中心仅隐藏窗口，绝不会停止核心服务或后台守护进程。",
-  );
-  sidebar.append(brand, nav, footerNote);
+  navWrap.append(nav);
 
   const main = createEl("main", "panel-main");
-  shell.append(sidebar, main);
-  container.replaceChildren(shell);
+
+  const footerNote = createEl(
+    "footer",
+    "panel-footer",
+    "右键桌宠或按 Esc 收起 · 回复直接显示在桌宠头顶",
+  );
+
+  shell.append(titlebar, navWrap, main, footerNote);
+  frame.append(shell);
+  container.replaceChildren(frame);
 
   function syncTheme(state: PanelState): void {
     if (isDisposed()) {
@@ -344,7 +498,36 @@ export async function mountPanelWindow(
         : "核心桥接未连接";
 
     for (const [tabId, btn] of navButtons.entries()) {
-      btn.classList.toggle("is-active", tabId === state.activeTab);
+      const isActive =
+        tabId === state.activeTab ||
+        (tabId === "config" && state.activeTab === "logs");
+      btn.classList.toggle("is-active", isActive);
+    }
+
+    const modelsBadge = navBadges.get("models");
+    if (modelsBadge) {
+      const ph = state.sync.snapshot?.provider_health;
+      const budget = state.sync.snapshot?.token_budget;
+      const used = Number(budget?.used_tokens ?? 0);
+      const limit = Number(budget?.daily_limit ?? 0);
+      const ratio =
+        typeof budget?.utilization_ratio === "number" &&
+        Number.isFinite(budget.utilization_ratio)
+          ? budget.utilization_ratio
+          : limit > 0
+            ? used / limit
+            : 0;
+      if (ph?.any_circuit_open) {
+        modelsBadge.style.display = "inline-grid";
+        modelsBadge.textContent = "熔断";
+        modelsBadge.className = "panel-nav-badge panel-nav-badge--danger";
+      } else if (ratio >= 0.9) {
+        modelsBadge.style.display = "inline-grid";
+        modelsBadge.textContent = `${Math.round(ratio * 100)}%`;
+        modelsBadge.className = "panel-nav-badge";
+      } else {
+        modelsBadge.style.display = "none";
+      }
     }
 
     const memoryBadge = navBadges.get("memory");
@@ -375,24 +558,327 @@ export async function mountPanelWindow(
     }
   }
 
-  // ==================== Tab 1: Overview ====================
+  // ==================== Tab 1: Interact (Quick Chat & Feed) ====================
+
+  let quickChatBusy = false;
+  let quickFeedBusy = false;
+  let quickInteractStatus = "输入消息按 Enter 发送，回复直接显示在桌宠头顶";
+
+  function renderInteractTab(state: PanelState): void {
+    const snap = state.sync.snapshot;
+    if (!state.sync.connected) {
+      main.append(
+        createBanner({
+          tone: "warn",
+          text: state.sync.lastError
+            ? `桥接未连接（${state.sync.lastError}）`
+            : "桥接未连接，等待核心进程自动重连…",
+        }),
+      );
+    }
+
+    const interactCard = createEl("section", "panel-card");
+    const interactHead = createEl("div", "panel-card-head");
+    interactHead.append(
+      createEl("h3", "panel-card-title", "轻私聊"),
+      createPill(snap ? `${snap.activity_mode} · 心情 ${Math.round(snap.levels.mood)}` : "等待同步", "info"),
+    );
+
+    const chatForm = createEl("form", "qp-chat-form");
+    const chatInput = createEl("input", "qp-chat-input");
+    chatInput.type = "text";
+    chatInput.maxLength = 2000;
+    chatInput.placeholder = "跟暮暮聊两句… (Enter 发送)";
+    chatInput.disabled = quickChatBusy || !state.sync.connected;
+
+    const sendBtn = createEl(
+      "button",
+      "panel-btn panel-btn--primary",
+      quickChatBusy ? "…" : "发送",
+    );
+    sendBtn.type = "submit";
+    sendBtn.disabled = quickChatBusy || !state.sync.connected;
+
+    const statusHint = createEl("div", "qp-chat-hint", quickInteractStatus);
+
+    chatForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      if (isDisposed() || quickChatBusy) {
+        return;
+      }
+      const text = chatInput.value.trim();
+      if (!text) {
+        return;
+      }
+      quickChatBusy = true;
+      chatInput.disabled = true;
+      sendBtn.disabled = true;
+      sendBtn.textContent = "…";
+      statusHint.textContent = "已发送，回复即将浮现在桌宠头顶…";
+      emitPetWindowCue({ kind: "chat_keyword", text });
+      void ipc
+        .bridgeSendChat(text)
+        .then((res) => {
+          if (isDisposed()) {
+            return;
+          }
+          chatInput.value = "";
+          quickInteractStatus =
+            res.ok && res.reply_text
+              ? "已回复（已显示在桌宠头顶气泡）"
+              : res.send_status === "sent"
+                ? "消息已送达"
+                : `发送状态：${res.send_status}`;
+          statusHint.textContent = quickInteractStatus;
+        })
+        .catch(() => {
+          if (!isDisposed()) {
+            quickInteractStatus = "发送失败，请确认核心桥接在线";
+            statusHint.textContent = quickInteractStatus;
+          }
+        })
+        .finally(() => {
+          quickChatBusy = false;
+          if (!isDisposed()) {
+            chatInput.disabled = !controller.getState().sync.connected;
+            sendBtn.disabled = !controller.getState().sync.connected;
+            sendBtn.textContent = "发送";
+          }
+        });
+    });
+    chatForm.append(chatInput, sendBtn);
+    interactCard.append(interactHead, chatForm, statusHint);
+    main.append(interactCard);
+
+    const feedCard = createEl("section", "panel-card");
+    const feedHead = createEl("div", "panel-card-head");
+    const feedHeadRight = createEl("div", "panel-actions-row");
+    const randomPlayBtn = createEl("button", "panel-btn", "随机玩一个");
+    randomPlayBtn.type = "button";
+    randomPlayBtn.title = "0-Token 随机表演一个小玩意动作";
+    randomPlayBtn.addEventListener("click", () => {
+      if (isDisposed()) {
+        return;
+      }
+      emitPetWindowCue({ kind: "random_play" });
+      quickInteractStatus = "已让暮暮随机表演一个小玩意动作~";
+      statusHint.textContent = quickInteractStatus;
+    });
+    feedHeadRight.append(
+      randomPlayBtn,
+      createPill(snap ? `饱食 ${Math.round(snap.levels.satiety)}` : "饱食 —", "success"),
+    );
+    feedHead.append(
+      createEl("h3", "panel-card-title", "快捷投喂"),
+      feedHeadRight,
+    );
+    const supplyGrid = createEl("div", "qp-supply-grid");
+    for (const item of QUICK_FEED_ITEMS) {
+      const btn = createEl("button", "qp-sup-btn");
+      btn.type = "button";
+      btn.disabled = quickFeedBusy || !state.sync.connected;
+      btn.append(
+        createEl("span", undefined, item.name),
+        createEl("span", "qp-sup-tag", item.tag),
+      );
+      btn.addEventListener("click", () => {
+        if (isDisposed() || quickFeedBusy) {
+          return;
+        }
+        quickFeedBusy = true;
+        btn.disabled = true;
+        statusHint.textContent = `正在投喂「${item.name}」…`;
+        void ipc
+          .bridgeFeedPet(item.name)
+          .then((res) => {
+            if (isDisposed()) {
+              return;
+            }
+            quickInteractStatus = res.accepted
+              ? `投喂「${item.name}」成功 · 饱食 ${Math.round(res.satiety_after)} (${res.satiety_label})`
+              : res.rejected_reason
+                ? `暂时吃不下：${res.rejected_reason}`
+                : `已投喂「${item.name}」`;
+            statusHint.textContent = quickInteractStatus;
+            emitPetWindowCue({
+              kind: "feed_feedback",
+              accepted: res.accepted,
+              food_name: item.name,
+              action_hint: res.action_hint,
+            });
+          })
+          .catch(() => {
+            if (!isDisposed()) {
+              quickInteractStatus = "投喂请求失败，请检查桥接状态";
+              statusHint.textContent = quickInteractStatus;
+            }
+          })
+          .finally(() => {
+            quickFeedBusy = false;
+            if (!isDisposed()) {
+              btn.disabled = !controller.getState().sync.connected;
+            }
+          });
+      });
+      supplyGrid.append(btn);
+    }
+    feedCard.append(feedHead, supplyGrid);
+    main.append(feedCard);
+
+    // Compact 0-Token Pomodoro Card (updates locally without stealing chat input focus)
+    const pomoCard = createEl("section", "panel-card");
+    pomoCardHost = pomoCard;
+    renderPomodoroCardBody(pomoCard);
+    main.append(pomoCard);
+  }
+
+  function renderPomodoroCardBody(card: HTMLElement): void {
+    const nowMs = Date.now();
+    const remSec = getPomodoroRemainingSec(pomoState, nowMs);
+    const isRunning = pomoState.status === "running";
+    const isPaused = pomoState.status === "paused";
+    const isCompleted = pomoState.status === "completed";
+
+    const head = createEl("div", "panel-card-head");
+    const statusLabel = isRunning
+      ? `${pomoState.label || "专注"}中 · ${formatPomodoroClock(remSec)}`
+      : isPaused
+        ? `已暂停 · ${formatPomodoroClock(remSec)}`
+        : isCompleted
+          ? "本轮已完成"
+          : "0-Token 本地计时";
+    const statusVariant = isRunning
+      ? pomoState.kind === "break"
+        ? "success"
+        : "info"
+      : isPaused
+        ? "warn"
+        : isCompleted
+          ? "success"
+          : undefined;
+    head.append(
+      createEl("h3", "panel-card-title", "番茄钟"),
+      createPill(statusLabel, statusVariant),
+    );
+
+    if (isRunning || isPaused) {
+      const activeBox = createEl("div", "qp-pomo-active");
+      const clockRow = createEl("div", "qp-pomo-clock-row");
+      const clock = createEl("span", "qp-pomo-clock", formatPomodoroClock(remSec));
+      const controls = createEl("div", "panel-actions-row");
+
+      const toggleBtn = createEl(
+        "button",
+        "panel-btn panel-btn--primary",
+        isRunning ? "暂停" : "继续",
+      );
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", () => {
+        if (isDisposed()) {
+          return;
+        }
+        const next = isRunning
+          ? pausePomodoroState(pomoState)
+          : resumePomodoroState(pomoState);
+        pomoState = next;
+        savePomodoroState(next);
+        renderPomodoroCardBody(card);
+      });
+
+      const stopBtn = createEl("button", "panel-btn", "停止");
+      stopBtn.type = "button";
+      stopBtn.addEventListener("click", () => {
+        if (isDisposed()) {
+          return;
+        }
+        const next = stopPomodoroState();
+        pomoState = next;
+        savePomodoroState(next);
+        renderPomodoroCardBody(card);
+      });
+
+      controls.append(toggleBtn, stopBtn);
+      clockRow.append(clock, controls);
+
+      const elapsed = Math.max(0, pomoState.durationSec - remSec);
+      const meter = createMeter(
+        pomoState.kind === "break" ? "休息进度" : "专注进度",
+        elapsed,
+        Math.max(1, pomoState.durationSec),
+        `${Math.round((elapsed / Math.max(1, pomoState.durationSec)) * 100)}%`,
+        pomoState.kind === "break" ? "success" : undefined,
+      );
+      activeBox.append(clockRow, meter);
+      card.replaceChildren(head, activeBox);
+      return;
+    }
+
+    const bodyNodes: HTMLElement[] = [head];
+    if (isCompleted && pomoState.kind === "focus") {
+      const doneRow = createEl("div", "panel-actions-row");
+      const breakPreset = POMODORO_PRESETS.find((p) => p.kind === "break");
+      if (breakPreset) {
+        const quickBreakBtn = createEl(
+          "button",
+          "panel-btn panel-btn--success",
+          "一键开启 5m 休息",
+        );
+        quickBreakBtn.type = "button";
+        quickBreakBtn.addEventListener("click", () => {
+          if (isDisposed()) {
+            return;
+          }
+          const next = startPomodoroState(breakPreset);
+          pomoState = next;
+          savePomodoroState(next);
+          renderPomodoroCardBody(card);
+        });
+        doneRow.append(quickBreakBtn);
+        bodyNodes.push(doneRow);
+      }
+    }
+
+    const presetGrid = createEl("div", "qp-pomo-presets");
+    for (const preset of POMODORO_PRESETS) {
+      const btn = createEl("button", "qp-sup-btn");
+      btn.type = "button";
+      btn.append(
+        createEl("span", undefined, preset.label),
+        createEl("span", "qp-sup-tag", preset.kind === "break" ? "放松" : "专注"),
+      );
+      btn.addEventListener("click", () => {
+        if (isDisposed()) {
+          return;
+        }
+        const next = startPomodoroState(preset);
+        pomoState = next;
+        savePomodoroState(next);
+        renderPomodoroCardBody(card);
+      });
+      presetGrid.append(btn);
+    }
+    bodyNodes.push(presetGrid);
+    card.replaceChildren(...bodyNodes);
+  }
+
+  // ==================== Tab 2: Overview / Mood (Vitals & 8-dim Affect) ====================
 
   function renderOverviewTab(state: PanelState): void {
     const header = createEl("div", "panel-header");
     const titles = createEl("div");
     titles.append(
-      createEl("h2", undefined, "生命体与 8 维情绪透视"),
+      createEl("h2", undefined, "心情与体征透视"),
       createEl(
         "p",
         "panel-header-desc",
-        "实时查看桌宠当前活动态、生理水位、活跃情绪归因、苏醒体感、当日 Token 预算与 Provider 熔断健康度。",
+        "综合/瞬时/基线心情、生理水位、8 维活跃情绪归因与苏醒体感。",
       ),
     );
     const actions = createEl("div", "panel-actions-row");
     const resyncBtn = createEl(
       "button",
       "panel-btn panel-btn--primary",
-      state.sync.resyncing ? "同步中…" : "手动同步快照",
+      state.sync.resyncing ? "同步中…" : "同步",
     );
     resyncBtn.type = "button";
     resyncBtn.disabled = state.sync.resyncing;
@@ -430,29 +916,36 @@ export async function mountPanelWindow(
 
     const topGrid = createEl("div", "panel-grid-2");
 
-    // Vitals card
+    // Vitals & Mood Breakdown card
     const vitalsCard = createEl("section", "panel-card");
     const vitalsHead = createEl("div", "panel-card-head");
     vitalsHead.append(
-      createEl("h3", "panel-card-title", "当前活动态与生理水位"),
+      createEl("h3", "panel-card-title", "当前活动态与各项心情水位"),
       createPill(
         `活动态：${snap.activity_mode}`,
         snap.micro_state.is_sleeping ? "info" : "success",
       ),
     );
     const meters = createEl("div", "vital-meter-list");
+    const moodFastNorm = Math.max(0, Math.min(100, 50 + (Number(snap.levels.mood_fast) || 0)));
+    const moodSlowVal = Number(snap.levels.mood_slow ?? snap.levels.mood ?? 50);
     meters.append(
+      createMeter("综合心情 (Mood)", snap.levels.mood, 100),
+      createMeter(
+        "瞬时波动 (Mood Fast)",
+        moodFastNorm,
+        100,
+        `${snap.levels.mood_fast >= 0 ? "+" : ""}${Math.round(snap.levels.mood_fast)}`,
+        snap.levels.mood_fast < -5 ? "warn" : "success",
+      ),
+      createMeter("长期心境基线 (Mood Slow)", moodSlowVal, 100),
       createMeter("精力值 (Energy)", snap.levels.energy, 100),
       createMeter("饱食度 (Satiety)", snap.levels.satiety, 100, undefined, "success"),
-      createMeter("综合心情 (Mood)", snap.levels.mood, 100),
       createMeter("社交电量 (Social)", snap.levels.social_battery, 100, undefined, "warn"),
     );
     const subKv = createEl("div", "kv-list");
     subKv.append(
-      createKvRow(
-        "快/慢情绪基线",
-        `快 ${Math.round(snap.levels.mood_fast)} · 慢 ${Math.round(snap.levels.mood_slow)}`,
-      ),
+      createKvRow("当前姿态提示", snap.micro_state.pose_hint || "idle"),
       createKvRow("最近快照时间", formatUnixTimestamp(snap.updated_at)),
     );
     vitalsCard.append(vitalsHead, meters, subKv);
@@ -489,97 +982,270 @@ export async function mountPanelWindow(
     affectFoot.append(
       createKvRow("上轮对话平稳收束", snap.affect.last_turn_closed_cleanly ? "是" : "否"),
       createKvRow("检测到离线空档", snap.affect.offline_gap_detected ? "是" : "否"),
+      createKvRow("待审批活体记忆", `${snap.pending_approval_count} 项`),
     );
     affectCard.append(affectFoot);
 
     topGrid.append(vitalsCard, affectCard);
     main.append(topGrid);
 
-    const bottomGrid = createEl("div", "panel-grid-3");
-
     // Wake State card
     const wakeCard = createEl("section", "panel-card");
     const wakeHead = createEl("div", "panel-card-head");
     wakeHead.append(
-      createEl("h3", "panel-card-title", "苏醒体感"),
+      createEl("h3", "panel-card-title", "苏醒体感与节律"),
       createPill(
         snap.wake_state.is_awake_recently ? "刚苏醒" : "常规节律",
         snap.wake_state.is_awake_recently ? "warn" : "info",
       ),
     );
-    const wakeKv = createEl("div", "kv-list");
-    wakeKv.append(
+    const wakeGrid = createEl("div", "panel-grid-2");
+    const wakeKvLeft = createEl("div", "kv-list");
+    wakeKvLeft.append(
       createKvRow("近期苏醒标记", snap.wake_state.is_awake_recently ? "是" : "否"),
       createKvRow("离线空档感知", snap.wake_state.offline_gap_detected ? "已检测到" : "无"),
+    );
+    const wakeKvRight = createEl("div", "kv-list");
+    wakeKvRight.append(
       createKvRow(
         "苏醒提示",
         snap.wake_state.wake_hint ? String(snap.wake_state.wake_hint) : "暂无特殊提示",
       ),
       createKvRow("苏醒代次", String(snap.wake_state.wake_generation ?? 0)),
     );
-    wakeCard.append(wakeHead, wakeKv);
+    wakeGrid.append(wakeKvLeft, wakeKvRight);
+    wakeCard.append(wakeHead, wakeGrid);
+    main.append(wakeCard);
+  }
 
-    // Token Budget card
-    const budget = snap.token_budget;
-    const used = Number(budget.used_tokens ?? 0);
-    const limit = Number(budget.daily_limit ?? 0);
-    const remaining = Number(budget.remaining_tokens ?? Math.max(0, limit - used));
+  // ==================== Tab 2: Models & Token Budget ====================
+
+  function renderModelsTab(state: PanelState): void {
+    const header = createEl("div", "panel-header");
+    const titles = createEl("div");
+    titles.append(
+      createEl("h2", undefined, "模型配置与 Token 预算"),
+      createEl(
+        "p",
+        "panel-header-desc",
+        "独立查看当日 Token 日预算消耗、模型网关健康度与熔断状态，并安全管理主力模型与密钥配置。",
+      ),
+    );
+    const actions = createEl("div", "panel-actions-row");
+    const refreshBtn = createEl(
+      "button",
+      "panel-btn panel-btn--primary",
+      state.configLoading || state.sync.resyncing ? "刷新中…" : "刷新预算与模型配置",
+    );
+    refreshBtn.type = "button";
+    refreshBtn.disabled = state.configLoading || state.sync.resyncing;
+    refreshBtn.addEventListener("click", () => {
+      if (!isDisposed()) {
+        void Promise.all([
+          controller.manualResync(),
+          controller.refreshConfigAndStatus(),
+        ]);
+      }
+    });
+    actions.append(refreshBtn);
+    header.append(titles, actions);
+    main.append(header);
+
+    const snap = state.sync.snapshot;
+    const topGrid = createEl("div", "panel-grid-2");
+
+    // Token Budget Card
+    const budgetCard = createEl("section", "panel-card");
+    budgetCard.style.cursor = "pointer";
+    budgetCard.title = "点击让桌宠播报当前预算状态";
+    const budget = snap?.token_budget;
+    const used = Number(budget?.used_tokens ?? 0);
+    const reserved = Number(budget?.reserved_tokens ?? 0);
+    const ownerReserve = Number(budget?.owner_reserve ?? 0);
+    const limit = Number(budget?.daily_limit ?? 0);
+    const remaining = Number(
+      budget?.remaining_tokens ?? Math.max(0, limit - used),
+    );
     const ratio =
-      typeof budget.utilization_ratio === "number" && Number.isFinite(budget.utilization_ratio)
+      typeof budget?.utilization_ratio === "number" &&
+      Number.isFinite(budget.utilization_ratio)
         ? budget.utilization_ratio
         : limit > 0
           ? used / limit
           : 0;
+    budgetCard.addEventListener("click", () => {
+      if (!isDisposed()) {
+        emitPetWindowCue({ kind: "budget_check", ratio });
+      }
+    });
+    if (lastObservedTab !== "models") {
+      emitPetWindowCue({ kind: "budget_check", ratio });
+    }
     const pctText = `${Math.round(ratio * 100)}%`;
-    const budgetVariant = ratio >= 0.95 ? "danger" : ratio >= 0.8 ? "warn" : "success";
+    const budgetVariant =
+      ratio >= 0.95 ? "danger" : ratio >= 0.8 ? "warn" : "success";
 
-    const budgetCard = createEl("section", "panel-card");
     const budgetHead = createEl("div", "panel-card-head");
     budgetHead.append(
-      createEl("h3", "panel-card-title", "当日 Token 预算"),
-      createPill(budget.enabled === false ? "未启用" : `已用 ${pctText}`, budgetVariant),
+      createEl("h3", "panel-card-title", "当日 Token 预算门禁"),
+      createPill(
+        !snap
+          ? "等待桥接"
+          : budget?.enabled === false
+            ? "未启用"
+            : `已用 ${pctText}`,
+        !snap ? "info" : budgetVariant,
+      ),
     );
     budgetCard.append(
       budgetHead,
-      createMeter("预算占用率", ratio * 100, 100, pctText, budgetVariant),
+      createMeter("日预算占用率", ratio * 100, 100, pctText, budgetVariant),
     );
     const budgetKv = createEl("div", "kv-list");
     budgetKv.append(
-      createKvRow("已消耗", used.toLocaleString()),
-      createKvRow("当日上限", limit > 0 ? limit.toLocaleString() : "未限制"),
-      createKvRow("剩余额度", remaining.toLocaleString()),
+      createKvRow("当日已消耗", used.toLocaleString()),
+      createKvRow("在途预留量", reserved.toLocaleString()),
+      createKvRow("主人私聊保留额", ownerReserve.toLocaleString()),
+      createKvRow("当日硬上限", limit > 0 ? limit.toLocaleString() : "未限制"),
+      createKvRow("当前剩余额度", remaining.toLocaleString()),
     );
     budgetCard.append(budgetKv);
 
-    // Provider Health card
-    const ph = snap.provider_health;
-    const phHealthy = ph.healthy !== false && !ph.any_circuit_open;
+    // Provider Health Card
+    const ph = snap?.provider_health;
+    const phHealthy = ph ? ph.healthy !== false && !ph.any_circuit_open : false;
     const providerCard = createEl("section", "panel-card");
     const providerHead = createEl("div", "panel-card-head");
     providerHead.append(
-      createEl("h3", "panel-card-title", "Provider 健康与熔断"),
+      createEl("h3", "panel-card-title", "模型通道健康与熔断"),
       createPill(
-        ph.any_circuit_open ? "熔断开启" : phHealthy ? "健康" : "异常降级",
-        ph.any_circuit_open ? "danger" : phHealthy ? "success" : "warn",
+        !snap
+          ? "等待桥接"
+          : ph?.any_circuit_open
+            ? "熔断开启"
+            : phHealthy
+              ? "健康在线"
+              : "异常降级",
+        !snap ? "info" : ph?.any_circuit_open ? "danger" : phHealthy ? "success" : "warn",
       ),
     );
     const providerKv = createEl("div", "kv-list");
     providerKv.append(
       createKvRow(
-        "当前活跃提供方",
-        String(ph.active_provider || ph.primary_provider || "默认主力"),
+        "当前活跃通道",
+        String(ph?.active_provider || ph?.primary_provider || "默认主力"),
       ),
-      createKvRow("累计模型异常", String(ph.total_llm_errors ?? 0)),
+      createKvRow(
+        "主通道 / 备用通道",
+        `${String(ph?.primary_provider || "—")} / ${String(ph?.fallback_provider || "未配置")}`,
+      ),
+      createKvRow("累计模型异常", String(ph?.total_llm_errors ?? 0)),
       createKvRow(
         "最近异常分类",
-        ph.last_error_category ? String(ph.last_error_category) : "无",
+        ph?.last_error_category ? String(ph.last_error_category) : "无",
       ),
-      createKvRow("待审批记忆数", String(snap.pending_approval_count)),
+      createKvRow(
+        "快照更新时间",
+        snap ? formatUnixTimestamp(snap.updated_at) : "—",
+      ),
     );
     providerCard.append(providerHead, providerKv);
 
-    bottomGrid.append(wakeCard, budgetCard, providerCard);
-    main.append(bottomGrid);
+    topGrid.append(budgetCard, providerCard);
+    main.append(topGrid);
+
+    // Model Config Card (isolated model subset of whitelist)
+    const modelSpecs = state.configSchema.filter((spec) =>
+      MODEL_CONFIG_KEYS.has(spec.key),
+    );
+    const cfgCard = createEl("section", "panel-card");
+    const cfgHead = createEl("div", "panel-card-head");
+    cfgHead.append(
+      createEl("h3", "panel-card-title", "模型网关与密钥配置"),
+      createPill(`共 ${modelSpecs.length} 项模型字段`, "info"),
+    );
+    cfgCard.append(
+      cfgHead,
+      createBanner({
+        tone: "info",
+        text: "API Key 永不回显明文；留空或保持掩码绝不覆盖原密钥。修改通道或模型后需重启核心生效。",
+      }),
+    );
+
+    if (state.configBanner) {
+      const cfgBannerEl = createBanner(state.configBanner);
+      if (state.configNeedsRestartHint && state.supervisorStatus) {
+        const quickRestart = createEl(
+          "button",
+          "panel-btn panel-btn--primary",
+          "立即重启生效",
+        );
+        quickRestart.type = "button";
+        quickRestart.disabled = state.supervisorBusy;
+        quickRestart.addEventListener("click", () => {
+          if (!isDisposed()) {
+            void controller.restartCore();
+          }
+        });
+        cfgBannerEl.append(quickRestart);
+      }
+      cfgCard.append(cfgBannerEl);
+    }
+
+    if (modelSpecs.length === 0) {
+      cfgCard.append(
+        createEl(
+          "div",
+          "panel-empty",
+          state.configLoading
+            ? "正在从本机 Supervisor 读取模型白名单配置…"
+            : "未能读取到模型配置项，请确认 Supervisor 守护进程已启动后点击刷新。",
+        ),
+      );
+      main.append(cfgCard);
+      return;
+    }
+
+    const form = createEl("form");
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      if (!isDisposed()) {
+        void controller.saveConfig();
+      }
+    });
+
+    const grid = createEl("div", "config-form-grid");
+    for (const spec of modelSpecs) {
+      grid.append(renderConfigField(spec, state));
+    }
+
+    const formActions = createEl("div", "panel-actions-row");
+    formActions.style.marginTop = "12px";
+    formActions.style.justifyContent = "flex-end";
+
+    const resetBtn = createEl("button", "panel-btn", "重置修改");
+    resetBtn.type = "button";
+    resetBtn.disabled = state.configSaving;
+    resetBtn.addEventListener("click", () => {
+      if (!isDisposed()) {
+        controller.resetConfigDraft();
+        lastMainRenderKey = "";
+        renderMain(controller.getState());
+      }
+    });
+
+    const saveBtn = createEl(
+      "button",
+      "panel-btn panel-btn--primary",
+      state.configSaving ? "保存中…" : "保存模型配置",
+    );
+    saveBtn.type = "submit";
+    saveBtn.disabled = state.configSaving;
+
+    formActions.append(resetBtn, saveBtn);
+    form.append(grid, formActions);
+    cfgCard.append(form);
+    main.append(cfgCard);
   }
 
   function renderAffectItem(item: DesktopAffectItemView): HTMLDivElement {
@@ -735,7 +1401,11 @@ export async function mountPanelWindow(
     approveBtn.disabled = busy;
     approveBtn.addEventListener("click", () => {
       if (!isDisposed()) {
-        void controller.approveMemory(item.candidate_id);
+        void controller.approveMemory(item.candidate_id).then((res) => {
+          if (res?.ok && !isDisposed()) {
+            emitPetWindowCue({ kind: "memory_approved" });
+          }
+        });
       }
     });
 
@@ -879,20 +1549,29 @@ export async function mountPanelWindow(
     procCard.append(procBar);
     main.append(procCard);
 
-    // Config Form Card
+    // Config Form Card (runtime/channel subset; model fields live in Models & Token Budget tab)
+    const runtimeSpecs = state.configSchema.filter(
+      (spec) => !MODEL_CONFIG_KEYS.has(spec.key),
+    );
     const cfgCard = createEl("section", "panel-card");
     const cfgHead = createEl("div", "panel-card-head");
     cfgHead.append(
-      createEl("h3", "panel-card-title", "白名单安全配置项"),
-      createPill(`共 ${state.configSchema.length} 项白名单字段`, "info"),
+      createEl("h3", "panel-card-title", "运行与渠道白名单配置"),
+      createPill(`本页 ${runtimeSpecs.length} 项 · 模型配置已独立归类`, "info"),
     );
-    cfgCard.append(
-      cfgHead,
-      createBanner({
-        tone: "info",
-        text: "保存前 Supervisor 会自动备份原配置文件并执行原子写入；敏感密钥输入框不会回显明文，留空或保持掩码绝不覆盖原值。",
-      }),
-    );
+    const cfgInfoBanner = createBanner({
+      tone: "info",
+      text: "保存前 Supervisor 会自动备份原配置文件并执行原子写入；模型与密钥项已归类至「模型与 Token 预算」页。",
+    });
+    const jumpModelsBtn = createEl("button", "panel-btn", "前往模型与预算页");
+    jumpModelsBtn.type = "button";
+    jumpModelsBtn.addEventListener("click", () => {
+      if (!isDisposed()) {
+        controller.setActiveTab("models");
+      }
+    });
+    cfgInfoBanner.append(jumpModelsBtn);
+    cfgCard.append(cfgHead, cfgInfoBanner);
 
     if (state.configBanner) {
       const cfgBannerEl = createBanner(state.configBanner);
@@ -914,7 +1593,7 @@ export async function mountPanelWindow(
       cfgCard.append(cfgBannerEl);
     }
 
-    if (state.configSchema.length === 0) {
+    if (runtimeSpecs.length === 0) {
       cfgCard.append(
         createEl(
           "div",
@@ -937,7 +1616,7 @@ export async function mountPanelWindow(
     });
 
     const grid = createEl("div", "config-form-grid");
-    for (const spec of state.configSchema) {
+    for (const spec of runtimeSpecs) {
       grid.append(renderConfigField(spec, state));
     }
 
@@ -1549,17 +2228,25 @@ export async function mountPanelWindow(
       return;
     }
     lastMainRenderKey = nextKey;
+    pomoCardHost = null;
     main.replaceChildren();
 
     switch (state.activeTab) {
+      case "interact":
+        renderInteractTab(state);
+        break;
       case "overview":
         renderOverviewTab(state);
+        break;
+      case "models":
+        renderModelsTab(state);
         break;
       case "memory":
         renderMemoryTab(state);
         break;
       case "config":
         renderConfigTab(state);
+        renderLogsTab(state);
         break;
       case "logs":
         renderLogsTab(state);
@@ -1568,6 +2255,7 @@ export async function mountPanelWindow(
         renderSettingsTab(state);
         break;
     }
+    lastObservedTab = state.activeTab;
   }
 
   function render(state: PanelState): void {
@@ -1588,6 +2276,16 @@ export async function mountPanelWindow(
     controller.setActiveTab(nextTab);
   };
 
+  const onPanelKeyDown = (ev: KeyboardEvent): void => {
+    if (isDisposed()) {
+      return;
+    }
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      void hidePanelReliable();
+    }
+  };
+
   function cleanup(): void {
     if (disposed) {
       return;
@@ -1596,11 +2294,18 @@ export async function mountPanelWindow(
     signal?.removeEventListener("abort", cleanup);
     if (typeof window !== "undefined") {
       window.removeEventListener("muai:panel-tab", onPanelTabEvent);
+      window.removeEventListener("keydown", onPanelKeyDown);
     }
     if (nightTimer !== null) {
       clearInterval(nightTimer);
       nightTimer = null;
     }
+    if (pomoRefreshTimer !== null) {
+      clearInterval(pomoRefreshTimer);
+      pomoRefreshTimer = null;
+    }
+    unsubPomo?.();
+    unsubPomo = null;
     unsubController?.();
     unsubController = null;
     controller.dispose();
@@ -1619,11 +2324,36 @@ export async function mountPanelWindow(
 
   if (typeof window !== "undefined") {
     window.addEventListener("muai:panel-tab", onPanelTabEvent);
+    window.addEventListener("keydown", onPanelKeyDown);
   }
 
   unsubController = controller.subscribe((state) => {
     render(state);
   });
+
+  unsubPomo = subscribePomodoroState((next) => {
+    if (isDisposed()) {
+      return;
+    }
+    pomoState = next;
+    if (pomoCardHost) {
+      renderPomodoroCardBody(pomoCardHost);
+    }
+  });
+
+  pomoRefreshTimer = setInterval(() => {
+    if (isDisposed() || pomoState.status !== "running") {
+      return;
+    }
+    const { state: ticked, justCompleted } = tickPomodoroState(pomoState, Date.now());
+    pomoState = ticked;
+    if (justCompleted) {
+      savePomodoroState(ticked);
+    }
+    if (pomoCardHost) {
+      renderPomodoroCardBody(pomoCardHost);
+    }
+  }, 1000);
 
   nightTimer = setInterval(() => {
     if (!isDisposed()) {

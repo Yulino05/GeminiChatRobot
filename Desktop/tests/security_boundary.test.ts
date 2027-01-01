@@ -39,7 +39,7 @@ describe("frontend security and offline architecture boundary", () => {
       { label: "Direct browser WebSocket", regex: /\bnew\s+WebSocket\b/ },
       {
         label: "External CDN or Google Fonts URL",
-        regex: /https?:\/\/(?!asset\.localhost|tauri\.localhost)/i,
+        regex: /https?:\/\/(?!asset\.localhost|tauri\.localhost|www\.w3\.org\/2000\/svg\b)/i,
       },
       { label: "Hardcoded model version", regex: /gemini[-_.:/\s]*v?\d/i },
     ];

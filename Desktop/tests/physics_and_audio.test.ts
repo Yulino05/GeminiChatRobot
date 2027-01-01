@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { PetAudioPlayer, type AudioElementLike } from "../src/renderer/audio";
+import { PetFxLayer } from "../src/renderer/fx_layer";
 import {
   BreathingBlinkController,
   SpringDamper2D,
@@ -43,6 +44,48 @@ describe("SpringDamper2D, BreathingBlinkController, and classifyHitZone", () => 
       spring.update(1 / 60);
     }
     expect(spring.isSettled()).toBe(true);
+
+    // Tilt pendulum channel oscillates within +-22deg and settles back to 0
+    spring.setTiltTarget(18);
+    let maxTilt = 0;
+    for (let i = 0; i < 60; i += 1) {
+      const s = spring.update(1 / 60);
+      expect(Math.abs(s.tiltDeg)).toBeLessThanOrEqual(22);
+      if (s.tiltDeg > maxTilt) {
+        maxTilt = s.tiltDeg;
+      }
+    }
+    expect(maxTilt).toBeGreaterThan(10);
+    spring.setTiltTarget(0);
+    for (let i = 0; i < 240; i += 1) {
+      spring.update(1 / 60);
+    }
+    expect(spring.isSettled()).toBe(true);
+  });
+
+  it("manages FX particles, landing shockwaves, and sleeping Zzz lifecycle safely", () => {
+    const fx = new PetFxLayer();
+    expect(fx.hasActiveEffects()).toBe(false);
+
+    fx.spawnStrokeBurst(170, 140);
+    fx.spawnTapBurst(170, 180, true);
+    fx.spawnFeedBurst(170, 180);
+    fx.spawnLandingImpact(170, 340);
+    expect(fx.hasActiveEffects()).toBe(true);
+
+    // Advance past all lifetimes -> clears cleanly
+    for (let i = 0; i < 90; i += 1) {
+      fx.update(0.04);
+    }
+    expect(fx.hasActiveEffects()).toBe(false);
+
+    // Sleeping spawns periodic Zzz particles
+    for (let i = 0; i < 40; i += 1) {
+      fx.update(0.04, { isSleeping: true, sleepOriginX: 190, sleepOriginY: 160 });
+    }
+    expect(fx.hasActiveEffects()).toBe(true);
+    fx.clear();
+    expect(fx.hasActiveEffects()).toBe(false);
   });
 
   it("produces gentle breathing and periodic blink pulse when awake, zero blink when sleeping", () => {
@@ -178,5 +221,29 @@ describe("PetGestureDetector", () => {
       zone: "body",
     });
     expect(detector.onPointerUp({ x: 115, y: 220, timeMs: 3040 }, bounds)).toBeNull();
+
+    // Smooth downward hair brushing on head without holding button -> triggers stroke
+    expect(detector.onHoverMove({ x: 120, y: 80, timeMs: 4200 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 122, y: 102, timeMs: 4230 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 124, y: 124, timeMs: 4260 }, bounds)).toEqual({
+      kind: "stroke",
+      zone: "head",
+    });
+
+    // Smooth hair brushing on lower bangs & side hair strands (normY 0.45..0.64, normX 0.35) -> triggers head stroke
+    expect(detector.onHoverMove({ x: 90, y: 168, timeMs: 5400 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 90, y: 186, timeMs: 5430 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 90, y: 204, timeMs: 5460 }, bounds)).toEqual({
+      kind: "stroke",
+      zone: "head",
+    });
+
+    // Docked peek mode allows hair brushing across exposed head & side hair (up to normY 0.72)
+    expect(detector.onHoverMove({ x: 120, y: 190, timeMs: 6600 }, bounds, true)).toBeNull();
+    expect(detector.onHoverMove({ x: 120, y: 208, timeMs: 6630 }, bounds, true)).toBeNull();
+    expect(detector.onHoverMove({ x: 120, y: 226, timeMs: 6660 }, bounds, true)).toEqual({
+      kind: "stroke",
+      zone: "head",
+    });
   });
 });
