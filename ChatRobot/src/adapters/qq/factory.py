@@ -37,7 +37,10 @@ class _DefaultQQAdapterFactory:
         version_label_getter: Callable[[], str] | None = None,
     ) -> ChannelAdapter:
         del impl
-        gateway = NapCatQQGateway(NapCatTransport(cfg.napcat_ws_url, cfg.napcat_access_token))
+        gateway = NapCatQQGateway(
+            NapCatTransport(cfg.napcat_ws_url, cfg.napcat_access_token),
+            reconnect_max_backoff_seconds=cfg.napcat_reconnect_max_backoff_seconds,
+        )
         return QQAdapter(
             cfg,
             brain,

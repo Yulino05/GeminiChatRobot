@@ -316,10 +316,12 @@ class TestQQAdapter(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(any("unknown" in line for line in fallback_logs.output))
 
-        # 工厂同样支持最小 AdapterHostPort 与显式 version_label_getter 透传
+        # 工厂同样支持最小 AdapterHostPort 与显式 version_label_getter 及重连退避透传
         factory_host = _MinimalHost()
+        custom_cfg = _settings()
+        custom_cfg.napcat_reconnect_max_backoff_seconds = 12.0
         built = build_qq_adapter(
-            _settings(),
+            custom_cfg,
             factory_host,
             version_label_getter=lambda: "v0.7.2-factory-label",
         )
@@ -327,3 +329,4 @@ class TestQQAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(factory_host.adapters, [built])
         assert isinstance(built, QQAdapter)
         self.assertEqual(built._get_version_label(), "v0.7.2-factory-label")
+        self.assertEqual(built.gateway.reconnect_max_backoff_seconds, 12.0)

@@ -10,6 +10,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.config_values import (
+    LLM_BG_TIMEOUT_SECONDS_DEFAULT,
+    LLM_BG_TIMEOUT_SECONDS_MAX,
+    LLM_BG_TIMEOUT_SECONDS_MIN,
+    LLM_CHAT_TIMEOUT_SECONDS_DEFAULT,
+    LLM_CHAT_TIMEOUT_SECONDS_MAX,
+    LLM_CHAT_TIMEOUT_SECONDS_MIN,
     LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT,
     LLM_FAILOVER_COOLDOWN_SECONDS_MAX,
     LLM_FAILOVER_COOLDOWN_SECONDS_MIN,
@@ -46,6 +52,9 @@ from core.config_values import (
     LOCAL_ONNX_TIMEOUT_SECONDS_DEFAULT,
     LOCAL_ONNX_TIMEOUT_SECONDS_MAX,
     LOCAL_ONNX_TIMEOUT_SECONDS_MIN,
+    NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_DEFAULT,
+    NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MAX,
+    NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MIN,
     TOKEN_BUDGET_DAILY_LIMIT_DEFAULT,
     TOKEN_BUDGET_DAILY_LIMIT_MAX,
     TOKEN_BUDGET_DAILY_LIMIT_MIN,
@@ -222,6 +231,7 @@ class Settings:
     # NapCat OneBot v11（连接参数，修改后需重启）
     napcat_ws_url: str = "ws://127.0.0.1:3001"
     napcat_access_token: str = ""
+    napcat_reconnect_max_backoff_seconds: float = NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_DEFAULT
     qq_adapter_impl: str = "modular"
 
     # Gemini API（主对话与后台任务双档思考深度路由）
@@ -239,6 +249,8 @@ class Settings:
     llm_fallback_provider: str = ""
     llm_failover_cooldown_seconds: int = LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT
     llm_failover_failure_threshold: int = LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT
+    llm_chat_timeout_seconds: float = LLM_CHAT_TIMEOUT_SECONDS_DEFAULT
+    llm_bg_timeout_seconds: float = LLM_BG_TIMEOUT_SECONDS_DEFAULT
     openai_compat_base_url: str = ""
     openai_compat_api_key: str = ""
     openai_compat_model: str = ""
@@ -422,6 +434,8 @@ class Settings:
             fallback_provider=self.llm_fallback_provider,
             failover_cooldown_seconds=self.llm_failover_cooldown_seconds,
             failover_failure_threshold=self.llm_failover_failure_threshold,
+            chat_timeout_seconds=self.llm_chat_timeout_seconds,
+            bg_timeout_seconds=self.llm_bg_timeout_seconds,
         )
 
     @property
@@ -450,6 +464,7 @@ class Settings:
             bili_auto_browse_startup_grace_seconds=self.bili_auto_browse_startup_grace_seconds,
             bili_approval_ttl_seconds=self.bili_approval_ttl_seconds,
             bili_provocation_threshold=self.bili_provocation_threshold,
+            napcat_reconnect_max_backoff_seconds=self.napcat_reconnect_max_backoff_seconds,
         )
 
     @property
@@ -588,6 +603,19 @@ class Settings:
                 env.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001").strip() or "ws://127.0.0.1:3001"
             )
             self.napcat_access_token = env.get("NAPCAT_ACCESS_TOKEN", "").strip()
+            self.napcat_reconnect_max_backoff_seconds = _safe_float(
+                env.get("NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS", ""),
+                fallback=max(
+                    NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MIN,
+                    min(
+                        NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MAX,
+                        self.napcat_reconnect_max_backoff_seconds,
+                    ),
+                ),
+                field_name="NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS",
+                min_val=NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MIN,
+                max_val=NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MAX,
+            )
             self.qq_adapter_impl = _parse_qq_adapter_impl(
                 env.get("QQ_ADAPTER_IMPL", ""),
                 fallback="modular",
@@ -693,6 +721,26 @@ class Settings:
         self.openai_compat_bg_model = env.get(
             "OPENAI_COMPAT_BG_MODEL", self.openai_compat_bg_model
         ).strip()
+        self.llm_chat_timeout_seconds = _safe_float(
+            env.get("LLM_CHAT_TIMEOUT_SECONDS", ""),
+            fallback=max(
+                LLM_CHAT_TIMEOUT_SECONDS_MIN,
+                min(LLM_CHAT_TIMEOUT_SECONDS_MAX, self.llm_chat_timeout_seconds),
+            ),
+            field_name="LLM_CHAT_TIMEOUT_SECONDS",
+            min_val=LLM_CHAT_TIMEOUT_SECONDS_MIN,
+            max_val=LLM_CHAT_TIMEOUT_SECONDS_MAX,
+        )
+        self.llm_bg_timeout_seconds = _safe_float(
+            env.get("LLM_BG_TIMEOUT_SECONDS", ""),
+            fallback=max(
+                LLM_BG_TIMEOUT_SECONDS_MIN,
+                min(LLM_BG_TIMEOUT_SECONDS_MAX, self.llm_bg_timeout_seconds),
+            ),
+            field_name="LLM_BG_TIMEOUT_SECONDS",
+            min_val=LLM_BG_TIMEOUT_SECONDS_MIN,
+            max_val=LLM_BG_TIMEOUT_SECONDS_MAX,
+        )
 
         self.bot_name = env.get("BOT_NAME", "暮暮").strip() or "暮暮"
         self.bot_aliases = _parse_str_list(

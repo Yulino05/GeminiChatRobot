@@ -42,6 +42,28 @@ _SENSITIVE_KV_RE = re.compile(
 _MAX_DM_SUMMARY_CHARS: int = 220
 # 结构化 JSONL 中单条错误摘要的最大保存字符数
 _MAX_LOG_SUMMARY_CHARS: int = 500
+# ProviderError 脱敏根因摘要硬上限字符数
+_MAX_CAUSE_SUMMARY_CHARS: int = 120
+# 剥离 URL 查询参数，避免敏感查询串或冗长参数落盘
+_URL_WITH_QUERY_RE = re.compile(
+    r"((?:https?|wss?)://[^\s\"'<>?#]+|/[^\s\"'<>?#]+)\?[^\s\"'<>#]*",
+    re.IGNORECASE,
+)
+_BARE_QUERY_PARAM_RE = re.compile(r"([A-Za-z0-9._~/%:-]+)\?[A-Za-z0-9_.-]+=[^\s\"'<>#]*")
+# 剥离本地盘符路径与常见用户主目录绝对路径
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|,;)\]]+")
+_UNIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])(?:/Users|/home|/root)/[^\s\"'<>|,;)\]]+")
+
+
+@dataclass(frozen=True)
+class _NotifyReservation:
+    """单次告警冷却槽位预占记录，用于并发安全 CAS 回滚。"""
+
+    bucket: tuple[str, str, str, str]
+    owner_id: str
+    prev_ts: float | None
+    prev_owner_id: str | None
+    suppressed_prev: int
 
 
 @dataclass
@@ -62,6 +84,9 @@ class LLMErrorEvent:
     suppressed_since_last: int = 0
     provider: str = ""
     capability: str = ""
+    cause_type: str = ""
+    cause_site: str = ""
+    cause_summary: str = ""
 
 
 def sanitize_error_text(
@@ -105,6 +130,11 @@ def classify_llm_error(exc: BaseException) -> tuple[str, str]:
         return ("网络请求或代理连接超时", "检查本机网络与代理配置是否畅通")
     if provider_category == "network_error":
         return ("网络或代理连接失败", "检查代理软件、网络连接或兼容端点地址")
+    if provider_category == "unknown_error":
+        return (
+            "模型调用发生未分类异常",
+            "请查看 logs/llm_errors.log 中的脱敏根因摘要定位（已排除常见网络与配额错误）",
+        )
     if provider_category in {"auth_error", "permission_denied"}:
         return ("API Key 无效、过期或无权限 (HTTP 401/403)", "检查 .env 中的模型 API Key 权限配置")
     if provider_category == "invalid_request":
@@ -239,8 +269,9 @@ class LLMErrorReporter:
         self._seq: int = 0
         self._total_errors: int = 0
         self._last_event: LLMErrorEvent | None = None
-        # 按 (provider, capability, operation, category) 记录上次发送私聊告警的 monotonic 时间与期间折叠次数
+        # 按 (provider, capability, operation, category) 记录上次发送私聊告警的 monotonic 时间、占位 token 与期间折叠次数
         self._last_notify_ts: dict[tuple[str, str, str, str], float] = {}
+        self._last_notify_owner: dict[tuple[str, str, str, str], str] = {}
         self._suppressed_counts: dict[tuple[str, str, str, str], int] = {}
         self._pending_tasks: set[asyncio.Task[Any]] = set()
 
@@ -328,6 +359,10 @@ class LLMErrorReporter:
                 "error_type": event.error_type,
                 "summary": event.summary,
             }
+            if event.cause_type or event.cause_site or event.cause_summary:
+                record["cause_type"] = event.cause_type
+                record["cause_site"] = event.cause_site
+                record["cause_summary"] = event.cause_summary
             with self.error_jsonl_path.open("a", encoding="utf-8") as jfp:
                 jfp.write(json.dumps(record, ensure_ascii=False) + "\n")
         except OSError as exc:
@@ -384,6 +419,140 @@ class LLMErrorReporter:
             extra_secrets=extra_secrets,
         ).strip()
 
+    @staticmethod
+    def _extract_underlying_cause(exc: BaseException) -> BaseException | None:
+        """从 ProviderError / RoutedProviderError 异常链提取首个底层非 ProviderError 根因。"""
+        visited: set[int] = set()
+        queue: list[BaseException] = [exc]
+        while queue:
+            current = queue.pop(0)
+            obj_id = id(current)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            if current is not exc and not isinstance(current, ProviderError):
+                return current
+            cause_error = getattr(current, "cause_error", None)
+            if isinstance(cause_error, BaseException) and id(cause_error) not in visited:
+                queue.append(cause_error)
+            if current.__cause__ is not None and id(current.__cause__) not in visited:
+                queue.append(current.__cause__)
+            elif (
+                not getattr(current, "__suppress_context__", False)
+                and current.__context__ is not None
+                and id(current.__context__) not in visited
+            ):
+                queue.append(current.__context__)
+        return None
+
+    @staticmethod
+    def _safe_module_from_filename(filename: str) -> str:
+        """将源文件路径转为相对模块名或裸文件名，严禁包含本地盘符与目录绝对路径。"""
+        raw = str(filename or "").strip()
+        if not raw:
+            return "unknown"
+        if raw.startswith("<") and raw.endswith(">"):
+            return raw
+        normalized = raw.replace("\\", "/")
+        lower = normalized.lower()
+        for marker, prefix in (
+            ("/site-packages/", ""),
+            ("/dist-packages/", ""),
+            ("/src/", ""),
+            ("/tests/", "tests."),
+        ):
+            idx = lower.rfind(marker)
+            if idx != -1:
+                rel = normalized[idx + len(marker) :]
+                if rel.endswith(".py"):
+                    rel = rel[:-3]
+                rel = rel.strip("/")
+                if rel.endswith("/__init__"):
+                    rel = rel[: -len("/__init__")]
+                dotted = prefix + rel.replace("/", ".")
+                if dotted:
+                    return dotted
+        stem = normalized.rsplit("/", 1)[-1]
+        if stem.endswith(".py"):
+            stem = stem[:-3]
+        return stem or "unknown"
+
+    @classmethod
+    def _format_cause_site(cls, cause: BaseException) -> str:
+        """提取底层异常最内层抛出点的相对 module:func:line。"""
+        tb = cause.__traceback__
+        if tb is None:
+            return "unknown"
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        frame = tb.tb_frame
+        raw_mod = str(frame.f_globals.get("__name__", "") or "").strip()
+        if not raw_mod or raw_mod == "__main__" or any(ch in raw_mod for ch in ("/", "\\", ":")):
+            module_name = cls._safe_module_from_filename(frame.f_code.co_filename)
+        else:
+            module_name = raw_mod
+        func_name = str(frame.f_code.co_name or "unknown").replace(":", "_").strip() or "unknown"
+        line_no = int(tb.tb_lineno) if tb.tb_lineno else 0
+        return f"{module_name}:{func_name}:{line_no}"
+
+    @staticmethod
+    def _format_cause_summary(
+        cause: BaseException,
+        *,
+        api_key: str,
+        extra_secrets: Sequence[str],
+    ) -> str:
+        """脱敏底层异常摘要：去 URL 查询串、抹除密钥与本地路径、折叠换行并硬截断至 <=120 字符。"""
+        raw = str(cause or "")
+        if not raw:
+            return ""
+        cleaned = _URL_WITH_QUERY_RE.sub(r"\1", raw)
+        cleaned = _BARE_QUERY_PARAM_RE.sub(r"\1", cleaned)
+        cleaned = sanitize_error_text(cleaned, api_key=api_key, extra_secrets=extra_secrets)
+        cleaned = _WIN_ABS_PATH_RE.sub("[PATH]", cleaned)
+        cleaned = _UNIX_HOME_PATH_RE.sub("[PATH]", cleaned)
+        cleaned = " ".join(cleaned.split()).strip()
+        if len(cleaned) > _MAX_CAUSE_SUMMARY_CHARS:
+            cleaned = cleaned[: _MAX_CAUSE_SUMMARY_CHARS - 3].rstrip() + "..."
+        return cleaned
+
+    @classmethod
+    def _extract_safe_cause_triple(
+        cls,
+        exc: BaseException,
+        *,
+        api_key: str,
+        extra_secrets: Sequence[str],
+    ) -> tuple[str, str, str] | None:
+        cause = cls._extract_underlying_cause(exc)
+        if cause is None:
+            return None
+        return (
+            type(cause).__name__,
+            cls._format_cause_site(cause),
+            cls._format_cause_summary(cause, api_key=api_key, extra_secrets=extra_secrets),
+        )
+
+    def _rollback_cooldown_reservation(self, reservation: _NotifyReservation) -> bool:
+        """并发安全 CAS 回滚冷却槽位：仅当槽位 owner 仍为本次 event.error_id 时才回滚。"""
+        with self._lock:
+            if self._last_notify_owner.get(reservation.bucket) != reservation.owner_id:
+                return False
+            if reservation.prev_ts is None:
+                self._last_notify_ts.pop(reservation.bucket, None)
+                self._last_notify_owner.pop(reservation.bucket, None)
+            else:
+                self._last_notify_ts[reservation.bucket] = reservation.prev_ts
+                if reservation.prev_owner_id is not None:
+                    self._last_notify_owner[reservation.bucket] = reservation.prev_owner_id
+                else:
+                    self._last_notify_owner.pop(reservation.bucket, None)
+            if reservation.suppressed_prev > 0:
+                self._suppressed_counts[reservation.bucket] = (
+                    self._suppressed_counts.get(reservation.bucket, 0) + reservation.suppressed_prev
+                )
+            return True
+
     def report_error(
         self,
         *,
@@ -416,15 +585,37 @@ class LLMErrorReporter:
         if len(raw_summary) > _MAX_LOG_SUMMARY_CHARS:
             raw_summary = raw_summary[: _MAX_LOG_SUMMARY_CHARS - 3] + "..."
 
+        cause_type = ""
+        cause_site = ""
+        cause_summary = ""
         if isinstance(exc, ProviderError):
-            # 对已分类的 ProviderError 不展开底层原始上游异常正文，防敏感响应体落盘
-            raw_tb = "".join(traceback.format_exception_only(type(exc), exc))
+            # 对已分类的 ProviderError / RoutedProviderError 严禁展开完整底层 traceback 或原始响应正文，
+            # 仅保留脱敏异常头 + 脱敏根因三元组（cause_type / cause_site / cause_summary）。
+            header = sanitize_error_text(
+                "".join(traceback.format_exception_only(type(exc), exc)).strip(),
+                api_key=api_key,
+                extra_secrets=extra_secrets,
+            )
+            triple = self._extract_safe_cause_triple(
+                exc,
+                api_key=api_key,
+                extra_secrets=extra_secrets,
+            )
+            if triple is not None:
+                cause_type, cause_site, cause_summary = triple
+                clean_tb = (
+                    f"{header}\n"
+                    f"cause_type={cause_type} | cause_site={cause_site} | cause_summary={cause_summary}"
+                )
+            else:
+                clean_tb = header
         else:
             raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        clean_tb = sanitize_error_text(raw_tb, api_key=api_key, extra_secrets=extra_secrets)
+            clean_tb = sanitize_error_text(raw_tb, api_key=api_key, extra_secrets=extra_secrets)
 
         should_notify = False
         suppressed_prev = 0
+        reservation: _NotifyReservation | None = None
         bucket = (resolved_provider, resolved_capability, operation, category)
 
         with self._lock:
@@ -440,10 +631,19 @@ class LLMErrorReporter:
                 cooldown = max(0.0, float(self._get_notify_cooldown()))
                 mono_now = time.monotonic()
                 last_ts = self._last_notify_ts.get(bucket)
+                last_owner = self._last_notify_owner.get(bucket)
                 if last_ts is None or (mono_now - last_ts) >= cooldown:
                     should_notify = True
                     suppressed_prev = self._suppressed_counts.pop(bucket, 0)
                     self._last_notify_ts[bucket] = mono_now
+                    self._last_notify_owner[bucket] = err_id
+                    reservation = _NotifyReservation(
+                        bucket=bucket,
+                        owner_id=err_id,
+                        prev_ts=last_ts,
+                        prev_owner_id=last_owner,
+                        suppressed_prev=suppressed_prev,
+                    )
                 else:
                     self._suppressed_counts[bucket] = self._suppressed_counts.get(bucket, 0) + 1
 
@@ -462,6 +662,9 @@ class LLMErrorReporter:
                 suppressed_since_last=suppressed_prev,
                 provider=resolved_provider,
                 capability=resolved_capability,
+                cause_type=cause_type,
+                cause_site=cause_site,
+                cause_summary=cause_summary,
             )
             self._last_event = event
             self._write_log_files(event)
@@ -469,22 +672,53 @@ class LLMErrorReporter:
         if should_notify and self._notify_callback is not None:
             try:
                 loop = asyncio.get_running_loop()
-                task = loop.create_task(self._dispatch_notify(event))
+                task = loop.create_task(self._dispatch_notify(event, reservation))
                 self._pending_tasks.add(task)
                 task.add_done_callback(self._pending_tasks.discard)
             except RuntimeError:
-                # 当前无运行中的事件循环（如纯同步测试场景）则仅落盘日志
-                pass
+                # 当前无运行中的事件循环（如纯同步测试场景）则仅落盘日志并回滚占位
+                if reservation is not None:
+                    self._rollback_cooldown_reservation(reservation)
 
         return event
 
-    async def _dispatch_notify(self, event: LLMErrorEvent) -> None:
+    async def _dispatch_notify(
+        self,
+        event: LLMErrorEvent,
+        reservation: _NotifyReservation | None = None,
+    ) -> None:
         if self._notify_callback is None:
             return
         try:
-            await self._notify_callback(event)
+            delivered = await self._notify_callback(event)
+        except asyncio.CancelledError:
+            if reservation is not None:
+                self._rollback_cooldown_reservation(reservation)
+            raise
         except Exception as exc:
-            logger.warning("向主人推送 LLM 报错私聊通知失败 (%s): %s", event.error_id, exc)
+            rolled_back = (
+                self._rollback_cooldown_reservation(reservation)
+                if reservation is not None
+                else False
+            )
+            logger.warning(
+                "向主人推送 LLM 报错私聊通知失败 (%s)%s: %s",
+                event.error_id,
+                "（已回滚告警冷却占位）" if rolled_back else "（冷却槽位已被新事件接管，跳过回滚）",
+                exc,
+            )
+            return
+        if not delivered:
+            rolled_back = (
+                self._rollback_cooldown_reservation(reservation)
+                if reservation is not None
+                else False
+            )
+            logger.warning(
+                "向主人推送 LLM 报错私聊通知未送达 (%s)%s",
+                event.error_id,
+                "，已回滚告警冷却占位" if rolled_back else "（冷却槽位已被新事件接管，跳过回滚）",
+            )
 
     async def flush_pending_notifications(self) -> None:
         """等待正在发送中的告警任务完成（供优雅关机与单元测试同步使用）。"""

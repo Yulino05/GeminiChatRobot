@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -46,6 +47,7 @@ from core.llm_providers import (
     ModelSlot,
     ProviderAttempt,
     ProviderCapability,
+    ProviderError,
     ProviderMessage,
     ProviderPart,
     ProviderRouter,
@@ -53,6 +55,7 @@ from core.llm_providers import (
     ToolCall,
     ToolDefinition,
     create_llm_router,
+    normalize_model_slot,
 )
 from core.memory import (
     OwnerMemory,
@@ -450,6 +453,45 @@ class GeminiLLM:
             return ModelSlot.EMBEDDING
         return ModelSlot.BACKGROUND
 
+    def _resolve_request_timeout(
+        self,
+        *,
+        task_type: str,
+        slot: ModelSlot | str = ModelSlot.CHAT,
+        capability: ProviderCapability | None = None,
+    ) -> float:
+        """按任务与槽位解析请求级超时上限（主对话默认 60.0s，后台/摘要/反思/识图/向量默认 90.0s）。"""
+        normalized_task = str(task_type or "").strip().lower()
+        normalized_slot = normalize_model_slot(slot)
+        is_chat = (
+            normalized_task == "chat"
+            and normalized_slot is ModelSlot.CHAT
+            and capability
+            not in {
+                ProviderCapability.BACKGROUND_STRUCTURED,
+                ProviderCapability.VISION,
+                ProviderCapability.EMBEDDING,
+            }
+        )
+        attr_name = "llm_chat_timeout_seconds" if is_chat else "llm_bg_timeout_seconds"
+        default_val = 60.0 if is_chat else 90.0
+        raw = getattr(self.settings, attr_name, None)
+        if raw is None or isinstance(raw, bool):
+            return default_val
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            return default_val
+        if not math.isfinite(parsed) or parsed <= 0.0:
+            return default_val
+        return parsed
+
+    def _resolve_outer_route_timeout(self, per_attempt_timeout: float) -> float:
+        """为整次路由调用计算外层硬上限，不抢占单次 Provider 超时并为备用通道留出完整窗口。"""
+        attempt_slots = 2 if self.router.fallback is not None else 1
+        headroom = min(1.0, max(0.05, per_attempt_timeout * 0.1))
+        return per_attempt_timeout * attempt_slots + headroom
+
     def _sync_token_ledger_enabled(self) -> None:
         if self._token_ledger_managed:
             self.token_ledger.enabled = bool(getattr(self.settings, "enable_token_ledger", False))
@@ -579,11 +621,39 @@ class GeminiLLM:
         if not decision.allowed:
             raise TokenBudgetExceeded(decision)
 
+        timeout_seconds = self._resolve_request_timeout(
+            task_type=task_type,
+            slot=effective_request.model_slot,
+            capability=effective_request.effective_capability(),
+        )
+        outer_timeout = self._resolve_outer_route_timeout(timeout_seconds)
         started = time.monotonic()
         claim_settled = False
         try:
             try:
-                routed = await self.router.route_generate(effective_request)
+                routed = await asyncio.wait_for(
+                    self.router.route_generate(effective_request),
+                    timeout=outer_timeout,
+                )
+            except TimeoutError as exc:
+                timeout_err = ProviderError(
+                    "timeout",
+                    f"LLM 请求超时（>{timeout_seconds:.1f}s）",
+                    capability=effective_request.effective_capability(),
+                    provider=self.router.primary_name,
+                    model=effective_request.model
+                    or self._resolve_primary_model(
+                        normalize_model_slot(effective_request.model_slot)
+                    ),
+                )
+                self._record_attempts(
+                    attempts=(),
+                    task_type=task_type,
+                    fallback_model=timeout_err.model,
+                    fallback_error_category=timeout_err.category,
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
+                )
+                raise timeout_err from exc
             except RoutedProviderError as exc:
                 self._record_attempts(
                     attempts=exc.attempts,
@@ -649,17 +719,42 @@ class GeminiLLM:
         if not decision.allowed:
             raise TokenBudgetExceeded(decision)
 
+        timeout_seconds = self._resolve_request_timeout(
+            task_type="embed",
+            slot=model_slot,
+            capability=ProviderCapability.EMBEDDING,
+        )
+        outer_timeout = self._resolve_outer_route_timeout(timeout_seconds)
         started = time.monotonic()
         claim_settled = False
         try:
             try:
-                routed = await self.router.route_embed(
-                    texts,
-                    model=model,
-                    output_dim=output_dim,
-                    task_type=task_type,
-                    model_slot=model_slot,
+                routed = await asyncio.wait_for(
+                    self.router.route_embed(
+                        texts,
+                        model=model,
+                        output_dim=output_dim,
+                        task_type=task_type,
+                        model_slot=model_slot,
+                    ),
+                    timeout=outer_timeout,
                 )
+            except TimeoutError as exc:
+                timeout_err = ProviderError(
+                    "timeout",
+                    f"LLM 向量请求超时（>{timeout_seconds:.1f}s）",
+                    capability=ProviderCapability.EMBEDDING,
+                    provider=self.router.primary_name,
+                    model=model or self._resolve_primary_model(model_slot),
+                )
+                self._record_attempts(
+                    attempts=(),
+                    task_type="interest",
+                    fallback_model=timeout_err.model,
+                    fallback_error_category=timeout_err.category,
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
+                )
+                raise timeout_err from exc
             except RoutedProviderError as exc:
                 self._record_attempts(
                     attempts=exc.attempts,

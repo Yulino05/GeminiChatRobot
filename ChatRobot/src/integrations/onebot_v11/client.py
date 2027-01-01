@@ -20,6 +20,14 @@ from .protocols import OneBotEvent, OneBotTransport
 logger = logging.getLogger(__name__)
 _DEFAULT_API_TIMEOUT_SECONDS = 15.0
 
+_NORMAL_CLOSE_EXCEPTION_TYPES: tuple[type[BaseException], ...]
+try:
+    from websockets.exceptions import ConnectionClosedOK as _WebSocketsConnectionClosedOK
+
+    _NORMAL_CLOSE_EXCEPTION_TYPES = (_WebSocketsConnectionClosedOK,)
+except ImportError:  # pragma: no cover - optional websocket transport dependency
+    _NORMAL_CLOSE_EXCEPTION_TYPES = ()
+
 
 class OneBotClient:
     """Correlate API echoes and yield non-echo envelopes from one read loop."""
@@ -152,16 +160,30 @@ class OneBotClient:
             raise
         except Exception as exc:
             disconnect_error = ConnectionError("OneBot transport disconnected")
-            logger.warning("OneBot transport disconnected: %s", type(exc).__name__)
+            if self._is_normal_disconnect(exc):
+                logger.info("OneBot transport closed normally: %s", type(exc).__name__)
+            else:
+                logger.warning("OneBot transport disconnected: %s", type(exc).__name__)
         finally:
             if disconnect_error is not None:
                 self._fail_pending(disconnect_error)
             await self._event_queue.put(None)
 
+    def _is_normal_disconnect(self, exc: Exception) -> bool:
+        if self._closed or self._reader_stop.is_set():
+            return True
+        if _NORMAL_CLOSE_EXCEPTION_TYPES and isinstance(exc, _NORMAL_CLOSE_EXCEPTION_TYPES):
+            return True
+        return type(exc).__name__ == "ConnectionClosedOK"
+
     def _resolve_echo(self, echo: str, payload: Mapping[str, Any]) -> None:
         future = self._pending.pop(echo, None)
         if future is None:
-            logger.warning("Late OneBot echo discarded")
+            logger.warning(
+                "Late OneBot echo discarded: status=%s retcode=%s",
+                payload.get("status"),
+                payload.get("retcode"),
+            )
             return
         if not future.done():
             future.set_result(dict(payload))

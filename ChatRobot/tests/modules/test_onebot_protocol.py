@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import tests  # noqa: F401
+from integrations.napcat.gateway import NapCatQQGateway
 from integrations.onebot_v11.client import OneBotClient
 from integrations.onebot_v11.events import event_from_payload, message_from_payload
 from integrations.onebot_v11.protocols import (
@@ -63,6 +64,7 @@ class TestOneBotProtocol(unittest.TestCase):
             "integrations.onebot_v11.protocols",
             "integrations.onebot_v11.events",
             "integrations.onebot_v11.client",
+            "integrations.napcat.gateway",
         ):
             module = __import__(module_name, fromlist=["*"])
             tree = ast.parse(inspect.getsource(module))
@@ -79,14 +81,24 @@ class TestOneBotProtocol(unittest.TestCase):
                 for alias in node.names
             )
             self.assertNotIn("core", imported_names, module_name)
+            self.assertNotIn("adapters", imported_names, module_name)
 
     def test_client_protocol_keeps_pending_future_and_timeout_parameters(self) -> None:
         call_api = inspect.signature(OneBotClient.call_api)
         self.assertEqual(tuple(call_api.parameters), ("self", "action", "params", "timeout"))
         self.assertEqual(call_api.parameters["timeout"].default, 15.0)
-        self.assertEqual(tuple(inspect.signature(OneBotTransport.send).parameters), ("self", "payload"))
+        self.assertEqual(
+            tuple(inspect.signature(OneBotTransport.send).parameters), ("self", "payload")
+        )
         self.assertIn("close", dir(OneBotClient))
         self.assertIn("close", dir(QQGateway))
+
+    def test_napcat_gateway_exposes_reconnect_max_backoff_default(self) -> None:
+        init_sig = inspect.signature(NapCatQQGateway.__init__)
+        self.assertIn("reconnect_max_backoff_seconds", init_sig.parameters)
+        param = init_sig.parameters["reconnect_max_backoff_seconds"]
+        self.assertEqual(param.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(param.default, 15.0)
 
 
 if __name__ == "__main__":

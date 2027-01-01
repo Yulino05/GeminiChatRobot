@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import httpx
 import websockets
 
 import tests  # noqa: F401
@@ -28,10 +29,12 @@ from core.llm_providers import (
     LLMRequest,
     LLMResponse,
     ModelSlot,
+    ProviderAttempt,
     ProviderCapabilities,
     ProviderCapability,
     ProviderError,
     ProviderRouter,
+    RoutedProviderError,
 )
 from core.memory import MemoryStore
 from tests.support import (
@@ -55,6 +58,12 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
 
         cat_503, _ = classify_llm_error(RuntimeError("503 UNAVAILABLE: model overloaded"))
         self.assertIn("5xx", cat_503)
+
+        cat_unknown, advice_unknown = classify_llm_error(
+            ProviderError("unknown_error", "Gemini 调用发生未分类异常")
+        )
+        self.assertEqual(cat_unknown, "模型调用发生未分类异常")
+        self.assertIn("脱敏根因摘要", advice_unknown)
 
         secret = "MyCustomSecretKey_99887766"
         google_key = "AIzaSyD1234567890abcdefghijklmnop"
@@ -559,6 +568,231 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(secret, combined)
             finally:
                 store.close()
+
+    async def test_provider_error_logs_sanitized_cause_triple_without_raw_traceback_or_paths(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            secret = "AIzaSyCauseTripleSecretKey987654321"
+            reporter = LLMErrorReporter(
+                logs_dir=logs_dir,
+                get_api_key=lambda: secret,
+                is_notify_enabled=lambda: False,
+            )
+
+            def _raise_nested_provider_error() -> RoutedProviderError:
+                def _inner_transport_failure() -> None:
+                    raw_msg = (
+                        f"Server disconnected at https://generativelanguage.googleapis.com/v1/models"
+                        f"?key={secret}&token=raw_query_secret_xyz&alt=sse\n"
+                        f"local path D:\\Desktop\\secret_user\\GeminiChatRobot\\file.py "
+                        f"and /Users/alice/private/key.pem\n"
+                        f"RAW_UPSTREAM_BODY_MARKER_" + ("X" * 240)
+                    )
+                    raise httpx.RemoteProtocolError(raw_msg)
+
+                try:
+                    _inner_transport_failure()
+                except httpx.RemoteProtocolError as raw_exc:
+                    try:
+                        raise ProviderError(
+                            "unknown_error",
+                            "Gemini 调用发生未分类异常",
+                            provider="gemini",
+                            capability=ProviderCapability.CHAT,
+                            model="gemini-m",
+                        ) from raw_exc
+                    except ProviderError as provider_err:
+                        return RoutedProviderError(
+                            provider_err,
+                            attempts=(
+                                ProviderAttempt(
+                                    provider="gemini",
+                                    model="gemini-m",
+                                    capability="chat",
+                                    succeeded=False,
+                                    error_category="unknown_error",
+                                    safe_message=provider_err.safe_message,
+                                ),
+                            ),
+                        )
+                raise AssertionError("unreachable")
+
+            routed_err = _raise_nested_provider_error()
+            ev = reporter.report_error(
+                operation="对话回复",
+                model="gemini-m",
+                exc=routed_err,
+            )
+
+            self.assertEqual(ev.cause_type, "RemoteProtocolError")
+            self.assertIn(":_inner_transport_failure:", ev.cause_site)
+            self.assertNotIn(":\\", ev.cause_site)
+            self.assertNotIn("/", ev.cause_site)
+            self.assertNotIn("Desktop", ev.cause_site)
+            self.assertLessEqual(len(ev.cause_summary), 120)
+            self.assertNotIn("\n", ev.cause_summary)
+            self.assertNotIn("\r", ev.cause_summary)
+            self.assertNotIn(secret, ev.cause_summary)
+            self.assertNotIn("raw_query_secret_xyz", ev.cause_summary)
+            self.assertNotIn("?key=", ev.cause_summary)
+            self.assertNotIn("alt=sse", ev.cause_summary)
+            self.assertNotIn("D:\\Desktop", ev.cause_summary)
+            self.assertNotIn("/Users/alice", ev.cause_summary)
+            self.assertNotIn("RAW_UPSTREAM_BODY_MARKER_", ev.cause_summary)
+
+            log_text = reporter.error_log_path.read_text(encoding="utf-8")
+            jsonl_text = reporter.error_jsonl_path.read_text(encoding="utf-8")
+            self.assertIn("cause_type=RemoteProtocolError", log_text)
+            self.assertIn("cause_site=", log_text)
+            self.assertIn("cause_summary=", log_text)
+            self.assertNotIn("Traceback (most recent call last):", log_text)
+            self.assertNotIn('File "', log_text)
+            for forbidden in (
+                secret,
+                "raw_query_secret_xyz",
+                "alt=sse",
+                "D:\\Desktop",
+                "/Users/alice",
+                "RAW_UPSTREAM_BODY_MARKER_",
+            ):
+                self.assertNotIn(forbidden, log_text)
+                self.assertNotIn(forbidden, jsonl_text)
+
+            parsed = json.loads(jsonl_text.strip().splitlines()[-1])
+            self.assertEqual(parsed["cause_type"], "RemoteProtocolError")
+            self.assertEqual(parsed["cause_site"], ev.cause_site)
+            self.assertEqual(parsed["cause_summary"], ev.cause_summary)
+
+    async def test_notify_failure_or_exception_logs_warning_and_rolls_back_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            mode = ["return_false"]
+            attempts: list[str] = []
+
+            async def _notify(ev: LLMErrorEvent) -> bool:
+                attempts.append(ev.error_id)
+                if mode[0] == "return_false":
+                    return False
+                if mode[0] == "raise":
+                    raise RuntimeError("qq offline")
+                return True
+
+            reporter = LLMErrorReporter(
+                logs_dir=logs_dir,
+                is_notify_enabled=lambda: True,
+                get_notify_cooldown=lambda: 120.0,
+                notify_callback=_notify,
+            )
+
+            # 1) 回调返回 False -> 记 WARNING 并回滚冷却，紧接着第 2 次报错可立即再次推送
+            with self.assertLogs("core.llm_error_reporter", level="WARNING") as warn_false:
+                reporter.report_error(
+                    operation="对话回复",
+                    model="gemini-m",
+                    exc=ProviderError("timeout", "timed out", provider="gemini", capability="chat"),
+                )
+                await reporter.flush_pending_notifications()
+            self.assertTrue(any("未送达" in line for line in warn_false.output))
+
+            # 2) 回调抛异常 -> 记 WARNING 并回滚冷却，第 3 次报错可立即再次推送
+            mode[0] = "raise"
+            with self.assertLogs("core.llm_error_reporter", level="WARNING") as warn_exc:
+                reporter.report_error(
+                    operation="对话回复",
+                    model="gemini-m",
+                    exc=ProviderError("timeout", "timed out", provider="gemini", capability="chat"),
+                )
+                await reporter.flush_pending_notifications()
+            self.assertTrue(any("失败" in line for line in warn_exc.output))
+
+            # 3) 第 3 次发送成功 -> 正常占据冷却槽，第 4 次在冷却期内被抑制
+            mode[0] = "ok"
+            reporter.report_error(
+                operation="对话回复",
+                model="gemini-m",
+                exc=ProviderError("timeout", "timed out", provider="gemini", capability="chat"),
+            )
+            await reporter.flush_pending_notifications()
+            reporter.report_error(
+                operation="对话回复",
+                model="gemini-m",
+                exc=ProviderError("timeout", "timed out", provider="gemini", capability="chat"),
+            )
+            await reporter.flush_pending_notifications()
+
+            self.assertEqual(len(attempts), 3)
+
+    async def test_concurrent_late_notify_failure_does_not_clobber_newer_cooldown_slot(
+        self,
+    ) -> None:
+        async def _run_case(late_mode: str) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                logs_dir = Path(td) / "logs"
+                cooldown_box = [60.0]
+                first_entered = asyncio.Event()
+                release_first = asyncio.Event()
+                calls: list[str] = []
+
+                async def _notify(ev: LLMErrorEvent) -> bool:
+                    calls.append(ev.error_id)
+                    if len(calls) == 1:
+                        first_entered.set()
+                        await release_first.wait()
+                        if late_mode == "raise":
+                            raise RuntimeError("late network failure")
+                        return False
+                    return True
+
+                reporter = LLMErrorReporter(
+                    logs_dir=logs_dir,
+                    is_notify_enabled=lambda: True,
+                    get_notify_cooldown=lambda: cooldown_box[0],
+                    notify_callback=_notify,
+                )
+
+                # 事件 1 占位并挂起在慢回调中
+                ev1 = reporter.report_error(
+                    operation="对话回复",
+                    model="gemini-m",
+                    exc=ProviderError("server_error", "err1", provider="gemini", capability="chat"),
+                )
+                await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+                # 冷却到期后事件 2 到达，接管冷却槽并成功发送
+                cooldown_box[0] = 0.0
+                ev2 = reporter.report_error(
+                    operation="对话回复",
+                    model="gemini-m",
+                    exc=ProviderError("server_error", "err2", provider="gemini", capability="chat"),
+                )
+                # 等待事件 2 回调完成（事件 1 仍在挂起）
+                for _ in range(50):
+                    if len(calls) >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(calls, [ev1.error_id, ev2.error_id])
+
+                # 恢复长冷却窗口，再放行事件 1 延迟失败：CAS 校验应跳过回滚，不覆盖事件 2 的槽位
+                cooldown_box[0] = 120.0
+                with self.assertLogs("core.llm_error_reporter", level="WARNING") as warn_logs:
+                    release_first.set()
+                    await reporter.flush_pending_notifications()
+                self.assertTrue(any("跳过回滚" in line for line in warn_logs.output))
+
+                # 事件 3 立即到达，应仍受事件 2 的冷却保护而被合并抑制，不重复触发回调
+                reporter.report_error(
+                    operation="对话回复",
+                    model="gemini-m",
+                    exc=ProviderError("server_error", "err3", provider="gemini", capability="chat"),
+                )
+                await reporter.flush_pending_notifications()
+                self.assertEqual(calls, [ev1.error_id, ev2.error_id])
+
+        for mode in ("return_false", "raise"):
+            with self.subTest(late_mode=mode):
+                await _run_case(mode)
 
 
 if __name__ == "__main__":

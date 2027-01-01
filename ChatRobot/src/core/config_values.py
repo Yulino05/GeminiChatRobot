@@ -191,6 +191,15 @@ LLM_FAILOVER_COOLDOWN_SECONDS_MAX: int = 3600
 LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT: int = 2
 LLM_FAILOVER_FAILURE_THRESHOLD_MIN: int = 1
 LLM_FAILOVER_FAILURE_THRESHOLD_MAX: int = 5
+LLM_CHAT_TIMEOUT_SECONDS_DEFAULT: float = 60.0
+LLM_CHAT_TIMEOUT_SECONDS_MIN: float = 10.0
+LLM_CHAT_TIMEOUT_SECONDS_MAX: float = 300.0
+LLM_BG_TIMEOUT_SECONDS_DEFAULT: float = 90.0
+LLM_BG_TIMEOUT_SECONDS_MIN: float = 15.0
+LLM_BG_TIMEOUT_SECONDS_MAX: float = 600.0
+NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_DEFAULT: float = 15.0
+NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MIN: float = 2.0
+NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MAX: float = 60.0
 
 
 def _parse_llm_provider(raw: str, fallback: str) -> str:
@@ -381,6 +390,8 @@ class LLMConfig:
     fallback_provider: str = ""
     failover_cooldown_seconds: int = LLM_FAILOVER_COOLDOWN_SECONDS_DEFAULT
     failover_failure_threshold: int = LLM_FAILOVER_FAILURE_THRESHOLD_DEFAULT
+    chat_timeout_seconds: float = LLM_CHAT_TIMEOUT_SECONDS_DEFAULT
+    bg_timeout_seconds: float = LLM_BG_TIMEOUT_SECONDS_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -409,6 +420,7 @@ class PlatformConfig:
     bili_auto_browse_startup_grace_seconds: int = 1800
     bili_approval_ttl_seconds: int = 21600
     bili_provocation_threshold: float = 0.6
+    napcat_reconnect_max_backoff_seconds: float = NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_DEFAULT
 
 
 @dataclass(frozen=True)

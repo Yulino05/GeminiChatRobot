@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import unittest
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, cast
+
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.frames import Close
 
 import tests  # noqa: F401
 from integrations.napcat.gateway import NapCatQQGateway, NapCatTransport
@@ -186,6 +190,127 @@ class TestOneBotClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((event.post_type, event.event_type), ("message", "private"))
         await client.close()
 
+    async def test_connection_closed_ok_logs_info_not_warning(self) -> None:
+        transport = _FakeTransport()
+        client = OneBotClient(transport)
+        call_task = asyncio.create_task(client.call_api("get_status", {}, timeout=1.0))
+        while not transport.sent:
+            await asyncio.sleep(0)
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.INFO) as captured:
+            await transport._incoming.put(ConnectionClosedOK(Close(1000, "normal"), None))
+            with self.assertRaises(ConnectionError):
+                await call_task
+        self.assertTrue(
+            any(
+                record.levelno == logging.INFO
+                and "OneBot transport closed normally: ConnectionClosedOK" in record.getMessage()
+                for record in captured.records
+            )
+        )
+        self.assertFalse(any(record.levelno >= logging.WARNING for record in captured.records))
+        self.assertEqual(client.pending_count, 0)
+        await client.close()
+
+    async def test_stubbed_connection_closed_ok_and_active_shutdown_log_info(self) -> None:
+        class ConnectionClosedOK(Exception):  # noqa: N818
+            pass
+
+        transport = _FakeTransport()
+        client = OneBotClient(transport)
+        call_task = asyncio.create_task(client.call_api("get_status", {}, timeout=1.0))
+        while not transport.sent:
+            await asyncio.sleep(0)
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.INFO) as captured:
+            await transport._incoming.put(ConnectionClosedOK("peer shutdown"))
+            with self.assertRaises(ConnectionError):
+                await call_task
+        self.assertTrue(
+            any(
+                record.levelno == logging.INFO
+                and "OneBot transport closed normally: ConnectionClosedOK" in record.getMessage()
+                for record in captured.records
+            )
+        )
+        self.assertFalse(any(record.levelno >= logging.WARNING for record in captured.records))
+        await client.close()
+
+        recv_entered = asyncio.Event()
+
+        class _SignalRecvTransport(_FakeTransport):
+            async def recv(self) -> str | bytes:
+                recv_entered.set()
+                return await super().recv()
+
+        shutdown_transport = _SignalRecvTransport()
+        shutdown_client = OneBotClient(shutdown_transport)
+        shutdown_call = asyncio.create_task(shutdown_client.call_api("get_status", {}, timeout=1.0))
+        await recv_entered.wait()
+        shutdown_client._reader_stop.set()
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.INFO) as captured:
+            await shutdown_transport._incoming.put(ConnectionError("closing socket"))
+            with self.assertRaises(ConnectionError):
+                await shutdown_call
+        self.assertTrue(
+            any(
+                record.levelno == logging.INFO
+                and "OneBot transport closed normally: ConnectionError" in record.getMessage()
+                for record in captured.records
+            )
+        )
+        self.assertFalse(any(record.levelno >= logging.WARNING for record in captured.records))
+        await shutdown_client.close()
+
+    async def test_abnormal_disconnect_logs_warning(self) -> None:
+        transport = _FakeTransport()
+        client = OneBotClient(transport)
+        call_task = asyncio.create_task(client.call_api("get_status", {}, timeout=1.0))
+        while not transport.sent:
+            await asyncio.sleep(0)
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.INFO) as captured:
+            await transport._incoming.put(ConnectionClosedError(Close(1006, "abnormal"), None))
+            with self.assertRaises(ConnectionError):
+                await call_task
+        self.assertTrue(
+            any(
+                record.levelno == logging.WARNING
+                and "OneBot transport disconnected: ConnectionClosedError" in record.getMessage()
+                for record in captured.records
+            )
+        )
+        await client.close()
+
+    async def test_late_echo_discard_logs_sanitized_status_and_retcode_only(self) -> None:
+        transport = _FakeTransport()
+        client = OneBotClient(transport)
+        await client._ensure_reader()
+        late_payload = {
+            "status": "failed",
+            "retcode": 1400,
+            "echo": "secret-echo-token",
+            "wording": "secret_wording_details",
+            "data": {
+                "message_id": 987654,
+                "user_id": 111222333,
+                "group_id": 444555666,
+                "message": "private_message_body",
+            },
+        }
+        with self.assertLogs("integrations.onebot_v11.client", level=logging.WARNING) as captured:
+            await transport._incoming.put(json.dumps(late_payload))
+            await asyncio.sleep(0.02)
+        joined = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("Late OneBot echo discarded: status=failed retcode=1400", joined)
+        for forbidden in (
+            "secret-echo-token",
+            "secret_wording_details",
+            "private_message_body",
+            "111222333",
+            "444555666",
+            "987654",
+        ):
+            self.assertNotIn(forbidden, joined)
+        await client.close()
+
 
 class TestNapCatTransportAndGateway(unittest.IsolatedAsyncioTestCase):
     def test_transport_kwargs_support_both_websocket_header_names(self) -> None:
@@ -226,7 +351,10 @@ class TestNapCatTransportAndGateway(unittest.IsolatedAsyncioTestCase):
         events: list[str] = []
         transport = _RecordingTransport(events)
         client = _FakeClient(events)
-        gateway = NapCatQQGateway(transport, client=client)
+        gateway = NapCatQQGateway(
+            cast(NapCatTransport, transport),
+            client=cast(OneBotClient, client),
+        )
         await gateway.close()
         await gateway.close()
         self.assertEqual(events, ["client.close", "transport.close"])
@@ -248,7 +376,10 @@ class TestNapCatTransportAndGateway(unittest.IsolatedAsyncioTestCase):
                 },
             },
         ]
-        gateway = NapCatQQGateway(transport, client=client)
+        gateway = NapCatQQGateway(
+            cast(NapCatTransport, transport),
+            client=cast(OneBotClient, client),
+        )
         message_id = await gateway.send_message(
             target_id="123",
             message=[{"type": "text", "data": {"text": "hello"}}],
@@ -261,6 +392,164 @@ class TestNapCatTransportAndGateway(unittest.IsolatedAsyncioTestCase):
         assert fetched is not None
         self.assertEqual((fetched.sender_nickname, fetched.sender_card), ("昵称", "群名片"))
         self.assertIn("call:send_private_msg", events[0])
+        await gateway.close()
+
+    def test_gateway_reconnect_max_backoff_default_override_and_clamping(self) -> None:
+        transport = cast(NapCatTransport, _FakeTransport())
+        self.assertEqual(NapCatQQGateway(transport).reconnect_max_backoff_seconds, 15.0)
+        self.assertEqual(
+            NapCatQQGateway(
+                transport, reconnect_max_backoff_seconds=25.0
+            ).reconnect_max_backoff_seconds,
+            25.0,
+        )
+        for low_value in (1.5, 0.0, -5.0):
+            self.assertEqual(
+                NapCatQQGateway(
+                    transport, reconnect_max_backoff_seconds=low_value
+                ).reconnect_max_backoff_seconds,
+                2.0,
+            )
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(
+                NapCatQQGateway(
+                    transport, reconnect_max_backoff_seconds=non_finite
+                ).reconnect_max_backoff_seconds,
+                15.0,
+            )
+
+    async def test_gateway_run_forever_exponential_backoff_anti_storm_and_aligned_logs(
+        self,
+    ) -> None:
+        class _FailingConnectTransport(_FakeTransport):
+            async def connect(self) -> None:
+                raise OSError("connection refused")
+
+        transport = _FailingConnectTransport()
+        client = _FakeClient([])
+        gateway = NapCatQQGateway(
+            cast(NapCatTransport, transport),
+            client=cast(OneBotClient, client),
+        )
+        observed_delays: list[float] = []
+
+        async def _fake_wait_for_stop(stop_event: asyncio.Event, delay: float) -> bool:
+            del stop_event
+            observed_delays.append(delay)
+            return len(observed_delays) >= 5
+
+        gateway._wait_for_stop = _fake_wait_for_stop  # type: ignore[method-assign]
+        stop_event = asyncio.Event()
+
+        async def _on_event(event: OneBotEvent) -> None:
+            del event
+
+        with self.assertLogs("integrations.napcat.gateway", level=logging.INFO) as captured:
+            await gateway.run_forever(_on_event, stop_event=stop_event)
+
+        self.assertEqual(observed_delays, [2.0, 4.0, 8.0, 15.0, 15.0])
+        warning_messages = [
+            record.getMessage() for record in captured.records if record.levelno == logging.WARNING
+        ]
+        self.assertEqual(
+            warning_messages,
+            [
+                "NapCat connection ended: OSError, retrying in 2 seconds",
+                "NapCat connection ended: OSError, retrying in 4 seconds",
+                "NapCat connection ended: OSError, retrying in 8 seconds",
+                "NapCat connection ended: OSError, retrying in 15 seconds",
+                "NapCat connection ended: OSError, retrying in 15 seconds",
+            ],
+        )
+        await gateway.close()
+
+    async def test_gateway_first_round_clean_disconnect_aligns_log_and_custom_cap(self) -> None:
+        class _ConnectOnceThenFailTransport(_FakeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attempts = 0
+
+            async def connect(self) -> None:
+                self.attempts += 1
+                if self.attempts == 1:
+                    self._connected = True
+                    return
+                raise ConnectionRefusedError("still down")
+
+        transport = _ConnectOnceThenFailTransport()
+        client = _FakeClient([])
+        gateway = NapCatQQGateway(
+            cast(NapCatTransport, transport),
+            client=cast(OneBotClient, client),
+            reconnect_max_backoff_seconds=10.0,
+        )
+        observed_delays: list[float] = []
+
+        async def _fake_wait_for_stop(stop_event: asyncio.Event, delay: float) -> bool:
+            del stop_event
+            observed_delays.append(delay)
+            return len(observed_delays) >= 4
+
+        gateway._wait_for_stop = _fake_wait_for_stop  # type: ignore[method-assign]
+        stop_event = asyncio.Event()
+
+        async def _on_event(event: OneBotEvent) -> None:
+            del event
+
+        with self.assertLogs("integrations.napcat.gateway", level=logging.INFO) as captured:
+            await gateway.run_forever(_on_event, stop_event=stop_event)
+
+        self.assertEqual(observed_delays, [2.0, 4.0, 8.0, 10.0])
+        self.assertEqual(
+            [(record.levelno, record.getMessage()) for record in captured.records],
+            [
+                (logging.INFO, "NapCat event stream ended, retrying in 2 seconds"),
+                (
+                    logging.WARNING,
+                    "NapCat connection ended: ConnectionRefusedError, retrying in 4 seconds",
+                ),
+                (
+                    logging.WARNING,
+                    "NapCat connection ended: ConnectionRefusedError, retrying in 8 seconds",
+                ),
+                (
+                    logging.WARNING,
+                    "NapCat connection ended: ConnectionRefusedError, retrying in 10 seconds",
+                ),
+            ],
+        )
+        await gateway.close()
+
+    async def test_gateway_stop_event_during_disconnect_skips_retry_log_and_wait(self) -> None:
+        stop_event = asyncio.Event()
+
+        class _StopOnConnectTransport(_FakeTransport):
+            async def connect(self) -> None:
+                stop_event.set()
+                raise OSError("shutting down")
+
+        transport = _StopOnConnectTransport()
+        client = _FakeClient([])
+        gateway = NapCatQQGateway(
+            cast(NapCatTransport, transport),
+            client=cast(OneBotClient, client),
+        )
+        observed_delays: list[float] = []
+
+        async def _fake_wait_for_stop(stop_event: asyncio.Event, delay: float) -> bool:
+            del stop_event
+            observed_delays.append(delay)
+            return True
+
+        gateway._wait_for_stop = _fake_wait_for_stop  # type: ignore[method-assign]
+
+        async def _on_event(event: OneBotEvent) -> None:
+            del event
+
+        with self.assertNoLogs("integrations.napcat.gateway", level=logging.INFO):
+            await gateway.run_forever(_on_event, stop_event=stop_event)
+
+        self.assertEqual(observed_delays, [])
         await gateway.close()
 
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,17 +18,24 @@ from core.config import Settings
 from core.llm import GeminiLLM
 from core.llm_providers import (
     ALL_PROVIDER_CAPABILITIES,
+    CircuitState,
+    EmbeddingResponse,
     GeminiProvider,
     LLMRequest,
+    LLMResponse,
     ModelSlot,
     OpenAICompatProvider,
+    ProviderCapabilities,
     ProviderCapability,
     ProviderError,
     ProviderMessage,
     ProviderPart,
+    ProviderRouter,
+    RoutedProviderError,
     ToolDefinition,
     sanitize_provider_error_message,
 )
+from core.llm_providers.gemini import _classify_gemini_error
 from core.memory import MemoryStore
 
 
@@ -593,6 +602,423 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sid=secret", sanitized)
         await provider.aclose()
         await auth_provider.aclose()
+
+    async def test_gemini_provider_enforces_chat_and_bg_request_timeouts(self) -> None:
+        class HangingModels:
+            async def generate_content(self, **kwargs: Any) -> Any:
+                del kwargs
+                await asyncio.sleep(5.0)
+                return SimpleNamespace(text="never")
+
+            async def embed_content(self, **kwargs: Any) -> Any:
+                del kwargs
+                await asyncio.sleep(5.0)
+                return SimpleNamespace(embeddings=[])
+
+        default_provider = GeminiProvider(SimpleNamespace(gemini_model="gemini-m"))
+        self.assertAlmostEqual(
+            default_provider._resolve_timeout_seconds(
+                slot=ModelSlot.CHAT, capability=ProviderCapability.CHAT
+            ),
+            60.0,
+        )
+        self.assertAlmostEqual(
+            default_provider._resolve_timeout_seconds(
+                slot=ModelSlot.BACKGROUND, capability=ProviderCapability.BACKGROUND_STRUCTURED
+            ),
+            90.0,
+        )
+        self.assertAlmostEqual(
+            default_provider._resolve_timeout_seconds(
+                slot=ModelSlot.SUMMARY, capability=ProviderCapability.CHAT
+            ),
+            90.0,
+        )
+        self.assertAlmostEqual(
+            default_provider._resolve_timeout_seconds(
+                slot=ModelSlot.EMBEDDING, capability=ProviderCapability.EMBEDDING
+            ),
+            90.0,
+        )
+
+        provider = GeminiProvider(
+            SimpleNamespace(
+                gemini_model="gemini-m",
+                bg_model="gemini-bg",
+                gemini_embedding_model="gemini-emb",
+                llm_chat_timeout_seconds=0.03,
+                llm_bg_timeout_seconds=0.04,
+            ),
+            client_getter=lambda: SimpleNamespace(aio=SimpleNamespace(models=HangingModels())),
+        )
+        with self.assertRaises(ProviderError) as chat_to:
+            await provider.generate(
+                LLMRequest(
+                    messages=(ProviderMessage("user", (ProviderPart(text="hi"),)),),
+                    model_slot=ModelSlot.CHAT,
+                    capability=ProviderCapability.CHAT,
+                )
+            )
+        self.assertEqual(chat_to.exception.category, "timeout")
+        self.assertIsInstance(chat_to.exception.__cause__, TimeoutError)
+
+        with self.assertRaises(ProviderError) as bg_to:
+            await provider.generate(
+                LLMRequest(
+                    messages=(ProviderMessage("user", (ProviderPart(text="extract"),)),),
+                    model_slot=ModelSlot.BACKGROUND,
+                    capability=ProviderCapability.BACKGROUND_STRUCTURED,
+                )
+            )
+        self.assertEqual(bg_to.exception.category, "timeout")
+        self.assertIsInstance(bg_to.exception.__cause__, TimeoutError)
+
+        with self.assertRaises(ProviderError) as embed_to:
+            await provider.embed(["hello"])
+        self.assertEqual(embed_to.exception.category, "timeout")
+        self.assertIsInstance(embed_to.exception.__cause__, TimeoutError)
+        await provider.aclose()
+
+    def test_classify_gemini_error_distinguishes_transport_from_unknown_error(self) -> None:
+        # 明确传输/网络异常维持 network_error（可重试并计入熔断）
+        transport_cases: list[BaseException] = [
+            ConnectionResetError("connection reset by peer"),
+            OSError("network is unreachable"),
+            ssl.SSLError("EOF occurred in violation of protocol"),
+            httpx.ConnectError("connect failed"),
+            httpx.RemoteProtocolError("Server disconnected without sending a response"),
+            httpx.ProxyError("proxy tunnel failed"),
+            RuntimeError("RemoteProtocolError: peer closed connection"),
+        ]
+        for exc in transport_cases:
+            err = _classify_gemini_error(
+                exc,
+                capability=ProviderCapability.CHAT,
+                provider="gemini",
+                model="gemini-m",
+            )
+            self.assertEqual(err.category, "network_error", f"unexpected category for {exc!r}")
+            self.assertTrue(err.retryable)
+            self.assertTrue(err.counts_toward_circuit)
+
+        # httpx 超时归为 timeout，而非 network_error
+        timeout_err = _classify_gemini_error(
+            httpx.ReadTimeout("read timed out"),
+            capability=ProviderCapability.CHAT,
+            provider="gemini",
+            model="gemini-m",
+        )
+        self.assertEqual(timeout_err.category, "timeout")
+        self.assertTrue(timeout_err.retryable)
+
+        # 200 OK 后本地解析/未分类异常归为 unknown_error，不误判 network_error 且不污染熔断
+        class _Status200ParseError(RuntimeError):
+            status_code = 200
+
+        unknown_cases: list[BaseException] = [
+            _Status200ParseError("unexpected empty payload after 200 OK"),
+            ValueError("unexpected SDK response object"),
+            KeyError("candidates"),
+            RuntimeError("sdk response parsing mismatch"),
+        ]
+        for exc in unknown_cases:
+            err = _classify_gemini_error(
+                exc,
+                capability=ProviderCapability.CHAT,
+                provider="gemini",
+                model="gemini-m",
+            )
+            self.assertEqual(err.category, "unknown_error", f"unexpected category for {exc!r}")
+            self.assertEqual(err.safe_message, "Gemini 调用发生未分类异常")
+            self.assertFalse(err.retryable)
+            self.assertFalse(err.counts_toward_circuit)
+
+
+class TestGeminiLLMTimeoutAndBudgetRelease(unittest.IsolatedAsyncioTestCase):
+    async def test_llm_service_timeout_maps_provider_error_and_releases_token_budget(self) -> None:
+        class _HangingProvider:
+            def __init__(self) -> None:
+                self._caps = ProviderCapabilities(
+                    supports_chat=True,
+                    supports_embeddings=True,
+                    supports_structured_schema=True,
+                )
+
+            @property
+            def name(self) -> str:
+                return "stub"
+
+            @property
+            def capabilities(self) -> ProviderCapabilities:
+                return self._caps
+
+            async def generate(self, request: LLMRequest) -> Any:
+                del request
+                await asyncio.sleep(5.0)
+                return None
+
+            async def embed(
+                self,
+                texts: Any,
+                *,
+                model: str = "",
+                output_dim: int = 768,
+                task_type: str = "RETRIEVAL_DOCUMENT",
+                model_slot: ModelSlot | str = ModelSlot.EMBEDDING,
+            ) -> Any:
+                del texts, model, output_dim, task_type, model_slot
+                await asyncio.sleep(5.0)
+                return None
+
+            async def aclose(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            env = root / ".env"
+            env.write_text("", encoding="utf-8")
+            settings = Settings(env_path=env, logs_dir=root / "logs")
+            store = MemoryStore(root / "memory.db")
+            try:
+                router = ProviderRouter(primary=_HangingProvider())
+                llm = GeminiLLM(settings, budget_store=store.token_budget, router=router)
+                # 验证默认 60s / 90s 超时策略
+                self.assertAlmostEqual(
+                    llm._resolve_request_timeout(
+                        task_type="chat",
+                        slot=ModelSlot.CHAT,
+                        capability=ProviderCapability.CHAT,
+                    ),
+                    60.0,
+                )
+                self.assertAlmostEqual(
+                    llm._resolve_request_timeout(
+                        task_type="summary",
+                        slot=ModelSlot.SUMMARY,
+                        capability=ProviderCapability.CHAT,
+                    ),
+                    90.0,
+                )
+                self.assertAlmostEqual(
+                    llm._resolve_request_timeout(
+                        task_type="embed",
+                        slot=ModelSlot.EMBEDDING,
+                        capability=ProviderCapability.EMBEDDING,
+                    ),
+                    90.0,
+                )
+
+                # 缩短超时进行快速离线验证，确保映射 ProviderError("timeout") 且释放 TokenBudget 预占
+                settings.llm_chat_timeout_seconds = 0.03
+                settings.llm_bg_timeout_seconds = 0.03
+
+                with self.assertRaises(ProviderError) as gen_ctx:
+                    await llm._generate_content(
+                        LLMRequest(
+                            messages=(ProviderMessage("user", (ProviderPart(text="hi"),)),),
+                            model_slot=ModelSlot.CHAT,
+                            capability=ProviderCapability.CHAT,
+                        ),
+                        task_type="chat",
+                    )
+                self.assertEqual(gen_ctx.exception.category, "timeout")
+                self.assertIsInstance(gen_ctx.exception.__cause__, TimeoutError)
+                self.assertIsNotNone(llm.last_budget_decision)
+                assert llm.last_budget_decision is not None
+                snap_after_gen = store.token_budget.get_daily_usage(
+                    llm.last_budget_decision.local_date
+                )
+                self.assertIsNotNone(snap_after_gen)
+                assert snap_after_gen is not None
+                self.assertEqual(snap_after_gen.reserved_tokens, 0)
+                self.assertEqual(snap_after_gen.used_tokens, 0)
+
+                with self.assertRaises(ProviderError) as embed_ctx:
+                    await llm._embed_content(["hello"])
+                self.assertEqual(embed_ctx.exception.category, "timeout")
+                self.assertIsInstance(embed_ctx.exception.__cause__, TimeoutError)
+                snap_after_embed = store.token_budget.get_daily_usage(
+                    llm.last_budget_decision.local_date
+                )
+                self.assertIsNotNone(snap_after_embed)
+                assert snap_after_embed is not None
+                self.assertEqual(snap_after_embed.reserved_tokens, 0)
+                self.assertEqual(snap_after_embed.used_tokens, 0)
+                await llm.aclose()
+            finally:
+                store.close()
+
+    async def test_hanging_gemini_provider_records_circuit_failure_fails_over_and_releases_budget(
+        self,
+    ) -> None:
+        class _HangingGeminiModels:
+            async def generate_content(self, **kwargs: Any) -> Any:
+                del kwargs
+                await asyncio.sleep(5.0)
+                return SimpleNamespace(text="never")
+
+            async def embed_content(self, **kwargs: Any) -> Any:
+                del kwargs
+                await asyncio.sleep(5.0)
+                return SimpleNamespace(embeddings=[])
+
+        class _HealthyFallbackProvider:
+            def __init__(self) -> None:
+                self._caps = ProviderCapabilities(
+                    supports_chat=True,
+                    supports_embeddings=True,
+                    supports_structured_schema=True,
+                )
+
+            @property
+            def name(self) -> str:
+                return "openai_compat"
+
+            @property
+            def capabilities(self) -> ProviderCapabilities:
+                return self._caps
+
+            async def generate(self, request: LLMRequest) -> LLMResponse:
+                del request
+                return LLMResponse(
+                    text="fallback-ok",
+                    usage={"prompt_token_count": 4, "candidates_token_count": 2},
+                    provider="openai_compat",
+                    model="compat-chat",
+                )
+
+            async def embed(
+                self,
+                texts: Any,
+                *,
+                model: str = "",
+                output_dim: int = 768,
+                task_type: str = "RETRIEVAL_DOCUMENT",
+                model_slot: ModelSlot | str = ModelSlot.EMBEDDING,
+            ) -> EmbeddingResponse:
+                del model, task_type, model_slot
+                return EmbeddingResponse(
+                    vectors=tuple((0.25,) * output_dim for _ in texts),
+                    usage={"prompt_token_count": 3},
+                    provider="openai_compat",
+                    model="compat-embed",
+                )
+
+            async def aclose(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            env = root / ".env"
+            env.write_text("", encoding="utf-8")
+            settings = Settings(env_path=env, logs_dir=root / "logs")
+            settings.llm_chat_timeout_seconds = 0.04
+            settings.llm_bg_timeout_seconds = 0.04
+            store = MemoryStore(root / "memory.db")
+            try:
+                # 1) 主通道真实 GeminiProvider 超时：先触发内层超时，路由器计入熔断并成功切备用
+                gemini_primary = GeminiProvider(
+                    settings,
+                    client_getter=lambda: SimpleNamespace(
+                        aio=SimpleNamespace(models=_HangingGeminiModels())
+                    ),
+                )
+                failover_router = ProviderRouter(
+                    primary=gemini_primary,
+                    fallback=_HealthyFallbackProvider(),
+                    failure_threshold=2,
+                    cooldown_seconds=60.0,
+                )
+                llm_failover = GeminiLLM(
+                    settings,
+                    budget_store=store.token_budget,
+                    router=failover_router,
+                )
+                self.assertGreater(
+                    llm_failover._resolve_outer_route_timeout(60.0),
+                    120.0,
+                )
+                chat_req = LLMRequest(
+                    messages=(ProviderMessage("user", (ProviderPart(text="hello"),)),),
+                    model_slot=ModelSlot.CHAT,
+                    capability=ProviderCapability.CHAT,
+                )
+                gen_resp = await llm_failover._generate_content(chat_req, task_type="chat")
+                self.assertEqual(gen_resp.text, "fallback-ok")
+                self.assertEqual(gen_resp.provider, "openai_compat")
+                chat_circuit = failover_router.get_circuit_state("gemini", ProviderCapability.CHAT)
+                self.assertEqual(chat_circuit.consecutive_failures, 1)
+
+                emb_resp = await llm_failover._embed_content(["hello"], output_dim=4)
+                self.assertEqual(emb_resp.provider, "openai_compat")
+                self.assertEqual(emb_resp.vectors, ((0.25, 0.25, 0.25, 0.25),))
+                emb_circuit = failover_router.get_circuit_state(
+                    "gemini", ProviderCapability.EMBEDDING
+                )
+                self.assertEqual(emb_circuit.consecutive_failures, 1)
+                await llm_failover.aclose()
+
+                # 2) 无备用通道全失败：路由器记录失败打开熔断，且 TokenBudget 预占完整释放
+                store_fail = MemoryStore(root / "memory_fail.db")
+                try:
+                    gemini_solo = GeminiProvider(
+                        settings,
+                        client_getter=lambda: SimpleNamespace(
+                            aio=SimpleNamespace(models=_HangingGeminiModels())
+                        ),
+                    )
+                    solo_router = ProviderRouter(
+                        primary=gemini_solo,
+                        fallback=None,
+                        failure_threshold=1,
+                        cooldown_seconds=60.0,
+                    )
+                    llm_solo = GeminiLLM(
+                        settings,
+                        budget_store=store_fail.token_budget,
+                        router=solo_router,
+                    )
+                    self.assertGreater(
+                        llm_solo._resolve_outer_route_timeout(60.0),
+                        60.0,
+                    )
+                    with self.assertRaises(RoutedProviderError) as solo_gen_err:
+                        await llm_solo._generate_content(chat_req, task_type="chat")
+                    self.assertEqual(solo_gen_err.exception.category, "timeout")
+                    solo_chat_snap = solo_router.get_circuit_state(
+                        "gemini", ProviderCapability.CHAT
+                    )
+                    self.assertEqual(solo_chat_snap.consecutive_failures, 1)
+                    self.assertEqual(solo_chat_snap.state, CircuitState.OPEN)
+                    assert llm_solo.last_budget_decision is not None
+                    budget_after_gen = store_fail.token_budget.get_daily_usage(
+                        llm_solo.last_budget_decision.local_date
+                    )
+                    self.assertIsNotNone(budget_after_gen)
+                    assert budget_after_gen is not None
+                    self.assertEqual(budget_after_gen.reserved_tokens, 0)
+                    self.assertEqual(budget_after_gen.used_tokens, 0)
+
+                    with self.assertRaises(RoutedProviderError) as solo_emb_err:
+                        await llm_solo._embed_content(["hello"], output_dim=4)
+                    self.assertEqual(solo_emb_err.exception.category, "timeout")
+                    solo_emb_snap = solo_router.get_circuit_state(
+                        "gemini", ProviderCapability.EMBEDDING
+                    )
+                    self.assertEqual(solo_emb_snap.consecutive_failures, 1)
+                    self.assertEqual(solo_emb_snap.state, CircuitState.OPEN)
+                    budget_after_emb = store_fail.token_budget.get_daily_usage(
+                        llm_solo.last_budget_decision.local_date
+                    )
+                    self.assertIsNotNone(budget_after_emb)
+                    assert budget_after_emb is not None
+                    self.assertEqual(budget_after_emb.reserved_tokens, 0)
+                    self.assertEqual(budget_after_emb.used_tokens, 0)
+                    await llm_solo.aclose()
+                finally:
+                    store_fail.close()
+            finally:
+                store.close()
 
 
 class TestGeminiLLMOpenAICompatFacade(unittest.IsolatedAsyncioTestCase):

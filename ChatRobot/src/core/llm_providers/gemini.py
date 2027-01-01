@@ -6,8 +6,10 @@ Google SDK 对象只在本模块内出现。中性 `generate()` / `embed()` 完�
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -32,6 +34,44 @@ from core.llm_providers.schema import parse_and_validate_json, strip_json_fence
 
 _BLOCKED_FINISH_REASONS: frozenset[str] = frozenset(
     {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"}
+)
+_DEFAULT_CHAT_TIMEOUT_SECONDS: float = 60.0
+_DEFAULT_BG_TIMEOUT_SECONDS: float = 90.0
+_TRANSPORT_EXCEPTION_TYPES: tuple[tuple[str, str], ...] = (
+    ("httpx", "TransportError"),
+    ("httpx", "NetworkError"),
+    ("httpx", "ProtocolError"),
+    ("httpx", "ProxyError"),
+    ("httpcore", "NetworkError"),
+    ("httpcore", "ProtocolError"),
+    ("httpcore", "ProxyError"),
+    ("httpcore", "ConnectError"),
+    ("httpcore", "ReadError"),
+    ("httpcore", "WriteError"),
+    ("aiohttp", "ClientConnectionError"),
+    ("aiohttp", "ServerDisconnectedError"),
+    ("aiohttp", "ClientPayloadError"),
+    ("ssl", "SSLError"),
+)
+_NETWORK_ERROR_MARKERS: tuple[str, ...] = (
+    "CONNECTERROR",
+    "PROXYERROR",
+    "REMOTEPROTOCOLERROR",
+    "LOCALPROTOCOLERROR",
+    "PROTOCOLERROR",
+    "READERROR",
+    "WRITEERROR",
+    "CLOSEERROR",
+    "NETWORKERROR",
+    "NETWORK",
+    "DNS",
+    "SSL",
+    "EOF OCCURRED",
+    "CONNECTION RESET",
+    "CONNECTION ABORTED",
+    "CONNECTION REFUSED",
+    "SERVER DISCONNECTED",
+    "DISCONNECTED",
 )
 
 
@@ -139,6 +179,32 @@ class GeminiProvider:
             return self._client
         return self.get_default_client()
 
+    def _resolve_timeout_seconds(
+        self,
+        *,
+        slot: ModelSlot | str,
+        capability: ProviderCapability,
+    ) -> float:
+        """按槽位与能力解析请求级超时：对话默认 60.0s，后台/摘要/反思/识图/向量默认 90.0s。"""
+        normalized_slot = normalize_model_slot(slot)
+        is_chat = normalized_slot is ModelSlot.CHAT and capability not in {
+            ProviderCapability.BACKGROUND_STRUCTURED,
+            ProviderCapability.VISION,
+            ProviderCapability.EMBEDDING,
+        }
+        attr_name = "llm_chat_timeout_seconds" if is_chat else "llm_bg_timeout_seconds"
+        default_val = _DEFAULT_CHAT_TIMEOUT_SECONDS if is_chat else _DEFAULT_BG_TIMEOUT_SECONDS
+        raw = getattr(self.settings, attr_name, None)
+        if raw is None or isinstance(raw, bool):
+            return default_val
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            return default_val
+        if not math.isfinite(parsed) or parsed <= 0.0:
+            return default_val
+        return parsed
+
     async def generate(self, request: LLMRequest) -> LLMResponse:
         capability = request.effective_capability()
         resolved_model = self.resolve_model(request.model_slot, explicit_model=request.model)
@@ -175,11 +241,18 @@ class GeminiProvider:
         if tools:
             config_kwargs["tools"] = tools
 
+        timeout_seconds = self._resolve_timeout_seconds(
+            slot=request.model_slot,
+            capability=capability,
+        )
         try:
-            response = await self.get_client().aio.models.generate_content(
-                model=resolved_model,
-                contents=contents,
-                config=types.GenerateContentConfig(**config_kwargs),
+            response = await asyncio.wait_for(
+                self.get_client().aio.models.generate_content(
+                    model=resolved_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                ),
+                timeout=timeout_seconds,
             )
         except Exception as exc:
             raise _classify_gemini_error(
@@ -208,14 +281,21 @@ class GeminiProvider:
     ) -> EmbeddingResponse:
         capability = ProviderCapability.EMBEDDING
         resolved_model = self.resolve_model(model_slot, explicit_model=model)
+        timeout_seconds = self._resolve_timeout_seconds(
+            slot=model_slot,
+            capability=capability,
+        )
         try:
-            response = await self.get_client().aio.models.embed_content(
-                model=resolved_model,
-                contents=list(texts),
-                config=types.EmbedContentConfig(
-                    task_type=task_type,
-                    output_dimensionality=output_dim,
+            response = await asyncio.wait_for(
+                self.get_client().aio.models.embed_content(
+                    model=resolved_model,
+                    contents=list(texts),
+                    config=types.EmbedContentConfig(
+                        task_type=task_type,
+                        output_dimensionality=output_dim,
+                    ),
                 ),
+                timeout=timeout_seconds,
             )
         except Exception as exc:
             raise _classify_gemini_error(
@@ -566,13 +646,30 @@ def _classify_gemini_error(
             provider=provider,
             model=model,
         )
+    if _is_transport_exception(exc) or any(token in marker for token in _NETWORK_ERROR_MARKERS):
+        return ProviderError(
+            "network_error",
+            "Gemini 网络连接失败",
+            capability=capability,
+            provider=provider,
+            model=model,
+        )
     return ProviderError(
-        "network_error",
-        "Gemini 调用发生传输异常",
+        "unknown_error",
+        "Gemini 调用发生未分类异常",
         capability=capability,
         provider=provider,
         model=model,
     )
+
+
+def _is_transport_exception(exc: BaseException) -> bool:
+    """判定异常类是否属于明确的底层传输/网络异常类型。"""
+    for cls in type(exc).__mro__:
+        mod = (getattr(cls, "__module__", "") or "").split(".", 1)[0].lower()
+        if (mod, cls.__name__) in _TRANSPORT_EXCEPTION_TYPES:
+            return True
+    return False
 
 
 def _extract_status_code(exc: BaseException) -> int | None:

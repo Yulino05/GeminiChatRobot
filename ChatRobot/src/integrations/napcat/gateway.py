@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
@@ -31,7 +32,7 @@ _PING_INTERVAL_SECONDS = 20
 _PING_TIMEOUT_SECONDS = 20
 _MAX_SIZE_BYTES = 16 * 1024 * 1024
 _RECONNECT_INITIAL_BACKOFF_SECONDS = 2.0
-_RECONNECT_MAX_BACKOFF_SECONDS = 30.0
+_RECONNECT_MAX_BACKOFF_SECONDS = 15.0
 
 
 class NapCatTransport:
@@ -124,9 +125,17 @@ class NapCatQQGateway:
         transport: NapCatTransport,
         *,
         client: OneBotClient | None = None,
+        reconnect_max_backoff_seconds: float = _RECONNECT_MAX_BACKOFF_SECONDS,
     ) -> None:
         self._transport = transport
         self._client = client or OneBotClient(transport)
+        raw_max_backoff = float(reconnect_max_backoff_seconds)
+        if not math.isfinite(raw_max_backoff):
+            raw_max_backoff = _RECONNECT_MAX_BACKOFF_SECONDS
+        self._reconnect_max_backoff_seconds = max(
+            _RECONNECT_INITIAL_BACKOFF_SECONDS,
+            raw_max_backoff,
+        )
         self._stopped = False
         self._closed = False
         self._connected_event = asyncio.Event()
@@ -135,6 +144,10 @@ class NapCatQQGateway:
     @property
     def is_stopped(self) -> bool:
         return self._stopped
+
+    @property
+    def reconnect_max_backoff_seconds(self) -> float:
+        return self._reconnect_max_backoff_seconds
 
     async def wait_until_connected(self, timeout: float = 15.0) -> bool:
         if self._connected_event.is_set():
@@ -163,6 +176,7 @@ class NapCatQQGateway:
         backoff = _RECONNECT_INITIAL_BACKOFF_SECONDS
         try:
             while not stop_event.is_set() and not self._internal_stop_event.is_set():
+                end_reason: str | None = None
                 try:
                     await self._transport.connect()
                     self._connected_event.set()
@@ -174,19 +188,27 @@ class NapCatQQGateway:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.warning(
-                        "NapCat connection ended: %s, retrying in %.0f seconds",
-                        type(exc).__name__,
-                        backoff,
-                    )
+                    end_reason = type(exc).__name__
                 finally:
                     self._connected_event.clear()
                     await self._transport.close()
                 if stop_event.is_set() or self._internal_stop_event.is_set():
                     break
-                if await self._wait_for_stop(stop_event, backoff):
+                retry_delay = backoff
+                if end_reason is not None:
+                    logger.warning(
+                        "NapCat connection ended: %s, retrying in %g seconds",
+                        end_reason,
+                        retry_delay,
+                    )
+                else:
+                    logger.info(
+                        "NapCat event stream ended, retrying in %g seconds",
+                        retry_delay,
+                    )
+                if await self._wait_for_stop(stop_event, retry_delay):
                     break
-                backoff = min(backoff * 2, _RECONNECT_MAX_BACKOFF_SECONDS)
+                backoff = min(backoff * 2, self._reconnect_max_backoff_seconds)
         finally:
             self._connected_event.clear()
 

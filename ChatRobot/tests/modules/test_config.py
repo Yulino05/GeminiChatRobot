@@ -745,6 +745,92 @@ class TestConfigHotReload(unittest.TestCase):
             cfg_clamped = Settings(env_path=env_rel, local_onnx_threads=16)
             self.assertEqual(cfg_clamped.local_onnx_threads, 2)
 
+    def test_timeout_and_napcat_backoff_config_defaults_clamping_and_hot_reload(self) -> None:
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("LLM_CHAT_TIMEOUT_SECONDS=60.0", example)
+        self.assertIn("LLM_BG_TIMEOUT_SECONDS=90.0", example)
+        self.assertIn("NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS=15.0", example)
+
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("", encoding="utf-8")
+            cfg = Settings(env_path=env_path)
+
+            # 1) 默认值与领域快照
+            self.assertAlmostEqual(cfg.llm_chat_timeout_seconds, 60.0)
+            self.assertAlmostEqual(cfg.llm_bg_timeout_seconds, 90.0)
+            self.assertAlmostEqual(cfg.napcat_reconnect_max_backoff_seconds, 15.0)
+            self.assertAlmostEqual(cfg.llm_config.chat_timeout_seconds, 60.0)
+            self.assertAlmostEqual(cfg.llm_config.bg_timeout_seconds, 90.0)
+            self.assertAlmostEqual(cfg.platform_config.napcat_reconnect_max_backoff_seconds, 15.0)
+
+            # 2) 热重载与上界越界钳制；NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS 仅重启生效
+            env_path.write_text(
+                "LLM_CHAT_TIMEOUT_SECONDS=999.0\n"
+                "LLM_BG_TIMEOUT_SECONDS=999.0\n"
+                "NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS=45.0\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertAlmostEqual(cfg.llm_chat_timeout_seconds, 300.0)
+            self.assertAlmostEqual(cfg.llm_bg_timeout_seconds, 600.0)
+            self.assertAlmostEqual(cfg.napcat_reconnect_max_backoff_seconds, 15.0)
+
+            # 3) 热重载下界越界钳制
+            env_path.write_text(
+                "LLM_CHAT_TIMEOUT_SECONDS=1.0\nLLM_BG_TIMEOUT_SECONDS=2.0\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertAlmostEqual(cfg.llm_chat_timeout_seconds, 10.0)
+            self.assertAlmostEqual(cfg.llm_bg_timeout_seconds, 15.0)
+
+            # 4) 合法热重载值 + 非法值/NaN/Inf 回退上一次有效值
+            env_path.write_text(
+                "LLM_CHAT_TIMEOUT_SECONDS=45.5\nLLM_BG_TIMEOUT_SECONDS=120.5\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertAlmostEqual(cfg.llm_chat_timeout_seconds, 45.5)
+            self.assertAlmostEqual(cfg.llm_bg_timeout_seconds, 120.5)
+
+            env_path.write_text(
+                "LLM_CHAT_TIMEOUT_SECONDS=nan\nLLM_BG_TIMEOUT_SECONDS=not_a_float\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertAlmostEqual(cfg.llm_chat_timeout_seconds, 45.5)
+            self.assertAlmostEqual(cfg.llm_bg_timeout_seconds, 120.5)
+
+            # 5) 启动期加载 NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS 及其上下界钳制
+            env_low = Path(td) / ".env_low"
+            env_low.write_text("NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS=0.5\n", encoding="utf-8")
+            self.assertAlmostEqual(
+                Settings(env_path=env_low).napcat_reconnect_max_backoff_seconds, 2.0
+            )
+
+            env_high = Path(td) / ".env_high"
+            env_high.write_text("NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS=180.0\n", encoding="utf-8")
+            self.assertAlmostEqual(
+                Settings(env_path=env_high).napcat_reconnect_max_backoff_seconds, 60.0
+            )
+
+            env_valid = Path(td) / ".env_valid"
+            env_valid.write_text("NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS=25.0\n", encoding="utf-8")
+            cfg_valid = Settings(env_path=env_valid)
+            self.assertAlmostEqual(cfg_valid.napcat_reconnect_max_backoff_seconds, 25.0)
+            self.assertAlmostEqual(
+                cfg_valid.platform_config.napcat_reconnect_max_backoff_seconds, 25.0
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
