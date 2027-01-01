@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库 `memory.db` 严格维持 **`schema_version = 9`**，v0.7.4 与 v0.7.4.1 均零主库 DDL 迁移），无需手动导入 `.sql` 文件。
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库 `memory.db` 最新架构版本为 **`schema_version = 10`**，v0.7.5 仅向 `global_state` 幂等新增窄字段 `affect_flavors_json`），无需手动导入 `.sql` 文件。
 >
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
@@ -35,7 +35,7 @@ python tools/reseal_persona.py
 ## 三、主记忆库：`instances/<instance_id>/memory.db`
 
 建表与迁移源码位置：
-- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 9`，`database.py` 仅管理连接与锁，不再承载 DDL）。
+- 全量建表与有序增量迁移执行器：`ChatRobot/src/core/memory/migrations.py`（当前 `LATEST_SCHEMA_VERSION = 10`，`database.py` 仅管理连接与锁，不再承载 DDL）。
 - **迁移与恢复机制（v0.6.1 起）**：按版本号严格递增逐步骤在独立 `BEGIN IMMEDIATE` 事务内执行，失败仅回滚当前步骤；已有库（`version >= 5`）存在待升级步骤时自动先通过 `sqlite3.Connection.backup()` 备份至同目录 `backups/`（最多保留最近 3 份）；数据库版本低于 v5 或高于当前代码版本时均拒绝启动，防止静默损坏。
 
 ### 1. 基础对话与记忆表（v2，v5 起 `messages.message_id` 为 `TEXT`）
@@ -51,12 +51,12 @@ python tools/reseal_persona.py
 | `session_memes` | 按会话隔离的 `/学梗` 专属热梗词典 | `(session_id, keyword)` |
 | `owner_memories` | 主人全局深层记忆胶囊（支持私密隔离与纪念日 `MM-DD`） | `id` 自增；索引 `(owner_id, share_in_group, updated_at DESC)` |
 
-### 2. MUAI 生命体与跨平台资产表（v3、v4、v5、v6、v7、v8 & v9）
+### 2. MUAI 生命体与跨平台资产表（v3、v4、v5、v6、v7、v8、v9 & v10）
 
 | 表名 | 用途 | 主键 / 索引 |
 | :--- | :--- | :--- |
-| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 9`） | `version` |
-| `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** + **v7 双尺度情绪与迟滞 3 字段**（`mood_fast`、`mood_slow`、`activity_mode_since`；v6→v7 迁移无损回填 `mood_slow = mood, mood_fast = 0.0`） | `id CHECK (id = 1)` |
+| `schema_version` | 幂等迁移版本记录表（当前最新 `version = 10`） | `version` |
+| `global_state` | 全局单一状态机槽位（严格约束 `id = 1`）：情绪/精力/社交电量/作息模式/夜间反思校准 + **v4 饱食度 4 字段** + **v7 双尺度情绪与迟滞 3 字段**（`mood_fast`、`mood_slow`、`activity_mode_since`；v6→v7 迁移无损回填 `mood_slow = mood, mood_fast = 0.0`）+ **v10 8 维拟真情绪味道窄字段**（`affect_flavors_json TEXT NOT NULL DEFAULT '{}'`，仅限主人私聊消费，窄字段原子 `UPDATE` 绝不覆写其他水位列或 `updated_at`，`offline_gap_detected` 为运行期只读事实严禁落盘） | `id CHECK (id = 1)` |
 | `self_timeline` | 脱敏后的第一人称近期经历（`daily_diary`、`watched_video`、`fed_snack`、`drift_note` 等） | `id` 自增；索引 `(timestamp DESC, id DESC)`、`(event_type, timestamp DESC)` |
 | `interests` | 可培养兴趣与反回音室来源记录（含 7 天衰减与唤醒词导出） | `topic`；索引 `(score DESC, updated_at DESC)` |
 | `media_cache` | 跨平台共享媒体 JSON 缓存（B 站视频客观摘要键固定为 `video:bili:<bvid>`，视频学习去重键为 `learned_video:<ref>`） | `cache_key` |
@@ -75,7 +75,7 @@ python tools/reseal_persona.py
 ### 3. 核心表完整 DDL 参考
 
 ```sql
--- 全局单一状态机（含 schema_version=4 饱食度字段与 schema_version=7 双尺度情绪/迟滞字段）
+-- 全局单一状态机（含 v4 饱食度、v7 双尺度情绪/迟滞 与 v10 8 维情绪味道窄字段）
 CREATE TABLE IF NOT EXISTS global_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     mood REAL NOT NULL DEFAULT 60.0,
@@ -98,8 +98,17 @@ CREATE TABLE IF NOT EXISTS global_state (
     satiety_updated_at INTEGER NOT NULL DEFAULT 0,
     mood_fast REAL NOT NULL DEFAULT 0.0,
     mood_slow REAL NOT NULL DEFAULT 60.0,
-    activity_mode_since INTEGER NOT NULL DEFAULT 0
+    activity_mode_since INTEGER NOT NULL DEFAULT 0,
+    affect_flavors_json TEXT NOT NULL DEFAULT '{}'
 );
+```
+
+> **v10 `global_state.affect_flavors_json` 窄字段持久化与只读契约**：
+> - **幂等增列与回滚**：`v10_affect_flavors_column` 仅在 `PRAGMA table_info(global_state)` 不含 `affect_flavors_json` 时执行 `ALTER TABLE global_state ADD COLUMN affect_flavors_json TEXT NOT NULL DEFAULT '{}'`，升级前经 `sqlite3.Connection.backup()` 自动备份至 `backups/`；不提供降级 DDL，回滚统一通过 `restore_database_backup()` 恢复升级前 v9 快照。
+> - **窄字段原子更新红线**：`StateEngine.save_affect_flavors_json()` / `save_affect_flavors()` 仅执行 `UPDATE global_state SET affect_flavors_json = ? WHERE id = 1`（UTF-8 上限 `8192` 字节，超限或非法 JSON 拒绝落盘），**严禁覆写 `mood`/`mood_fast`/`mood_slow`/`energy`/`social_battery`/`satiety`/`updated_at` 等其他水位列**；常规 `StateEngine.save_state()` 亦严禁覆写 `affect_flavors_json`。读取遇损坏 JSON 时静默降级为空 `FlavorStateSnapshot()`。
+> - **`offline_gap_detected` 严禁落盘契约**：停机/OS 休眠离线空白判定结果 `offline_gap_detected` 由 `LifecycleRuntimeState` 在运行期实时注入并只读透传至 `AffectReadonlySummary`（供本版看板与 v0.7.6 预期引擎 EMA 剔除离线空白样本），**绝不序列化或持久化写入 `affect_flavors_json`**。
+
+```sql
 
 -- 脱敏自我时间线
 CREATE TABLE IF NOT EXISTS self_timeline (
@@ -194,7 +203,7 @@ CREATE TABLE IF NOT EXISTS scheduler_runtime_state (
 
 ## 四、本地 RAG 向量库：`runtime/knowledge.db`
 
-建表源码位置：`ChatRobot/src/core/knowledge/store.py`（自动按 `ChatRobot/knowledge/` 下 `.md` / `.txt` / `.pdf` 文档增量计算 SHA-256 与向量；独立于主记忆库 `memory.db`，主库维持 `schema_version = 9` 不变）。
+建表源码位置：`ChatRobot/src/core/knowledge/store.py`（自动按 `ChatRobot/knowledge/` 下 `.md` / `.txt` / `.pdf` 文档增量计算 SHA-256 与向量；独立于主记忆库 `memory.db`，不改写主库 `schema_version = 10`）。
 
 - **向量提供方优先级（v0.7.4）**：本地 Embedding 槽位（当前使用 `bge-base-zh-v1.5-int8`，768 维；亦支持 512 维等任意合法维度）启用且校验可用时优先 0-Token 本地向量化；不可用时自动回退云端 `llm.embed_texts`（默认 768 维）或纯离线关键词检索。
 - **`kb_index_meta` 与 staging 原子切换（v0.7.4）**：幂等新增 `kb_index_meta` 表记录 `embedding_signature`（如 `local:bge-base-zh-v1.5-int8:768` / `cloud:<model>:768` / `lexical:none:0`）与 `index_state`（`ready` / `rebuilding`）。当检测到签名/维度变更或上次重建遗留 `rebuilding` 时，`sync_index()` 先将全量切片与新维度向量写入临时表 `kb_files_staging` / `kb_chunks_staging`，全部完成后在**单个 SQLite 事务内原子替换**正式表并写入新签名与 `ready`；若中途失败或中断则丢弃 staging 表并完整保留既有可读索引，杜绝混合维度与空表窗口。

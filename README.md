@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B(%3F%3A%5C.%5B0-9%5D%2B)%3F)&replace=%241&label=version&color=blue)](./docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./ChatRobot/pyproject.toml)
 
-本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）+ `core/cognition/` 四段单向认知插槽**架构，以 **MUAI 生命实例（schema v9）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、单向隐私膜（`PrivacyMembrane`）叠加双道公域表达硬门禁保障公域零泄露、可选轻量本地 ONNX 感知两件套（通用槽位 `embedding` + `ocr`，当前使用 `bge-base-zh-v1.5-int8` 768 维 + `rapidocr-ppocrv6-small-onnx`，独立可选依赖组 `.[local-perception]`，默认关闭零依赖）、适配器窄接口（`core/protocol.py` `AdapterHostPort`）与组合根装配（`core/wiring.py`）、8 能力模型无关 `ProviderRouter`（显式 `LLM_FALLBACK_PROVIDER` 故障切换 + 单 claim 独立本地 Token 预算门禁 + 双尝试账本）、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检（18 项检查），以及独立进程托管的 Local Alpha 本地常驻与本机控制面板。
+本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）+ `core/cognition/` 四段单向认知插槽**架构，以 **MUAI 生命实例（schema v10）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、仅限主人私聊的 8 维正负双极拟真人类情绪味道层（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/停机休眠离线空白防误触）、单向隐私膜（`PrivacyMembrane`）叠加双道公域表达硬门禁（Gate 1 / Gate 2）保障公域零泄露、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 副作用门禁、双层单向合规 SSRF/防 DNS Rebinding IP 钉死防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、挂载 `ExpressionPlan` 的场景自适应 `thinking_level`、0-Token 规则触发自动联网搜索与 4 项离线回归指标、主人私聊 5 段文本 `/看板`、可选轻量本地 ONNX 感知两件套（通用槽位 `embedding` + `ocr`，当前使用 `bge-base-zh-v1.5-int8` 768 维 + `rapidocr-ppocrv6-small-onnx`，独立可选依赖组 `.[local-perception]`，默认关闭零依赖）、适配器窄接口（`core/protocol.py` `AdapterHostPort`）与组合根装配（`core/wiring.py`）、8 能力模型无关 `ProviderRouter`（显式 `LLM_FALLBACK_PROVIDER` 故障切换 + 单 claim 独立本地 Token 预算门禁 + 双尝试账本）、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检（18 项检查），以及独立进程托管的 Local Alpha 本地常驻与本机控制面板。
 
 ## 仓库目录结构
 
@@ -19,7 +19,7 @@ GeminiChatRobot/
 │   ├── ARCHITECTURE_AND_FEATURES.md # 当前模块、主线程关系与功能全景（唯一现状视图）
 │   ├── ROADMAP.md                   # 未来版本排期与 schema 归属（唯一真相源）
 │   ├── UPDATELOG.md                 # 版本更新日志（动态版本号来源，机器人热读取）
-│   ├── DATABASE_SCHEMA.md           # SQLite schema v9 表结构与自动增量迁移说明
+│   ├── DATABASE_SCHEMA.md           # SQLite schema v10 表结构与自动增量迁移说明
 │   ├── AGENTS_PLAN_STANDARD.md      # 版本计划书撰写、命名与编审标准
 │   ├── updatePlans/                 # 待施工主线计划书与独立支线设计
 │   ├── archive/                     # 已完成版本归档施工书（v0.4.0 → v0.7.4.1，一版本一文件）
@@ -41,8 +41,8 @@ GeminiChatRobot/
 > 首次部署完整图文步骤与常见问题速查，请参阅 **[docs/guides/FIRST_TIME_DEPLOY.md](./docs/guides/FIRST_TIME_DEPLOY.md)**。
 
 1. **首次使用（配置 `.env` + 封存实例 + 只读自检）**
-   - 在 `ChatRobot/` 中复制 `.env.example` 为 `.env`（填写 `GEMINI_API_KEY`、白名单群号、`OWNER_QQ` 等；独立本地 Token 预算 4 项配置 `TOKEN_BUDGET_*` 默认已开箱生效且支持热重载）；
-   - 首次克隆仓库或修改 `personas/mumu/persona.md` 后，运行内置无损封存脚本生成/刷新只读 `instances/mumu_main/id_snapshot.md`（绝不触碰 `memory.db`，首次启动会自动完成 schema v9 建库，详见 [docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)）：
+   - 在 `ChatRobot/` 中复制 `.env.example` 为 `.env`（填写 `GEMINI_API_KEY`、白名单群号、`OWNER_QQ` 等；独立本地 Token 预算 4 项配置 `TOKEN_BUDGET_*` 与 v0.7.5 新增的 11 项情绪/自适应思考/自动联网搜索/SSRF 与工具治理热重载键均在 `.env.example` 提供保守默认值）；
+   - 首次克隆仓库或修改 `personas/mumu/persona.md` 后，运行内置无损封存脚本生成/刷新只读 `instances/mumu_main/id_snapshot.md`（绝不触碰 `memory.db`，首次启动会自动完成 schema v10 建库或从 v9 备份后自动迁移，详见 [docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)）：
      ```bash
      cd ChatRobot
      python tools/reseal_persona.py
