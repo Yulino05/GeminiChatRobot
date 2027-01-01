@@ -393,6 +393,7 @@ async def main(*, control_stdio: bool = False) -> None:
         settings,
         brain,
         version_label_getter=brain.changelog.get_current_version_label,
+        on_connection_change=brain.on_platform_connection_change,
     )
     napcat_adapter = cast(_QQStartupAdapter, qq_adapter)
     adapters: list[ChannelAdapter] = [

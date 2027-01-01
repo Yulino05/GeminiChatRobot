@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import io
@@ -32,6 +33,7 @@ from core.cognition import (
 )
 from core.config import Settings
 from core.content_assets import StickerOcrEntry
+from core.lifecycle_wake import SleepDetectionSource, SleepEpisode, SleepEpisodeCause
 from core.llm import ChatReplyResult
 from core.media import PreparedImage
 from core.memory import StoredMessage
@@ -45,6 +47,8 @@ from core.perception import (
 from core.protocol import (
     AdapterCapabilities,
     IncomingMessage,
+    SendOutcome,
+    SendStatus,
     SessionScope,
     derive_channel_profile,
 )
@@ -1966,6 +1970,314 @@ class TestReplyPipelineLocalPerceptionWiring(unittest.IsolatedAsyncioTestCase):
             await brain.shutdown()
             self.assertTrue(brain.local_perception.runtime.closed)
             brain = None
+        finally:
+            if brain is not None:
+                await brain.shutdown()
+            clear_readonly_tree(root)
+            shutil.rmtree(td, ignore_errors=True)
+
+    async def test_structured_failure_exit_bypasses_memory_cooldown_and_reply_count(self) -> None:
+        td = tempfile.mkdtemp(prefix="muai_phase2b_fail_exit_")
+        root = Path(td)
+        brain: BotBrain | None = None
+        try:
+            brain = self._create_brain(root)
+            pipeline = brain._reply_pipeline
+            adapter = StubChannelAdapter()
+            brain.register_adapter(adapter)
+
+            # 预置一次性苏醒体感，验证失败出口绝不核销 wake_hint
+            ep = SleepEpisode(
+                start_ts=1_750_000_000,
+                end_ts=1_750_025_200,
+                cause=SleepEpisodeCause.SHUTDOWN,
+                offline_gap_detected=True,
+                detection_source=SleepDetectionSource.STARTUP_HEARTBEAT,
+            )
+            brain.runtime_ctx.lifecycle.advance_wake_generation(episode=ep)
+
+            async def _failed_llm(**kwargs: Any) -> ChatReplyResult:
+                del kwargs
+                return ChatReplyResult(
+                    text="",
+                    failed=True,
+                    error_fallback_text="脑子刚卡了一下，稍等我一下下~",
+                )
+
+            setattr(brain.llm, "chat_reply_with_tools", _failed_llm)  # noqa: B010
+
+            # 1) 直呼/私聊 LLM 失败 -> 纯瞬态发 1 条兜底文案，物理绕过 assistant 记忆、计数、冷却与 wake_hint 核销
+            now_ts = int(time.time())
+            dm_msg = IncomingMessage(
+                platform="qq",
+                session_id="qq:dm:10001",
+                target_id="10001",
+                user_id="qq:user:10001",
+                self_id="qq:user:999999",
+                message_id="dm-fail-1",
+                nickname="主人",
+                text="早安",
+                display_content="早安",
+                is_private=True,
+                created_at=now_ts,
+            )
+            row_id = brain.memory.save_message(
+                session_id=dm_msg.session_id,
+                message_id=dm_msg.message_id,
+                user_id=dm_msg.user_id,
+                nickname=dm_msg.nickname,
+                role="user",
+                content=dm_msg.display_content,
+                created_at=now_ts,
+            )
+            pending = pipeline.make_pending_item(
+                adapter, dm_msg, dm_msg.display_content, row_id, is_direct=True
+            )
+            reply_count_before = brain.runtime_ctx.reply_count
+            await pipeline.flush_burst(dm_msg.session_id, [pending])
+
+            self.assertEqual(len(adapter.sent_messages), 1)
+            self.assertEqual(adapter.sent_messages[0][1], "脑子刚卡了一下，稍等我一下下~")
+            assistant_msgs = [
+                m
+                for m in brain.memory.get_recent_messages(dm_msg.session_id, limit=10)
+                if m.role == "assistant"
+            ]
+            self.assertEqual(assistant_msgs, [])
+            self.assertEqual(brain.runtime_ctx.reply_count, reply_count_before)
+            self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+
+            # 2) 随机插话（非直呼非私聊）LLM 失败 -> 静默不发兜底
+            adapter.sent_messages.clear()
+            grp_msg = IncomingMessage(
+                platform="qq",
+                session_id="qq:group:100001",
+                target_id="100001",
+                user_id="qq:user:20001",
+                self_id="qq:user:999999",
+                message_id="grp-fail-1",
+                nickname="群友",
+                text="随便聊聊",
+                display_content="随便聊聊",
+                is_private=False,
+                created_at=now_ts + 1,
+            )
+            grp_row = brain.memory.save_message(
+                session_id=grp_msg.session_id,
+                message_id=grp_msg.message_id,
+                user_id=grp_msg.user_id,
+                nickname=grp_msg.nickname,
+                role="user",
+                content=grp_msg.display_content,
+                created_at=now_ts + 1,
+            )
+            grp_pending = pipeline.make_pending_item(
+                adapter, grp_msg, grp_msg.display_content, grp_row, is_direct=False
+            )
+            await pipeline.flush_burst(grp_msg.session_id, [grp_pending])
+            self.assertEqual(adapter.sent_messages, [])
+        finally:
+            if brain is not None:
+                await brain.shutdown()
+            clear_readonly_tree(root)
+            shutil.rmtree(td, ignore_errors=True)
+
+    async def test_three_state_send_outcomes_and_one_shot_wake_hint_consumption(self) -> None:
+        class _OutcomeAdapter(StubChannelAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.next_outcome = SendOutcome(status=SendStatus.SENT, message_id="m-1")
+                self.outcome_calls: list[str] = []
+
+            async def send_text_with_outcome(
+                self,
+                *,
+                target_id: str,
+                text: str,
+                is_private: bool,
+                reply_message_id: Any = None,
+            ) -> SendOutcome:
+                del target_id, is_private, reply_message_id
+                self.outcome_calls.append(text)
+                return self.next_outcome
+
+        td = tempfile.mkdtemp(prefix="muai_phase2b_outcomes_")
+        root = Path(td)
+        brain: BotBrain | None = None
+        try:
+            brain = self._create_brain(root)
+            pipeline = brain._reply_pipeline
+            adapter = _OutcomeAdapter()
+            brain.register_adapter(adapter)
+
+            ep = SleepEpisode(
+                start_ts=1_750_000_000,
+                end_ts=1_750_025_200,
+                cause=SleepEpisodeCause.OS_SLEEP,
+                offline_gap_detected=True,
+                detection_source=SleepDetectionSource.CLOCK_DRIFT,
+            )
+            brain.runtime_ctx.lifecycle.advance_wake_generation(episode=ep)
+            seen_tails: list[str] = []
+
+            async def _ok_llm(**kwargs: Any) -> ChatReplyResult:
+                seen_tails.append(str(kwargs.get("dynamic_tail_cue") or ""))
+                return ChatReplyResult(text="早安呀~")
+
+            setattr(brain.llm, "chat_reply_with_tools", _ok_llm)  # noqa: B010
+
+            async def _send_dm(msg_id: str) -> None:
+                now_ts = int(time.time())
+                msg = IncomingMessage(
+                    platform="qq",
+                    session_id="qq:dm:10001",
+                    target_id="10001",
+                    user_id="qq:user:10001",
+                    self_id="qq:user:999999",
+                    message_id=msg_id,
+                    nickname="主人",
+                    text="早",
+                    display_content="早",
+                    is_private=True,
+                    created_at=now_ts,
+                )
+                row_id = brain.memory.save_message(
+                    session_id=msg.session_id,
+                    message_id=msg.message_id,
+                    user_id=msg.user_id,
+                    nickname=msg.nickname,
+                    role="user",
+                    content=msg.display_content,
+                    created_at=now_ts,
+                )
+                pending = pipeline.make_pending_item(
+                    adapter, msg, msg.display_content, row_id, is_direct=True
+                )
+                await pipeline.flush_burst(msg.session_id, [pending])
+
+            # 1) UNCONFIRMED（发送超时）：不写 assistant 历史、记 WARNING、不重发、不核销 wake_hint
+            adapter.next_outcome = SendOutcome(status=SendStatus.UNCONFIRMED, reason="echo_timeout")
+            with self.assertLogs("jiqimao.brain", level="WARNING") as warn_unconf:
+                await _send_dm("dm-unconf")
+            self.assertEqual(len(adapter.outcome_calls), 1)
+            self.assertTrue(any("未确认" in line for line in warn_unconf.output))
+            self.assertEqual(
+                [
+                    m
+                    for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
+                    if m.role == "assistant"
+                ],
+                [],
+            )
+            self.assertIn("刚睡了约 7 小时醒来", seen_tails[-1])
+            self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+
+            # 2) FAILED：不写 assistant 历史、记 WARNING、不核销 wake_hint
+            adapter.next_outcome = SendOutcome(status=SendStatus.FAILED, reason="disconnected")
+            with self.assertLogs("jiqimao.brain", level="WARNING") as warn_fail:
+                await _send_dm("dm-fail")
+            self.assertEqual(len(adapter.outcome_calls), 2)
+            self.assertTrue(any("失败" in line for line in warn_fail.output))
+            self.assertEqual(
+                [
+                    m
+                    for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
+                    if m.role == "assistant"
+                ],
+                [],
+            )
+            self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+
+            # 3) SENT（含无 message_id 场景）：写 assistant 历史且一次性核销 wake_hint
+            adapter.next_outcome = SendOutcome(status=SendStatus.SENT, message_id=None)
+            await _send_dm("dm-sent-1")
+            assistant_after = [
+                m
+                for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
+                if m.role == "assistant"
+            ]
+            self.assertEqual(len(assistant_after), 1)
+            self.assertEqual(assistant_after[0].content, "早安呀~")
+            self.assertEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+
+            # 4) 下一轮不再注入已核销的苏醒体感
+            await _send_dm("dm-sent-2")
+            self.assertNotIn("刚睡了约 7 小时醒来", seen_tails[-1])
+        finally:
+            if brain is not None:
+                await brain.shutdown()
+            clear_readonly_tree(root)
+            shutil.rmtree(td, ignore_errors=True)
+
+    async def test_wake_generation_cancels_in_flight_llm_and_suppresses_stale_alert(self) -> None:
+        td = tempfile.mkdtemp(prefix="muai_phase2b_cancel_")
+        root = Path(td)
+        brain: BotBrain | None = None
+        try:
+            brain = self._create_brain(root)
+            pipeline = brain._reply_pipeline
+            adapter = StubChannelAdapter()
+            brain.register_adapter(adapter)
+
+            entered_llm = asyncio.Event()
+            llm_cancelled = False
+
+            async def _hanging_llm(**kwargs: Any) -> ChatReplyResult:
+                nonlocal llm_cancelled
+                self.assertTrue(callable(kwargs.get("should_notify_error")))
+                entered_llm.set()
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    llm_cancelled = True
+                    raise
+                return ChatReplyResult(text="should never send")
+
+            setattr(brain.llm, "chat_reply_with_tools", _hanging_llm)  # noqa: B010
+
+            now_ts = int(time.time())
+            msg = IncomingMessage(
+                platform="qq",
+                session_id="qq:dm:10001",
+                target_id="10001",
+                user_id="qq:user:10001",
+                self_id="qq:user:999999",
+                message_id="dm-cancel-1",
+                nickname="主人",
+                text="在吗",
+                display_content="在吗",
+                is_private=True,
+                created_at=now_ts,
+            )
+            row_id = brain.memory.save_message(
+                session_id=msg.session_id,
+                message_id=msg.message_id,
+                user_id=msg.user_id,
+                nickname=msg.nickname,
+                role="user",
+                content=msg.display_content,
+                created_at=now_ts,
+            )
+            pending = pipeline.make_pending_item(
+                adapter, msg, msg.display_content, row_id, is_direct=True
+            )
+            burst_task = asyncio.create_task(pipeline.flush_burst(msg.session_id, [pending]))
+            await asyncio.wait_for(entered_llm.wait(), timeout=2.0)
+
+            # 唤醒触发代次递增并取消未外发任务
+            ep = SleepEpisode(
+                start_ts=1_750_000_000,
+                end_ts=1_750_003_600,
+                cause=SleepEpisodeCause.OS_SLEEP,
+                offline_gap_detected=True,
+                detection_source=SleepDetectionSource.CLOCK_DRIFT,
+            )
+            brain.runtime_ctx.lifecycle.advance_wake_generation(episode=ep)
+            await asyncio.wait_for(burst_task, timeout=2.0)
+
+            self.assertTrue(llm_cancelled)
+            self.assertEqual(adapter.sent_messages, [])
+            self.assertEqual(brain.llm.error_reporter.total_errors, 0)
         finally:
             if brain is not None:
                 await brain.shutdown()

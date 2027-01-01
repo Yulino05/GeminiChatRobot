@@ -73,7 +73,7 @@ from core.persona import (
     StateEngine,
 )
 from core.profile_growth import ProfileGrowthService
-from core.protocol import ChannelAdapter, IncomingMessage
+from core.protocol import ChannelAdapter, IncomingMessage, SendOutcome, SendStatus
 from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
 from core.runtime_context import RuntimeContext
 from core.simulation import GlobalAttentionTracker
@@ -296,6 +296,9 @@ class BotBrain:
             bili_comment_callback=self._maybe_comment_on_bili_browse,
         )
         self._trigger_policy = TriggerPolicy(self, runtime_ctx=self.runtime_ctx)
+        self._wake_probe_stop_event: asyncio.Event | None = None
+        self._wake_probe_task: asyncio.Task[Any] | None = None
+        self._lifecycle_bootstrapped: bool = False
 
         self.llm.error_reporter.set_notify_callback(self._notify_owners_on_llm_error)
 
@@ -453,6 +456,10 @@ class BotBrain:
         ).strip().lower() or DEFAULT_IM_PLATFORM
         self.runtime_ctx.adapters[plat] = adapter
 
+    def on_platform_connection_change(self, platform: str, connected: bool) -> None:
+        """接收组合根注入的外设连接状态变更回调，更新核心 2 态就绪门控。"""
+        self.runtime_ctx.lifecycle.on_platform_connection_change(platform, connected)
+
     async def notify_owners_text(self, text: str) -> bool:
         """通过已注册的 QQ（或对应平台）外设向所有主人发送纯文本私聊告警/通知。"""
         if not self.cfg.owner_users or not (text or "").strip():
@@ -546,6 +553,70 @@ class BotBrain:
             at_user_ids=at_user_ids,
         )
         return self._remember_bot_sent_id(msg_id)
+
+    async def _send_via_adapter_text_with_outcome(
+        self,
+        adapter: ChannelAdapter,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: ExternalMessageIdInput = None,
+    ) -> SendOutcome:
+        with_outcome = getattr(adapter, "send_text_with_outcome", None)
+        if callable(with_outcome):
+            outcome = await with_outcome(
+                target_id=target_id,
+                text=text,
+                is_private=is_private,
+                reply_message_id=reply_message_id,
+            )
+            if isinstance(outcome, SendOutcome):
+                if outcome.status is SendStatus.SENT and outcome.message_id is not None:
+                    self._remember_bot_sent_id(outcome.message_id)
+                return outcome
+        msg_id = await self._send_via_adapter_text(
+            adapter,
+            target_id=target_id,
+            text=text,
+            is_private=is_private,
+            reply_message_id=reply_message_id,
+        )
+        if msg_id is not None:
+            return SendOutcome(status=SendStatus.SENT, message_id=msg_id)
+        return SendOutcome(status=SendStatus.FAILED, reason="send_text_returned_none")
+
+    async def _send_via_adapter_image_with_outcome(
+        self,
+        adapter: ChannelAdapter,
+        *,
+        target_id: str,
+        image_path: Path,
+        is_private: bool,
+        at_user_ids: Sequence[UserId] = (),
+    ) -> SendOutcome:
+        with_outcome = getattr(adapter, "send_image_with_outcome", None)
+        if callable(with_outcome):
+            outcome = await with_outcome(
+                target_id=target_id,
+                image_path=image_path,
+                is_private=is_private,
+                at_user_ids=at_user_ids,
+            )
+            if isinstance(outcome, SendOutcome):
+                if outcome.status is SendStatus.SENT and outcome.message_id is not None:
+                    self._remember_bot_sent_id(outcome.message_id)
+                return outcome
+        msg_id = await self._send_via_adapter_image(
+            adapter,
+            target_id=target_id,
+            image_path=image_path,
+            is_private=is_private,
+            at_user_ids=at_user_ids,
+        )
+        if msg_id is not None:
+            return SendOutcome(status=SendStatus.SENT, message_id=msg_id)
+        return SendOutcome(status=SendStatus.FAILED, reason="send_image_returned_none")
 
     def _roll_available_stickers(self, session_id: SessionId) -> list[str]:
         prob = self.cfg.sticker_reply_probability
@@ -830,10 +901,17 @@ class BotBrain:
         return handled
 
     async def start_background_services(self) -> None:
-        """校验配置、启动技能后台初始化，并挂载后台定时调度循环（学习/自主探索/主动分享各按独立开关运行）。"""
+        """校验配置、执行启动离线追赶、启动 45s 短睡探针与后台定时调度循环。"""
         for warn in self.cfg.validate():
             logger.warning(warn)
+        await self._learning_scheduler.bootstrap_lifecycle_on_startup()
+        self._lifecycle_bootstrapped = True
         self._spawn_task(self.skills.startup_all())
+        if self._wake_probe_task is None or self._wake_probe_task.done():
+            self._wake_probe_stop_event = asyncio.Event()
+            self._wake_probe_task = self._spawn_task(
+                self._learning_scheduler.wake_probe_loop(stop_event=self._wake_probe_stop_event)
+            )
         if (
             self.runtime_ctx.learning_loop_task is None
             or self.runtime_ctx.learning_loop_task.done()
@@ -924,9 +1002,18 @@ class BotBrain:
 
     async def shutdown(self) -> None:
         """优雅释放大脑所有后台任务、HTTP 连接、技能句柄与 SQLite 数据库。"""
+        if self._wake_probe_stop_event is not None:
+            self._wake_probe_stop_event.set()
         await self.debouncer.cancel_all()
         await self.llm.error_reporter.flush_pending_notifications()
         await self._runtime.cancel_background_tasks()
+        self._wake_probe_task = None
+        if self._lifecycle_bootstrapped:
+            self.runtime_ctx.lifecycle.persist_heartbeat(
+                self.runtime_ctx.scheduler_state_repo,
+                now_ts=int(time.time()),
+                force=True,
+            )
         await self.local_perception.aclose()
         await self.llm.aclose()
         await self.http_client.aclose()

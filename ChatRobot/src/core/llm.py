@@ -150,6 +150,8 @@ class ChatReplyResult:
     latency_sec: float = 0.0
     thinking_tokens: int | None = None
     budget_blocked_reason: str = ""
+    failed: bool = False
+    error_fallback_text: str = ""
 
 
 ToolExecutor = Callable[[ToolCallRequest], Awaitable[dict[str, Any] | None]]
@@ -957,6 +959,7 @@ class GeminiLLM:
         max_tool_rounds: int = 2,
         session_id: str = "",
         budget_priority: BudgetPriority | None = None,
+        should_notify_error: Callable[[], bool] | None = None,
     ) -> ChatReplyResult:
         """结合上下文、身份卡片、成员档案、技能注入上下文与多模态图片生成回复。"""
         tpl = self._templates()
@@ -1144,16 +1147,33 @@ class GeminiLLM:
                 budget_blocked_reason=exc.reason,
             )
         except Exception as exc:
-            ev = self._report_error(
-                operation="对话回复",
-                model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
-                exc=exc,
-                session_id=session_id,
-                capability=ProviderCapability.CHAT.value,
-            )
-            logger.error("调用 LLM 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+            notify_allowed = True
+            if should_notify_error is not None:
+                try:
+                    notify_allowed = bool(should_notify_error())
+                except Exception:
+                    notify_allowed = False
+            if notify_allowed:
+                ev = self._report_error(
+                    operation="对话回复",
+                    model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
+                    exc=exc,
+                    session_id=session_id,
+                    capability=ProviderCapability.CHAT.value,
+                )
+                logger.error(
+                    "调用 LLM 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
+                )
+            else:
+                logger.info("对话回复失败但调用代次已过期，抑制告警上报: %s", type(exc).__name__)
             return ChatReplyResult(
-                text=tpl.render("reply_error_fallback", bot_name=self.settings.bot_name)
+                text="",
+                thinking_level=chat_thinking_level,
+                latency_sec=max(0.0, time.monotonic() - t0),
+                failed=True,
+                error_fallback_text=tpl.render(
+                    "reply_error_fallback", bot_name=self.settings.bot_name
+                ),
             )
 
     async def describe_images(

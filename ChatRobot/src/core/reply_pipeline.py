@@ -54,7 +54,10 @@ from core.protocol import (
     ChannelProfile,
     IncomingMessage,
     MemoryReadScope,
+    PlatformAdapter,
     PublishGate,
+    SendOutcome,
+    SendStatus,
     SessionScope,
     derive_channel_profile,
 )
@@ -642,6 +645,135 @@ class ReplyPipeline:
             )
         return candidate_history[-b.cfg.context_limit :], ""
 
+    async def _send_text_with_outcome(
+        self,
+        adapter: ChannelAdapter,
+        *,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: ExternalMessageId | None = None,
+    ) -> SendOutcome:
+        """统一执行三态文本发送，兼容真实 BotBrain、三态外设与旧式测试桩。"""
+        b = self._brain
+        brain_sender = getattr(b, "_send_via_adapter_text_with_outcome", None)
+        if callable(brain_sender):
+            return cast(
+                SendOutcome,
+                await brain_sender(
+                    adapter,
+                    target_id=target_id,
+                    text=text,
+                    is_private=is_private,
+                    reply_message_id=reply_message_id,
+                ),
+            )
+        adapter_cls = type(adapter)
+        custom_adapter_sender = getattr(adapter, "send_text_with_outcome", None)
+        has_custom_override = callable(custom_adapter_sender) and (
+            getattr(adapter_cls, "send_text_with_outcome", None)
+            is not PlatformAdapter.send_text_with_outcome
+        )
+        if has_custom_override and custom_adapter_sender is not None:
+            outcome = await custom_adapter_sender(
+                target_id=target_id,
+                text=text,
+                is_private=is_private,
+                reply_message_id=reply_message_id,
+            )
+            if isinstance(outcome, SendOutcome):
+                remember = getattr(b, "_remember_bot_sent_id", None)
+                if outcome.status is SendStatus.SENT and outcome.message_id is not None:
+                    if callable(remember):
+                        remember(outcome.message_id)
+                return outcome
+        msg_id = await b._send_via_adapter_text(
+            adapter,
+            target_id=target_id,
+            text=text,
+            is_private=is_private,
+            reply_message_id=reply_message_id,
+        )
+        if msg_id is not None:
+            return SendOutcome(status=SendStatus.SENT, message_id=msg_id)
+        return SendOutcome(status=SendStatus.FAILED, reason="send_text_returned_none")
+
+    async def _send_image_with_outcome(
+        self,
+        adapter: ChannelAdapter,
+        *,
+        target_id: str,
+        image_path: Any,
+        is_private: bool,
+    ) -> SendOutcome:
+        """统一执行三态图片发送，兼容真实 BotBrain、三态外设与旧式测试桩。"""
+        b = self._brain
+        brain_sender = getattr(b, "_send_via_adapter_image_with_outcome", None)
+        if callable(brain_sender):
+            return cast(
+                SendOutcome,
+                await brain_sender(
+                    adapter,
+                    target_id=target_id,
+                    image_path=image_path,
+                    is_private=is_private,
+                ),
+            )
+        adapter_cls = type(adapter)
+        custom_adapter_sender = getattr(adapter, "send_image_with_outcome", None)
+        has_custom_override = callable(custom_adapter_sender) and (
+            getattr(adapter_cls, "send_image_with_outcome", None)
+            is not PlatformAdapter.send_image_with_outcome
+        )
+        if has_custom_override and custom_adapter_sender is not None:
+            outcome = await custom_adapter_sender(
+                target_id=target_id,
+                image_path=image_path,
+                is_private=is_private,
+            )
+            if isinstance(outcome, SendOutcome):
+                remember = getattr(b, "_remember_bot_sent_id", None)
+                if outcome.status is SendStatus.SENT and outcome.message_id is not None:
+                    if callable(remember):
+                        remember(outcome.message_id)
+                return outcome
+        msg_id = await b._send_via_adapter_image(
+            adapter,
+            target_id=target_id,
+            image_path=image_path,
+            is_private=is_private,
+        )
+        if msg_id is not None:
+            return SendOutcome(status=SendStatus.SENT, message_id=msg_id)
+        return SendOutcome(status=SendStatus.FAILED, reason="send_image_returned_none")
+
+    async def _send_transient_failure_fallback(
+        self,
+        *,
+        adapter: ChannelAdapter,
+        session_id: SessionId,
+        target_id: str,
+        text: str,
+        is_private: bool,
+        reply_message_id: ExternalMessageId | None = None,
+    ) -> SendOutcome:
+        """纯瞬态系统兜底发送：物理绕过记忆写入、情绪、拆泡、表情包、计数与冷却更新。"""
+        outcome = await self._send_text_with_outcome(
+            adapter,
+            target_id=target_id,
+            text=text,
+            is_private=is_private,
+            reply_message_id=reply_message_id,
+        )
+        if outcome.status is not SendStatus.SENT:
+            logger.warning(
+                "[%s] 系统失败兜底提示发送未确认或失败 (status=%s, reason=%s)",
+                session_id,
+                outcome.status.value,
+                outcome.reason or outcome.status.value,
+            )
+        return outcome
+
     async def deliver_reply_and_record(
         self,
         *,
@@ -661,6 +793,8 @@ class ReplyPipeline:
         llm_tail: str = "",
         query_embedding: Sequence[float] | None = None,
         sticker_embeddings: Mapping[str, Sequence[float]] | None = None,
+        wake_hint_used: bool = False,
+        entry_generation: int | None = None,
     ) -> bool:
         b = self._brain
         last_item = items[-1]
@@ -721,10 +855,13 @@ class ReplyPipeline:
 
         await b._trigger_policy.wait_reply_delay(started_at, is_followup=is_followup)
         sent_msg_id: ExternalMessageId | None = None
+        sent_bubbles: list[str] = []
+        any_bubble_sent = False
+        send_aborted = False
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
                 await asyncio.sleep(compute_bubble_typing_delay(bubble))
-            msg_id = await b._send_via_adapter_text(
+            outcome = await self._send_text_with_outcome(
                 adapter,
                 target_id=target_id,
                 text=bubble,
@@ -735,24 +872,65 @@ class ReplyPipeline:
                     else None
                 ),
             )
-            sent_msg_id = sent_msg_id or msg_id
+            if outcome.status is SendStatus.SENT:
+                any_bubble_sent = True
+                sent_bubbles.append(bubble)
+                if sent_msg_id is None and outcome.message_id is not None:
+                    sent_msg_id = outcome.message_id
+            elif outcome.status is SendStatus.UNCONFIRMED:
+                logger.warning(
+                    "[%s] 发送回复回包超时未确认 (status=%s, reason=%s)，严禁自动重发且不写入 assistant 历史",
+                    session_id,
+                    outcome.status.value,
+                    outcome.reason or "timeout",
+                )
+                send_aborted = True
+                break
+            else:
+                logger.warning(
+                    "[%s] 发送回复失败 (status=%s, reason=%s)，不写入 assistant 历史",
+                    session_id,
+                    outcome.status.value,
+                    outcome.reason or "failed",
+                )
+                send_aborted = True
+                break
 
-        if sticker_path is not None and sticker_category:
-            if bubbles:
+        sticker_sent = False
+        if not send_aborted and sticker_path is not None and sticker_category:
+            if sent_bubbles:
                 await asyncio.sleep(random.uniform(*_STICKER_SEND_DELAY_RANGE))
-            img_msg_id = await b._send_via_adapter_image(
-                adapter, target_id=target_id, image_path=sticker_path, is_private=is_private
+            img_outcome = await self._send_image_with_outcome(
+                adapter,
+                target_id=target_id,
+                image_path=sticker_path,
+                is_private=is_private,
             )
-            if img_msg_id is not None:
+            if img_outcome.status is SendStatus.SENT:
+                sticker_sent = True
                 b.stickers.mark_used(session_id, sticker_category)
                 buf = self._recent_stickers.setdefault(session_id, deque(maxlen=3))
                 buf.append(sticker_category)
-            sent_msg_id = sent_msg_id or img_msg_id
+                if sent_msg_id is None and img_outcome.message_id is not None:
+                    sent_msg_id = img_outcome.message_id
+            else:
+                logger.warning(
+                    "[%s] 发送表情包未确认或失败 (status=%s, reason=%s)",
+                    session_id,
+                    img_outcome.status.value,
+                    img_outcome.reason or img_outcome.status.value,
+                )
 
-        if sent_msg_id is not None:
-            global_attention = getattr(b, "global_attention", None)
-            if global_attention is not None:
-                global_attention.record_activity(session_id, weight=0.30, hold_seconds=60.0)
+        any_sent = any_bubble_sent or sticker_sent
+        if not any_sent:
+            return False
+
+        if wake_hint_used:
+            self._runtime_ctx.lifecycle.consume_wake_hint(expected_generation=entry_generation)
+
+        global_attention = getattr(b, "global_attention", None)
+        if global_attention is not None:
+            global_attention.record_activity(session_id, weight=0.30, hold_seconds=60.0)
         b.cooldown.mark_replied(session_id)
         b.interjection.record_bot_reply(
             session_id,
@@ -786,9 +964,9 @@ class ReplyPipeline:
                     b.cfg.bot_peer_cooldown_seconds,
                 )
 
-        joined_reply = "\n".join(bubbles)
-        log_reply = " / ".join(bubbles) if len(bubbles) > 1 else joined_reply
-        if sticker_category and sticker_path is not None:
+        joined_reply = "\n".join(sent_bubbles)
+        log_reply = " / ".join(sent_bubbles) if len(sent_bubbles) > 1 else joined_reply
+        if sticker_sent and sticker_category and sticker_path is not None:
             log_reply = f"{log_reply} [已发图:{sticker_category}]".strip()
         b.memory.save_message(
             session_id=session_id,
@@ -811,7 +989,7 @@ class ReplyPipeline:
             preview,
             tail_suffix,
         )
-        return sent_msg_id is not None
+        return True
 
     def _record_flush_telemetry(
         self,
@@ -1404,6 +1582,12 @@ class ReplyPipeline:
             and (b.cfg.enable_ai_action_tools or b.cfg.enable_memory_pull_tools)
         )
 
+        wake_hint = (
+            self._runtime_ctx.lifecycle.peek_wake_hint()
+            if (frame.is_private and not is_public_scope)
+            else ""
+        )
+
         cognition = CognitionSnapshot(
             burst_signal=burst_signal,
             state_snapshot=state_snapshot,
@@ -1425,6 +1609,7 @@ class ReplyPipeline:
             is_question_mode=is_question_mode,
             allow_pass=allow_pass,
             allow_tools=allow_tools,
+            wake_hint=wake_hint,
         )
         self._track_stage_deep_memories(
             self._deduped_deep_memories_by_cognition,
@@ -1576,6 +1761,7 @@ class ReplyPipeline:
         *,
         adapter: ChannelAdapter,
         items: list[_PendingMessageItem] | None = None,
+        entry_generation: int | None = None,
     ) -> ExecutionGuardResult:
         """阶段 ④（模型与执行）：执行 Gate 2 二次公域门禁校验，再组装模型请求、处理工具回合、PublishGate、派发与遥测。"""
         b = self._brain
@@ -1706,39 +1892,70 @@ class ReplyPipeline:
             tool_executor = _execute_pull_tool
 
         available_stickers_list = list(effective_plan.available_stickers)
-        reply_result = await b.llm.chat_reply_with_tools(
-            recent_messages=cast(Any, list(frame.recent_messages)),
-            current_sender=frame.burst_sender,
-            current_content=outbound_current_content,
-            current_sender_is_owner=frame.current_sender_is_owner,
-            speaker_cards=frame.speaker_cards,
-            skill_context=cognition.skill_context,
-            skill_guidance=effective_plan.effective_skill_guidance,
-            skill_temperature=cognition.skill_temperature,
-            skill_min_output_tokens=cognition.skill_min_output_tokens,
-            meme_context=cognition.meme_context,
-            images=list(frame.prepared_images),
-            quoted_context=frame.quoted_text,
-            profiles=cast(Any, list(frame.memory_snapshot.profiles)),
-            relations=cast(Any, list(frame.memory_snapshot.relations)),
-            is_direct=frame.is_direct,
-            is_private=frame.is_private,
-            allow_pass=effective_plan.allow_pass,
-            available_stickers=available_stickers_list,
-            catchphrase_hint=effective_plan.catchphrase_hint,
-            attention_context_block=frame.attention_context_block,
-            owner_memory_context=frame.memory_snapshot.owner_memory_context,
-            changelog_context=cognition.changelog_context,
-            self_knowledge_context=cognition.self_knowledge_context,
-            is_question_mode=effective_plan.is_question_mode,
-            system_instruction_override=b.fixed_system_prefix,
-            dynamic_tail_cue=effective_plan.dynamic_tail_cue,
-            function_declarations=cast(Any, ai_tool_decls),
-            native_contents=native_contents,
-            tool_executor=tool_executor,
-            max_tool_rounds=2,
-            session_id=session_id,
+        lifecycle = self._runtime_ctx.lifecycle
+        effective_entry_gen = (
+            lifecycle.wake_generation if entry_generation is None else entry_generation
         )
+        if lifecycle.wake_generation != effective_entry_gen:
+            logger.info("[%s] 执行模型前唤醒代次已切换，丢弃过时批次", session_id)
+            return guard_result
+
+        with lifecycle.track_pre_dispatch_task():
+            reply_result = await b.llm.chat_reply_with_tools(
+                recent_messages=cast(Any, list(frame.recent_messages)),
+                current_sender=frame.burst_sender,
+                current_content=outbound_current_content,
+                current_sender_is_owner=frame.current_sender_is_owner,
+                speaker_cards=frame.speaker_cards,
+                skill_context=cognition.skill_context,
+                skill_guidance=effective_plan.effective_skill_guidance,
+                skill_temperature=cognition.skill_temperature,
+                skill_min_output_tokens=cognition.skill_min_output_tokens,
+                meme_context=cognition.meme_context,
+                images=list(frame.prepared_images),
+                quoted_context=frame.quoted_text,
+                profiles=cast(Any, list(frame.memory_snapshot.profiles)),
+                relations=cast(Any, list(frame.memory_snapshot.relations)),
+                is_direct=frame.is_direct,
+                is_private=frame.is_private,
+                allow_pass=effective_plan.allow_pass,
+                available_stickers=available_stickers_list,
+                catchphrase_hint=effective_plan.catchphrase_hint,
+                attention_context_block=frame.attention_context_block,
+                owner_memory_context=frame.memory_snapshot.owner_memory_context,
+                changelog_context=cognition.changelog_context,
+                self_knowledge_context=cognition.self_knowledge_context,
+                is_question_mode=effective_plan.is_question_mode,
+                system_instruction_override=b.fixed_system_prefix,
+                dynamic_tail_cue=effective_plan.dynamic_tail_cue,
+                function_declarations=cast(Any, ai_tool_decls),
+                native_contents=native_contents,
+                tool_executor=tool_executor,
+                max_tool_rounds=2,
+                session_id=session_id,
+                should_notify_error=lambda: lifecycle.wake_generation == effective_entry_gen,
+            )
+
+        if lifecycle.wake_generation != effective_entry_gen:
+            logger.info("[%s] LLM 回复完成但唤醒代次已过期，静默丢弃", session_id)
+            return guard_result
+
+        if reply_result.failed:
+            # 结构化失败出口：仅非随机插话（直呼/私聊）走纯瞬态发送，物理绕过记忆/情绪/拆泡/表情包/计数/冷却
+            if (frame.is_direct or frame.is_private) and reply_result.error_fallback_text.strip():
+                await self._send_transient_failure_fallback(
+                    adapter=adapter,
+                    session_id=session_id,
+                    target_id=frame.scope.target_id,
+                    text=reply_result.error_fallback_text.strip(),
+                    is_private=frame.is_private,
+                    reply_message_id=(
+                        frame.reply_target_msg_id
+                        if (not frame.is_private and frame.is_direct)
+                        else None
+                    ),
+                )
+            return guard_result
 
         # 仅在非公域渠道且确认实际注入最终 dynamic_tail_cue 后递增深层记忆召回计数
         if not is_public_scope and not guard_result.is_public_channel:
@@ -1780,6 +1997,12 @@ class ReplyPipeline:
             else:
                 llm_tail = f"({reply_result.thinking_level} {reply_result.latency_sec:.1f}s)"
 
+        wake_hint_used = bool(
+            cognition.wake_hint
+            and frame.is_private
+            and not is_public_scope
+            and cognition.wake_hint in effective_plan.dynamic_tail_cue
+        )
         replied = await self.deliver_reply_and_record(
             adapter=adapter,
             session_id=session_id,
@@ -1797,6 +2020,8 @@ class ReplyPipeline:
             llm_tail=llm_tail,
             query_embedding=(None if is_public_scope else _extract_query_embedding(frame)),
             sticker_embeddings=(None if is_public_scope else sticker_embeddings),
+            wake_hint_used=wake_hint_used,
+            entry_generation=effective_entry_gen,
         )
         self._record_flush_telemetry(
             session_id=session_id,
@@ -1817,14 +2042,26 @@ class ReplyPipeline:
             return
 
         adapter = items[-1].adapter
-        async with b._get_session_lock(session_id):
-            frame = await self._perceive_burst(session_id, items)
-            cognition = await self._evolve_cognition(frame, adapter=adapter)
-            plan = self._plan_expression(frame, cognition)
-            await self._execute_expression_plan(
-                frame,
-                cognition,
-                plan,
-                adapter=adapter,
-                items=items,
-            )
+        lifecycle = self._runtime_ctx.lifecycle
+        entry_gen = lifecycle.wake_generation
+        try:
+            async with b._get_session_lock(session_id):
+                if lifecycle.wake_generation != entry_gen:
+                    logger.info("[%s] 等锁期间唤醒代次已切换，丢弃过时批次", session_id)
+                    return
+                frame = await self._perceive_burst(session_id, items)
+                cognition = await self._evolve_cognition(frame, adapter=adapter)
+                plan = self._plan_expression(frame, cognition)
+                await self._execute_expression_plan(
+                    frame,
+                    cognition,
+                    plan,
+                    adapter=adapter,
+                    items=items,
+                    entry_generation=entry_gen,
+                )
+        except asyncio.CancelledError:
+            if lifecycle.wake_generation != entry_gen:
+                logger.info("[%s] 在途生成因系统唤醒代次切换已取消并静默丢弃", session_id)
+                return
+            raise

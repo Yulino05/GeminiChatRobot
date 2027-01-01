@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import unittest
 from datetime import datetime
@@ -15,11 +16,19 @@ import tests  # noqa: F401
 from core.config import DRIFT_CHECK_PROMPT_PATH, REFLECTION_PROMPT_PATH, Settings
 from core.content_assets import StickerManager, StickerOcrCache
 from core.learning_scheduler import LearningScheduler
+from core.lifecycle_wake import (
+    LIFECYCLE_HEARTBEAT_STATE_KEY,
+    SleepDetectionSource,
+    SleepEpisode,
+    SleepEpisodeCause,
+    read_persisted_heartbeat,
+)
 from core.memory.living_memory_store import CandidateSourceKind
 from core.perception import OcrLine, OcrResult
 from core.persona import REFLECTION_SCHEMA, ReflectionService
+from core.runtime_context import RuntimeContext
 from skills.video_watcher import BrowseOutcome, BrowseStatus, VideoReport
-from tests.support import make_test_env
+from tests.support import StubChannelAdapter, make_test_env
 
 
 class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
@@ -452,6 +461,205 @@ class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(called_ocr)
             self.assertEqual(res["unloaded_plugins"], ())
             self.assertEqual(res["stickers_scanned"], 0)
+
+    async def test_bootstrap_lifecycle_reads_old_heartbeat_before_persisting_and_recovers_energy(
+        self,
+    ) -> None:
+        with make_test_env(seed=35) as env:
+            # 预置昨夜 23:00 的存活心跳与低精力快照
+            sleep_ts = int(datetime(2026, 6, 1, 23, 0, 0).timestamp())
+            wake_ts = int(datetime(2026, 6, 2, 8, 30, 0).timestamp())
+            st = env.engine.get_state()
+            st.energy = 20.0
+            st.satiety = 85.0
+            st.satiety_updated_at = sleep_ts
+            st.last_active_ts = sleep_ts
+            st.updated_at = sleep_ts
+            env.engine.save_state(st)
+
+            env.store.scheduler_state.save_state(
+                LIFECYCLE_HEARTBEAT_STATE_KEY,
+                {
+                    "last_alive_heartbeat_ts": sleep_ts,
+                    "last_wake_ts": 0,
+                    "last_sleep_cause": "",
+                    "last_sleep_duration_sec": 0,
+                },
+                now_ts=sleep_ts,
+            )
+
+            ctx = RuntimeContext(scheduler_state_repo=env.store.scheduler_state)
+            fake_brain = SimpleNamespace(
+                cfg=Settings(env_path=env.root / ".env.missing"),
+                memory=env.store,
+                state_engine=env.engine,
+                runtime_ctx=ctx,
+            )
+            scheduler = LearningScheduler(cast(Any, fake_brain), runtime_ctx=ctx)
+            episode = await scheduler.bootstrap_lifecycle_on_startup(now_ts=wake_ts, now_mono=100.0)
+
+            self.assertIsNotNone(episode)
+            assert episode is not None
+            self.assertEqual(episode.cause, SleepEpisodeCause.SHUTDOWN)
+            self.assertEqual(episode.detection_source, SleepDetectionSource.STARTUP_HEARTBEAT)
+            self.assertEqual(episode.duration_sec, wake_ts - sleep_ts)
+            self.assertTrue(ctx.lifecycle.local_ready)
+            self.assertAlmostEqual(env.engine.get_state().energy, 100.0)
+            self.assertIn("约 10 小时", ctx.lifecycle.peek_wake_hint(now_mono=105.0))
+
+            persisted = read_persisted_heartbeat(env.store.scheduler_state)
+            self.assertIsNotNone(persisted)
+            assert persisted is not None
+            self.assertEqual(persisted["last_alive_heartbeat_ts"], wake_ts)
+            self.assertEqual(persisted["last_wake_ts"], wake_ts)
+            self.assertEqual(persisted["last_sleep_cause"], "shutdown")
+            self.assertEqual(persisted["last_sleep_duration_sec"], wake_ts - sleep_ts)
+
+    async def test_run_scheduled_cycle_enforces_scope_isolated_readiness_and_no_deadlock(
+        self,
+    ) -> None:
+        with make_test_env(seed=36) as env:
+            env_path = env.root / ".env"
+            env_path.write_text(
+                "ENABLE_AUTO_LEARNING_LOOP=true\nENABLE_BILI_AUTO_BROWSE=true\nOWNER_QQ=10001\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env_path)
+            ctx = RuntimeContext(scheduler_state_repo=env.store.scheduler_state)
+            calls: list[str] = []
+
+            async def _learning_tick(now_ts: int | None = None) -> dict[str, Any]:
+                del now_ts
+                calls.append("learning")
+                return {}
+
+            async def _browse_tick(now_ts: int | None = None) -> Any:
+                del now_ts
+                calls.append("bili_browse")
+                return None
+
+            async def _proactive_tick(now_ts: int | None = None) -> list[Any]:
+                del now_ts
+                calls.append("proactive")
+                return []
+
+            fake_brain = SimpleNamespace(
+                cfg=cfg,
+                memory=env.store,
+                state_engine=env.engine,
+                runtime_ctx=ctx,
+                _sync_reloaded_config=lambda: None,
+                run_learning_tick=_learning_tick,
+                run_bili_auto_browse_tick=_browse_tick,
+                run_proactive_tick=_proactive_tick,
+            )
+            adapter = StubChannelAdapter(platform_name="qq")
+            ctx.adapters["qq"] = adapter
+            scheduler = LearningScheduler(cast(Any, fake_brain), runtime_ctx=ctx)
+
+            # 1) 唤醒后 30s 短稳定防抖期内：所有联网后台任务延后重试
+            ep = SleepEpisode(
+                start_ts=1_750_000_000,
+                end_ts=1_750_003_600,
+                cause=SleepEpisodeCause.OS_SLEEP,
+                offline_gap_detected=True,
+                detection_source=SleepDetectionSource.PROBE_GAP,
+            )
+            await scheduler.handle_sleep_episode(ep, now_ts=ep.end_ts, now_mono=100.0)
+            deferred_settle = await scheduler.run_scheduled_cycle(
+                now_ts=ep.end_ts + 10, now_mono=110.0
+            )
+            self.assertTrue(deferred_settle)
+            self.assertEqual(calls, [])
+
+            # 2) 30s 稳定窗过后但 QQ 仍断线：无平台依赖任务放行，QQ 主动分享继续延后
+            deferred_qq_down = await scheduler.run_scheduled_cycle(
+                now_ts=ep.end_ts + 35, now_mono=135.0
+            )
+            self.assertTrue(deferred_qq_down)
+            self.assertEqual(calls, ["learning", "bili_browse"])
+
+            # 3) QQ 上线但未满 20s 防抖：主动分享仍延后
+            calls.clear()
+            ctx.lifecycle.on_platform_connection_change("qq", True, now_mono=140.0)
+            deferred_debounce = await scheduler.run_scheduled_cycle(
+                now_ts=ep.end_ts + 50, now_mono=150.0
+            )
+            self.assertTrue(deferred_debounce)
+            self.assertEqual(calls, ["learning", "bili_browse"])
+
+            # 4) QQ 稳定满 20s 防抖后：主动分享放行，无延后
+            calls.clear()
+            deferred_ready = await scheduler.run_scheduled_cycle(
+                now_ts=ep.end_ts + 65, now_mono=165.0
+            )
+            self.assertFalse(deferred_ready)
+            self.assertEqual(calls, ["learning", "bili_browse", "proactive"])
+
+            # 5) 无任何实时适配器挂载时：不死锁、不阻塞无平台任务
+            calls.clear()
+            ctx.adapters.clear()
+            ctx.runtime.proactive_schedule.reset()
+            deferred_no_adapter = await scheduler.run_scheduled_cycle(
+                now_ts=ep.end_ts + 70, now_mono=170.0
+            )
+            self.assertFalse(deferred_no_adapter)
+            self.assertEqual(calls, ["learning", "bili_browse"])
+
+    async def test_wake_cancels_pre_dispatch_background_child_without_killing_scheduler(
+        self,
+    ) -> None:
+        with make_test_env(seed=37) as env:
+            env_path = env.root / ".env"
+            env_path.write_text(
+                "ENABLE_AUTO_LEARNING_LOOP=true\nENABLE_BILI_AUTO_BROWSE=false\n",
+                encoding="utf-8",
+            )
+            cfg = Settings(env_path=env_path)
+            ctx = RuntimeContext(scheduler_state_repo=env.store.scheduler_state)
+            ctx.lifecycle.mark_local_ready()
+            started = asyncio.Event()
+            child_cancelled = False
+
+            async def _slow_learning(now_ts: int | None = None) -> dict[str, Any]:
+                nonlocal child_cancelled
+                del now_ts
+                started.set()
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    child_cancelled = True
+                    raise
+                return {}
+
+            fake_brain = SimpleNamespace(
+                cfg=cfg,
+                memory=env.store,
+                state_engine=env.engine,
+                runtime_ctx=ctx,
+                _sync_reloaded_config=lambda: None,
+                run_learning_tick=_slow_learning,
+                run_bili_auto_browse_tick=lambda **_: asyncio.sleep(0),
+                run_proactive_tick=lambda **_: asyncio.sleep(0, result=[]),
+            )
+            scheduler = LearningScheduler(cast(Any, fake_brain), runtime_ctx=ctx)
+            cycle_task = asyncio.create_task(
+                scheduler.run_scheduled_cycle(now_ts=1_750_000_000, now_mono=100.0)
+            )
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            # 模拟系统唤醒递增代次并取消未外发任务
+            ep = SleepEpisode(
+                start_ts=1_750_000_000,
+                end_ts=1_750_003_600,
+                cause=SleepEpisodeCause.OS_SLEEP,
+                offline_gap_detected=True,
+                detection_source=SleepDetectionSource.CLOCK_DRIFT,
+            )
+            ctx.lifecycle.advance_wake_generation(episode=ep, now_mono=101.0)
+            deferred = await asyncio.wait_for(cycle_task, timeout=2.0)
+            self.assertTrue(child_cancelled)
+            self.assertTrue(deferred)
 
 
 if __name__ == "__main__":
