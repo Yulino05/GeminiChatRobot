@@ -71,17 +71,24 @@ def _parse_group_session_set(raw: str) -> set[SessionId]:
     return result
 
 
-def _parse_user_id_set(raw: str) -> set[UserId]:
-    """解析用户白名单或管理员集合。"""
-    result: set[UserId] = set()
+def _parse_ordered_user_ids(raw: str) -> tuple[UserId, ...]:
+    """按配置出现顺序解析去重后的用户 ID 元组（供主主人规范标识确定性解析）。"""
+    ordered: list[UserId] = []
+    seen: set[UserId] = set()
     for item in _split_list(raw):
         if ":" in item or item.isdigit():
             normalized = normalize_user_id(item)
-            if normalized:
-                result.add(normalized)
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                ordered.append(normalized)
         else:
             logger.warning(".env 中用户 ID 项 %r 格式无效，已忽略", item)
-    return result
+    return tuple(ordered)
+
+
+def _parse_user_id_set(raw: str) -> set[UserId]:
+    """解析用户白名单或管理员集合。"""
+    return set(_parse_ordered_user_ids(raw))
 
 
 def _parse_str_list(raw: str, default: list[str]) -> list[str]:
@@ -601,3 +608,123 @@ class AffectGovernanceConfig:
     media_fetch_max_redirects: int = MEDIA_FETCH_MAX_REDIRECTS_DEFAULT
     tool_execution_max_calls_per_turn: int = TOOL_EXECUTION_MAX_CALLS_PER_TURN_DEFAULT
     tool_execution_cooldown_seconds: float = TOOL_EXECUTION_COOLDOWN_SECONDS_DEFAULT
+
+
+DESKTOP_BRIDGE_HOST_DEFAULT: str = "127.0.0.1"
+DESKTOP_BRIDGE_ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost"})
+DESKTOP_BRIDGE_PORT_DEFAULT: int = 0
+DESKTOP_BRIDGE_PORT_MIN: int = 1024
+DESKTOP_BRIDGE_PORT_MAX: int = 65535
+DESKTOP_TOUCH_COOLDOWN_SECONDS_DEFAULT: int = 20
+DESKTOP_TOUCH_COOLDOWN_SECONDS_MIN: int = 5
+DESKTOP_TOUCH_COOLDOWN_SECONDS_MAX: int = 600
+DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_DEFAULT: float = 1.0
+DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MIN: float = 0.2
+DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MAX: float = 10.0
+
+DESKTOP_BRIDGE_RESTART_KEYS: frozenset[str] = frozenset(
+    {
+        "ENABLE_DESKTOP_BRIDGE",
+        "DESKTOP_BRIDGE_HOST",
+        "DESKTOP_BRIDGE_PORT",
+    }
+)
+DESKTOP_BRIDGE_HOT_RELOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "DESKTOP_TOUCH_COOLDOWN_SECONDS",
+        "DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS",
+    }
+)
+
+
+def validate_desktop_bridge_host(raw: str) -> str:
+    """fail-closed 校验桌面桥接监听地址：仅允许 `127.0.0.1` 或 `localhost`（不区分大小写）。"""
+    if not isinstance(raw, str):
+        raise ValueError("DESKTOP_BRIDGE_HOST 必须为字符串（仅允许 127.0.0.1 或 localhost）")
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return DESKTOP_BRIDGE_HOST_DEFAULT
+    if cleaned in DESKTOP_BRIDGE_ALLOWED_HOSTS:
+        return cleaned
+    raise ValueError(
+        f"DESKTOP_BRIDGE_HOST={raw!r} 必须为本机回环地址（仅允许 127.0.0.1 或 localhost）"
+    )
+
+
+def parse_desktop_bridge_port(
+    raw: str | int,
+    *,
+    default: int = DESKTOP_BRIDGE_PORT_DEFAULT,
+) -> int:
+    """fail-closed 校验桌面桥接监听端口：仅允许 `0`（自动分配空闲端口）或 `1024..65535`。"""
+    if isinstance(raw, bool):
+        raise ValueError("DESKTOP_BRIDGE_PORT 不能为布尔值（仅允许 0 或 1024..65535）")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            value = default
+        else:
+            try:
+                value = int(cleaned)
+            except ValueError as exc:
+                raise ValueError(
+                    f"DESKTOP_BRIDGE_PORT={raw!r} 不是有效整数（仅允许 0 或 1024..65535）"
+                ) from exc
+    else:
+        raise ValueError("DESKTOP_BRIDGE_PORT 必须为整数或数字字符串（仅允许 0 或 1024..65535）")
+
+    if value == 0 or (DESKTOP_BRIDGE_PORT_MIN <= value <= DESKTOP_BRIDGE_PORT_MAX):
+        return value
+    raise ValueError(
+        f"DESKTOP_BRIDGE_PORT={value} 超出允许范围（仅允许 0 或 "
+        f"{DESKTOP_BRIDGE_PORT_MIN}..{DESKTOP_BRIDGE_PORT_MAX}）"
+    )
+
+
+@dataclass(frozen=True)
+class DesktopBridgeConfig:
+    """独立桌面陪伴桥接（仅 127.0.0.1 回环鉴权）不可变配置快照。"""
+
+    enable_desktop_bridge: bool = False
+    host: str = DESKTOP_BRIDGE_HOST_DEFAULT
+    port: int = DESKTOP_BRIDGE_PORT_DEFAULT
+    touch_cooldown_seconds: int = DESKTOP_TOUCH_COOLDOWN_SECONDS_DEFAULT
+    state_push_min_interval_seconds: float = DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_DEFAULT
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "enable_desktop_bridge", bool(self.enable_desktop_bridge))
+        object.__setattr__(self, "host", validate_desktop_bridge_host(self.host))
+        object.__setattr__(
+            self,
+            "port",
+            parse_desktop_bridge_port(self.port, default=DESKTOP_BRIDGE_PORT_DEFAULT),
+        )
+        if isinstance(self.touch_cooldown_seconds, bool):
+            raise ValueError("DESKTOP_TOUCH_COOLDOWN_SECONDS 不能为布尔值")
+        cooldown = int(self.touch_cooldown_seconds)
+        if (
+            cooldown < DESKTOP_TOUCH_COOLDOWN_SECONDS_MIN
+            or cooldown > DESKTOP_TOUCH_COOLDOWN_SECONDS_MAX
+        ):
+            raise ValueError(
+                f"DESKTOP_TOUCH_COOLDOWN_SECONDS 超出允许范围 "
+                f"{DESKTOP_TOUCH_COOLDOWN_SECONDS_MIN}..{DESKTOP_TOUCH_COOLDOWN_SECONDS_MAX}: "
+                f"{cooldown}"
+            )
+        object.__setattr__(self, "touch_cooldown_seconds", cooldown)
+
+        if isinstance(self.state_push_min_interval_seconds, bool):
+            raise ValueError("DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS 不能为布尔值")
+        interval = float(self.state_push_min_interval_seconds)
+        if not math.isfinite(interval) or (
+            interval < DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MIN
+            or interval > DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MAX
+        ):
+            raise ValueError(
+                f"DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS 超出允许范围 "
+                f"{DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MIN}.."
+                f"{DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MAX}: {interval}"
+            )
+        object.__setattr__(self, "state_push_min_interval_seconds", interval)

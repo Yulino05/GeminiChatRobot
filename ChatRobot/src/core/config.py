@@ -25,6 +25,14 @@ from core.config_values import (
     AUTO_WEB_SEARCH_TIMEOUT_SECONDS_DEFAULT,
     AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MAX,
     AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MIN,
+    DESKTOP_BRIDGE_HOST_DEFAULT,
+    DESKTOP_BRIDGE_PORT_DEFAULT,
+    DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_DEFAULT,
+    DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MAX,
+    DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MIN,
+    DESKTOP_TOUCH_COOLDOWN_SECONDS_DEFAULT,
+    DESKTOP_TOUCH_COOLDOWN_SECONDS_MAX,
+    DESKTOP_TOUCH_COOLDOWN_SECONDS_MIN,
     LLM_BG_TIMEOUT_SECONDS_DEFAULT,
     LLM_BG_TIMEOUT_SECONDS_MAX,
     LLM_BG_TIMEOUT_SECONDS_MIN,
@@ -90,6 +98,7 @@ from core.config_values import (
     TOOL_EXECUTION_MAX_CALLS_PER_TURN_MAX,
     TOOL_EXECUTION_MAX_CALLS_PER_TURN_MIN,
     AffectGovernanceConfig,
+    DesktopBridgeConfig,
     LLMConfig,
     LocalPerceptionConfig,
     MemoryConfig,
@@ -105,6 +114,7 @@ from core.config_values import (
     _parse_group_session_set,
     _parse_llm_fallback_provider,
     _parse_llm_provider,
+    _parse_ordered_user_ids,
     _parse_qq_adapter_impl,
     _parse_reply_verbosity,
     _parse_str_list,
@@ -114,9 +124,12 @@ from core.config_values import (
     _safe_float,
     _safe_int,
     _split_list,
+    parse_desktop_bridge_port,
+    validate_desktop_bridge_host,
 )
 from core.config_values import read_env_file as _parse_env_file
 from core.identifiers import (
+    DESKTOP_OWNER_USER_ID,
     SessionId,
     UserId,
     normalize_session_id,
@@ -432,8 +445,16 @@ class Settings:
     tool_execution_max_calls_per_turn: int = TOOL_EXECUTION_MAX_CALLS_PER_TURN_DEFAULT
     tool_execution_cooldown_seconds: float = TOOL_EXECUTION_COOLDOWN_SECONDS_DEFAULT
 
-    # 内部记录 .env 上次修改时间
+    # 独立桌面陪伴桥接（仅 127.0.0.1 回环；前 3 项重启生效，后 2 项支持热重载）
+    enable_desktop_bridge: bool = False
+    desktop_bridge_host: str = DESKTOP_BRIDGE_HOST_DEFAULT
+    desktop_bridge_port: int = DESKTOP_BRIDGE_PORT_DEFAULT
+    desktop_touch_cooldown_seconds: int = DESKTOP_TOUCH_COOLDOWN_SECONDS_DEFAULT
+    desktop_state_push_min_interval_seconds: float = DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_DEFAULT
+
+    # 内部记录 .env 上次修改时间与按配置顺序解析的非桌面主人列表
     _env_mtime_ns: int = field(default=-1, init=False, repr=False)
+    _configured_owner_users: tuple[UserId, ...] = field(default=(), init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.reload_if_changed(force=True, quiet=True)
@@ -615,6 +636,37 @@ class Settings:
             tool_execution_cooldown_seconds=self.tool_execution_cooldown_seconds,
         )
 
+    @property
+    def desktop_bridge_config(self) -> DesktopBridgeConfig:
+        """返回独立桌面陪伴桥接（127.0.0.1 回环）的只读配置快照。"""
+        return DesktopBridgeConfig(
+            enable_desktop_bridge=self.enable_desktop_bridge,
+            host=self.desktop_bridge_host,
+            port=self.desktop_bridge_port,
+            touch_cooldown_seconds=self.desktop_touch_cooldown_seconds,
+            state_push_min_interval_seconds=self.desktop_state_push_min_interval_seconds,
+        )
+
+    @property
+    def canonical_owner_user_id(self) -> UserId:
+        """解析主主人规范 UserId（零 `identity_links` 自动推断）。
+
+        优先返回 `.env` 中配置顺序首个仍在 `owner_users` 内的非桌面主人 ID；
+        若运行期手动改写了 `owner_users`，则按字典序取首个非桌面主人 ID；
+        仅当 `enable_desktop_bridge=True` 且未配置任何非桌面主人时回退 `desktop:user:owner`。
+        """
+        for uid in self._configured_owner_users:
+            if uid != DESKTOP_OWNER_USER_ID and uid in self.owner_users:
+                return uid
+        non_desktop = sorted(
+            uid for uid in self.owner_users if uid and uid != DESKTOP_OWNER_USER_ID
+        )
+        if non_desktop:
+            return non_desktop[0]
+        if self.enable_desktop_bridge:
+            return DESKTOP_OWNER_USER_ID
+        return ""
+
     def _validate_failover_startup_config(self) -> None:
         """启动期 fail-fast 校验显式备用 Provider 配置完整性。"""
         fallback = (self.llm_fallback_provider or "").strip().lower()
@@ -653,9 +705,15 @@ class Settings:
 
         env = {**_INITIAL_OS_ENV, **file_values}
 
-        # 启动时读取连接、模型供应商和公域安全开关。
-        # 这些字段是 restart_required，运行期 mtime 变化不得半热切换。
-        if force:
+        # 启动时读取连接、模型供应商、公域安全与桌面桥接监听开关。
+        # 这些字段是 restart_required，运行期 mtime 变化（或受管模式 MUAI_FREEZE_RESTART_KEYS=1）
+        # 不得半热切换。
+        is_initial_load = self._env_mtime_ns == -1
+        freeze_restart_keys = _parse_bool(
+            os.environ.get("MUAI_FREEZE_RESTART_KEYS", ""),
+            default=False,
+        )
+        if force and (is_initial_load or not freeze_restart_keys):
             self.napcat_ws_url = (
                 env.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001").strip() or "ws://127.0.0.1:3001"
             )
@@ -739,6 +797,21 @@ class Settings:
             else:
                 self.local_models_dir = normalize_path(self.local_models_dir, base_dir=BASE_DIR)
 
+            raw_enable_desktop = env.get("ENABLE_DESKTOP_BRIDGE", "")
+            self.enable_desktop_bridge = _parse_bool(
+                raw_enable_desktop,
+                default=self.enable_desktop_bridge,
+            )
+            raw_desktop_host = env.get("DESKTOP_BRIDGE_HOST", "")
+            self.desktop_bridge_host = validate_desktop_bridge_host(
+                raw_desktop_host if raw_desktop_host.strip() else self.desktop_bridge_host
+            )
+            raw_desktop_port = env.get("DESKTOP_BRIDGE_PORT", "")
+            self.desktop_bridge_port = parse_desktop_bridge_port(
+                raw_desktop_port if raw_desktop_port.strip() else self.desktop_bridge_port,
+                default=DESKTOP_BRIDGE_PORT_DEFAULT,
+            )
+
         # 以下为可安全热重载的运行时参数
         self.active_instance_id = env.get(
             "ACTIVE_INSTANCE_ID", self.active_instance_id or "mumu_main"
@@ -806,8 +879,20 @@ class Settings:
         self.command_prefix = env.get("COMMAND_PREFIX", "暮暮").strip()
         self.allowed_groups = _parse_group_session_set(env.get("ALLOWED_GROUPS", ""))
         self.allowed_private_users = _parse_user_id_set(env.get("ALLOWED_PRIVATE_USERS", ""))
-        self.owner_users = _parse_user_id_set(env.get("OWNER_QQ", ""))
-        self.admin_users = _parse_user_id_set(env.get("ADMIN_USERS", "")) | self.owner_users
+        raw_configured_owners = _parse_ordered_user_ids(env.get("OWNER_QQ", ""))
+        self._configured_owner_users = tuple(
+            uid for uid in raw_configured_owners if uid != DESKTOP_OWNER_USER_ID
+        )
+        self.owner_users = set(self._configured_owner_users)
+        raw_admins = _parse_user_id_set(env.get("ADMIN_USERS", ""))
+        if self.enable_desktop_bridge:
+            self.owner_users.add(DESKTOP_OWNER_USER_ID)
+            self.allowed_private_users.add(DESKTOP_OWNER_USER_ID)
+        else:
+            self.owner_users.discard(DESKTOP_OWNER_USER_ID)
+            self.allowed_private_users.discard(DESKTOP_OWNER_USER_ID)
+            raw_admins.discard(DESKTOP_OWNER_USER_ID)
+        self.admin_users = raw_admins | self.owner_users
         self.bot_peer_users = _parse_user_id_set(env.get("BOT_PEER_USERS", ""))
         self.bot_peer_max_rounds = _safe_int(
             env.get("BOT_PEER_MAX_ROUNDS", ""),
@@ -1564,6 +1649,34 @@ class Settings:
             field_name="TOOL_EXECUTION_COOLDOWN_SECONDS",
             min_val=TOOL_EXECUTION_COOLDOWN_SECONDS_MIN,
             max_val=TOOL_EXECUTION_COOLDOWN_SECONDS_MAX,
+        )
+
+        # 独立桌面陪伴桥接热重载参数（冷却与推送节流）
+        self.desktop_touch_cooldown_seconds = _safe_int(
+            env.get("DESKTOP_TOUCH_COOLDOWN_SECONDS", ""),
+            fallback=max(
+                DESKTOP_TOUCH_COOLDOWN_SECONDS_MIN,
+                min(
+                    DESKTOP_TOUCH_COOLDOWN_SECONDS_MAX,
+                    self.desktop_touch_cooldown_seconds,
+                ),
+            ),
+            field_name="DESKTOP_TOUCH_COOLDOWN_SECONDS",
+            min_val=DESKTOP_TOUCH_COOLDOWN_SECONDS_MIN,
+            max_val=DESKTOP_TOUCH_COOLDOWN_SECONDS_MAX,
+        )
+        self.desktop_state_push_min_interval_seconds = _safe_float(
+            env.get("DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS", ""),
+            fallback=max(
+                DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MIN,
+                min(
+                    DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MAX,
+                    self.desktop_state_push_min_interval_seconds,
+                ),
+            ),
+            field_name="DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS",
+            min_val=DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MIN,
+            max_val=DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS_MAX,
         )
 
         self._env_mtime_ns = mtime_ns

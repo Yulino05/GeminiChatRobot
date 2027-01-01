@@ -9,10 +9,11 @@
   - 用户身份 ID： `{platform}:user:{raw_id}`
 - 向下兼容旧版纯数字配置、二段式输入与历史正负整数 ID；
 - 不负责 `opaque_key` 与平台原生线程 ID（如 B 站 `oid`/`rpid`）的映射存储（由各平台适配器维护）；
-- 对外入口：`SessionKind`、`get_session_kind`、`make_session_id`、`make_feed_session_id`、
-  `make_thread_session_id`、`normalize_session_id`、`make_user_id`、`normalize_user_id`、
-  `make_dm_session_id_for_user`、`is_private_session_id`、`extract_platform`、
-  `extract_raw_id`、`is_owner_dm`、`normalize_external_message_id`。
+- 对外入口：`DESKTOP_PLATFORM`、`DESKTOP_OWNER_SESSION_ID`、`DESKTOP_OWNER_USER_ID`、
+  `DESKTOP_SELF_USER_ID`、`SessionKind`、`get_session_kind`、`make_session_id`、
+  `make_feed_session_id`、`make_thread_session_id`、`normalize_session_id`、`make_user_id`、
+  `normalize_user_id`、`make_dm_session_id_for_user`、`is_private_session_id`、
+  `extract_platform`、`extract_raw_id`、`is_owner_dm`、`normalize_external_message_id`。
 """
 
 from __future__ import annotations
@@ -24,11 +25,16 @@ from enum import StrEnum
 from platform_constants import DEFAULT_IM_PLATFORM
 
 DEFAULT_PLATFORM: str = DEFAULT_IM_PLATFORM
+DESKTOP_PLATFORM: str = "desktop"
 
 SessionId = str
 UserId = str
 ExternalMessageIdInput = str | int | None
 ExternalMessageId = str
+
+DESKTOP_OWNER_SESSION_ID: SessionId = f"{DESKTOP_PLATFORM}:dm:owner"
+DESKTOP_OWNER_USER_ID: UserId = f"{DESKTOP_PLATFORM}:user:owner"
+DESKTOP_SELF_USER_ID: UserId = f"{DESKTOP_PLATFORM}:user:self"
 
 _GROUP_KIND_ALIASES: frozenset[str] = frozenset({"group", "room", "channel"})
 _STRICT_SESSION_KINDS: frozenset[str] = frozenset({"feed", "thread"})

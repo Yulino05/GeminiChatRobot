@@ -3,20 +3,21 @@
 职责与边界：
 - 定义 `SessionScope`、`ExecutionResult`、`PublishDecision`、`PublishGate`、`TaskSchedule`、
   `ChannelAdapter`、`AdapterRegistryPort`、`MessageIngressPort`、`AdapterHostPort`、
+  `DesktopStatePort`、`DesktopActionPort`、`DesktopMemoryApprovalPort`、`DesktopBridgePorts`、
   `IncomingMessage`、`AdapterCapabilities`、`PlatformAdapter`、
   `ChannelProfile`（含 `InteractionMode`、`MemoryReadScope`、`MemoryWriteScope` 与纯推导函数）
   以及核心风控事件协议 `RuntimeEventKind`、`RuntimeEvent`；
-- 不依赖 `adapters/*` 或 `integrations/*`，也不读取全局可变配置。
+- 不依赖 `adapters/*`、`integrations/*` 或 `tools/*`，也不读取全局可变配置。
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from core.identifiers import (
     DEFAULT_PLATFORM,
@@ -229,6 +230,102 @@ class MessageIngressPort(Protocol):
 @runtime_checkable
 class AdapterHostPort(AdapterRegistryPort, MessageIngressPort, Protocol):
     """外设依赖的核心宿主最小组合端口（仅含注册与入站，不含平台专属配置或仓储属性）。"""
+
+
+@runtime_checkable
+class DesktopStatePort(Protocol):
+    """桌面桥接只读状态投影端口（零仓储/SQLite 连接暴露，严禁反向写回业务状态）。"""
+
+    def get_desktop_state_payload(self) -> Mapping[str, Any]:
+        """返回组装只读桌面状态快照所需的核心脱敏状态字段（活动模式、水位、情绪摘要、苏醒体感、待审计数等）。"""
+        ...
+
+    def get_desktop_dashboard_payload(self) -> Mapping[str, Any]:
+        """返回结构化 5 段主人只读看板摘要（零原始凭证/绝对路径/内部浮点）。"""
+        ...
+
+    def get_desktop_token_budget_payload(self) -> Mapping[str, Any]:
+        """返回当日独立本地 Token 预算只读进度摘要。"""
+        ...
+
+    def get_desktop_provider_health_payload(self) -> Mapping[str, Any]:
+        """返回模型网关及各能力通道的脱敏健康/熔断只读状态。"""
+        ...
+
+    def get_desktop_micro_state_inputs(self) -> Mapping[str, Any]:
+        """返回供桌面微状态只读投影纯函数消费的核心输入字段（零前缀污染）。"""
+        ...
+
+    def get_desktop_doctor_summary(self) -> Mapping[str, Any]:
+        """返回只读脱敏 `doctor` 诊断摘要（零写盘，由桥接层施以短 TTL 缓存保护）。"""
+        ...
+
+
+@runtime_checkable
+class DesktopActionPort(Protocol):
+    """桌面桥接受控动作端口（规范主主人解析、快捷投喂与低频确定性物理抚摸事件）。"""
+
+    @property
+    def canonical_owner_user_id(self) -> UserId:
+        """解析共享 `owner_memories`/`affect_flavors`/`needs_approval` 的规范主主人 UserId。"""
+        ...
+
+    def feed_pet(
+        self,
+        food_name: str | None = None,
+        *,
+        feeder_user_id: UserId | None = None,
+    ) -> Mapping[str, Any]:
+        """执行快捷投喂（复用 `StateEngine` 饱食度规则与吃撑拦截），返回结构化投喂结果字典。"""
+        ...
+
+    def record_desktop_touch(
+        self,
+        *,
+        zone: str,
+        gesture: str,
+        now_ts: int | None = None,
+    ) -> Mapping[str, Any]:
+        """上报低频物理抚摸事件（带服务端冷却与习惯化门控，零 LLM 调用，仅提交确定性安抚/顺毛刺激）。"""
+        ...
+
+
+@runtime_checkable
+class DesktopMemoryApprovalPort(Protocol):
+    """桌面桥接活体记忆审批端口（单轨复走核心 `LivingMemoryRepository` 晋升与墓碑防复活）。"""
+
+    def list_pending_memory_candidates(self, *, limit: int = 20) -> Sequence[Mapping[str, Any]]:
+        """只读查询有界 `needs_approval` 候选记忆摘要列表。"""
+        ...
+
+    def approve_memory_candidate(
+        self,
+        candidate_id: int,
+        *,
+        operator_user_id: UserId | None = None,
+    ) -> Mapping[str, Any]:
+        """审批通过指定候选记忆（单轨晋升深层记忆 + 幂等审计）。"""
+        ...
+
+    def reject_memory_candidate(
+        self,
+        candidate_id: int,
+        *,
+        operator_user_id: UserId | None = None,
+    ) -> Mapping[str, Any]:
+        """拒绝指定候选记忆（同事务原子落墓碑防复活 + 脱敏审计）。"""
+        ...
+
+
+@runtime_checkable
+class DesktopBridgePorts(
+    AdapterHostPort,
+    DesktopStatePort,
+    DesktopActionPort,
+    DesktopMemoryApprovalPort,
+    Protocol,
+):
+    """`DesktopAdapter` 依赖的核心宿主组合窄端口（严格零 `core.brain` 耦合）。"""
 
 
 @dataclass
