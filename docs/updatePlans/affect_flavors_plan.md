@@ -1,5 +1,8 @@
 # MUAI 拟真人类情绪味道层设计计划书（8 维正负双极 · 潮汐 + 轻量链条）
 
+> [!NOTE]
+> **✅ 落地状态**：本设计已于 **`v0.7.5`（schema `v10`）** 完整落地发布（归档施工书见 [docs/archive/v0.7.5_affect_flavors_and_safety_governance_plan.md](../archive/v0.7.5_affect_flavors_and_safety_governance_plan.md)，发布留证见 [docs/release/v0.7.5_release_report.md](../release/v0.7.5_release_report.md)）。本文件仅保留作情绪数学与语义设计参考，不再属于待施工计划；文中提及的下游 `v0.7.6` 预期引擎在路线图中已顺编为 **`v0.8.1`**。
+
 > [!IMPORTANT]
 > **设计理念：赋予丰富情绪，由机器演化为人**
 > **执行前置要求**：执行本计划前，必须先通读仓库根目录 `AGENTS.md`，严格遵守四层解耦边界与全部跨模块硬契约。

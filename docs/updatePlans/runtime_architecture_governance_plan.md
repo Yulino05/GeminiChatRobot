@@ -1,8 +1,8 @@
 # 运行时架构治理支线计划（runtime_architecture_governance_plan）
 
-> **文档定位**：独立支线计划，不依赖主线 schema，可插在任意两个主线版本之间交付。排期、schema 归属与冻结决策以 [`docs/ROADMAP.md`](../ROADMAP.md) 为唯一真相源（见其第十一章索引）。
-> **基线**：v0.6.4（schema v8）。施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`，一次只执行一个 Phase，执行前先通读根目录 `AGENTS.md`。
-> **已移出本文的条目**：`doctor` 诊断 → ROADMAP v0.7.1；工具能力门禁、SSRF 与参数校验 → ROADMAP v0.8.0；代码与数据目录分离、发布前隐私扫描 → ROADMAP v0.9.0；有序增量迁移与 `backup()`（v0.6.1）、最小 Reducer 与出站幂等（v0.6.2）已完成；旧 Phase 0 – 9 排期、`scope_simulation_state`、`context_windows`、`public_experience_log` 已作废。
+> **文档定位**：独立支线计划，不依赖主线 schema，可按需合入对应主线版本。排期、schema 归属与冻结决策以 [`docs/ROADMAP.md`](../ROADMAP.md) 为唯一真相源（见其第六章索引）。
+> **当前排期映射（基线 `v0.7.5` / schema `v10`）**：**G4（扩展边界）→ `v0.8.2`**；**G1（同会话入站序号顺序提交）/ G2（阶段性能观测与等待预算）→ `v0.8.4` 按双端并发实测择机合入**；**G3（增量持久化）→ 按 SQLite 写入瓶颈实测后置**。施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`，一次只执行一个 Phase，执行前先通读根目录 `AGENTS.md`。
+> **已移出并完成的条目**：`doctor` 诊断 → 已于 `v0.7.1` 完成；工具能力门禁（`ExecutionGuard`）、双层 SSRF 防护与参数校验 → 已于 `v0.7.5` 完成；代码与数据目录分离、发布前隐私扫描 → ROADMAP `v0.9.0`；有序增量迁移与 `backup()`（`v0.6.1`）、最小 Reducer 与出站幂等（`v0.6.2`）已完成；旧 Phase 0 – 9 排期、`scope_simulation_state`、`context_windows`、`public_experience_log` 已作废。
 
 ---
 
