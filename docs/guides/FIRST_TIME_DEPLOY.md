@@ -78,13 +78,12 @@ python tools/reseal_persona.py
   npm.cmd --prefix Desktop install
   npm.cmd --prefix Desktop run check
 
-  # 2. （可选）离线导入本机外置 MIT 动作素材包（原片不入 Git；未导入时默认使用内置 fallback_static 占位图）
-  python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode webm --tier full
+  # 2. （可选）离线导入本机外置 MIT 动作素材包（原片不入 Git；装有 ffmpeg 自动烘焙归一化 WebP 雪碧图，未装自动直通 webm）
+  python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode auto --tier full
 
-  # 3. 调试运行或正式构建桌宠（需已安装 Rust/Cargo 与 MSVC Build Tools；上一步 run check 已生成 Desktop/dist）
-  cargo run --manifest-path Desktop/src-tauri/Cargo.toml
-  # 正式构建（产物位于 Desktop/src-tauri/target/release/muai-desktop.exe，构建后 start_alpha.bat 自动拉起）：
+  # 3. 正式构建桌宠（默认启用 custom-protocol 内嵌上一步生成的 Desktop/dist；产物位于 Desktop/src-tauri/target/release/muai-desktop.exe，构建后 start_alpha.bat 自动拉起）：
   cargo build --manifest-path Desktop/src-tauri/Cargo.toml --release
+  # 如需前端热重载调试：先启动 npm.cmd --prefix Desktop run dev，再执行 cargo run --manifest-path Desktop/src-tauri/Cargo.toml --no-default-features
   ```
 - **常用命令行管理**（在 `ChatRobot/` 下）：
   ```bash

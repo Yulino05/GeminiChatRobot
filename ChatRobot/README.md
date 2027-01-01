@@ -119,16 +119,16 @@ python tools/reseal_persona.py
   ```
 - **独立 `Desktop/` 陪伴桌宠与主人控制中心（Windows 10/11，可选）**：
   1. 在 `ChatRobot/.env` 中开启 `ENABLE_DESKTOP_BRIDGE=true`（默认 `false`）并重启核心；
-  2. （可选）在仓库根目录离线导入外置 MIT 动作素材包（原片不入 Git；未导入时默认使用内置 `fallback_static` 中性占位图）：
+  2. （可选）在仓库根目录离线导入外置 MIT 动作素材包（原片不入 Git；装有 `ffmpeg` 时自动并行烘焙身高归一化透明 WebP 雪碧图，未装时自动回退 `.webm` 直通，未导入时使用内置 `fallback_static`）：
      ```bash
-     python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode webm --tier full
+     python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode auto --tier full
      ```
-  3. 在仓库根目录安装前端依赖、执行离线自检并启动或构建桌宠（关闭桌宠**不会**停止后台 MUAI 核心与 Supervisor）：
+  3. 在仓库根目录安装前端依赖、执行离线自检并构建或热重载调试桌宠（右键桌宠开启 6-Tab 星轨控制中心，关闭桌宠**不会**停止后台 MUAI 核心与 Supervisor）：
      ```bash
      npm.cmd --prefix Desktop install
      npm.cmd --prefix Desktop run check
-     cargo run --manifest-path Desktop/src-tauri/Cargo.toml                 # 调试运行
-     cargo build --manifest-path Desktop/src-tauri/Cargo.toml --release     # 正式构建 muai-desktop.exe
+     cargo build --manifest-path Desktop/src-tauri/Cargo.toml --release     # 正式构建内嵌前端的 muai-desktop.exe
+     # 前端热重载调试：先启动 npm.cmd --prefix Desktop run dev，再运行 cargo run --manifest-path Desktop/src-tauri/Cargo.toml --no-default-features
      ```
 - **经典终端启动**：双击 `start.bat` 或执行 `python src/main.py`，按 `Ctrl+C` 安全停机。
 - **B 站小号登录（可选）**：运行 `python tools/bili_login.py` 扫码写入 `runtime/bili_credentials.json`。

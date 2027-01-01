@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B(%3F%3A%5C.%5B0-9%5D%2B)%3F)&replace=%241&label=version&color=blue)](./docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./ChatRobot/pyproject.toml)
 
-本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）+ `core/cognition/` 四段单向认知插槽 + 独立 `Desktop/` Tauri v2 桌宠陪伴端与主人可视化控制中心**架构，以 **MUAI 生命实例（schema v10）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、仅限主人私聊的 8 维正负双极拟真人类情绪味道层（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/停机休眠离线空白防误触）、单向隐私膜（`PrivacyMembrane`）叠加双道公域表达硬门禁（Gate 1 / Gate 2）保障公域零泄露、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 副作用门禁、双层单向合规 SSRF/防 DNS Rebinding IP 钉死防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、挂载 `ExpressionPlan` 的场景自适应 `thinking_level`、0-Token 规则触发自动联网搜索与 4 项离线回归指标、主人私聊 5 段文本 `/看板`、可选轻量本地 ONNX 感知两件套（通用槽位 `embedding` + `ocr`，默认关闭零依赖）、适配器窄接口（`core/protocol.py` `AdapterHostPort` & `DesktopBridgePorts`）与组合根装配（`core/wiring.py`）、8 能力模型无关 `ProviderRouter`（显式 `LLM_FALLBACK_PROVIDER` 故障切换 + 单 claim 独立本地 Token 预算门禁 + 双尝试账本）、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检（18 项检查），以及独立进程托管的 Local Alpha 本地常驻与 **`Desktop/` Windows 桌宠陪伴 + 4 视图主人控制中心**（正式替代并退役旧 Web 面板）。
+本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）+ `core/cognition/` 四段单向认知插槽 + 独立 `Desktop/` Tauri v2 桌宠陪伴端与主人可视化控制中心**架构，以 **MUAI 生命实例（schema v10）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、仅限主人私聊的 8 维正负双极拟真人类情绪味道层（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/停机休眠离线空白防误触）、单向隐私膜（`PrivacyMembrane`）叠加双道公域表达硬门禁（Gate 1 / Gate 2）保障公域零泄露、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 副作用门禁、双层单向合规 SSRF/防 DNS Rebinding IP 钉死防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、挂载 `ExpressionPlan` 的场景自适应 `thinking_level`、0-Token 规则触发自动联网搜索与 4 项离线回归指标、主人私聊 5 段文本 `/看板`、可选轻量本地 ONNX 感知两件套（通用槽位 `embedding` + `ocr`，默认关闭零依赖）、适配器窄接口（`core/protocol.py` `AdapterHostPort` & `DesktopBridgePorts`）与组合根装配（`core/wiring.py`）、8 能力模型无关 `ProviderRouter`（显式 `LLM_FALLBACK_PROVIDER` 故障切换 + 单 claim 独立本地 Token 预算门禁 + 双尝试账本）、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检（18 项检查），以及独立进程托管的 Local Alpha 本地常驻与 **`Desktop/` Windows 纯 2 窗桌宠陪伴 + 6-Tab 星轨主人控制中心**（含 105 动作全激活、0-Token 打字机气泡、0-Token 番茄钟与 8 维情绪实时强度透视，正式替代并退役旧 Web 面板）。
 
 ## 仓库目录结构
 
@@ -31,7 +31,7 @@ GeminiChatRobot/
 │   ├── THIRD_PARTY_LICENSES.md      # 三方 MIT 许可与非商业二创形象声明
 │   ├── scripts/import_asset_pack.py # 外置 MIT 动作素材包离线导入/烘焙脚本（原片不入 Git）
 │   ├── assets/                      # manifest.schema.json、内置中性回退占位图与本地 .gitignore 素材包目录
-│   ├── src/                         # Vite + TypeScript + Canvas 渲染引擎、pet/popover/panel 4 视图控制中心
+│   ├── src/                         # Vite + TypeScript + Canvas 引擎、纯 2 窗（桌宠 + 6-Tab 控制中心）、0-Token 气泡与番茄钟
 │   └── src-tauri/                   # Tauri v2 Rust 原生壳（Win32 穿透、托盘、Bearer 回环代理、prefs.json）
 ├── NapCat/                          # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
 │   └── start_napcat.bat             # 单独启动 NapCat
@@ -63,16 +63,16 @@ GeminiChatRobot/
      ```env
      ENABLE_DESKTOP_BRIDGE=true
      ```
-   - **离线导入外置 MIT 动作素材包（可选）**：仓库严格遵守零原片入 Git 红线，未导入素材包时自动使用内置中性占位图 `fallback_static`；如本机已备好外置 MIT 素材包，可在仓库根目录执行离线导入：
+   - **离线导入外置 MIT 动作素材包（可选）**：仓库严格遵守零原片入 Git 红线，未导入素材包时自动使用内置中性占位图 `fallback_static`；如本机已备好外置 MIT 素材包，可在仓库根目录执行离线导入（检测到 `ffmpeg` 时自动并行烘焙身高归一化透明 WebP 雪碧图，未安装时自动回退 `.webm` 直通）：
      ```bash
-     python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode webm --tier full
+     python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode auto --tier full
      ```
    - **安装、离线自检与启动/构建 `Desktop/`**（在仓库根目录执行，需已安装 Node.js 与 Rust/MSVC 工具链）：
      ```bash
      npm.cmd --prefix Desktop install
      npm.cmd --prefix Desktop run check
-     cargo run --manifest-path Desktop/src-tauri/Cargo.toml                 # 调试运行桌宠
-     cargo build --manifest-path Desktop/src-tauri/Cargo.toml --release     # 正式构建 muai-desktop.exe（构建后 start_alpha.bat 自动拉起）
+     cargo build --manifest-path Desktop/src-tauri/Cargo.toml --release     # 正式构建内嵌前端的 muai-desktop.exe（构建后 start_alpha.bat 自动拉起）
+     # 如需前端热重载调试：先开 npm.cmd --prefix Desktop run dev，再运行 cargo run --manifest-path Desktop/src-tauri/Cargo.toml --no-default-features
      ```
    - 桌宠仅通过 Rust 壳经 `127.0.0.1` + `Authorization: Bearer <token>` 通信，**绝不直连业务 SQLite 或 `.env`**，关闭桌宠不影响后台 MUAI 进程。
 4. **单独重启机器人**：NapCat 无需重启，终端模式下按 `Ctrl+C` 安全退出后重开 `ChatRobot/start.bat`；常驻模式下可直接在 `Desktop` 控制中心「安全配置」页或运行 `python tools/muai_ctl.py restart` 重启。
