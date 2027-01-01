@@ -2317,263 +2317,281 @@ class TestReplyPipelineLocalPerceptionWiring(unittest.IsolatedAsyncioTestCase):
         td = tempfile.mkdtemp(prefix="muai_phase3_wiring_")
         root = Path(td)
         brain: BotBrain | None = None
+        fixed_daytime_ts = int(datetime(2026, 7, 1, 14, 0, 0).timestamp())
         try:
-            brain = self._create_brain(root)
-            brain.cfg.enable_affect_flavors = True
-            brain.cfg.enable_adaptive_thinking = True
-            brain.cfg.gemini_thinking_level = "low"
-            brain.cfg.enable_auto_web_search = True
-            brain.cfg.split_reply_bubbles = True
-            brain.cfg.max_reply_bubbles = 3
-            brain._sync_reloaded_config()
+            with patch("time.time", return_value=float(fixed_daytime_ts)):
+                brain = self._create_brain(root)
+                brain.state_engine._clock = lambda: float(fixed_daytime_ts)
+                awake_st = brain.state_engine.get_state()
+                awake_st.energy = 85.0
+                awake_st.social_battery = 85.0
+                awake_st.satiety = 75.0
+                awake_st.satiety_updated_at = fixed_daytime_ts
+                awake_st.activity_mode = "活跃"
+                awake_st.last_active_ts = fixed_daytime_ts
+                awake_st.updated_at = fixed_daytime_ts
+                brain.state_engine.save_state(awake_st)
+                brain.cfg.enable_affect_flavors = True
+                brain.cfg.enable_adaptive_thinking = True
+                brain.cfg.gemini_thinking_level = "low"
+                brain.cfg.enable_auto_web_search = True
+                brain.cfg.split_reply_bubbles = True
+                brain.cfg.max_reply_bubbles = 3
+                brain._sync_reloaded_config()
 
-            pipeline = brain._reply_pipeline
-            base_prefix_sha = hashlib.sha256(brain.fixed_system_prefix.encode("utf-8")).hexdigest()
+                pipeline = brain._reply_pipeline
+                base_prefix_sha = hashlib.sha256(
+                    brain.fixed_system_prefix.encode("utf-8")
+                ).hexdigest()
 
-            # Stub web search capability + search_online (100% offline)
-            search_calls: list[str] = []
+                # Stub web search capability + search_online (100% offline)
+                search_calls: list[str] = []
 
-            async def _fake_search_online(
-                query: str,
-                *,
-                raw_context_mode: bool = False,
-                timeout: float | None = None,
-                **kwargs: Any,
-            ) -> str:
-                del raw_context_mode, timeout, kwargs
-                search_calls.append(query)
-                return "今日晴朗，最高气温 24 度"
+                async def _fake_search_online(
+                    query: str,
+                    *,
+                    raw_context_mode: bool = False,
+                    timeout: float | None = None,
+                    **kwargs: Any,
+                ) -> str:
+                    del raw_context_mode, timeout, kwargs
+                    search_calls.append(query)
+                    return "今日晴朗，最高气温 24 度"
 
-            setattr(brain.llm, "search_online", _fake_search_online)  # noqa: B010
-            setattr(brain.auto_web_search, "supports_web_search", lambda: True)  # noqa: B010
+                setattr(brain.llm, "search_online", _fake_search_online)  # noqa: B010
+                setattr(brain.auto_web_search, "supports_web_search", lambda: True)  # noqa: B010
 
-            captured_llm_kwargs: list[dict[str, Any]] = []
-            next_llm_result = ChatReplyResult(text="好呀主公~")
+                captured_llm_kwargs: list[dict[str, Any]] = []
+                next_llm_result = ChatReplyResult(text="好呀主公~")
 
-            async def _capture_llm(**kwargs: Any) -> ChatReplyResult:
-                captured_llm_kwargs.append(dict(kwargs))
-                return next_llm_result
+                async def _capture_llm(**kwargs: Any) -> ChatReplyResult:
+                    captured_llm_kwargs.append(dict(kwargs))
+                    return next_llm_result
 
-            setattr(brain.llm, "chat_reply_with_tools", _capture_llm)  # noqa: B010
+                setattr(brain.llm, "chat_reply_with_tools", _capture_llm)  # noqa: B010
 
-            # 1) Public channel: 0 private SQL, 0 affect_flavors_json SQL, 0 auto web search, no thinking bump
-            pub_adapter = _OutcomeAdapter(is_public=True, platform="bilibili")
-            brain.register_adapter(pub_adapter)
-            now_ts = int(time.time())
-            pub_msg = IncomingMessage(
-                platform="bilibili",
-                session_id="bilibili:thread:90001",
-                target_id="90001",
-                user_id="bilibili:user:55555",
-                self_id="bilibili:user:99999",
-                message_id="pub-1",
-                nickname="路人",
-                text="帮我查一下今天天气怎么样，你真棒好喜欢你",
-                display_content="帮我查一下今天天气怎么样，你真棒好喜欢你",
-                is_private=False,
-                created_at=now_ts,
-            )
-            pub_row = brain.memory.save_message(
-                session_id=pub_msg.session_id,
-                message_id=pub_msg.message_id,
-                user_id=pub_msg.user_id,
-                nickname=pub_msg.nickname,
-                role="user",
-                content=pub_msg.display_content,
-                created_at=now_ts,
-            )
-            pub_pending = pipeline.make_pending_item(
-                pub_adapter, pub_msg, pub_msg.display_content, pub_row, is_direct=True
-            )
-            pub_sql: list[str] = []
-            brain.memory.db.conn.set_trace_callback(pub_sql.append)
-            try:
-                await pipeline.flush_burst(pub_msg.session_id, [pub_pending])
-            finally:
-                brain.memory.db.conn.set_trace_callback(None)
-
-            pub_sql_lower = "\n".join(pub_sql).lower()
-            for forbidden_tok in (
-                "deep_memories",
-                "memory_candidates",
-                "prospective_notes",
-                "relation_state",
-                "owner_memories",
-                "affect_flavors_json",
-            ):
-                self.assertNotIn(forbidden_tok, pub_sql_lower)
-            self.assertEqual(search_calls, [])
-            self.assertEqual(captured_llm_kwargs[-1]["thinking_level_override"], "low")
-            self.assertEqual(captured_llm_kwargs[-1]["web_search_context"], "")
-            self.assertNotIn("[此刻心情波动]", captured_llm_kwargs[-1]["dynamic_tail_cue"])
-
-            # 2) Group chat: 0 affect_flavors_json writes & unchanged fixed prefix SHA-256
-            grp_adapter = _OutcomeAdapter(is_public=False, platform="qq")
-            brain.register_adapter(grp_adapter)
-            grp_msg = IncomingMessage(
-                platform="qq",
-                session_id="qq:group:100001",
-                target_id="100001",
-                user_id="qq:user:20001",
-                self_id="qq:user:999999",
-                message_id="grp-1",
-                nickname="群友",
-                text="你真棒太厉害了夸夸你",
-                display_content="你真棒太厉害了夸夸你",
-                is_private=False,
-                created_at=now_ts + 1,
-            )
-            grp_row = brain.memory.save_message(
-                session_id=grp_msg.session_id,
-                message_id=grp_msg.message_id,
-                user_id=grp_msg.user_id,
-                nickname=grp_msg.nickname,
-                role="user",
-                content=grp_msg.display_content,
-                created_at=now_ts + 1,
-            )
-            grp_pending = pipeline.make_pending_item(
-                grp_adapter, grp_msg, grp_msg.display_content, grp_row, is_direct=True
-            )
-            await pipeline.flush_burst(grp_msg.session_id, [grp_pending])
-            self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
-            self.assertNotIn("[此刻心情波动]", captured_llm_kwargs[-1]["dynamic_tail_cue"])
-            self.assertEqual(
-                hashlib.sha256(
-                    str(captured_llm_kwargs[-1]["system_instruction_override"]).encode("utf-8")
-                ).hexdigest(),
-                base_prefix_sha,
-            )
-
-            # 3) Seam Reminder #1 on owner DM: LLM failure, FAILED, UNCONFIRMED, stale wake_gen ->
-            #    0 affect_flavors writes, 0 assistant history writes, wake_hint preserved!
-            dm_adapter = _OutcomeAdapter(is_public=False, platform="qq")
-            brain.register_adapter(dm_adapter)
-            ep = SleepEpisode(
-                start_ts=now_ts - 7 * 3600,
-                end_ts=now_ts,
-                cause=SleepEpisodeCause.OS_SLEEP,
-                offline_gap_detected=True,
-                detection_source=SleepDetectionSource.CLOCK_DRIFT,
-            )
-            brain.runtime_ctx.lifecycle.advance_wake_generation(episode=ep)
-
-            async def _run_owner_dm(msg_id: str, text: str) -> None:
-                m = IncomingMessage(
-                    platform="qq",
-                    session_id="qq:dm:10001",
-                    target_id="10001",
-                    user_id="qq:user:10001",
-                    self_id="qq:user:999999",
-                    message_id=msg_id,
-                    nickname="主公",
-                    text=text,
-                    display_content=text,
-                    is_private=True,
-                    created_at=now_ts + 10,
+                # 1) Public channel: 0 private SQL, 0 affect_flavors_json SQL, 0 auto web search, no thinking bump
+                pub_adapter = _OutcomeAdapter(is_public=True, platform="bilibili")
+                brain.register_adapter(pub_adapter)
+                now_ts = fixed_daytime_ts
+                pub_msg = IncomingMessage(
+                    platform="bilibili",
+                    session_id="bilibili:thread:90001",
+                    target_id="90001",
+                    user_id="bilibili:user:55555",
+                    self_id="bilibili:user:99999",
+                    message_id="pub-1",
+                    nickname="路人",
+                    text="帮我查一下今天天气怎么样，你真棒好喜欢你",
+                    display_content="帮我查一下今天天气怎么样，你真棒好喜欢你",
+                    is_private=False,
+                    created_at=now_ts,
                 )
-                rid = brain.memory.save_message(
-                    session_id=m.session_id,
-                    message_id=m.message_id,
-                    user_id=m.user_id,
-                    nickname=m.nickname,
+                pub_row = brain.memory.save_message(
+                    session_id=pub_msg.session_id,
+                    message_id=pub_msg.message_id,
+                    user_id=pub_msg.user_id,
+                    nickname=pub_msg.nickname,
                     role="user",
-                    content=m.display_content,
-                    created_at=now_ts + 10,
+                    content=pub_msg.display_content,
+                    created_at=now_ts,
                 )
-                item = pipeline.make_pending_item(
-                    dm_adapter, m, m.display_content, rid, is_direct=True
+                pub_pending = pipeline.make_pending_item(
+                    pub_adapter, pub_msg, pub_msg.display_content, pub_row, is_direct=True
                 )
-                await pipeline.flush_burst(m.session_id, [item])
+                pub_sql: list[str] = []
+                brain.memory.db.conn.set_trace_callback(pub_sql.append)
+                try:
+                    await pipeline.flush_burst(pub_msg.session_id, [pub_pending])
+                finally:
+                    brain.memory.db.conn.set_trace_callback(None)
 
-            # 3a) LLM failure -> 0 affect write, 0 assistant write, wake_hint intact
-            next_llm_result = ChatReplyResult(
-                text="", failed=True, error_fallback_text="脑子刚卡了一下~"
-            )
-            await _run_owner_dm("dm-fail-llm", "你真棒好喜欢你夸夸你")
-            self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
-            self.assertEqual(
-                [
-                    m
-                    for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
-                    if m.role == "assistant"
-                ],
-                [],
-            )
-            self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+                pub_sql_lower = "\n".join(pub_sql).lower()
+                for forbidden_tok in (
+                    "deep_memories",
+                    "memory_candidates",
+                    "prospective_notes",
+                    "relation_state",
+                    "owner_memories",
+                    "affect_flavors_json",
+                ):
+                    self.assertNotIn(forbidden_tok, pub_sql_lower)
+                self.assertEqual(search_calls, [])
+                self.assertEqual(captured_llm_kwargs[-1]["thinking_level_override"], "low")
+                self.assertEqual(captured_llm_kwargs[-1]["web_search_context"], "")
+                self.assertNotIn("[此刻心情波动]", captured_llm_kwargs[-1]["dynamic_tail_cue"])
 
-            # 3b) SendStatus.FAILED -> 0 affect write, 0 assistant write, wake_hint intact
-            next_llm_result = ChatReplyResult(text="嘿嘿谢谢主公夸我~")
-            dm_adapter.next_outcome = SendOutcome(status=SendStatus.FAILED, reason="net_down")
-            await _run_owner_dm("dm-fail-send", "你真棒好喜欢你夸夸你")
-            self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
-            self.assertEqual(
-                [
-                    m
-                    for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
-                    if m.role == "assistant"
-                ],
-                [],
-            )
-            self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+                # 2) Group chat: 0 affect_flavors_json writes & unchanged fixed prefix SHA-256
+                grp_adapter = _OutcomeAdapter(is_public=False, platform="qq")
+                brain.register_adapter(grp_adapter)
+                grp_msg = IncomingMessage(
+                    platform="qq",
+                    session_id="qq:group:100001",
+                    target_id="100001",
+                    user_id="qq:user:20001",
+                    self_id="qq:user:999999",
+                    message_id="grp-1",
+                    nickname="群友",
+                    text="你真棒太厉害了夸夸你",
+                    display_content="你真棒太厉害了夸夸你",
+                    is_private=False,
+                    created_at=now_ts + 1,
+                )
+                grp_row = brain.memory.save_message(
+                    session_id=grp_msg.session_id,
+                    message_id=grp_msg.message_id,
+                    user_id=grp_msg.user_id,
+                    nickname=grp_msg.nickname,
+                    role="user",
+                    content=grp_msg.display_content,
+                    created_at=now_ts + 1,
+                )
+                grp_pending = pipeline.make_pending_item(
+                    grp_adapter, grp_msg, grp_msg.display_content, grp_row, is_direct=True
+                )
+                await pipeline.flush_burst(grp_msg.session_id, [grp_pending])
+                self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
+                self.assertNotIn("[此刻心情波动]", captured_llm_kwargs[-1]["dynamic_tail_cue"])
+                self.assertEqual(
+                    hashlib.sha256(
+                        str(captured_llm_kwargs[-1]["system_instruction_override"]).encode("utf-8")
+                    ).hexdigest(),
+                    base_prefix_sha,
+                )
 
-            # 3c) SendStatus.UNCONFIRMED -> 0 affect write, 0 assistant write, wake_hint intact
-            dm_adapter.next_outcome = SendOutcome(status=SendStatus.UNCONFIRMED, reason="timeout")
-            await _run_owner_dm("dm-unconf-send", "你真棒好喜欢你夸夸你")
-            self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
-            self.assertEqual(
-                [
-                    m
-                    for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
-                    if m.role == "assistant"
-                ],
-                [],
-            )
-            self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+                # 3) Seam Reminder #1 on owner DM: LLM failure, FAILED, UNCONFIRMED, stale wake_gen ->
+                #    0 affect_flavors writes, 0 assistant history writes, wake_hint preserved!
+                dm_adapter = _OutcomeAdapter(is_public=False, platform="qq")
+                brain.register_adapter(dm_adapter)
+                ep = SleepEpisode(
+                    start_ts=now_ts - 7 * 3600,
+                    end_ts=now_ts,
+                    cause=SleepEpisodeCause.OS_SLEEP,
+                    offline_gap_detected=True,
+                    detection_source=SleepDetectionSource.CLOCK_DRIFT,
+                )
+                brain.runtime_ctx.lifecycle.advance_wake_generation(episode=ep)
 
-            # 3d) SendStatus.SENT -> persists affect, writes assistant history, consumes wake_hint,
-            #     triggers adaptive thinking (medium) & auto web search (untrusted block)
-            dm_adapter.next_outcome = SendOutcome(status=SendStatus.SENT, message_id="sent-ok-1")
-            await _run_owner_dm("dm-sent-ok", "你真棒好喜欢你，顺便帮我查一下今天天气怎么样")
-            persisted = brain.state_engine.get_affect_flavors()
-            self.assertTrue(len(persisted.active) >= 1)
-            self.assertEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
-            self.assertEqual(captured_llm_kwargs[-1]["thinking_level_override"], "medium")
-            self.assertIn("[此刻心情波动]", captured_llm_kwargs[-1]["dynamic_tail_cue"])
-            self.assertIn("自动联网参考", captured_llm_kwargs[-1]["web_search_context"])
-            self.assertIn("今日晴朗", captured_llm_kwargs[-1]["web_search_context"])
-            self.assertEqual(
-                hashlib.sha256(
-                    str(captured_llm_kwargs[-1]["system_instruction_override"]).encode("utf-8")
-                ).hexdigest(),
-                base_prefix_sha,
-            )
+                async def _run_owner_dm(msg_id: str, text: str) -> None:
+                    m = IncomingMessage(
+                        platform="qq",
+                        session_id="qq:dm:10001",
+                        target_id="10001",
+                        user_id="qq:user:10001",
+                        self_id="qq:user:999999",
+                        message_id=msg_id,
+                        nickname="主公",
+                        text=text,
+                        display_content=text,
+                        is_private=True,
+                        created_at=now_ts + 10,
+                    )
+                    rid = brain.memory.save_message(
+                        session_id=m.session_id,
+                        message_id=m.message_id,
+                        user_id=m.user_id,
+                        nickname=m.nickname,
+                        role="user",
+                        content=m.display_content,
+                        created_at=now_ts + 10,
+                    )
+                    item = pipeline.make_pending_item(
+                        dm_adapter, m, m.display_content, rid, is_direct=True
+                    )
+                    await pipeline.flush_burst(m.session_id, [item])
 
-            # 4) Moderate angry(owner) disables bubble split -> sends single bubble
-            angry_ts = int(time.time())
-            brain.state_engine.save_affect_flavors(
-                FlavorStateSnapshot(
-                    active=(
-                        ActiveFlavor(
-                            flavor_id="angry",
-                            kind=FlavorKind.CHAIN,
-                            polarity=FlavorPolarity.NEGATIVE,
-                            stage="moderate",
-                            target_scope="owner",
-                            started_at=angry_ts,
-                            updated_at=angry_ts,
-                            expires_at=angry_ts + 10800,
-                            tau_seconds=7200.0,
-                            intensity=0.78,
+                # 3a) LLM failure -> 0 affect write, 0 assistant write, wake_hint intact
+                next_llm_result = ChatReplyResult(
+                    text="", failed=True, error_fallback_text="脑子刚卡了一下~"
+                )
+                await _run_owner_dm("dm-fail-llm", "你真棒好喜欢你夸夸你")
+                self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
+                self.assertEqual(
+                    [
+                        m
+                        for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
+                        if m.role == "assistant"
+                    ],
+                    [],
+                )
+                self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+
+                # 3b) SendStatus.FAILED -> 0 affect write, 0 assistant write, wake_hint intact
+                next_llm_result = ChatReplyResult(text="嘿嘿谢谢主公夸我~")
+                dm_adapter.next_outcome = SendOutcome(status=SendStatus.FAILED, reason="net_down")
+                await _run_owner_dm("dm-fail-send", "你真棒好喜欢你夸夸你")
+                self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
+                self.assertEqual(
+                    [
+                        m
+                        for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
+                        if m.role == "assistant"
+                    ],
+                    [],
+                )
+                self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+
+                # 3c) SendStatus.UNCONFIRMED -> 0 affect write, 0 assistant write, wake_hint intact
+                dm_adapter.next_outcome = SendOutcome(
+                    status=SendStatus.UNCONFIRMED, reason="timeout"
+                )
+                await _run_owner_dm("dm-unconf-send", "你真棒好喜欢你夸夸你")
+                self.assertEqual(brain.state_engine.get_affect_flavors().active, ())
+                self.assertEqual(
+                    [
+                        m
+                        for m in brain.memory.get_recent_messages("qq:dm:10001", limit=10)
+                        if m.role == "assistant"
+                    ],
+                    [],
+                )
+                self.assertNotEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+
+                # 3d) SendStatus.SENT -> persists affect, writes assistant history, consumes wake_hint,
+                #     triggers adaptive thinking (medium) & auto web search (untrusted block)
+                dm_adapter.next_outcome = SendOutcome(
+                    status=SendStatus.SENT, message_id="sent-ok-1"
+                )
+                await _run_owner_dm("dm-sent-ok", "你真棒好喜欢你，顺便帮我查一下今天天气怎么样")
+                persisted = brain.state_engine.get_affect_flavors()
+                self.assertTrue(len(persisted.active) >= 1)
+                self.assertEqual(brain.runtime_ctx.lifecycle.peek_wake_hint(), "")
+                self.assertEqual(captured_llm_kwargs[-1]["thinking_level_override"], "medium")
+                self.assertIn("[此刻心情波动]", captured_llm_kwargs[-1]["dynamic_tail_cue"])
+                self.assertIn("自动联网参考", captured_llm_kwargs[-1]["web_search_context"])
+                self.assertIn("今日晴朗", captured_llm_kwargs[-1]["web_search_context"])
+                self.assertEqual(
+                    hashlib.sha256(
+                        str(captured_llm_kwargs[-1]["system_instruction_override"]).encode("utf-8")
+                    ).hexdigest(),
+                    base_prefix_sha,
+                )
+
+                # 4) Moderate angry(owner) disables bubble split -> sends single bubble
+                angry_ts = fixed_daytime_ts
+                brain.state_engine.save_affect_flavors(
+                    FlavorStateSnapshot(
+                        active=(
+                            ActiveFlavor(
+                                flavor_id="angry",
+                                kind=FlavorKind.CHAIN,
+                                polarity=FlavorPolarity.NEGATIVE,
+                                stage="moderate",
+                                target_scope="owner",
+                                started_at=angry_ts,
+                                updated_at=angry_ts,
+                                expires_at=angry_ts + 10800,
+                                tau_seconds=7200.0,
+                                intensity=0.78,
+                            ),
                         ),
-                    ),
-                    silence_anchor_ts=angry_ts,
+                        silence_anchor_ts=angry_ts,
+                    )
                 )
-            )
-            dm_adapter.sent_texts.clear()
-            next_llm_result = ChatReplyResult(text="第一句不想多说。\n\n第二句先冷静一下。")
-            await _run_owner_dm("dm-angry-split", "嗯")
-            self.assertEqual(len(dm_adapter.sent_texts), 1)
+                dm_adapter.sent_texts.clear()
+                next_llm_result = ChatReplyResult(text="第一句不想多说。\n\n第二句先冷静一下。")
+                await _run_owner_dm("dm-angry-split", "嗯")
+                self.assertEqual(len(dm_adapter.sent_texts), 1)
         finally:
             if brain is not None:
                 await brain.shutdown()
