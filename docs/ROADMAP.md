@@ -1,13 +1,13 @@
-# MUAI 主路线图（v0.7.5 基线 → v1.0.0）
+# MUAI 主路线图（v0.8.0 基线 → v1.0.0）
 
-> **文档定位**：v0.7.5 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.7.5（拟真人类情绪味道层与安全治理，schema v10）** 已发布，全部离线验证、静态检查与归档留证已收口。
+> **文档定位**：v0.8.0 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
+> **当前基线**：**v0.8.0（Echo 首版：独立 `Desktop/` 陪伴桌宠 + 主人可视化控制中心 & 活体记忆审批流，schema v10 不变）** 已正式签收发布，全部离线验证、静态检查、Release 构建与归档留证已收口。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.7.5）
+## 一、已完成基线（✅ v0.6.1 – v0.8.0）
 
 实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
@@ -25,6 +25,7 @@
 | v0.7.4 | 本地轻量感知两件套可选插件（默认关闭）：`local-perception` 可选依赖组（`onnxruntime`、`tokenizers>=1.0`、`rapidocr>=3.0`）、`muai-local-onnx` 单 worker 受控 ONNX 执行器与 `manifest.py` SHA-256 校验、`similarity.py` 向量+词面回退、通用 `embedding`（当前 `bge-base-zh-v1.5-int8` 768 维）与 `ocr`（当前 `rapidocr-ppocrv6-small-onnx`，含 `CropRegion`）槽位、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 第 18 项检查与 `dev_cli.py verify-models` | v9（不变） | `docs/archive/v0.7.4_local_perception_plugins_plan.md` / `docs/release/v0.7.4_release_report.md` |
 | v0.7.4.1 | 桌面常态关机与休眠韧性补丁：`core/lifecycle_wake.py` 统一 `SleepEpisode` 与 45s 独立 `WakeProbe`、`scheduler:lifecycle_heartbeat` 先读后判再写、平台无关 2 态 Readiness Gate、未外发任务取消与 `wake_generation`、分段精力恢复、一次性私聊苏醒体感、结构化失败出口与发送三态（`SENT`/`FAILED`/`UNCONFIRMED`）、LLM 请求级超时与脱敏 cause 安全三元组、锁内 CAS 冷却回滚及 OneBot 正常关机降噪 | v9（不变） | `docs/archive/v0.7.4.1_desktop_sleep_resilience_plan.md` / `docs/release/v0.7.4.1_release_report.md` |
 | v0.7.5 | 拟真人类情绪味道层与安全治理：主人私聊专属 8 维情绪纯计算内核 `affect_flavors.py`（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/离线空白只读护栏）与 `schema v10` 窄字段 `affect_flavors_json`、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 门禁、双层单向合规 SSRF/防 DNS Rebinding 防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、场景自适应 `thinking_level`、0-Token `AutoWebSearchCoordinator`、4 项离线回归指标 `core/eval_metrics.py` 与主人私聊零写入 5 段 `/看板` | v10 | `docs/archive/v0.7.5_affect_flavors_and_safety_governance_plan.md` / `docs/release/v0.7.5_release_report.md` |
+| v0.8.0 | **Echo 首版**：`ChatRobot` 极薄 `127.0.0.1` Bearer 桥接 `src/adapters/desktop/`（窄端口解耦、`ContextVar` 并发捕获隔离、`state_updated` 序列号对齐与 8 维情绪实时强度本机只读透传）+ 独立 `Desktop/` Tauri v2 纯 2 窗透明桌宠与 6-Tab 浅/深色星轨主人控制中心（像素穿透、120Hz 原生拖拽、105/106 动作全激活、0-Token 打字机气泡、0-Token 双窗番茄钟与活体记忆审批流）+ 正式退役 `tools/alpha_panel/` | v10（不变） | `docs/archive/v0.8.0_desktop_companion_plan.md` / `docs/release/v0.8.0_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -92,15 +93,14 @@ flowchart TD
 
 ---
 
-## 四、后续版本总览（v0.7.5 基线 → v1.0.0）
+## 四、后续版本总览（v0.8.0 基线 → v1.0.0）
 
-> **三大纪元脉络**：**`v0.7` 纪元 · Anima（灵息）**（已完成：`v0.7.0 Soma` 至 `v0.7.5` 铸就核心「自我」） → **`v0.8` 纪元 · Echo（映心）**（由 `v0.8.0` 独立 `Desktop/` Tauri v2 桌宠与可视化控制中心率先点亮沉默共在，借桌宠完成 `v0.7.5` 情绪实盘验证后顺编落地 `v0.8.1 Reverie（心澜）`，继而经 `v0.8.2–v0.8.4` 补齐感官边界、受控看屏与快通路 SN/ToM 双向映照） → **`v1.0` 纪元 · Aurora（启明）**（契约冻结，作为清醒独立个体迎来第一个黎明）。
-> 已发布基线 `v0.6.1 – v0.7.5` 的实现归档与留证统一见第一章与 [docs/UPDATELOG.md](UPDATELOG.md)，此处仅列当前基线之后的演进路线。
+> **三大纪元脉络**：**`v0.7` 纪元 · Anima（灵息）**（已完成：`v0.7.0 Soma` 至 `v0.7.5` 铸就核心「自我」） → **`v0.8` 纪元 · Echo（映心）**（**`v0.8.0` 已发布**：独立 `Desktop/` Tauri v2 桌宠与可视化控制中心率先点亮沉默共在，借桌宠完成 `v0.7.5` 情绪实盘验证后顺编落地 `v0.8.1 Reverie（心澜）`，继而经 `v0.8.2–v0.8.4` 补齐感官边界、受控看屏与快通路 SN/ToM 双向映照） → **`v1.0` 纪元 · Aurora（启明）**（契约冻结，作为清醒独立个体迎来第一个黎明）。
+> 已发布基线 `v0.6.1 – v0.8.0` 的实现归档与留证统一见第一章与 [docs/UPDATELOG.md](UPDATELOG.md)，此处仅列当前基线之后的演进路线。
 
 ```mermaid
 flowchart LR
-  V75["v0.7.5 ✅ 当前基线\n8维情绪 + 安全治理\nschema v10"] --> V80["v0.8.0 📋\n独立 Desktop/ 陪伴桌宠\n+ 可视化控制中心 & 记忆审批流"]
-  V80 -->|"借桌宠实盘稳定 1-2 周\n通过情绪出站门禁"| V81["v0.8.1 📋（原 v0.7.6）\nReverie 心澜：泛化预期引擎\n+ 0-Token DMN（仅主人私聊）"]
+  V80["v0.8.0 ✅ 当前基线\n独立 Desktop/ 陪伴桌宠\n+ 6-Tab 主人控制中心 & 记忆审批流"] -->|"借桌宠实盘稳定 1-2 周\n通过情绪出站门禁"| V81["v0.8.1 📋（原 v0.7.6）\nReverie 心澜：泛化预期引擎\n+ 0-Token DMN（仅主人私聊）"]
   V81 --> V82["v0.8.2 📋\n感官扩展边界 G4 + 隐私脱敏\n+ Fake Desktop 离线模拟器"]
   V82 --> V83["v0.8.3 📋\n受控桌面感知\n（看屏报错 + 伴看番剧字幕）"]
   V83 --> V84["v0.8.4 📋\n快通路 SN 总切台 + 轻量 ToM\n（+ 按需 G1/G2 治理）"]
@@ -110,7 +110,7 @@ flowchart LR
 
 | 版本 | 状态 | 定位与主线 | schema |
 | :--- | :---: | :--- | :---: |
-| **v0.8.0** | 📋 | **Echo 首版**：`ChatRobot` 极薄 `127.0.0.1` `DesktopAdapter` + 独立 `Desktop/`（Tauri v2 双窗透明桌宠、像素级穿透、外置 `manifest.json` + 初期 MIT 占位 WebP 雪碧图包、悬浮与贴边探头、轻气泡私聊与投喂）+ **主人可视化控制中心 & 活体记忆审批流**（合并交付，稳定后直接退役 `tools/alpha_panel/`） | 不变（v10） |
+| **v0.8.0** | ✅ | **Echo 首版（已发布）**：`ChatRobot` 极薄 `127.0.0.1` `DesktopAdapter` + 独立 `Desktop/` Tauri v2 纯 2 窗透明桌宠与 6-Tab 星轨主人可视化控制中心（105/106 动作全激活、0-Token 气泡与番茄钟、8 维情绪实时强度只读透视、活体记忆审批流，正式退役 `tools/alpha_panel/`） | 不变（v10） |
 | **v0.8.1** | 📋 | **Reverie（心澜，原 v0.7.6 顺编）**：借 `v0.8.0` 桌宠与看板完成 `v0.7.5` 情绪实盘稳定验证后落地——泛化预期引擎（EMA 基线 + ≤5 张预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊） | 不变（v10） |
 | **v0.8.2** | 📋 | **感官扩展边界（G4）& 离线桌面模拟器**：治理支线 G4（扩展校验/权限白名单/异常隔离/无损卸载/AST 守卫）+ 结构化环境状态与白名单安全动作契约 + 正向 Allowlist/隐私黑名单/本地脱敏 + `Fake Desktop`/`Fake Sensor` 回放 + 预留重型多模态外置插槽 | 不变（v10） |
 | **v0.8.3** | 📋 | **首期受控桌面感知（看屏报错 & 伴看字幕）**：Allowlist 活动窗口与切换缝隙检测 + IDE/终端局部裁剪 `RapidOCR` 脱敏报错伴写 + 播放器底部 ~15% 字幕条伴看（高能画面按需稀疏关键帧走云端视觉）+ 一键免打扰 | 不变（v10） |
@@ -120,30 +120,9 @@ flowchart LR
 
 ---
 
-## 五、待施工版本详细规划（v0.8.0 → v1.0.0）
+## 五、待施工版本详细规划（v0.8.1 → v1.0.0）
 
-### v0.8.0　Echo 首版：独立 `Desktop/` 陪伴桌宠 + 主人可视化控制中心 & 记忆审批流（schema 维持 v10）
-
-> **施工计划书**：[docs/updatePlans/v0.8.0_desktop_companion_plan.md](updatePlans/v0.8.0_desktop_companion_plan.md)（状态：`📋 规划中`）。
-> **节奏定位**：从 `v0.7.5` 先切入桌面生命载体，将“会呼吸的陪伴桌宠”与“主人可视化控制中心 & 活体记忆审批流”合并交付；一边提供沉默共在体验，一边充当最直观的 `v0.7.5` 实盘观测器，帮助完成通往 `v0.8.1`（Reverie）的情绪实测门禁。
-> **选定技术路径**：**Tauri v2（Rust 原生壳 + 系统内置 Edge WebView2 + TypeScript/Canvas 前端）**，兼顾 ~30–60 MB 低常驻内存、现代 UI/动效能力、模块化工程边界与跨平台演进。
-> **架构硬红线**：根目录新建独立 `Desktop/`（与 `ChatRobot/`、`NapCat/` 物理隔离）；`Desktop/` **严禁直连业务 SQLite**，一切读写仅经 `127.0.0.1` + Bearer Token 鉴权回环接口；关闭或崩溃桌宠绝不影响后台 `ChatRobot` 与 QQ 机器人常驻；不升 schema（桌宠偏好存 `Desktop/` 本地，核心瞬态复用 `scheduler_runtime_state` 窄 JSON）。
-
-- **核心侧极薄桌面桥接（`ChatRobot/src/adapters/desktop/`）**：
-  - 新增 `DesktopAdapter`（仅依赖 `AdapterHostPort` 窄接口并在 `__init__` 末尾注册至 `BotBrain`）、`bridge_server.py`（随机空闲端口 + 随机 Bearer Token 写入本地 `runtime/` 发现文件，仅绑 `127.0.0.1`，提供 HTTP + WS/SSE 推送）与脱敏只读投影 `dto.py`；
-  - 最小接口面覆盖：① `GET /api/v1/state` & `WS /api/v1/events`（只读生命体快照与实时增量推送：`activity_mode` 4 档、实时水位、8 维情绪味道脱敏摘要、苏醒体感、5 段 `/看板` 结构化数据、Token 日预算与熔断状态、只读 `doctor` 摘要、`ExpressionPlan` 桌面微状态、后台微光标记）；② `POST /api/v1/chat/send`（桌宠轻气泡收发主人私聊，复走 `BotBrain` 主人私聊完整链路与发送三态/前缀零漂移）；③ `POST /api/v1/actions/feed` & `POST /api/v1/events/touch`（快捷投喂与低频物理安抚事件）；④ `needs_approval` 候选记忆查询与通过/拒绝审批接口（复走既有墓碑与审计链路）；⑤ 继续复用现有 `muai_supervisor` IPC 承载启停、脱敏日志与 15 项白名单 `.env` 编辑。
-- **双窗口透明宿主、像素级穿透与防打扰设计（`Desktop/src-tauri/`）**：
-  - **双窗口分离**：**主宠窗（`pet`）**透明无边框置顶、`NoActivate` 不抢焦点，打开气泡/菜单时主宠窗绝不改尺寸（零跳动）；**交互/控制浮窗（`popover` / `panel`）**独立可聚焦，承接轻私聊输入、快捷菜单与可视化控制抽屉，按 `Esc` 或失焦收起；
-  - **像素级鼠标穿透**：前端隐藏 `hitCanvas` 采样光标处像素 Alpha 值，经 Tauri 命令驱动 Rust 动态切换 Win32 `WS_EX_TRANSPARENT`（透明区完全穿透、实体区即时响应点击/拖拽）；
-  - **双形态共在与防遮挡**：支持 **桌面自由悬浮 ⇄ 屏幕侧边贴边探头**（零遮挡工作区）；内置全局快捷键 **0.1 秒一键隐身 / 缩成极简小圆点**、第 0 帧同步位置回填（零开机跳位）、坐标严格对齐系统 `WorkArea`（扣掉任务栏）与副屏拔插/分辨率变更防越界钳制；预留鼠标路过自动避让/半透明选项与零内容键鼠活跃度统计钩子（供 `v0.8.4` 轻量 ToM 复用，严禁记录任何按键内容）。
-- **外置 `manifest.json` 渲染管线与长期挂机稳健性（`Desktop/src/renderer/`）**：
-  - 外置 `manifest.json` 驱动 **透明 WebP 雪碧图 / 静态差分图**（初期直接采用遵循 **MIT 许可**的占位 WebP 序列帧包并完整保留第三方版权与许可声明，快速验证渲染与物理手感，后续无痛替换为专属人设资产；前期不强依赖 Live2D，预留未来渲染器插槽），每动作独立定义 `fps`、`renderScale` 与 `renderOffsetY` 并配独立脚底阴影层防漂移；支持 **`Start → Loop → End` 三段式动作状态机**、Web Worker 后台解码 `ImageBitmap` + 双缓冲无损溶解过渡、二阶弹簧阻尼 Q 弹物理、自然呼吸/眨眼与气泡防裁切舞台缓冲区；
-  - 同源映照 4 档 `activity_mode`、8 维情绪味道、饱食度与苏醒体感；支持基础分区触控/抚摸（热区与连续顺毛）及“微光角标/小动作”替代打扰性弹窗；
-  - 内置长期挂机护栏：全屏应用/免打扰自动暂停 Canvas 渲染降耗、WebView2 渲染进程崩溃自动重载自愈、已解码 `ImageBitmap` 有界 LRU 显式 `close()` 回收防显存泄漏、跟随系统深浅色与深夜柔和调光。
-- **主人可视化控制中心 & 活体记忆审批流（合并交付）**：
-  - 在可聚焦控制抽屉/面板窗内提供 4 大视图：**生命体与 8 维情绪透视**（实时水位、味道归因/阶段/TTL、Token 预算与熔断状态）、**活体记忆一键审批流**（卡片化审阅 `needs_approval` 来源/置信度/冲突，一键通过或拒绝落墓碑）、**白名单安全配置编辑**（对接 `muai_supervisor` IPC）、**脱敏实时日志与只读 Doctor 自检摘要**；
-  - **退役 `tools/alpha_panel/`**：待 `v0.8.0` 桌面控制中心验收稳定后直接退役 `tools/alpha_panel/`（连同对应僵尸测试一并清理，遵守旧入口清理纪律），减轻外围维护面；无桌面终端运维仍保留 `muai_ctl.py` / `muai_mcp_bridge.py` / `doctor.py`。
-- **前置契约纪律**：`v0.8.0` 优先冻结并落地上述跨端契约、双窗穿透、工作区钳制、一键隐身、`manifest.json` 对齐与 LRU 回收、可视化控制中心主干；丰富动作包扩展、鼠标自动避让细化、深夜精细调光与 Live2D 插槽允许在 `v0.8.x` 后续版本平滑渐进叠加。
+> `v0.8.0`（Echo 首版）已正式签收发布，完整施工书已归档至 [docs/archive/v0.8.0_desktop_companion_plan.md](archive/v0.8.0_desktop_companion_plan.md)，验收与发布留证见 [docs/release/v0.8.0_release_report.md](release/v0.8.0_release_report.md)。
 
 ### v0.8.1　Reverie（心澜，原 `v0.7.6` 顺编）：泛化预期引擎与默认模式网 DMN（schema 维持 v10，仅主人私聊）
 
