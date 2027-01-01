@@ -133,6 +133,7 @@ class PublishGate:
         is_pass_reply: bool = False,
         split_enabled: bool = False,
         skill_disables_split: bool = False,
+        affect_disables_split: bool = False,
     ) -> ExecutionResult[PublishDecision]:
         if allow_pass and is_pass_reply:
             return ExecutionResult.completed(
@@ -143,7 +144,10 @@ class PublishGate:
                 PublishDecision(allowed=False, split_bubbles=False, reason="empty")
             )
         split_bubbles = bool(
-            split_enabled and not scope.is_public_channel and not skill_disables_split
+            split_enabled
+            and not scope.is_public_channel
+            and not skill_disables_split
+            and not affect_disables_split
         )
         return ExecutionResult.completed(PublishDecision(allowed=True, split_bubbles=split_bubbles))
 

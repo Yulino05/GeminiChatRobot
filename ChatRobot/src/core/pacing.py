@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import re
 import time
@@ -49,6 +50,9 @@ _MIN_COOLDOWN_SCALE: float = 0.2
 _BUBBLE_TYPING_MIN_SECONDS: float = 0.6
 # 多气泡连发时模拟真人打字停顿的最长等待秒数
 _BUBBLE_TYPING_MAX_SECONDS: float = 2.4
+# 情绪味道对拆泡打字停顿的缩放边界（默认 1.0 保持原节奏）
+_BUBBLE_DELAY_SCALE_MIN: float = 0.75
+_BUBBLE_DELAY_SCALE_MAX: float = 1.35
 
 
 class GroupCooldown:
@@ -63,8 +67,7 @@ class GroupCooldown:
         self.normal_seconds = normal_seconds
         self.at_seconds = at_seconds
         self.per_group_seconds: dict[SessionId, float] = {
-            normalize_session_id(k): float(v)
-            for k, v in (per_group_seconds or {}).items()
+            normalize_session_id(k): float(v) for k, v in (per_group_seconds or {}).items()
         }
         self._last_reply_ts: dict[SessionId, float] = {}
 
@@ -109,7 +112,10 @@ class GroupCooldown:
         is_direct: bool,
         cooldown_scale: float = 1.0,
     ) -> bool:
-        return self.remaining_seconds(group_id, is_direct=is_direct, cooldown_scale=cooldown_scale) <= 0.0
+        return (
+            self.remaining_seconds(group_id, is_direct=is_direct, cooldown_scale=cooldown_scale)
+            <= 0.0
+        )
 
     def mark_replied(self, group_id: SessionId | int) -> None:
         self._last_reply_ts[normalize_session_id(group_id)] = time.monotonic()
@@ -497,11 +503,24 @@ def split_human_bubbles(
     return result or [cleaned]
 
 
-def compute_bubble_typing_delay(text: str) -> float:
-    """根据下一条气泡的字数模拟真人敲字停顿（约 0.6~2.4 秒）。"""
+def compute_bubble_typing_delay(text: str, delay_scale: float = 1.0) -> float:
+    """根据下一条气泡的字数模拟真人敲字停顿（约 0.6~2.4 秒，支持 [0.75, 1.35] 有界缩放）。"""
     base = 0.45 + len((text or "").strip()) * 0.08
     jitter = random.uniform(-0.18, 0.22)
-    return max(_BUBBLE_TYPING_MIN_SECONDS, min(_BUBBLE_TYPING_MAX_SECONDS, base + jitter))
+    base_delay = max(_BUBBLE_TYPING_MIN_SECONDS, min(_BUBBLE_TYPING_MAX_SECONDS, base + jitter))
+    if isinstance(delay_scale, bool):
+        scale = 1.0
+    else:
+        try:
+            parsed = float(delay_scale)
+        except (TypeError, ValueError):
+            parsed = 1.0
+        scale = (
+            max(_BUBBLE_DELAY_SCALE_MIN, min(_BUBBLE_DELAY_SCALE_MAX, parsed))
+            if math.isfinite(parsed)
+            else 1.0
+        )
+    return base_delay if scale == 1.0 else base_delay * scale
 
 
 @dataclass

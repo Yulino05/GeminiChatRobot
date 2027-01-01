@@ -220,6 +220,9 @@ _STICKER_TAG_RE = re.compile(
 )
 # 带 low_ 前缀表情包的相对抽图权重（普通图为 1.0）
 _LOW_WEIGHT_STICKER_WEIGHT: float = 0.25
+# 情绪味道对表情包桶排序的乘法偏置上下界（只做有界轻偏置，绝不归零强绑死）
+_AFFECT_BUCKET_BIAS_MIN: float = 0.20
+_AFFECT_BUCKET_BIAS_MAX: float = 1.50
 # 下划线前缀规则触发桶的 0 Token 关键词映射（仅命中场景时动态加入本轮候选，日常不占 Prompt）
 _RULE_BUCKET_KEYWORDS: dict[str, tuple[str, ...]] = {
     "_困了晚安": (
@@ -859,6 +862,56 @@ class StickerManager:
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]))
         return [item[3] for item in scored]
+
+    @staticmethod
+    def apply_affect_bucket_bias(
+        candidates: Sequence[str],
+        bucket_bias: Sequence[tuple[str, float]] = (),
+    ) -> list[str]:
+        """纯同步施加情绪味道有界乘法偏置（空偏置零变化，保留冷却、`low_` 降权与规则桶位置）。"""
+        candidate_list = list(candidates)
+        if not candidate_list or not bucket_bias:
+            return candidate_list
+
+        bias_map: dict[str, float] = {}
+        for raw_label, raw_weight in bucket_bias:
+            label = str(raw_label or "").strip()
+            if not label or isinstance(raw_weight, bool):
+                continue
+            try:
+                parsed = float(raw_weight)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(parsed):
+                continue
+            clamped = max(_AFFECT_BUCKET_BIAS_MIN, min(_AFFECT_BUCKET_BIAS_MAX, parsed))
+            prev = bias_map.get(label, 1.0)
+            bias_map[label] = max(
+                _AFFECT_BUCKET_BIAS_MIN,
+                min(_AFFECT_BUCKET_BIAS_MAX, prev * clamped),
+            )
+
+        if not bias_map:
+            return candidate_list
+
+        # 仅重排日常情绪桶，下划线规则触发桶原位保留，冷却排除的桶绝不重新加入
+        daily_slots: list[int] = []
+        daily_items: list[tuple[float, int, str]] = []
+        for idx, label in enumerate(candidate_list):
+            if label.startswith("_"):
+                continue
+            daily_slots.append(idx)
+            weight = bias_map.get(label, 1.0)
+            daily_items.append((-weight, idx, label))
+
+        if len(daily_items) <= 1:
+            return candidate_list
+
+        daily_items.sort(key=lambda item: (item[0], item[1]))
+        reordered = list(candidate_list)
+        for slot_idx, (_, _, label) in zip(daily_slots, daily_items, strict=True):
+            reordered[slot_idx] = label
+        return reordered
 
     def _lookup_sticker_embedding(
         self,

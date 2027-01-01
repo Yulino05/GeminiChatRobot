@@ -303,6 +303,60 @@ class TestStickerManagerSemanticSelection(unittest.TestCase):
                 self.assertEqual(fallback_unmapped, img_second)
                 mock_weighted2.assert_called_once()
 
+    def test_apply_affect_bucket_bias_is_sync_preserves_cooldown_rule_buckets_and_low_weight(
+        self,
+    ) -> None:
+        self.assertFalse(inspect.iscoroutinefunction(StickerManager.apply_affect_bucket_bias))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s_dir = Path(tmpdir) / "stickers"
+            for bucket in ("开心", "夸夸", "炸毛", "委屈", "_困了晚安"):
+                _save_sticker_image(s_dir / bucket / f"01_{bucket}.png", (128, 128, 128))
+            _save_sticker_image(s_dir / "炸毛" / "low_02_稀缺.png", (64, 64, 64))
+
+            mgr = StickerManager(s_dir, recent_cooldown=2)
+            base_candidates = ["开心", "夸夸", "炸毛", "委屈", "_困了晚安"]
+
+            # 1) 空偏置：零变化
+            self.assertEqual(mgr.apply_affect_bucket_bias(base_candidates, ()), base_candidates)
+
+            # 2) 中度生气偏置：提升炸毛、压低开心/夸夸但不删除（不强绑死），规则桶位置原样保留
+            biased = mgr.apply_affect_bucket_bias(
+                base_candidates,
+                (("炸毛", 1.30), ("开心", 0.25), ("夸夸", 0.25)),
+            )
+            self.assertEqual(biased[0], "炸毛")
+            self.assertEqual(biased[-1], "_困了晚安")
+            self.assertEqual(set(biased), set(base_candidates))
+            self.assertGreater(biased.index("开心"), biased.index("委屈"))
+            self.assertGreater(biased.index("夸夸"), biased.index("委屈"))
+
+            # 3) 越界偏置有界钳制（0.0 不删除，99.0 不越界破坏等权相对顺序）
+            bounded = mgr.apply_affect_bucket_bias(
+                ["_困了晚安", "开心", "炸毛", "委屈"],
+                (("炸毛", 99.0), ("委屈", 50.0), ("开心", 0.0)),
+            )
+            self.assertEqual(bounded, ["_困了晚安", "炸毛", "委屈", "开心"])
+
+            # 4) 保留 recent_cooldown：冷却排除的桶即使有正偏置也绝不重新加入
+            mgr.mark_used(100001, "炸毛")
+            cooled = mgr.get_shuffled_candidates(100001)
+            self.assertNotIn("炸毛", cooled)
+            biased_cooled = mgr.apply_affect_bucket_bias(cooled, (("炸毛", 1.50), ("委屈", 1.35)))
+            self.assertNotIn("炸毛", biased_cooled)
+            self.assertEqual(biased_cooled[0], "委屈")
+
+            # 5) 桶内抽图继续保留 low_ 前缀 0.25x 降权
+            pick_vec = mgr.pick_sticker(
+                "炸毛",
+                query_embedding=(1.0, 0.0),
+                sticker_embeddings={
+                    "炸毛/01_炸毛.png": (0.8, 0.6),
+                    "炸毛/low_02_稀缺.png": (1.0, 0.0),
+                },
+            )
+            self.assertEqual(pick_vec, s_dir / "炸毛" / "01_炸毛.png")
+
 
 if __name__ == "__main__":
     unittest.main()

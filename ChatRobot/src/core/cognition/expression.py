@@ -12,9 +12,11 @@
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from core.cognition.perception import (
@@ -31,14 +33,97 @@ from core.persona.state_math import (
 )
 
 if TYPE_CHECKING:
+    from core.persona.affect_flavors import AffectExpressionBundle
     from core.persona.state import GlobalStateSnapshot
 
 PUBLIC_CHANNEL_GUIDANCE_HINT: str = (
     "当前为公开评论区，请用简短自然的纯文本回复，避免提及求赞、三连、关注、私信、外链或引流词。"
 )
 MAX_DYNAMIC_TAIL_CHARS: int = 2048
+AFFECT_CUE_PREFIX: str = "[此刻心情波动]"
+BUBBLE_DELAY_SCALE_MIN: float = 0.75
+BUBBLE_DELAY_SCALE_MAX: float = 1.35
+_STICKER_BIAS_MIN: float = 0.20
+_STICKER_BIAS_MAX: float = 1.50
+THINKING_LEVEL_RANKS: Mapping[str, int] = MappingProxyType(
+    {
+        "minimal": 0,
+        "low": 1,
+        "medium": 2,
+        "high": 3,
+        "xhigh": 4,
+    }
+)
 
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[。！？!?；;])")
+
+
+def _normalize_thinking_level(level: str) -> str:
+    cleaned = str(level or "").strip().lower()
+    return cleaned if cleaned in THINKING_LEVEL_RANKS else ""
+
+
+def _clamp_bubble_delay_scale(value: float) -> float:
+    if isinstance(value, bool):
+        return 1.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(parsed):
+        return 1.0
+    return max(BUBBLE_DELAY_SCALE_MIN, min(BUBBLE_DELAY_SCALE_MAX, parsed))
+
+
+def _sanitize_sticker_bucket_bias(
+    raw: Sequence[tuple[str, float]],
+) -> tuple[tuple[str, float], ...]:
+    cleaned: list[tuple[str, float]] = []
+    for item in raw:
+        if len(item) != 2:
+            continue
+        raw_label, raw_weight = item
+        label = str(raw_label or "").strip()
+        if not label or isinstance(raw_weight, bool):
+            continue
+        try:
+            parsed = float(raw_weight)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(parsed):
+            continue
+        weight = max(_STICKER_BIAS_MIN, min(_STICKER_BIAS_MAX, parsed))
+        cleaned.append((label, weight))
+    return tuple(cleaned)
+
+
+def resolve_adaptive_thinking_level(
+    *,
+    base_level: str,
+    enable_adaptive_thinking: bool,
+    is_public_channel: bool,
+    is_owner_dm: bool,
+    is_direct: bool,
+    is_question_mode: bool,
+    affect_cue: str = "",
+) -> str:
+    """按场景自适应解析思考档位（纯函数，严守公域不抬升、高档不降配、尊重 minimal）。"""
+    normalized_base = str(base_level or "").strip().lower()
+    if normalized_base not in THINKING_LEVEL_RANKS:
+        return normalized_base
+    if not enable_adaptive_thinking:
+        return normalized_base
+    if is_public_channel:
+        return normalized_base
+    if normalized_base in {"medium", "high", "xhigh"}:
+        return normalized_base
+    if normalized_base == "minimal":
+        return "minimal"
+    if normalized_base == "low":
+        if is_owner_dm or (is_direct and is_question_mode) or bool(str(affect_cue or "").strip()):
+            return "medium"
+        return "low"
+    return normalized_base
 
 
 def _coerce_state_snapshot(
@@ -139,14 +224,25 @@ class ExpressionPlan:
     # 第一道公域硬门禁上下文标记（默认 fail-closed）
     is_owner_dm: bool = False
     is_public_channel: bool = False
+    # v0.7.5 自适应思考、弹性篇幅、拆泡节奏与表情包偏置（向后兼容默认值）
+    thinking_level: str = ""
+    affect_length_guidance: str = ""
+    affect_max_output_tokens: int = 0
+    bubble_delay_scale: float = 1.0
+    affect_disables_split: bool = False
+    sticker_bucket_bias: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
+        if isinstance(self.affect_max_output_tokens, bool):
+            raise TypeError("affect_max_output_tokens 不能为布尔值")
+
         is_public = bool(self.is_public_channel)
         is_owner_dm = bool(self.is_owner_dm and not is_public)
         object.__setattr__(self, "is_public_channel", is_public)
         object.__setattr__(self, "is_owner_dm", is_owner_dm)
         object.__setattr__(self, "is_question_mode", bool(self.is_question_mode))
         object.__setattr__(self, "allow_pass", bool(self.allow_pass))
+        object.__setattr__(self, "thinking_level", _normalize_thinking_level(self.thinking_level))
 
         stickers = () if is_public else tuple(str(s) for s in self.available_stickers if str(s))
         object.__setattr__(self, "available_stickers", stickers)
@@ -155,6 +251,11 @@ class ExpressionPlan:
         if not allow_private_affect:
             object.__setattr__(self, "affect_cue", "")
             object.__setattr__(self, "inner_thought_hint", None)
+            object.__setattr__(self, "affect_length_guidance", "")
+            object.__setattr__(self, "affect_max_output_tokens", 0)
+            object.__setattr__(self, "bubble_delay_scale", 1.0)
+            object.__setattr__(self, "affect_disables_split", False)
+            object.__setattr__(self, "sticker_bucket_bias", ())
         else:
             object.__setattr__(self, "affect_cue", str(self.affect_cue or "").strip())
             if self.inner_thought_hint is None:
@@ -162,6 +263,27 @@ class ExpressionPlan:
             else:
                 cleaned_hint = str(self.inner_thought_hint).strip()
                 object.__setattr__(self, "inner_thought_hint", cleaned_hint or None)
+            object.__setattr__(
+                self,
+                "affect_length_guidance",
+                str(self.affect_length_guidance or "").strip(),
+            )
+            object.__setattr__(
+                self,
+                "affect_max_output_tokens",
+                max(0, int(self.affect_max_output_tokens)),
+            )
+            object.__setattr__(
+                self,
+                "bubble_delay_scale",
+                _clamp_bubble_delay_scale(self.bubble_delay_scale),
+            )
+            object.__setattr__(self, "affect_disables_split", bool(self.affect_disables_split))
+            object.__setattr__(
+                self,
+                "sticker_bucket_bias",
+                _sanitize_sticker_bucket_bias(self.sticker_bucket_bias),
+            )
 
 
 def derive_somatic_cue(
@@ -324,6 +446,30 @@ def _trim_older_lines_on_boundary(text: str, budget: int) -> str:
     return _trim_single_line_older(lines[0], budget)
 
 
+def _fit_priority_segments(segments: Sequence[str], max_chars: int) -> str:
+    """在极紧预算下按优先级从高到低分配剩余字符上限，保证结果严格 <= max_chars。"""
+    nonempty = [seg for seg in segments if seg]
+    if not nonempty or max_chars <= 0:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for seg in nonempty:
+        sep = 1 if kept else 0
+        rem = max_chars - used - sep
+        if rem <= 0:
+            break
+        if len(seg) <= rem:
+            kept.append(seg)
+            used += sep + len(seg)
+        else:
+            trimmed = _trim_from_tail_on_boundary(seg, rem)
+            if trimmed:
+                kept.append(trimmed)
+                used += sep + len(trimmed)
+            break
+    return "\n".join(kept)
+
+
 def compose_dynamic_tail_cue(
     *,
     rendered_base_tail: str = "",
@@ -331,7 +477,9 @@ def compose_dynamic_tail_cue(
     lore_context: str = "",
     living_memory_tail: str = "",
     wake_hint: str = "",
+    affect_cue: str = "",
     is_private: bool = False,
+    is_owner_dm: bool = False,
     is_public_channel: bool = False,
     max_chars: int = MAX_DYNAMIC_TAIL_CHARS,
 ) -> str:
@@ -340,14 +488,16 @@ def compose_dynamic_tail_cue(
     拼接顺序严格锁定为：
     1. `rendered_base_tail`
     2. 一次性苏醒体感 `wake_hint`（仅非公域私聊 `is_private and not is_public_channel` 生效）
-    3. `anti_repeat_hint`
-    4. `lore_context`（公域置空）
-    5. `living_memory_tail`（公域置空）
-    跳过空串后以单个 `"\\n"` 连接，绝不追加 `affect_cue` 或 `inner_thought_hint`。
+    3. 8 维情绪味道 `affect_cue`（仅主人私聊且非公域 `is_owner_dm and not is_public_channel` 生效，拼为 `[此刻心情波动] <affect_cue>`）
+    4. `anti_repeat_hint`
+    5. `lore_context`（公域置空）
+    6. `living_memory_tail`（公域置空）
+    跳过空串后以单个 `"\\n"` 连接，绝不追加 `inner_thought_hint`。
 
-    当总长度不超过 `max_chars`（默认 `MAX_DYNAMIC_TAIL_CHARS = 2048`）时输出与原拼接字节级完全一致；
-    超限时按低优先级顺序（`lore_context` -> `living_memory_tail` 尾部 -> `rendered_base_tail` 较早行/句）
-    在换行或句边界裁剪至 `<= max_chars` Unicode 字符。
+    当 `affect_cue == ""` 时，输出与 v0.7.4.1 保持字节级完全一致（完整保留 `wake_hint` 既有输出）；
+    当总长度超过 `max_chars`（默认 `MAX_DYNAMIC_TAIL_CHARS = 2048`）时按低优先级顺序
+    （`lore_context` -> `living_memory_tail` 尾部 -> `rendered_base_tail` 较早行/句 -> 极紧兜底裁剪）
+    裁剪至 `<= max_chars` Unicode 字符。
     """
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
         raise ValueError("max_chars 必须为正整数")
@@ -358,38 +508,51 @@ def compose_dynamic_tail_cue(
         if (cleaned_wake and is_private and not is_public_channel)
         else ""
     )
+    cleaned_affect = " ".join(str(affect_cue or "").split()).strip()
+    eff_affect = (
+        (
+            cleaned_affect
+            if cleaned_affect.startswith(AFFECT_CUE_PREFIX)
+            else f"{AFFECT_CUE_PREFIX} {cleaned_affect}"
+        )
+        if (cleaned_affect and is_owner_dm and not is_public_channel)
+        else ""
+    )
     eff_base = rendered_base_tail
     eff_anti = anti_repeat_hint
     eff_lore = "" if is_public_channel else lore_context
     eff_living = "" if is_public_channel else living_memory_tail
 
-    raw = _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
+    raw = _join_nonempty(eff_base, eff_wake, eff_affect, eff_anti, eff_lore, eff_living)
     if len(raw) <= max_chars:
         return raw
 
     # 1. 优先裁剪/丢弃最低优先级 lore_context
     if eff_lore:
-        other_without_lore = _join_nonempty(eff_base, eff_wake, eff_anti, eff_living)
+        other_without_lore = _join_nonempty(eff_base, eff_wake, eff_affect, eff_anti, eff_living)
         lore_budget = max_chars - len(other_without_lore) - (1 if other_without_lore else 0)
         eff_lore = _trim_from_tail_on_boundary(eff_lore, lore_budget)
-        candidate = _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
+        candidate = _join_nonempty(eff_base, eff_wake, eff_affect, eff_anti, eff_lore, eff_living)
         if len(candidate) <= max_chars:
             return candidate
 
     # 2. 其次从尾部裁剪/丢弃 living_memory_tail
     if eff_living:
-        other_without_living = _join_nonempty(eff_base, eff_wake, eff_anti)
+        other_without_living = _join_nonempty(eff_base, eff_wake, eff_affect, eff_anti)
         living_budget = max_chars - len(other_without_living) - (1 if other_without_living else 0)
         eff_living = _trim_from_tail_on_boundary(eff_living, living_budget)
-        candidate = _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
+        candidate = _join_nonempty(eff_base, eff_wake, eff_affect, eff_anti, eff_lore, eff_living)
         if len(candidate) <= max_chars:
             return candidate
 
     # 3. 最后裁剪 rendered_base_tail 中的较早行/较早句
-    tail_reserved = _join_nonempty(eff_wake, eff_anti)
+    tail_reserved = _join_nonempty(eff_wake, eff_affect, eff_anti)
     base_budget = max_chars - len(tail_reserved) - (1 if tail_reserved else 0)
     if base_budget <= 0:
         eff_base = ""
+        if eff_affect:
+            # 极紧预算下共同保护 wake_hint、affect_cue 与 anti_repeat_hint 不越界
+            return _fit_priority_segments((eff_wake, eff_affect, eff_anti), max_chars)
         if eff_wake and eff_anti:
             wake_budget = max_chars - len(eff_anti) - 1
             if wake_budget <= 0:
@@ -404,7 +567,7 @@ def compose_dynamic_tail_cue(
     else:
         eff_base = _trim_older_lines_on_boundary(eff_base, base_budget)
 
-    return _join_nonempty(eff_base, eff_wake, eff_anti, eff_lore, eff_living)
+    return _join_nonempty(eff_base, eff_wake, eff_affect, eff_anti, eff_lore, eff_living)
 
 
 def _compose_effective_skill_guidance(
@@ -437,10 +600,81 @@ def plan_expression(
     voice_style: str = "",
     avatar_motion: str = "",
     timing_hint: str = "",
+    affect_bundle: AffectExpressionBundle | None = None,
+    affect_length_guidance: str = "",
+    affect_max_output_tokens: int | None = None,
+    bubble_delay_scale: float | None = None,
+    affect_disables_split: bool | None = None,
+    sticker_bucket_bias: Sequence[tuple[str, float]] | None = None,
+    base_thinking_level: str = "",
+    enable_adaptive_thinking: bool = False,
+    is_direct: bool | None = None,
+    is_question_mode: bool | None = None,
 ) -> ExpressionPlan:
     """纯函数表达规划器：消费不可变 `PerceptionFrame` 与 `CognitionSnapshot`，输出 `ExpressionPlan`。"""
     is_public = frame.is_public_channel
     is_owner_dm = bool(frame.is_owner_dm and frame.is_private and not is_public)
+    effective_is_direct = frame.is_direct if is_direct is None else bool(is_direct)
+    effective_is_question_mode = (
+        cognition.is_question_mode if is_question_mode is None else bool(is_question_mode)
+    )
+
+    # 合并显式参数与 AffectExpressionBundle（显式参数优先）
+    raw_affect_cue = (
+        affect_cue
+        if str(affect_cue or "").strip()
+        else (affect_bundle.affect_cue if affect_bundle is not None else "")
+    )
+    raw_length_guidance = (
+        affect_length_guidance
+        if str(affect_length_guidance or "").strip()
+        else (affect_bundle.length_guidance if affect_bundle is not None else "")
+    )
+    raw_max_output_tokens = (
+        affect_max_output_tokens
+        if affect_max_output_tokens is not None
+        else (affect_bundle.max_output_tokens if affect_bundle is not None else 0)
+    )
+    raw_delay_scale = (
+        bubble_delay_scale
+        if bubble_delay_scale is not None
+        else (affect_bundle.bubble_delay_scale if affect_bundle is not None else 1.0)
+    )
+    raw_disables_split = (
+        affect_disables_split
+        if affect_disables_split is not None
+        else (affect_bundle.affect_disables_split if affect_bundle is not None else False)
+    )
+    raw_sticker_bias: Sequence[tuple[str, float]] = (
+        sticker_bucket_bias
+        if sticker_bucket_bias is not None
+        else (affect_bundle.sticker_bucket_bias if affect_bundle is not None else ())
+    )
+
+    # 第一道公域硬门禁：仅主人私聊且非公域允许保留情绪味道、弹性篇幅、拆泡与表情包偏置
+    allow_private_affect = is_owner_dm and not is_public
+    gated_affect_cue = str(raw_affect_cue or "").strip() if allow_private_affect else ""
+    gated_inner_thought: str | None
+    if allow_private_affect and inner_thought_hint is not None:
+        cleaned_hint = str(inner_thought_hint).strip()
+        gated_inner_thought = cleaned_hint or None
+    else:
+        gated_inner_thought = None
+
+    if allow_private_affect:
+        if isinstance(raw_max_output_tokens, bool):
+            raise TypeError("affect_max_output_tokens 不能为布尔值")
+        gated_length_guidance = str(raw_length_guidance or "").strip()
+        gated_max_output_tokens = max(0, int(raw_max_output_tokens))
+        gated_delay_scale = _clamp_bubble_delay_scale(raw_delay_scale)
+        gated_disables_split = bool(raw_disables_split)
+        gated_sticker_bias = _sanitize_sticker_bucket_bias(raw_sticker_bias)
+    else:
+        gated_length_guidance = ""
+        gated_max_output_tokens = 0
+        gated_delay_scale = 1.0
+        gated_disables_split = False
+        gated_sticker_bias = ()
 
     somatic_cue = derive_somatic_cue(cognition.state_snapshot, slim_prompt=slim_prompt)
     dynamic_tail_cue = compose_dynamic_tail_cue(
@@ -449,7 +683,9 @@ def plan_expression(
         lore_context=cognition.lore_context,
         living_memory_tail=living_memory_tail,
         wake_hint=cognition.wake_hint,
+        affect_cue=gated_affect_cue,
         is_private=frame.is_private,
+        is_owner_dm=is_owner_dm,
         is_public_channel=is_public,
     )
 
@@ -458,7 +694,7 @@ def plan_expression(
     else:
         effective_stickers = tuple(str(s) for s in available_stickers if str(s))
 
-    if is_public or cognition.suppress_casual_extras or cognition.is_question_mode:
+    if is_public or cognition.suppress_casual_extras or effective_is_question_mode:
         effective_catchphrase = ""
     else:
         effective_catchphrase = str(catchphrase_hint or "")
@@ -471,25 +707,25 @@ def plan_expression(
     effective_allow_pass = bool(
         cognition.allow_pass
         and not frame.is_private
-        and not frame.is_direct
+        and not effective_is_direct
         and not cognition.suppress_casual_extras
     )
 
-    # 第一道公域硬门禁：仅主人私聊且非公域允许保留 affect_cue / inner_thought_hint
-    allow_private_affect = is_owner_dm and not is_public
-    gated_affect_cue = str(affect_cue or "").strip() if allow_private_affect else ""
-    gated_inner_thought: str | None
-    if allow_private_affect and inner_thought_hint is not None:
-        cleaned_hint = str(inner_thought_hint).strip()
-        gated_inner_thought = cleaned_hint or None
-    else:
-        gated_inner_thought = None
+    resolved_thinking_level = resolve_adaptive_thinking_level(
+        base_level=base_thinking_level,
+        enable_adaptive_thinking=enable_adaptive_thinking,
+        is_public_channel=is_public,
+        is_owner_dm=is_owner_dm,
+        is_direct=effective_is_direct,
+        is_question_mode=effective_is_question_mode,
+        affect_cue=gated_affect_cue,
+    )
 
     return ExpressionPlan(
         dynamic_tail_cue=dynamic_tail_cue,
         somatic_cue=somatic_cue,
         reply_length_profile=resolved_length_profile,
-        is_question_mode=cognition.is_question_mode,
+        is_question_mode=effective_is_question_mode,
         allow_pass=effective_allow_pass,
         available_stickers=effective_stickers,
         catchphrase_hint=effective_catchphrase,
@@ -502,6 +738,12 @@ def plan_expression(
         timing_hint=str(timing_hint or ""),
         is_owner_dm=is_owner_dm,
         is_public_channel=is_public,
+        thinking_level=resolved_thinking_level,
+        affect_length_guidance=gated_length_guidance,
+        affect_max_output_tokens=gated_max_output_tokens,
+        bubble_delay_scale=gated_delay_scale,
+        affect_disables_split=gated_disables_split,
+        sticker_bucket_bias=gated_sticker_bias,
     )
 
 
@@ -527,6 +769,16 @@ class ExpressionPlanner:
         voice_style: str = "",
         avatar_motion: str = "",
         timing_hint: str = "",
+        affect_bundle: AffectExpressionBundle | None = None,
+        affect_length_guidance: str = "",
+        affect_max_output_tokens: int | None = None,
+        bubble_delay_scale: float | None = None,
+        affect_disables_split: bool | None = None,
+        sticker_bucket_bias: Sequence[tuple[str, float]] | None = None,
+        base_thinking_level: str = "",
+        enable_adaptive_thinking: bool = False,
+        is_direct: bool | None = None,
+        is_question_mode: bool | None = None,
     ) -> ExpressionPlan:
         return plan_expression(
             frame,
@@ -544,4 +796,14 @@ class ExpressionPlanner:
             voice_style=voice_style,
             avatar_motion=avatar_motion,
             timing_hint=timing_hint,
+            affect_bundle=affect_bundle,
+            affect_length_guidance=affect_length_guidance,
+            affect_max_output_tokens=affect_max_output_tokens,
+            bubble_delay_scale=bubble_delay_scale,
+            affect_disables_split=affect_disables_split,
+            sticker_bucket_bias=sticker_bucket_bias,
+            base_thinking_level=base_thinking_level,
+            enable_adaptive_thinking=enable_adaptive_thinking,
+            is_direct=is_direct,
+            is_question_mode=is_question_mode,
         )

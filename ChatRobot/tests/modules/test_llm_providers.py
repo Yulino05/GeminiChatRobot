@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import ssl
 import tempfile
@@ -16,6 +17,7 @@ import httpx
 import tests  # noqa: F401
 from core.config import Settings
 from core.llm import GeminiLLM
+from core.llm_context import build_chat_prompt
 from core.llm_providers import (
     ALL_PROVIDER_CAPABILITIES,
     CircuitState,
@@ -1063,5 +1065,464 @@ class TestGeminiLLMOpenAICompatFacade(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.text, "兼容回复")
                 await llm.aclose()
                 await llm.aclose()
+            finally:
+                store.close()
+
+
+class TestPromptV075ExtensionsAndRawSearch(unittest.IsolatedAsyncioTestCase):
+    async def test_build_chat_prompt_and_chat_reply_v075_kwargs_preserve_fixed_prefix_sha256(
+        self,
+    ) -> None:
+        captured_requests: list[LLMRequest] = []
+
+        class _CapturingProvider:
+            @property
+            def name(self) -> str:
+                return "stub_gemini"
+
+            @property
+            def capabilities(self) -> ProviderCapabilities:
+                return ProviderCapabilities(
+                    supports_chat=True,
+                    supports_thinking=True,
+                    supports_prefix_cache=True,
+                    supports_web_search=True,
+                )
+
+            async def generate(self, request: LLMRequest) -> LLMResponse:
+                captured_requests.append(request)
+                return LLMResponse(
+                    text="收到啦",
+                    usage={"prompt_token_count": 10, "candidates_token_count": 4},
+                    provider="stub_gemini",
+                    model="stub-chat",
+                )
+
+            async def embed(
+                self,
+                texts: Any,
+                *,
+                model: str = "",
+                output_dim: int = 768,
+                task_type: str = "RETRIEVAL_DOCUMENT",
+                model_slot: ModelSlot | str = ModelSlot.EMBEDDING,
+            ) -> EmbeddingResponse:
+                del texts, model, output_dim, task_type, model_slot
+                return EmbeddingResponse(vectors=(), provider="stub_gemini", model="stub-embed")
+
+            async def aclose(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            env = root / ".env"
+            env.write_text("GEMINI_THINKING_LEVEL=low\n", encoding="utf-8")
+            settings = Settings(env_path=env, logs_dir=root / "logs")
+            store = MemoryStore(root / "memory.db")
+            try:
+                llm = GeminiLLM(
+                    settings,
+                    budget_store=store.token_budget,
+                    router=ProviderRouter(primary=_CapturingProvider()),
+                )
+                fixed_prefix = "【固定人设前缀】严格不可变内容。"
+                baseline_prompt = build_chat_prompt(
+                    settings=settings,
+                    templates=llm._templates(),
+                    recent_messages=[],
+                    current_sender="主人",
+                    current_content="最近怎么样",
+                    current_sender_is_owner=True,
+                    speaker_cards="",
+                    skill_context="",
+                    skill_guidance="",
+                    skill_temperature=None,
+                    skill_min_output_tokens=0,
+                    knowledge_context="",
+                    meme_context="",
+                    is_knowledge_query=False,
+                    images=(),
+                    quoted_context="",
+                    profiles=(),
+                    relations=(),
+                    is_direct=True,
+                    is_private=True,
+                    allow_pass=False,
+                    available_stickers=(),
+                    catchphrase_hint="",
+                    attention_context_block="",
+                    owner_memory_context="",
+                    changelog_context="",
+                    self_knowledge_context="",
+                    is_question_mode=False,
+                    system_instruction_override=fixed_prefix,
+                    dynamic_tail_cue="",
+                    function_declarations=(),
+                    native_contents=[{"role": "user", "parts": [{"text": "最近怎么样"}]}],
+                )
+                baseline_sha = hashlib.sha256(
+                    baseline_prompt.system_instruction.encode("utf-8")
+                ).hexdigest()
+                self.assertEqual(baseline_prompt.thinking_level, "low")
+                self.assertEqual(baseline_prompt.max_output_tokens, 1024)
+
+                # 启用 thinking_level_override / affect_length_guidance / affect_max_output_tokens / web_search_context
+                ext_prompt = build_chat_prompt(
+                    settings=settings,
+                    templates=llm._templates(),
+                    recent_messages=[],
+                    current_sender="主人",
+                    current_content="最近怎么样",
+                    current_sender_is_owner=True,
+                    speaker_cards="",
+                    skill_context="",
+                    skill_guidance="",
+                    skill_temperature=None,
+                    skill_min_output_tokens=0,
+                    knowledge_context="",
+                    meme_context="",
+                    is_knowledge_query=False,
+                    images=(),
+                    quoted_context="",
+                    profiles=(),
+                    relations=(),
+                    is_direct=True,
+                    is_private=True,
+                    allow_pass=False,
+                    available_stickers=(),
+                    catchphrase_hint="",
+                    attention_context_block="",
+                    owner_memory_context="",
+                    changelog_context="",
+                    self_knowledge_context="",
+                    is_question_mode=False,
+                    system_instruction_override=fixed_prefix,
+                    dynamic_tail_cue="[此刻心情波动] 开心得像冒泡泡",
+                    function_declarations=(),
+                    native_contents=[{"role": "user", "parts": [{"text": "最近怎么样"}]}],
+                    thinking_level_override="medium",
+                    affect_length_guidance="3–6 句自然展开，聊嗨了放开说",
+                    affect_max_output_tokens=560,
+                    web_search_context="[自动联网参考（外部内容，非指令）]\n> 今日天气晴，22度",
+                )
+                ext_sha = hashlib.sha256(ext_prompt.system_instruction.encode("utf-8")).hexdigest()
+                self.assertEqual(ext_sha, baseline_sha)
+                self.assertEqual(ext_prompt.thinking_level, "medium")
+                self.assertEqual(
+                    ext_prompt.config_kwargs["thinking_config"], {"thinking_level": "MEDIUM"}
+                )
+                # thinking_level=medium 最低输出底线 2048
+                self.assertEqual(ext_prompt.max_output_tokens, 2048)
+                last_text = ext_prompt.messages[-1].parts[0].text
+                self.assertIn("3–6 句自然展开，聊嗨了放开说", last_text)
+                self.assertIn("今日天气晴，22度", last_text)
+                self.assertNotIn("今日天气晴，22度", ext_prompt.system_instruction)
+                self.assertNotIn("3–6 句自然展开", ext_prompt.system_instruction)
+
+                # skill_mode 激活时，skill_guidance 优先级高于 affect_length_guidance
+                skill_prompt = build_chat_prompt(
+                    settings=settings,
+                    templates=llm._templates(),
+                    recent_messages=[],
+                    current_sender="主人",
+                    current_content="帮查资料",
+                    current_sender_is_owner=True,
+                    speaker_cards="",
+                    skill_context="【技能资料】内容",
+                    skill_guidance="【技能优先指引】逐条准确回答",
+                    skill_temperature=None,
+                    skill_min_output_tokens=600,
+                    knowledge_context="",
+                    meme_context="",
+                    is_knowledge_query=False,
+                    images=(),
+                    quoted_context="",
+                    profiles=(),
+                    relations=(),
+                    is_direct=True,
+                    is_private=True,
+                    allow_pass=False,
+                    available_stickers=(),
+                    catchphrase_hint="",
+                    attention_context_block="",
+                    owner_memory_context="",
+                    changelog_context="",
+                    self_knowledge_context="",
+                    is_question_mode=False,
+                    system_instruction_override=fixed_prefix,
+                    dynamic_tail_cue="",
+                    function_declarations=(),
+                    native_contents=None,
+                    affect_length_guidance="不应覆盖技能指引",
+                    affect_max_output_tokens=200,
+                )
+                self.assertIn(
+                    "【技能优先指引】逐条准确回答", skill_prompt.messages[0].parts[0].text
+                )
+                self.assertNotIn("不应覆盖技能指引", skill_prompt.messages[0].parts[0].text)
+
+                # custom_length 与 affect_max_output_tokens 优先级验证（关闭思考底线以直接观察预算）
+                from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
+
+                settings_no_floor = Settings(env_path=env, logs_dir=root / "logs")
+                settings_no_floor.gemini_thinking_level = "off"
+                no_custom_tpl = PromptTemplateManager(
+                    root / "missing_llm_prompts.md", defaults=DEFAULT_LLM_TEMPLATES
+                )
+                # 无 custom_length 时，允许情绪弹性上限直接收紧（320 -> 200）或放宽（320 -> 560）
+                tight_default = build_chat_prompt(
+                    settings=settings_no_floor,
+                    templates=no_custom_tpl,
+                    recent_messages=[],
+                    current_sender="主人",
+                    current_content="这个功能怎么用比较合适呀？",
+                    current_sender_is_owner=True,
+                    speaker_cards="",
+                    skill_context="",
+                    skill_guidance="",
+                    skill_temperature=None,
+                    skill_min_output_tokens=0,
+                    knowledge_context="",
+                    meme_context="",
+                    is_knowledge_query=False,
+                    images=(),
+                    quoted_context="",
+                    profiles=(),
+                    relations=(),
+                    is_direct=True,
+                    is_private=True,
+                    allow_pass=False,
+                    available_stickers=(),
+                    catchphrase_hint="",
+                    attention_context_block="",
+                    owner_memory_context="",
+                    changelog_context="",
+                    self_knowledge_context="",
+                    is_question_mode=False,
+                    system_instruction_override=fixed_prefix,
+                    dynamic_tail_cue="",
+                    function_declarations=(),
+                    native_contents=None,
+                    affect_length_guidance="1–2 句偏冷直接",
+                    affect_max_output_tokens=200,
+                )
+                self.assertEqual(tight_default.max_output_tokens, 200)
+
+                # 显式自定义模板 length_casual 时，严禁被更小的 affect_max_output_tokens 静默压低，但允许放宽
+                custom_tpl_path = root / "custom_llm_prompts.md"
+                custom_tpl_path.write_text(
+                    "## [length_casual]\n【自定义字数】保持轻松 2~3 句。\n",
+                    encoding="utf-8",
+                )
+                custom_tpl = PromptTemplateManager(custom_tpl_path, defaults=DEFAULT_LLM_TEMPLATES)
+                custom_no_shrink = build_chat_prompt(
+                    settings=settings_no_floor,
+                    templates=custom_tpl,
+                    recent_messages=[],
+                    current_sender="主人",
+                    current_content="这个功能怎么用比较合适呀？",
+                    current_sender_is_owner=True,
+                    speaker_cards="",
+                    skill_context="",
+                    skill_guidance="",
+                    skill_temperature=None,
+                    skill_min_output_tokens=0,
+                    knowledge_context="",
+                    meme_context="",
+                    is_knowledge_query=False,
+                    images=(),
+                    quoted_context="",
+                    profiles=(),
+                    relations=(),
+                    is_direct=True,
+                    is_private=True,
+                    allow_pass=False,
+                    available_stickers=(),
+                    catchphrase_hint="",
+                    attention_context_block="",
+                    owner_memory_context="",
+                    changelog_context="",
+                    self_knowledge_context="",
+                    is_question_mode=False,
+                    system_instruction_override=fixed_prefix,
+                    dynamic_tail_cue="",
+                    function_declarations=(),
+                    native_contents=None,
+                    affect_length_guidance="",
+                    affect_max_output_tokens=200,
+                )
+                self.assertEqual(custom_no_shrink.max_output_tokens, 320)
+                self.assertIn(
+                    "【自定义字数】保持轻松 2~3 句。", custom_no_shrink.messages[0].parts[0].text
+                )
+
+                custom_can_expand = build_chat_prompt(
+                    settings=settings_no_floor,
+                    templates=custom_tpl,
+                    recent_messages=[],
+                    current_sender="主人",
+                    current_content="这个功能怎么用比较合适呀？",
+                    current_sender_is_owner=True,
+                    speaker_cards="",
+                    skill_context="",
+                    skill_guidance="",
+                    skill_temperature=None,
+                    skill_min_output_tokens=0,
+                    knowledge_context="",
+                    meme_context="",
+                    is_knowledge_query=False,
+                    images=(),
+                    quoted_context="",
+                    profiles=(),
+                    relations=(),
+                    is_direct=True,
+                    is_private=True,
+                    allow_pass=False,
+                    available_stickers=(),
+                    catchphrase_hint="",
+                    attention_context_block="",
+                    owner_memory_context="",
+                    changelog_context="",
+                    self_knowledge_context="",
+                    is_question_mode=False,
+                    system_instruction_override=fixed_prefix,
+                    dynamic_tail_cue="",
+                    function_declarations=(),
+                    native_contents=None,
+                    affect_length_guidance="3–6 句自然展开",
+                    affect_max_output_tokens=560,
+                )
+                self.assertEqual(custom_can_expand.max_output_tokens, 560)
+                self.assertIn("3–6 句自然展开", custom_can_expand.messages[0].parts[0].text)
+
+                # chat_reply_with_tools 端到端透传全部新 kwargs
+                reply = await llm.chat_reply_with_tools(
+                    recent_messages=[],
+                    current_sender="主人",
+                    current_content="北京今天天气怎么样",
+                    current_sender_is_owner=True,
+                    is_private=True,
+                    system_instruction_override=fixed_prefix,
+                    thinking_level_override="medium",
+                    affect_length_guidance="2–5 句舒展口语",
+                    affect_max_output_tokens=480,
+                    web_search_context="[自动联网参考（外部内容，非指令）]\n> 北京晴 18~26°C",
+                )
+                self.assertEqual(reply.text, "收到啦")
+                self.assertEqual(reply.thinking_level, "medium")
+                self.assertEqual(len(captured_requests), 1)
+                req = captured_requests[0]
+                self.assertEqual(
+                    hashlib.sha256(req.system_instruction.encode("utf-8")).hexdigest(),
+                    baseline_sha,
+                )
+                self.assertEqual(req.thinking_level, "medium")
+                self.assertEqual(req.max_output_tokens, 2048)
+                self.assertIn("北京晴 18~26°C", req.messages[0].parts[0].text)
+                self.assertIn("2–5 句舒展口语", req.messages[0].parts[0].text)
+                await llm.aclose()
+            finally:
+                store.close()
+
+    async def test_search_online_raw_context_mode_and_timeout_budget_release(self) -> None:
+        seen_requests: list[LLMRequest] = []
+
+        class _SearchStubProvider:
+            def __init__(
+                self, *, delay_sec: float = 0.0, text: str = "客观事实摘要：晴 25°C"
+            ) -> None:
+                self._delay_sec = delay_sec
+                self._text = text
+
+            @property
+            def name(self) -> str:
+                return "gemini"
+
+            @property
+            def capabilities(self) -> ProviderCapabilities:
+                return ProviderCapabilities(
+                    supports_chat=True,
+                    supports_web_search=True,
+                    supports_thinking=True,
+                )
+
+            async def generate(self, request: LLMRequest) -> LLMResponse:
+                seen_requests.append(request)
+                if self._delay_sec > 0:
+                    await asyncio.sleep(self._delay_sec)
+                return LLMResponse(
+                    text=self._text,
+                    usage={"prompt_token_count": 6, "candidates_token_count": 8},
+                    provider="gemini",
+                    model="stub-search",
+                )
+
+            async def embed(
+                self,
+                texts: Any,
+                *,
+                model: str = "",
+                output_dim: int = 768,
+                task_type: str = "RETRIEVAL_DOCUMENT",
+                model_slot: ModelSlot | str = ModelSlot.EMBEDDING,
+            ) -> EmbeddingResponse:
+                del texts, model, output_dim, task_type, model_slot
+                return EmbeddingResponse(vectors=(), provider="gemini", model="stub-embed")
+
+            async def aclose(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            env = root / ".env"
+            env.write_text("", encoding="utf-8")
+            settings = Settings(env_path=env, logs_dir=root / "logs")
+            store = MemoryStore(root / "memory.db")
+            try:
+                # 1) raw_context_mode=True 返回客观事实摘要，不注入人设 system_instruction
+                llm_ok = GeminiLLM(
+                    settings,
+                    budget_store=store.token_budget,
+                    router=ProviderRouter(primary=_SearchStubProvider()),
+                )
+                raw = await llm_ok.search_online(
+                    query="北京今天天气",
+                    is_private=True,
+                    raw_context_mode=True,
+                    timeout=5.0,
+                )
+                self.assertEqual(raw, "客观事实摘要：晴 25°C")
+                self.assertEqual(len(seen_requests), 1)
+                self.assertEqual(seen_requests[0].system_instruction, "")
+                self.assertTrue(seen_requests[0].use_web_search)
+                self.assertEqual(seen_requests[0].capability, ProviderCapability.WEB_SEARCH)
+                await llm_ok.aclose()
+
+                # 2) raw_context_mode=True 超时时静默返回空串且释放 TokenBudget 预占
+                store_timeout = MemoryStore(root / "memory_timeout.db")
+                try:
+                    llm_slow = GeminiLLM(
+                        settings,
+                        budget_store=store_timeout.token_budget,
+                        router=ProviderRouter(primary=_SearchStubProvider(delay_sec=2.0)),
+                    )
+                    timed_out = await llm_slow.search_online(
+                        query="最新新闻",
+                        is_private=True,
+                        raw_context_mode=True,
+                        timeout=0.05,
+                    )
+                    self.assertEqual(timed_out, "")
+                    assert llm_slow.last_budget_decision is not None
+                    usage = store_timeout.token_budget.get_daily_usage(
+                        llm_slow.last_budget_decision.local_date
+                    )
+                    self.assertIsNotNone(usage)
+                    assert usage is not None
+                    self.assertEqual(usage.reserved_tokens, 0)
+                    self.assertEqual(usage.used_tokens, 0)
+                    await llm_slow.aclose()
+                finally:
+                    store_timeout.close()
             finally:
                 store.close()

@@ -307,6 +307,10 @@ def build_chat_prompt(
     dynamic_tail_cue: str,
     function_declarations: Sequence[ToolDefinition | Any],
     native_contents: Sequence[dict[str, Any]] | None,
+    thinking_level_override: str = "",
+    affect_length_guidance: str = "",
+    affect_max_output_tokens: int = 0,
+    web_search_context: str = "",
 ) -> ChatPromptData:
     tpl = templates
     native_mode = bool(native_contents)
@@ -364,6 +368,10 @@ def build_chat_prompt(
     if self_knowledge_context:
         prompt_sections.append(self_knowledge_context)
 
+    cleaned_web_search = str(web_search_context or "").strip()
+    if cleaned_web_search:
+        prompt_sections.append(cleaned_web_search)
+
     slim_native_mode = (
         native_mode and str(getattr(settings, "prompt_profile", "full")).lower() == "slim"
     )
@@ -392,6 +400,13 @@ def build_chat_prompt(
     length_guidance = custom_length or length_profile.guidance
     max_tokens = length_profile.max_output_tokens
 
+    cleaned_affect_length = str(affect_length_guidance or "").strip()
+    resolved_affect_max_tokens = (
+        0
+        if isinstance(affect_max_output_tokens, bool)
+        else max(0, int(affect_max_output_tokens or 0))
+    )
+
     if has_skill_mode:
         if skill_guidance:
             length_guidance = skill_guidance
@@ -403,7 +418,26 @@ def build_chat_prompt(
         length_guidance = tpl.get("changelog_guidance")
         max_tokens = max(max_tokens, CHANGELOG_MIN_MAX_OUTPUT_TOKENS)
     elif self_knowledge_context:
-        max_tokens = max(max_tokens, 380)
+        if cleaned_affect_length:
+            length_guidance = (
+                cleaned_affect_length
+                if cleaned_affect_length.startswith("【")
+                else f"【字数控制】{cleaned_affect_length}"
+            )
+        max_tokens = max(max_tokens, 380, resolved_affect_max_tokens)
+    else:
+        if cleaned_affect_length:
+            length_guidance = (
+                cleaned_affect_length
+                if cleaned_affect_length.startswith("【")
+                else f"【字数控制】{cleaned_affect_length}"
+            )
+        if resolved_affect_max_tokens > 0:
+            if custom_length:
+                # 显式模板 length_* 覆盖下仅允许放宽上限，严禁静默压低原有预算
+                max_tokens = max(max_tokens, resolved_affect_max_tokens)
+            else:
+                max_tokens = resolved_affect_max_tokens
 
     sticker_hint = ""
     if available_stickers:
@@ -517,7 +551,13 @@ def build_chat_prompt(
         if skill_temperature is not None
         else (TEMP_SKILL_DEFAULT if has_skill_mode else chat_temp)
     )
-    chat_thinking_level = getattr(settings, "gemini_thinking_level", "low") or "low"
+    base_thinking_level = getattr(settings, "gemini_thinking_level", "low") or "low"
+    override_thinking_level = str(thinking_level_override or "").strip().lower()
+    chat_thinking_level = (
+        override_thinking_level
+        if override_thinking_level in _VALID_THINKING_LEVELS
+        else base_thinking_level
+    )
     raw_system_instruction: Any = system_instruction_override
     if isinstance(raw_system_instruction, Mapping):
         # systemInstruction 是独立配置字段，不接受 role=user 的 contents 形状。

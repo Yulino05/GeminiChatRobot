@@ -13,15 +13,20 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from core.cognition.expression import (
+    AFFECT_CUE_PREFIX,
     PUBLIC_CHANNEL_GUIDANCE_HINT,
+    THINKING_LEVEL_RANKS,
     CognitionSnapshot,
     ExpressionPlan,
 )
 from core.cognition.perception import PerceptionFrame
-from core.protocol import ChannelProfile, MemoryReadScope, SessionScope
+from core.protocol import ChannelProfile, InteractionMode, MemoryReadScope, SessionScope
+
+if TYPE_CHECKING:
+    from core.persona.affect_flavors import AffectExpressionBundle
 
 
 class PublicChannelExpressionViolationError(ValueError):
@@ -72,6 +77,15 @@ def _ensure_public_guidance(guidance: str) -> str:
     return f"{base}\n{PUBLIC_CHANNEL_GUIDANCE_HINT}" if base else PUBLIC_CHANNEL_GUIDANCE_HINT
 
 
+def _strip_affect_lines_from_tail(tail: str) -> tuple[str, bool]:
+    raw = str(tail or "")
+    if AFFECT_CUE_PREFIX not in raw:
+        return raw, False
+    kept = [line for line in raw.splitlines() if not line.strip().startswith(AFFECT_CUE_PREFIX)]
+    cleaned = "\n".join(kept)
+    return cleaned, cleaned != raw
+
+
 def guard_expression_plan_for_execution(
     plan: ExpressionPlan,
     *,
@@ -79,12 +93,17 @@ def guard_expression_plan_for_execution(
     channel_profile: ChannelProfile | None = None,
     is_owner_dm: bool = False,
     strict_reject: bool = False,
+    base_thinking_level: str = "",
 ) -> ExecutionGuardResult:
-    """第二道公域门禁（执行期）：对照权威 `SessionScope` 复核并净化 `ExpressionPlan`。
+    """第二道公域门禁（执行期）：对照权威 `SessionScope` 与 `ChannelProfile` 复核并净化 `ExpressionPlan`。
 
-    - 判定 `is_public` 为 `scope.is_public_channel` 或 `channel_profile.memory_read_scope == PUBLIC_READONLY`；
-    - 仅当 `is_owner_dm and scope.is_private and not is_public` 时允许保留 `affect_cue` 与 `inner_thought_hint`；
-    - 若绕过 `ExpressionPlanner` 传入非法私域字段（或在公域传入表情包列表）：
+    - 判定 `is_public` 为 `scope.is_public_channel` 或 `channel_profile.memory_read_scope == PUBLIC_READONLY`
+      或 `channel_profile.interaction_mode in {PUBLIC_COMMENT, PASSIVE_CONSUME}`；
+    - 仅当 `is_owner_dm and scope.is_private and not is_public` 时允许保留私域情绪、弹性篇幅、
+      拆泡节奏与表情包偏置字段；
+    - 公域下若 `plan.thinking_level` 被违规抬升至高于 `base_thinking_level`（或缺少合法基准档却携带非空覆盖），
+      强制回退至 `base_thinking_level` 并记录脱敏违规字段名与原因码；
+    - 若绕过 `ExpressionPlanner` 传入非法私域/思考字段（或在公域传入表情包列表）：
       - `strict_reject=True` 时直接抛出脱敏异常 `PublicChannelExpressionViolationError`；
       - 默认剥离违规字段，返回净化后的 `ExpressionPlan` 与 `violated=True` 的结构化告警结果。
     """
@@ -92,7 +111,11 @@ def guard_expression_plan_for_execution(
         scope.is_public_channel
         or (
             channel_profile is not None
-            and channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+            and (
+                channel_profile.memory_read_scope is MemoryReadScope.PUBLIC_READONLY
+                or channel_profile.interaction_mode
+                in {InteractionMode.PUBLIC_COMMENT, InteractionMode.PASSIVE_CONSUME}
+            )
         )
     )
     effective_owner_dm = bool(is_owner_dm and scope.is_private and not is_public)
@@ -101,20 +124,60 @@ def guard_expression_plan_for_execution(
     has_inner_thought = plan.inner_thought_hint is not None and bool(
         str(plan.inner_thought_hint).strip()
     )
+    has_affect_length_guidance = bool((plan.affect_length_guidance or "").strip())
+    has_affect_max_output_tokens = int(plan.affect_max_output_tokens or 0) > 0
+    has_bubble_delay_scale = abs(float(plan.bubble_delay_scale) - 1.0) > 1e-9
+    has_affect_disables_split = bool(plan.affect_disables_split)
+    has_sticker_bucket_bias = bool(plan.sticker_bucket_bias)
+    cleaned_tail, has_tail_affect_line = (
+        _strip_affect_lines_from_tail(plan.dynamic_tail_cue)
+        if not effective_owner_dm
+        else (plan.dynamic_tail_cue, False)
+    )
     has_public_stickers = is_public and bool(plan.available_stickers)
+
+    norm_plan_thinking = str(plan.thinking_level or "").strip().lower()
+    norm_base_thinking = str(base_thinking_level or "").strip().lower()
+    has_public_thinking_bump = False
+    fallback_thinking = plan.thinking_level
+    if is_public and norm_plan_thinking in THINKING_LEVEL_RANKS:
+        if norm_base_thinking in THINKING_LEVEL_RANKS:
+            if THINKING_LEVEL_RANKS[norm_plan_thinking] > THINKING_LEVEL_RANKS[norm_base_thinking]:
+                has_public_thinking_bump = True
+                fallback_thinking = norm_base_thinking
+        else:
+            has_public_thinking_bump = True
+            fallback_thinking = ""
 
     stripped: list[str] = []
     reason = ""
-    if not effective_owner_dm and (has_affect_cue or has_inner_thought):
+    if not effective_owner_dm:
         if has_affect_cue:
             stripped.append("affect_cue")
         if has_inner_thought:
             stripped.append("inner_thought_hint")
-        reason = "public_channel_private_cue" if is_public else "non_owner_dm_private_cue"
+        if has_affect_length_guidance:
+            stripped.append("affect_length_guidance")
+        if has_affect_max_output_tokens:
+            stripped.append("affect_max_output_tokens")
+        if has_bubble_delay_scale:
+            stripped.append("bubble_delay_scale")
+        if has_affect_disables_split:
+            stripped.append("affect_disables_split")
+        if has_sticker_bucket_bias:
+            stripped.append("sticker_bucket_bias")
+        if has_tail_affect_line:
+            stripped.append("dynamic_tail_cue")
+        if stripped:
+            reason = "public_channel_private_cue" if is_public else "non_owner_dm_private_cue"
     if has_public_stickers:
         stripped.append("available_stickers")
         if not reason:
             reason = "public_channel_stickers"
+    if has_public_thinking_bump:
+        stripped.append("thinking_level")
+        if not reason:
+            reason = "public_channel_thinking_bump"
 
     if stripped:
         stripped_tuple = tuple(stripped)
@@ -126,15 +189,22 @@ def guard_expression_plan_for_execution(
             )
         sanitized_plan = replace(
             plan,
-            affect_cue="",
-            inner_thought_hint=None,
+            dynamic_tail_cue=cleaned_tail if not effective_owner_dm else plan.dynamic_tail_cue,
+            affect_cue="" if not effective_owner_dm else plan.affect_cue,
+            inner_thought_hint=None if not effective_owner_dm else plan.inner_thought_hint,
+            affect_length_guidance="" if not effective_owner_dm else plan.affect_length_guidance,
+            affect_max_output_tokens=0 if not effective_owner_dm else plan.affect_max_output_tokens,
+            bubble_delay_scale=1.0 if not effective_owner_dm else plan.bubble_delay_scale,
+            affect_disables_split=False if not effective_owner_dm else plan.affect_disables_split,
+            sticker_bucket_bias=() if not effective_owner_dm else plan.sticker_bucket_bias,
+            thinking_level=fallback_thinking if has_public_thinking_bump else plan.thinking_level,
             available_stickers=() if is_public else plan.available_stickers,
             effective_skill_guidance=(
                 _ensure_public_guidance(plan.effective_skill_guidance)
                 if is_public
                 else plan.effective_skill_guidance
             ),
-            is_owner_dm=False,
+            is_owner_dm=effective_owner_dm,
             is_public_channel=is_public,
         )
         return ExecutionGuardResult(
@@ -214,6 +284,16 @@ class ExpressionStage(Protocol):
         voice_style: str = "",
         avatar_motion: str = "",
         timing_hint: str = "",
+        affect_bundle: AffectExpressionBundle | None = None,
+        affect_length_guidance: str = "",
+        affect_max_output_tokens: int | None = None,
+        bubble_delay_scale: float | None = None,
+        affect_disables_split: bool | None = None,
+        sticker_bucket_bias: Sequence[tuple[str, float]] | None = None,
+        base_thinking_level: str = "",
+        enable_adaptive_thinking: bool = False,
+        is_direct: bool | None = None,
+        is_question_mode: bool | None = None,
     ) -> ExpressionPlan: ...
 
 

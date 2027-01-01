@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import unittest
 
 import tests  # noqa: F401
@@ -11,12 +12,14 @@ from core.pacing import (
     DynamicInterjectionTracker,
     GroupCooldown,
     clean_human_bubble_text,
+    compute_bubble_typing_delay,
     extract_command_text,
     is_pass_reply,
     resolve_reply_length_profile,
     should_trigger_reply,
     split_human_bubbles,
 )
+from core.protocol import PublishGate, SessionScope
 from integrations.onebot_v11.parser import parse_group_message_event
 
 
@@ -183,6 +186,69 @@ class TestTriggersAndBubbles(unittest.TestCase):
                 group_id=100001, user_id=5, text="[图片/表情包]", probability=1.0
             )
         )
+
+    def test_publish_gate_affect_disables_split_and_typing_delay_scale_clamping(self) -> None:
+        gate = PublishGate()
+        dm_scope = SessionScope(
+            platform="qq",
+            session_id="qq:dm:20001",
+            target_id="20001",
+            is_private=True,
+            is_public_channel=False,
+        )
+        normal = gate.evaluate(
+            dm_scope,
+            has_reply_text=True,
+            split_enabled=True,
+            affect_disables_split=False,
+        )
+        self.assertTrue(normal.ok)
+        assert normal.value is not None
+        self.assertTrue(normal.value.allowed)
+        self.assertTrue(normal.value.split_bubbles)
+
+        angry_single = gate.evaluate(
+            dm_scope,
+            has_reply_text=True,
+            split_enabled=True,
+            affect_disables_split=True,
+        )
+        self.assertTrue(angry_single.ok)
+        assert angry_single.value is not None
+        self.assertTrue(angry_single.value.allowed)
+        self.assertFalse(angry_single.value.split_bubbles)
+
+        # delay_scale=1.0 与默认调用结果完全一致；越界参数钳制到 [0.75, 1.35]
+        sample = "这条测试气泡用来验证打字停顿缩放"
+        random.seed(12345)
+        d_default = compute_bubble_typing_delay(sample)
+        random.seed(12345)
+        d_one = compute_bubble_typing_delay(sample, delay_scale=1.0)
+        self.assertEqual(d_default, d_one)
+
+        random.seed(12345)
+        d_fast = compute_bubble_typing_delay(sample, delay_scale=0.85)
+        random.seed(12345)
+        d_slow = compute_bubble_typing_delay(sample, delay_scale=1.15)
+        self.assertLess(d_fast, d_one)
+        self.assertGreater(d_slow, d_one)
+
+        random.seed(12345)
+        d_min_exact = compute_bubble_typing_delay(sample, delay_scale=0.75)
+        random.seed(12345)
+        d_min_clamped = compute_bubble_typing_delay(sample, delay_scale=0.10)
+        self.assertEqual(d_min_exact, d_min_clamped)
+
+        random.seed(12345)
+        d_max_exact = compute_bubble_typing_delay(sample, delay_scale=1.35)
+        random.seed(12345)
+        d_max_clamped = compute_bubble_typing_delay(sample, delay_scale=5.0)
+        self.assertEqual(d_max_exact, d_max_clamped)
+
+        # 非有限/布尔参数安全回退 1.0
+        random.seed(12345)
+        d_nan = compute_bubble_typing_delay(sample, delay_scale=float("nan"))
+        self.assertEqual(d_nan, d_one)
 
 
 if __name__ == "__main__":

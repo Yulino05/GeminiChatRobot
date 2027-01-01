@@ -595,6 +595,7 @@ class GeminiLLM:
         model: str = "",
         contents: Any = None,
         config: Any = None,
+        timeout_override: float | None = None,
     ) -> LLMResponse:
         """经 ProviderRouter 执行一次逻辑生成请求，严格保证单 claim 预占/单次结算/全败释放。"""
         effective_request = (
@@ -623,12 +624,22 @@ class GeminiLLM:
         if not decision.allowed:
             raise TokenBudgetExceeded(decision)
 
-        timeout_seconds = self._resolve_request_timeout(
+        resolved_timeout = self._resolve_request_timeout(
             task_type=task_type,
             slot=effective_request.model_slot,
             capability=effective_request.effective_capability(),
         )
-        outer_timeout = self._resolve_outer_route_timeout(timeout_seconds)
+        if (
+            timeout_override is not None
+            and not isinstance(timeout_override, bool)
+            and math.isfinite(float(timeout_override))
+            and float(timeout_override) > 0.0
+        ):
+            timeout_seconds = float(timeout_override)
+            outer_timeout = timeout_seconds
+        else:
+            timeout_seconds = resolved_timeout
+            outer_timeout = self._resolve_outer_route_timeout(timeout_seconds)
         started = time.monotonic()
         claim_settled = False
         try:
@@ -960,6 +971,10 @@ class GeminiLLM:
         session_id: str = "",
         budget_priority: BudgetPriority | None = None,
         should_notify_error: Callable[[], bool] | None = None,
+        thinking_level_override: str = "",
+        affect_length_guidance: str = "",
+        affect_max_output_tokens: int = 0,
+        web_search_context: str = "",
     ) -> ChatReplyResult:
         """结合上下文、身份卡片、成员档案、技能注入上下文与多模态图片生成回复。"""
         tpl = self._templates()
@@ -996,6 +1011,10 @@ class GeminiLLM:
             dynamic_tail_cue=dynamic_tail_cue,
             function_declarations=function_declarations,
             native_contents=native_contents,
+            thinking_level_override=thinking_level_override,
+            affect_length_guidance=affect_length_guidance,
+            affect_max_output_tokens=affect_max_output_tokens,
+            web_search_context=web_search_context,
         )
         chat_thinking_level = prompt_data.thinking_level
         call_priority = self._resolve_chat_priority(
@@ -1482,9 +1501,70 @@ class GeminiLLM:
         session_id: str = "",
         current_sender_is_owner: bool = False,
         budget_priority: BudgetPriority | None = None,
+        raw_context_mode: bool = False,
+        timeout: float | None = None,
     ) -> str:
         """通过具备 web_search 能力的 Provider 执行联网搜索通用信息、热点或热梗。"""
         tpl = self._templates()
+        call_priority = self._resolve_chat_priority(
+            is_private=is_private,
+            current_sender_is_owner=current_sender_is_owner,
+            budget_priority=budget_priority,
+        )
+        if raw_context_mode:
+            sections = [
+                f"【当前时间】\n{format_current_time()}",
+                (
+                    "【联网事实摘要任务】\n"
+                    "请联网检索以下问题并返回精简、客观的事实摘要（200~350 字内，纯文本要点，"
+                    "保留关键日期与数据，不要寒暄、不要角色扮演、不要反问，"
+                    "若无可靠结果直接返回空串）：\n"
+                    f"{query}"
+                ),
+            ]
+            search_thinking_level = "low"
+            request = LLMRequest(
+                model="",
+                messages=(
+                    ProviderMessage(
+                        role="user",
+                        parts=(ProviderPart(kind="text", text="\n\n".join(sections)),),
+                    ),
+                ),
+                system_instruction="",
+                temperature=_TEMP_STRUCTURED,
+                thinking_level=search_thinking_level,
+                max_output_tokens=self._apply_thinking_token_floor(
+                    _ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
+                    search_thinking_level,
+                ),
+                use_web_search=True,
+                capability=ProviderCapability.WEB_SEARCH,
+                model_slot=ModelSlot.CHAT,
+            )
+            try:
+                response = await self._generate_content(
+                    request,
+                    task_type="chat",
+                    priority=call_priority,
+                    timeout_override=timeout,
+                )
+                return self._extract_text(response).strip()
+            except TokenBudgetExceeded as exc:
+                self.last_budget_decision = exc.decision
+                logger.debug(
+                    "自动联网搜索触发 Token 预算门禁，静默降级（reason=%s, remaining=%d）",
+                    exc.reason,
+                    exc.decision.remaining_tokens,
+                )
+                return ""
+            except Exception as exc:
+                logger.debug(
+                    "自动联网搜索失败，静默降级继续主回复（%s）",
+                    type(exc).__name__,
+                )
+                return ""
+
         sections = [f"【当前时间】\n{format_current_time()}"]
         if speaker_card:
             sections.append(f"【当前提问对象】\n{speaker_card}")
@@ -1496,11 +1576,6 @@ class GeminiLLM:
                 query=query,
                 bot_name=self.settings.bot_name,
             )
-        )
-        call_priority = self._resolve_chat_priority(
-            is_private=is_private,
-            current_sender_is_owner=current_sender_is_owner,
-            budget_priority=budget_priority,
         )
         chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
         request = LLMRequest(
@@ -1527,6 +1602,7 @@ class GeminiLLM:
                 request,
                 task_type="chat",
                 priority=call_priority,
+                timeout_override=timeout,
             )
             text = self._extract_text(response)
             return text or tpl.render(

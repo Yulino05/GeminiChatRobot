@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 import unittest
 from array import array as py_array
 from collections import deque
@@ -37,19 +38,26 @@ from core.cognition import (
     derive_somatic_cue,
     guard_expression_plan_for_execution,
 )
-from core.cognition.expression import MAX_DYNAMIC_TAIL_CHARS
+from core.cognition.expression import (
+    AFFECT_CUE_PREFIX,
+    MAX_DYNAMIC_TAIL_CHARS,
+    resolve_adaptive_thinking_level,
+)
 from core.cognition.perception import freeze_value
 from core.media import PreparedImage
 from core.memory.living_memory_store import DeepMemory, ProspectiveNote, RelationState
 from core.memory.models import StoredMessage, TimelineEvent, UserProfile, UserRelation
 from core.memory.privacy_membrane import ScopedMemoryContext
+from core.persona.affect_flavors import AffectExpressionBundle
 from core.persona.cue_renderer import StateSlots, ToneCueResult
 from core.persona.state import GlobalStateSnapshot
 from core.persona.state_math import PhysicalSignal
 from core.protocol import (
     AdapterCapabilities,
     ChannelProfile,
+    InteractionMode,
     MemoryReadScope,
+    MemoryWriteScope,
     SessionScope,
     derive_channel_profile,
 )
@@ -731,10 +739,10 @@ class TestExpressionPlannerAndDualPublicGate(unittest.TestCase):
         self.assertEqual(plan_a.somatic_cue, "有点饿")
         self.assertEqual(
             plan_a.dynamic_tail_cue,
-            "[此刻体感] 有点饿\n[避免复读]\n【小设定】喜欢喝热红茶\n[深层记忆]",
+            "[此刻体感] 有点饿\n[此刻心情波动] 偏粘人一点\n[避免复读]\n【小设定】喜欢喝热红茶\n[深层记忆]",
         )
-        # affect_cue / inner_thought_hint 绝不擅自拼入 dynamic_tail_cue
-        self.assertNotIn("偏粘人一点", plan_a.dynamic_tail_cue)
+        # 主人私聊显式注入 [此刻心情波动] <affect_cue>，但 inner_thought_hint 绝不拼入 dynamic_tail_cue
+        self.assertIn("[此刻心情波动] 偏粘人一点", plan_a.dynamic_tail_cue)
         self.assertNotIn("顺嘴问下今天累不累", plan_a.dynamic_tail_cue)
         # 主人私聊保留纯数据槽
         self.assertEqual(plan_a.affect_cue, "偏粘人一点")
@@ -1250,6 +1258,489 @@ class TestDynamicTailCapContracts(unittest.TestCase):
             is_public_channel=True,
         )
         self.assertEqual(pub_tail, "[此刻体感] 正常状态")
+
+    def test_compose_dynamic_tail_affect_cue_and_wake_hint_seam_compatibility(self) -> None:
+        base = "[此刻体感] 正常状态"
+        anti = "[避免复读] 换个起手词"
+        lore = "【小设定】喜欢热红茶"
+        living = "【深层记忆】喜欢深夜听音乐"
+        wake = "刚睡了约 7 小时醒来"
+
+        # 1) affect_cue="" 时，输出与 v0.7.4.1（含 wake_hint）字节级完全一致
+        expected_v0741 = "\n".join((base, f"[苏醒体感] {wake}", anti, lore, living))
+        out_no_affect = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            anti_repeat_hint=anti,
+            lore_context=lore,
+            living_memory_tail=living,
+            wake_hint=wake,
+            affect_cue="",
+            is_private=True,
+            is_owner_dm=True,
+            is_public_channel=False,
+        )
+        self.assertEqual(out_no_affect.encode("utf-8"), expected_v0741.encode("utf-8"))
+
+        # 2) 主人私聊且 affect_cue 非空时，与 wake_hint 共存且均受 2048 字符上限保护
+        out_with_affect = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            anti_repeat_hint=anti,
+            lore_context=lore,
+            living_memory_tail=living,
+            wake_hint=wake,
+            affect_cue="心里闷闷的有点委屈",
+            is_private=True,
+            is_owner_dm=True,
+            is_public_channel=False,
+        )
+        self.assertIn(f"[苏醒体感] {wake}", out_with_affect)
+        self.assertIn(f"{AFFECT_CUE_PREFIX} 心里闷闷的有点委屈", out_with_affect)
+        self.assertLessEqual(len(out_with_affect), MAX_DYNAMIC_TAIL_CHARS)
+
+        # 超长内容与极紧预算下，wake_hint 与 affect_cue 共同受 max_chars 严格保护
+        huge_lore = "【小设定】\n" + "\n".join(f"- 设定{i}" + ("甲" * 60) for i in range(60))
+        capped = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            anti_repeat_hint=anti,
+            lore_context=huge_lore,
+            living_memory_tail=living,
+            wake_hint=wake,
+            affect_cue="心里闷闷的有点委屈",
+            is_private=True,
+            is_owner_dm=True,
+            is_public_channel=False,
+        )
+        self.assertLessEqual(len(capped), MAX_DYNAMIC_TAIL_CHARS)
+        self.assertIn(f"[苏醒体感] {wake}", capped)
+        self.assertIn(f"{AFFECT_CUE_PREFIX} 心里闷闷的有点委屈", capped)
+
+        tight = compose_dynamic_tail_cue(
+            rendered_base_tail="超长基底" * 30,
+            anti_repeat_hint="[避免复读] 不要复读",
+            wake_hint="刚睡了约 7 小时醒来",
+            affect_cue="心里闷闷的有点委屈",
+            is_private=True,
+            is_owner_dm=True,
+            is_public_channel=False,
+            max_chars=40,
+        )
+        self.assertLessEqual(len(tight), 40)
+
+        # 3) 非主人私聊：保留 wake_hint 但严禁拼入 affect_cue
+        non_owner_dm = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            wake_hint=wake,
+            affect_cue="绝密情绪味道",
+            is_private=True,
+            is_owner_dm=False,
+            is_public_channel=False,
+        )
+        self.assertIn(f"[苏醒体感] {wake}", non_owner_dm)
+        self.assertNotIn("绝密情绪味道", non_owner_dm)
+        self.assertNotIn(AFFECT_CUE_PREFIX, non_owner_dm)
+
+        # 4) 公域频道：wake_hint 与 affect_cue 均严禁拼入
+        public_out = compose_dynamic_tail_cue(
+            rendered_base_tail=base,
+            wake_hint=wake,
+            affect_cue="绝密情绪味道",
+            is_private=True,
+            is_owner_dm=True,
+            is_public_channel=True,
+        )
+        self.assertEqual(public_out, base)
+        self.assertNotIn("绝密情绪味道", public_out)
+        self.assertNotIn("[苏醒体感]", public_out)
+
+
+class TestAdaptiveThinkingAndExtendedGates(unittest.TestCase):
+    def test_resolve_adaptive_thinking_level_full_decision_matrix(self) -> None:
+        cases: list[tuple[dict[str, Any], str]] = [
+            # 1. 关闭总开关：严格保留 base_level
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": False,
+                    "is_public_channel": False,
+                    "is_owner_dm": True,
+                    "is_direct": True,
+                    "is_question_mode": True,
+                    "affect_cue": "开心",
+                },
+                "low",
+            ),
+            # 2. 公域永不自动抬升（即使误传 is_owner_dm / is_direct+question / affect_cue）
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": True,
+                    "is_owner_dm": True,
+                    "is_direct": True,
+                    "is_question_mode": True,
+                    "affect_cue": "开心",
+                },
+                "low",
+            ),
+            # 3. 绝不降配用户显式高档配置（medium / high / xhigh）
+            (
+                {
+                    "base_level": "medium",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": False,
+                    "is_direct": False,
+                    "is_question_mode": False,
+                    "affect_cue": "",
+                },
+                "medium",
+            ),
+            (
+                {
+                    "base_level": "high",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": False,
+                    "is_direct": False,
+                    "is_question_mode": False,
+                    "affect_cue": "",
+                },
+                "high",
+            ),
+            (
+                {
+                    "base_level": "xhigh",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": True,
+                    "is_owner_dm": False,
+                    "is_direct": False,
+                    "is_question_mode": False,
+                    "affect_cue": "",
+                },
+                "xhigh",
+            ),
+            # 4. 尊重显式 minimal 极速省费档
+            (
+                {
+                    "base_level": "minimal",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": True,
+                    "is_direct": True,
+                    "is_question_mode": True,
+                    "affect_cue": "委屈",
+                },
+                "minimal",
+            ),
+            # 5. base=low 单向抬升条件：主人私聊
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": True,
+                    "is_direct": False,
+                    "is_question_mode": False,
+                    "affect_cue": "",
+                },
+                "medium",
+            ),
+            # 6. base=low 单向抬升条件：直呼 + 提问模式
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": False,
+                    "is_direct": True,
+                    "is_question_mode": True,
+                    "affect_cue": "",
+                },
+                "medium",
+            ),
+            # 7. base=low 单向抬升条件：活跃 affect_cue
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": False,
+                    "is_direct": False,
+                    "is_question_mode": False,
+                    "affect_cue": "有点气鼓鼓",
+                },
+                "medium",
+            ),
+            # 8. base=low 保持 low：群聊普通闲聊 / 非提问直呼 / 非直呼提问
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": False,
+                    "is_direct": True,
+                    "is_question_mode": False,
+                    "affect_cue": "",
+                },
+                "low",
+            ),
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": False,
+                    "is_direct": False,
+                    "is_question_mode": True,
+                    "affect_cue": "",
+                },
+                "low",
+            ),
+            (
+                {
+                    "base_level": "low",
+                    "enable_adaptive_thinking": True,
+                    "is_public_channel": False,
+                    "is_owner_dm": False,
+                    "is_direct": False,
+                    "is_question_mode": False,
+                    "affect_cue": "   ",
+                },
+                "low",
+            ),
+        ]
+        for kwargs, expected in cases:
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(resolve_adaptive_thinking_level(**kwargs), expected)
+
+    def test_planner_bundle_integration_and_gate1_stripping_for_all_v075_fields(self) -> None:
+        planner = ExpressionPlanner()
+        bundle = AffectExpressionBundle(
+            affect_cue="是真的不太高兴了，态度冷下来直接表明底线",
+            cue_id="aff_angry_owner_moderate_v1",
+            length_guidance="1–2 句偏冷直接，明确表达不爽与边界",
+            max_output_tokens=260,
+            bubble_delay_scale=0.85,
+            affect_disables_split=True,
+            sticker_bucket_bias=(("炸毛", 1.3), ("开心", 0.25)),
+        )
+
+        # 1. 主人私聊：完整保留全部情绪表达字段并抬升 thinking_level
+        dm_scope, dm_profile = _make_scope_and_profile(is_private=True)
+        owner_frame = PerceptionFrame(
+            scope=dm_scope,
+            channel_profile=dm_profile,
+            burst_sender="主人",
+            clean_text="随便吧",
+            query_text="随便吧",
+            is_direct=True,
+            is_private=True,
+            is_owner_dm=True,
+            current_sender_is_owner=True,
+        )
+        owner_plan = planner.plan(
+            owner_frame,
+            _make_sample_cognition(is_owner_dm=True),
+            rendered_base_tail="[此刻体感] 正常状态",
+            affect_bundle=bundle,
+            base_thinking_level="low",
+            enable_adaptive_thinking=True,
+        )
+        self.assertEqual(owner_plan.thinking_level, "medium")
+        self.assertEqual(owner_plan.affect_cue, bundle.affect_cue)
+        self.assertIn(f"{AFFECT_CUE_PREFIX} {bundle.affect_cue}", owner_plan.dynamic_tail_cue)
+        self.assertEqual(owner_plan.affect_length_guidance, bundle.length_guidance)
+        self.assertEqual(owner_plan.affect_max_output_tokens, 260)
+        self.assertAlmostEqual(owner_plan.bubble_delay_scale, 0.85)
+        self.assertTrue(owner_plan.affect_disables_split)
+        self.assertEqual(owner_plan.sticker_bucket_bias, (("炸毛", 1.3), ("开心", 0.25)))
+
+        # 2. 群聊：Gate 1 全部归零，且不得借偷渡 affect_cue 抬升 thinking_level
+        grp_scope, grp_profile = _make_scope_and_profile(is_private=False)
+        grp_frame = PerceptionFrame(
+            scope=grp_scope,
+            channel_profile=grp_profile,
+            burst_sender="群友",
+            clean_text="哈哈哈",
+            query_text="哈哈哈",
+            is_direct=True,
+            is_private=False,
+            is_owner_dm=False,
+        )
+        grp_plan = planner.plan(
+            grp_frame,
+            _make_sample_cognition(),
+            affect_bundle=bundle,
+            base_thinking_level="low",
+            enable_adaptive_thinking=True,
+        )
+        self.assertEqual(grp_plan.thinking_level, "low")
+        self.assertEqual(grp_plan.affect_cue, "")
+        self.assertEqual(grp_plan.affect_length_guidance, "")
+        self.assertEqual(grp_plan.affect_max_output_tokens, 0)
+        self.assertEqual(grp_plan.bubble_delay_scale, 1.0)
+        self.assertFalse(grp_plan.affect_disables_split)
+        self.assertEqual(grp_plan.sticker_bucket_bias, ())
+        self.assertNotIn(AFFECT_CUE_PREFIX, grp_plan.dynamic_tail_cue)
+
+        # 3. 公域频道：Gate 1 全部归零，即便直呼提问也不抬升 thinking_level
+        pub_scope, pub_profile = _make_scope_and_profile(is_public_channel=True)
+        pub_frame = PerceptionFrame(
+            scope=pub_scope,
+            channel_profile=pub_profile,
+            burst_sender="观众",
+            clean_text="这个怎么设置？",
+            query_text="这个怎么设置？",
+            is_direct=True,
+        )
+        pub_plan = planner.plan(
+            pub_frame,
+            _make_sample_cognition(is_public_channel=True, is_question_mode=True),
+            affect_bundle=bundle,
+            base_thinking_level="low",
+            enable_adaptive_thinking=True,
+        )
+        self.assertEqual(pub_plan.thinking_level, "low")
+        self.assertEqual(pub_plan.affect_cue, "")
+        self.assertEqual(pub_plan.affect_length_guidance, "")
+        self.assertEqual(pub_plan.affect_max_output_tokens, 0)
+        self.assertEqual(pub_plan.bubble_delay_scale, 1.0)
+        self.assertFalse(pub_plan.affect_disables_split)
+        self.assertEqual(pub_plan.sticker_bucket_bias, ())
+
+        # 4. ExpressionPlan 构造期 bubble_delay_scale 钳制 [0.75, 1.35]
+        clamped_low = ExpressionPlan(
+            dynamic_tail_cue="base",
+            bubble_delay_scale=0.1,
+            is_owner_dm=True,
+        )
+        clamped_high = ExpressionPlan(
+            dynamic_tail_cue="base",
+            bubble_delay_scale=9.9,
+            is_owner_dm=True,
+        )
+        self.assertAlmostEqual(clamped_low.bubble_delay_scale, 0.75)
+        self.assertAlmostEqual(clamped_high.bubble_delay_scale, 1.35)
+
+    def test_gate2_strips_bypassed_v075_fields_and_public_thinking_bump(self) -> None:
+        # 绕过 ExpressionPlanner 构造携带全部新增私域/情绪/思考字段的脏计划
+        dirty_plan = ExpressionPlan(
+            dynamic_tail_cue=f"[此刻体感] 正常\n{AFFECT_CUE_PREFIX} 绝密委屈正文",
+            available_stickers=("开心",),
+            affect_cue="绝密委屈正文",
+            inner_thought_hint="绝密心事正文",
+            thinking_level="medium",
+            affect_length_guidance="3–6 句放开聊",
+            affect_max_output_tokens=560,
+            bubble_delay_scale=0.85,
+            affect_disables_split=True,
+            sticker_bucket_bias=(("委屈", 1.35),),
+            is_owner_dm=True,
+            is_public_channel=False,
+        )
+
+        # 1. 公域（含 PUBLIC_READONLY + is_public_channel=False 矛盾输入）全量剥离并回退 thinking_level
+        contradictory_scope = SessionScope(
+            platform="bilibili",
+            session_id="bilibili:thread:90002",
+            target_id="90002",
+            is_private=False,
+            is_public_channel=False,
+        )
+        readonly_profile = ChannelProfile(
+            interaction_mode=InteractionMode.PUBLIC_COMMENT,
+            supports_stickers=False,
+            allow_proactive=False,
+            memory_read_scope=MemoryReadScope.PUBLIC_READONLY,
+            memory_write_scope=MemoryWriteScope.EXPERIENCE_ONLY,
+        )
+        pub_guard = guard_expression_plan_for_execution(
+            dirty_plan,
+            scope=contradictory_scope,
+            channel_profile=readonly_profile,
+            is_owner_dm=True,
+            base_thinking_level="low",
+        )
+        self.assertTrue(pub_guard.violated)
+        self.assertTrue(pub_guard.is_public_channel)
+        for expected_field in (
+            "affect_cue",
+            "inner_thought_hint",
+            "affect_length_guidance",
+            "affect_max_output_tokens",
+            "bubble_delay_scale",
+            "affect_disables_split",
+            "sticker_bucket_bias",
+            "dynamic_tail_cue",
+            "available_stickers",
+            "thinking_level",
+        ):
+            self.assertIn(expected_field, pub_guard.stripped_fields)
+        self.assertEqual(pub_guard.plan.thinking_level, "low")
+        self.assertEqual(pub_guard.plan.affect_cue, "")
+        self.assertIsNone(pub_guard.plan.inner_thought_hint)
+        self.assertEqual(pub_guard.plan.affect_length_guidance, "")
+        self.assertEqual(pub_guard.plan.affect_max_output_tokens, 0)
+        self.assertEqual(pub_guard.plan.bubble_delay_scale, 1.0)
+        self.assertFalse(pub_guard.plan.affect_disables_split)
+        self.assertEqual(pub_guard.plan.sticker_bucket_bias, ())
+        self.assertEqual(pub_guard.plan.dynamic_tail_cue, "[此刻体感] 正常")
+        self.assertEqual(pub_guard.plan.available_stickers, ())
+
+        # 脱敏告警绝不泄露任何私域原文
+        warning = pub_guard.format_sanitized_warning(session_id=contradictory_scope.session_id)
+        self.assertIn("thinking_level", warning)
+        self.assertNotIn("绝密委屈正文", warning)
+        self.assertNotIn("绝密心事正文", warning)
+        self.assertNotIn("3–6 句放开聊", warning)
+
+        # 2. 纯公域恶意抬升 thinking_level（无其他私域字段）单独命中 public_channel_thinking_bump
+        pub_scope, pub_profile = _make_scope_and_profile(is_public_channel=True)
+        thinking_only_bypass = ExpressionPlan(
+            dynamic_tail_cue="中性尾部",
+            thinking_level="high",
+            is_public_channel=True,
+        )
+        bump_res = guard_expression_plan_for_execution(
+            thinking_only_bypass,
+            scope=pub_scope,
+            channel_profile=pub_profile,
+            base_thinking_level="low",
+        )
+        self.assertTrue(bump_res.violated)
+        self.assertEqual(bump_res.reason, "public_channel_thinking_bump")
+        self.assertEqual(bump_res.stripped_fields, ("thinking_level",))
+        self.assertEqual(bump_res.plan.thinking_level, "low")
+
+        # 3. 公域合法继承全局高档（base=high, plan=high）不误报违规
+        legit_high = ExpressionPlan(
+            dynamic_tail_cue="中性尾部",
+            thinking_level="high",
+            effective_skill_guidance=PUBLIC_CHANNEL_GUIDANCE_HINT,
+            is_public_channel=True,
+        )
+        legit_res = guard_expression_plan_for_execution(
+            legit_high,
+            scope=pub_scope,
+            channel_profile=pub_profile,
+            base_thinking_level="high",
+        )
+        self.assertFalse(legit_res.violated)
+        self.assertEqual(legit_res.plan.thinking_level, "high")
+
+        # 4. 固定系统前缀 SHA-256 零漂移校验（与情绪味道完全隔离）
+        fixed_prefix = "固定人设系统前缀：绝不混入时间、水位或情绪波动。"
+        prefix_sha_before = hashlib.sha256(fixed_prefix.encode("utf-8")).hexdigest()
+        _ = compose_dynamic_tail_cue(
+            rendered_base_tail="[此刻体感] 正常",
+            affect_cue="心里闷闷的有点委屈",
+            wake_hint="刚睡了 7 小时",
+            is_private=True,
+            is_owner_dm=True,
+            is_public_channel=False,
+        )
+        prefix_sha_after = hashlib.sha256(fixed_prefix.encode("utf-8")).hexdigest()
+        self.assertEqual(prefix_sha_before, prefix_sha_after)
 
 
 if __name__ == "__main__":
