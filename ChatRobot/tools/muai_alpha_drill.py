@@ -1,8 +1,8 @@
-"""MUAI Local Alpha Phase 5 离线长期运行与故障演练套件（纯标准库）。
+"""MUAI Local Alpha & DesktopBridge 离线长期运行与故障演练套件（纯标准库 + 既有桥接模块）。
 
 职责：
-- 在隔离临时目录串联真实临时 Supervisor、假 MUAI、launcher、IPC、CLI、MCP 与 AlphaPanel，
-  100% 离线演练 Phase 5 全部 4 大场景，并在 `try/finally` 中彻底收口所有进程。
+- 在隔离临时目录串联真实临时 Supervisor、假 MUAI、launcher、IPC、CLI、MCP 与 DesktopBridgeServer，
+  100% 离线演练全部 5 大场景，并在 `try/finally` 中彻底收口所有进程与回环端口。
 - 输出严格脱敏（零 Token、零假密钥、零用户主目录路径）的结构化证据与 Markdown 报告。
 
 明确不负责：
@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import datetime
 import http.client
 import io
@@ -26,27 +27,45 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 DEFAULT_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = DEFAULT_PROJECT_ROOT / "src"
 if str(DEFAULT_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(DEFAULT_PROJECT_ROOT))
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
 from tools import muai_supervisor  # noqa: E402
-from tools.alpha_panel.server import AlphaPanelServer  # noqa: E402
-from tools.alpha_panel.ui import (  # noqa: E402
-    PANEL_CSRF_HEADER,
-    PANEL_CSRF_VALUE,
-    SENSITIVE_MASK_PLACEHOLDER,
-)
+from tools.muai_config_editor import MASK as SENSITIVE_MASK_PLACEHOLDER  # noqa: E402
 from tools.muai_ctl import run_cli  # noqa: E402
 from tools.muai_ipc_client import IpcErrorCode, IpcResponse, MuaiIpcClient  # noqa: E402
-from tools.muai_launcher import _is_pid_alive, probe_supervisor, start_supervisor, stop_supervisor  # noqa: E402
+from tools.muai_launcher import (  # noqa: E402
+    _is_pid_alive,
+    probe_supervisor,
+    start_supervisor,
+    stop_supervisor,
+)
 from tools.muai_mcp_bridge import MuaiMcpBridge  # noqa: E402
 from tools.muai_supervisor import CRASH_LIMIT, Supervisor, SupervisorState  # noqa: E402
+
+from adapters.desktop.bridge_server import (  # noqa: E402
+    DesktopBridgeHandlers,
+    DesktopBridgeServer,
+)
+from adapters.desktop.dto import (  # noqa: E402
+    DESKTOP_PROTOCOL_VERSION,
+    DesktopDoctorSummary,
+    DesktopFeedResult,
+    DesktopMemoryCandidateView,
+    DesktopMicroState,
+    DesktopStateSnapshot,
+    DesktopTouchEvent,
+)
 
 _FAKE_GEMINI_API_KEY = "AIzaSyDrillFakeKey0000000000000000000"
 _FAKE_NAPCAT_TOKEN = "drill-fake-napcat-token-999999"
@@ -91,16 +110,26 @@ def _sanitize(text: str, secrets: Sequence[str], tmp: str = "") -> str:
     return out.replace(str(h), "<user-home>").replace(h.as_posix(), "<user-home>")
 
 
-def _panel_req(
-    panel: AlphaPanelServer, method: str, path: str, obj: dict[str, Any] | None = None
+def _bridge_http_req(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    *,
+    bearer_token: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    conn = http.client.HTTPConnection(panel.host, panel.port, timeout=5.0)
+    conn = http.client.HTTPConnection(host, port, timeout=5.0)
     try:
-        hdrs = {PANEL_CSRF_HEADER: PANEL_CSRF_VALUE, "Content-Type": "application/json"}
-        body = json.dumps(obj, ensure_ascii=False) if obj is not None else ""
-        conn.request(method, path, body=body, headers=hdrs)
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if bearer_token is not None:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+        conn.request(method, path, headers=headers)
         resp = conn.getresponse()
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            data = {}
         return resp.status, data if isinstance(data, dict) else {}
     finally:
         conn.close()
@@ -154,7 +183,7 @@ class DrillReport:
     def render_markdown(self) -> str:
         st, lk = ("PASS" if self.ok else "FAIL"), ("PASS" if self.zero_leak_verified else "FAIL")
         lines = [
-            "# MUAI Local Alpha Phase 5 离线演练报告\n",
+            "# MUAI Local Alpha & DesktopBridge 离线演练报告\n",
             f"- UTC：`{self.generated_at}` | 总体：`{st}` | 零泄露：`{lk}`",
             f"- 连续运行：`{self.soak_seconds:.2f}s` | 总耗时：`{self.total_duration_seconds:.3f}s`\n",
         ]
@@ -187,9 +216,6 @@ class _Ctx:
 
     def path_args(self) -> list[str]:
         return ["--project-root", str(self.p_root), "--discovery-path", str(self.p_disc)]
-
-    def panel(self) -> AlphaPanelServer:
-        return AlphaPanelServer(project_root=self.p_root, discovery_path=self.p_disc)
 
     def ev(
         self,
@@ -256,9 +282,6 @@ def _run_s1(ctx: _Ctx, sup: Supervisor, soak: float) -> tuple[ScenarioEvidence, 
     out = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
     sc = out[1].get("result", {}).get("structuredContent", {}) if len(out) >= 2 else {}
     checks["mcp_eof_ok"] = proc.returncode == 0 and sc.get("result", {}).get("child_pid") == c0
-    with ctx.panel() as panel:
-        pc, pb = _panel_req(panel, "GET", "/api/status")
-        checks["panel_ok"] = pc == 200 and pb.get("result", {}).get("child_pid") == c0
 
     if soak > 0:
         time.sleep(soak)
@@ -289,19 +312,13 @@ def _run_s2(ctx: _Ctx, pid: int | None, child: int | None) -> ScenarioEvidence:
     bridge.handle_message(_MCP_INIT)
     ms = bridge.handle_message(_MCP_ST) or {}
     mr = ms.get("result", {}).get("structuredContent", {}).get("result")
-    with ctx.panel() as panel:
-        pc, ps = _panel_req(panel, "GET", "/api/status")
-        hc, ph = _panel_req(panel, "GET", "/api/health")
-        lc, pl = _panel_req(panel, "GET", "/api/logs")
     blob = json.dumps({"hc": ihc.to_dict(), "logs": ilg.to_dict()}, ensure_ascii=False)
-    p_ok = pc == 200 and hc == 200 and lc == 200 and ph.get("ok") is True and pl.get("ok") is True
     checks = {
         "ipc_consistent": _ok_run(_res(ist), pid, child),
         "ipc_health_ok": _res(ihc).get("config") == "ok",
         "cli_consistent": cc == 0
         and _ok_run(cd.get("result") if isinstance(cd, dict) else None, pid, child),
         "mcp_consistent": not ms.get("result", {}).get("isError", True) and _ok_run(mr, pid, child),
-        "panel_consistent": p_ok and _ok_run(ps.get("result"), pid, child),
         "logs_redacted": all(t not in blob for t in ctx.secrets if t),
     }
     pids = {"supervisor_pid": pid, "child_pid": child}
@@ -309,7 +326,7 @@ def _run_s2(ctx: _Ctx, pid: int | None, child: int | None) -> ScenarioEvidence:
         "client_reconnect_consistency",
         t0,
         checks,
-        "四端重连一致",
+        "三端（IPC/CLI/MCP）重连一致",
         pids,
         {"muai_ctl": cc},
         _recent_logs(ipc, ctx.secrets, ctx.tmp),
@@ -326,10 +343,8 @@ def _run_s3(ctx: _Ctx, old_pid: int | None) -> ScenarioEvidence:
     new_pid = rst.get("child_pid")
     b_url = client.config_update({"NAPCAT_WS_URL": "http://bad"})
     b_key = client.config_update({"UNKNOWN_DRILL_KEY": "1"})
-    with ctx.panel() as panel:
-        mc, mb = _panel_req(
-            panel, "POST", "/api/config", {"values": {"GEMINI_API_KEY": SENSITIVE_MASK_PLACEHOLDER}}
-        )
+    mask_resp = client.config_update({"GEMINI_API_KEY": SENSITIVE_MASK_PLACEHOLDER})
+    mask_res = _res(mask_resp)
     cg = client.config_get()
     cj = json.dumps(cg.to_dict(), ensure_ascii=False)
     kept = (
@@ -348,6 +363,7 @@ def _run_s3(ctx: _Ctx, old_pid: int | None) -> ScenarioEvidence:
         and _FAKE_NAPCAT_TOKEN not in cj
         and SENSITIVE_MASK_PLACEHOLDER in cj
     )
+    env_now = ctx.p_env.read_text(encoding="utf-8")
     checks = {
         "pending_restart_set": upd.get("pending_restart") is True,
         "env_bak_matches": bak.is_file() and bak.read_text(encoding="utf-8") == orig,
@@ -356,8 +372,13 @@ def _run_s3(ctx: _Ctx, old_pid: int | None) -> ScenarioEvidence:
         "old_child_exited": not _pid_alive(old_pid),
         "reject_bad_url": _err_is(b_url, IpcErrorCode.INVALID_CONFIG),
         "reject_unknown_key": _err_is(b_key, IpcErrorCode.INVALID_CONFIG),
-        "reject_mask_panel": mc == 400 and mb.get("error", {}).get("code") == "invalid_config",
-        "env_uncorrupted": ctx.p_env.read_text(encoding="utf-8") == after,
+        "mask_noop_preserved": bool(
+            mask_resp.ok
+            and mask_res.get("updated") == []
+            and mask_res.get("restart_required") is False
+            and _FAKE_GEMINI_API_KEY in env_now
+        ),
+        "env_uncorrupted": env_now == after,
         "secrets_masked": mask_ok,
     }
     pids = {
@@ -435,8 +456,268 @@ def _run_s4(ctx: _Ctx, healthy: Path, crashing: Path) -> ScenarioEvidence:
     )
 
 
+def _build_offline_bridge_handlers() -> DesktopBridgeHandlers:
+    pending_items = (
+        DesktopMemoryCandidateView(
+            candidate_id=101,
+            category="preference",
+            summary="主人喜欢在写代码时喝乌龙茶",
+            source_kind="inferred",
+            confidence=0.88,
+            evidence_count=2,
+            created_at=1700000000,
+        ),
+    )
+
+    def _get_state_snapshot(boot_id: str, event_seq: int) -> DesktopStateSnapshot:
+        return DesktopStateSnapshot(
+            protocol_version=DESKTOP_PROTOCOL_VERSION,
+            boot_id=boot_id,
+            event_seq=event_seq,
+            activity_mode="活跃",
+            levels={"energy": 84.0, "satiety": 72.0},
+            pending_approval_count=len(pending_items),
+            micro_state=DesktopMicroState(
+                pose_hint="idle",
+                mood_flavor="warm_cozy",
+                energy_band="high",
+                pending_approval_count=len(pending_items),
+                background_glint="approval",
+            ),
+            background_glint="approval",
+            updated_at=int(time.time()),
+        )
+
+    async def _handle_chat_send(text: str) -> Mapping[str, Any]:
+        return {"ok": True, "reply": f"drill_ack:{text[:32]}"}
+
+    async def _handle_feed(food_name: str | None) -> DesktopFeedResult:
+        return DesktopFeedResult(
+            accepted=True,
+            food_name=food_name or "小鱼干",
+            satiety_before=70.0,
+            satiety_after=85.0,
+            mood_before=60.0,
+            mood_after=65.0,
+            applied_mood_delta=5.0,
+            satiety_label="满足",
+        )
+
+    async def _handle_touch(event: DesktopTouchEvent) -> Mapping[str, Any]:
+        return {"ok": True, "zone": event.zone, "gesture": event.gesture}
+
+    async def _handle_list_pending(limit: int) -> Sequence[DesktopMemoryCandidateView]:
+        return pending_items[:limit]
+
+    async def _handle_approve(candidate_id: int) -> Mapping[str, Any]:
+        return {"ok": True, "candidate_id": candidate_id, "decision": "approved"}
+
+    async def _handle_reject(candidate_id: int) -> Mapping[str, Any]:
+        return {"ok": True, "candidate_id": candidate_id, "decision": "rejected"}
+
+    async def _handle_doctor_summary() -> DesktopDoctorSummary:
+        return DesktopDoctorSummary(schema_version=1, mode="offline", checked_at=int(time.time()))
+
+    return DesktopBridgeHandlers(
+        get_state_snapshot=_get_state_snapshot,
+        handle_chat_send=_handle_chat_send,
+        handle_feed=_handle_feed,
+        handle_touch=_handle_touch,
+        handle_list_pending_memories=_handle_list_pending,
+        handle_approve_memory=_handle_approve,
+        handle_reject_memory=_handle_reject,
+        handle_doctor_summary=_handle_doctor_summary,
+    )
+
+
+def _run_s5(ctx: _Ctx) -> ScenarioEvidence:
+    """场景 5：DesktopBridgeServer 回环鉴权、只读端点与停机发现文件清理演练。"""
+    t0 = time.monotonic()
+    disc_path = ctx.tmp / "desktop_bridge" / "desktop_bridge.json"
+    server = DesktopBridgeServer(
+        host="127.0.0.1",
+        port=0,
+        discovery_path=disc_path,
+        handlers=_build_offline_bridge_handlers(),
+    )
+    ctx.secrets.append(server.token)
+
+    async def _exercise() -> tuple[dict[str, bool], dict[str, int], tuple[str, ...]]:
+        checks: dict[str, bool] = {}
+        responses: list[dict[str, Any]] = []
+        status_codes: dict[str, int] = {}
+        try:
+            await server.start()
+            disc_data = (
+                json.loads(disc_path.read_text(encoding="utf-8")) if disc_path.is_file() else {}
+            )
+            checks["discovery_file_written"] = bool(
+                disc_path.is_file()
+                and isinstance(disc_data, dict)
+                and disc_data.get("host") == "127.0.0.1"
+                and disc_data.get("port") == server.port
+                and server.port > 0
+                and disc_data.get("boot_id") == server.boot_id
+                and disc_data.get("protocol_version") == DESKTOP_PROTOCOL_VERSION
+                and disc_data.get("token") == server.token
+            )
+
+            unauth_code, unauth_body = await asyncio.to_thread(
+                _bridge_http_req, server.host, server.port, "GET", "/api/v1/health"
+            )
+            wrong_code, wrong_body = await asyncio.to_thread(
+                _bridge_http_req,
+                server.host,
+                server.port,
+                "GET",
+                "/api/v1/health",
+                bearer_token="drill-wrong-bearer-token",
+            )
+            q_path = f"/api/v1/health?token={quote(server.token, safe='')}"
+            q_no_hdr_code, q_no_hdr_body = await asyncio.to_thread(
+                _bridge_http_req, server.host, server.port, "GET", q_path
+            )
+            q_with_hdr_code, q_with_hdr_body = await asyncio.to_thread(
+                _bridge_http_req,
+                server.host,
+                server.port,
+                "GET",
+                q_path,
+                bearer_token=server.token,
+            )
+            health_code, health_body = await asyncio.to_thread(
+                _bridge_http_req,
+                server.host,
+                server.port,
+                "GET",
+                "/api/v1/health",
+                bearer_token=server.token,
+            )
+            state_code, state_body = await asyncio.to_thread(
+                _bridge_http_req,
+                server.host,
+                server.port,
+                "GET",
+                "/api/v1/state",
+                bearer_token=server.token,
+            )
+            mem_code, mem_body = await asyncio.to_thread(
+                _bridge_http_req,
+                server.host,
+                server.port,
+                "GET",
+                "/api/v1/memory/pending?limit=5",
+                bearer_token=server.token,
+            )
+            responses.extend(
+                (
+                    unauth_body,
+                    wrong_body,
+                    q_no_hdr_body,
+                    q_with_hdr_body,
+                    health_body,
+                    state_body,
+                    mem_body,
+                )
+            )
+            status_codes.update(
+                {
+                    "unauth": unauth_code,
+                    "wrong_bearer": wrong_code,
+                    "query_token": q_no_hdr_code,
+                    "query_token_with_bearer": q_with_hdr_code,
+                    "health": health_code,
+                    "state": state_code,
+                    "memory_pending": mem_code,
+                }
+            )
+
+            checks["unauthorized_rejected_401"] = (
+                unauth_code == 401
+                and unauth_body.get("ok") is False
+                and unauth_body.get("error") == "unauthorized"
+            )
+            checks["wrong_bearer_rejected_401"] = (
+                wrong_code == 401
+                and wrong_body.get("ok") is False
+                and wrong_body.get("error") == "unauthorized"
+            )
+            checks["query_token_rejected_401"] = (
+                q_no_hdr_code == 401
+                and q_no_hdr_body.get("error") == "query_token_forbidden"
+                and q_with_hdr_code == 401
+                and q_with_hdr_body.get("error") == "query_token_forbidden"
+            )
+            checks["health_ok"] = (
+                health_code == 200
+                and health_body.get("ok") is True
+                and health_body.get("protocol_version") == DESKTOP_PROTOCOL_VERSION
+                and health_body.get("boot_id") == server.boot_id
+            )
+            micro = state_body.get("micro_state")
+            checks["state_ok"] = (
+                state_code == 200
+                and state_body.get("protocol_version") == DESKTOP_PROTOCOL_VERSION
+                and state_body.get("boot_id") == server.boot_id
+                and state_body.get("activity_mode") == "活跃"
+                and state_body.get("pending_approval_count") == 1
+                and isinstance(micro, dict)
+                and micro.get("background_glint") == "approval"
+            )
+            items = mem_body.get("items")
+            checks["memory_pending_ok"] = (
+                mem_code == 200
+                and mem_body.get("count") == 1
+                and isinstance(items, list)
+                and len(items) == 1
+                and items[0].get("candidate_id") == 101
+                and items[0].get("category") == "preference"
+            )
+            resp_blob = json.dumps(responses, ensure_ascii=False)
+            checks["responses_zero_secret_leak"] = all(
+                secret not in resp_blob for secret in ctx.secrets if secret
+            )
+        finally:
+            await server.shutdown()
+
+        checks["shutdown_disc_removed"] = server.is_closed and not disc_path.exists()
+        log_line = _sanitize(
+            f"desktop_bridge port={server.port} boot={server.boot_id[:8]} "
+            f"unauth={status_codes.get('unauth')} query_tok={status_codes.get('query_token')} "
+            f"health={status_codes.get('health')} state={status_codes.get('state')} "
+            f"pending={status_codes.get('memory_pending')}",
+            ctx.secrets,
+            str(ctx.tmp),
+        )
+        evidence_blob = json.dumps(
+            {
+                "checks": checks,
+                "status_codes": status_codes,
+                "logs": [log_line],
+                "summary": "DesktopBridge 回环鉴权、端点读取与发现文件清理通过",
+            },
+            ensure_ascii=False,
+        )
+        forbidden_leaks = (*ctx.secrets, str(Path.home()), Path.home().as_posix())
+        checks["evidence_zero_secret_leak"] = all(
+            leak not in evidence_blob for leak in forbidden_leaks if leak
+        )
+        return checks, status_codes, (log_line,)
+
+    checks, status_codes, logs = asyncio.run(_exercise())
+    return ctx.ev(
+        "desktop_bridge_loopback_auth_and_endpoints",
+        t0,
+        checks,
+        "DesktopBridge 回环鉴权、端点读取与发现文件清理通过",
+        {},
+        status_codes,
+        logs,
+    )
+
+
 def run_alpha_drill(soak_seconds: float = 1.0) -> DrillReport:
-    """在完全隔离的临时目录中执行 Phase 5 全部 4 个离线演练场景。"""
+    """在完全隔离的临时目录中执行全部 5 个离线演练场景（Supervisor/IPC/CLI/MCP/DesktopBridge）。"""
     if not math.isfinite(soak_seconds) or soak_seconds < 0:
         raise ValueError("soak_seconds 必须是非负有限数字")
     t0 = time.monotonic()
@@ -468,6 +749,7 @@ def run_alpha_drill(soak_seconds: float = 1.0) -> DrillReport:
         finally:
             sup.close()
         scenarios.append(_run_s4(ctx, healthy, crashing))
+        scenarios.append(_run_s5(ctx))
 
     now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     dur = time.monotonic() - t0
@@ -480,7 +762,10 @@ def run_alpha_drill(soak_seconds: float = 1.0) -> DrillReport:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="muai_alpha_drill", description="MUAI Alpha Phase 5 演练")
+    p = argparse.ArgumentParser(
+        prog="muai_alpha_drill",
+        description="MUAI Local Alpha & DesktopBridge 离线演练",
+    )
     p.add_argument("--soak-seconds", type=float, default=1.0, help="连续运行时长（秒，>= 0）")
     p.add_argument("--output", type=Path, default=None, help="脱敏 Markdown 报告输出路径")
     p.add_argument("--json", dest="json_output", action="store_true", help="输出 JSON 摘要")
