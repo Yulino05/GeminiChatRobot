@@ -93,7 +93,7 @@ pip install -e ".[local-perception]"
 >   - OCR 插件 ②（4 项）：`ENABLE_LOCAL_OCR`（默认 `true`）、`LOCAL_OCR_MIN_CONFIDENCE`（默认 `0.78`）、`LOCAL_OCR_MIN_CHARS`（默认 `12`）、`LOCAL_OCR_SKIP_CLOUD_VISION`（默认 `true`）
 
 ### 2. 配置 `.env` 与封存实例
-复制 `.env.example` 为 `.env` 并填写核心配置（除第 1 节连接与代理外，其余参数保存即热重载）：
+复制 `.env.example` 为 `.env` 并填写核心配置（除第 1 节连接与代理外，其余参数保存即热重载；v0.7.4.1 起另提供 3 项可选桌面韧性调优键：`LLM_CHAT_TIMEOUT_SECONDS` 默认 `60.0`、`LLM_BG_TIMEOUT_SECONDS` 默认 `90.0`、`NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS` 默认 `15.0`，详见 `.env.example`）：
 ```env
 NAPCAT_WS_URL=ws://127.0.0.1:3001
 GEMINI_API_KEY=你的_Gemini_API_Key
@@ -164,7 +164,7 @@ python tools/reseal_persona.py
 在 `ChatRobot/` 目录下运行（全部 100% 离线，不访问真实网络/LLM/生产库）：
 
 ```bash
-# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 752 项单测）
+# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 802 项单测）
 python tools/verify_offline.py
 # 版本封板或推送前对齐远端 CI 检查范围：
 python tools/verify_offline.py --base origin/main

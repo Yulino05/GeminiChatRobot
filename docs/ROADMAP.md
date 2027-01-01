@@ -101,7 +101,8 @@ flowchart LR
   V71 --> V72["v0.7.2\n四段认知管线 + Provider 组合层\n+ 清理 D2"]
   V72 --> V73["v0.7.3\n活体记忆完整闭环\n（纯规则生产/减法/审批/删除传播）"]
   V73 --> V74["v0.7.4\n本地轻量感知两件套\n（bge-small-zh + RapidOCR）"]
-  V74 --> V75["v0.7.5\n8维拟真情绪味道 + 能力门禁\nschema v10"]
+  V74 --> V741["v0.7.4.1\n桌面关机与休眠韧性\n（SleepEpisode / 45s 探针 / 发送三态）"]
+  V741 --> V75["v0.7.5\n8维拟真情绪味道 + 能力门禁\nschema v10"]
   V75 -->|主人私聊情绪实测稳定| V76["v0.7.6\n泛化预期引擎 + 0-Token DMN\n（仅主人私聊，schema v10）"]
   V76 --> V80["v0.8.0\n独立 Desktop/ 载体\n+ 感官插件边界与首期桌面感知"]
   V80 --> V90["v0.9.0\n自托管、隐私审计与契约冻结"]
@@ -186,11 +187,19 @@ flowchart LR
   - 表情包入库自动提取图内配文，与本地 Embedding 联动提升表情包命中准确度；
   - 提供独立、可复用的局部裁剪/区域 OCR 接口，为 v0.8.0 桌面看屏报错与看番字幕条复用。
 
+### v0.7.4.1　桌面常态关机与休眠韧性补丁（schema v9，✅ 已发布）
+
+> 施工计划书已归档至 [docs/archive/v0.7.4.1_desktop_sleep_resilience_plan.md](archive/v0.7.4.1_desktop_sleep_resilience_plan.md)，完整离线发布留证见 [docs/release/v0.7.4.1_release_report.md](release/v0.7.4.1_release_report.md)。
+
+- **统一离线事实与 45s 独立 `WakeProbe`（`core/lifecycle_wake.py`）**：复用 v9 `scheduler_runtime_state` 表的 `scheduler:lifecycle_heartbeat` 纯墙钟键（严格「先读旧心跳 → 判定 → 追赶 → 最后写回」），以不可变 `SleepEpisode(start_ts, end_ts, cause="os_sleep"|"shutdown", detection_source=...)` 统一建模跨关机重启与日间/过夜休眠；补齐 `StateEngine.advance_time()` 15 分钟分段精力恢复，离线 ≥30 分钟经 `ExpressionPlanner` 产出短 TTL 一次性私聊苏醒体感（零污染固定前缀、零注入公域）；暴露 `LifecycleRuntimeState.offline_gap_detected` 供 `v0.7.5` 与 `v0.7.6` 直接消费。
+- **结构化失败出口、发送三态与 2 态 Readiness Gate**：LLM 失败经 `ChatReplyResult(failed, error_fallback_text)` 走纯瞬态发送，物理绕过记忆/情绪/拆泡/表情包/计数/冷却；四层解耦落地 `SendStatus(SENT/FAILED/UNCONFIRMED)` / `SendOutcome`（仅 `SENT` 写 `assistant` 历史并核销 `wake_hint`，`UNCONFIRMED` 严禁自动重发）；按作用域隔离的平台无关 2 态就绪门禁 + `wake_generation` 取消未外发在途任务（绝不强取消外发与 `outbound_intents`）。
+- **日常降噪与可观测性收口**：LLM 请求级超时（对话 `60s` / 后台 `90s`）、未知异常归类 `unknown_error`、脱敏 cause 安全三元组、锁内 CAS 冷却回滚、`ConnectionClosedOK` 降级 `INFO`、迟到 echo 脱敏 `status/retcode` 与可配置 NapCat 退避（默认 `15s`）。
+
 ### v0.7.5　拟真人类情绪味道层 + 安全治理（schema v10）
 
 - **8 维正负双极拟真人类情绪味道层**（详见 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)）：
   - 依托 v0.7.2 `PerceptionFrame` / `ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位 + `LocalTextMatcher` 原型向量匹配（无 ONNX 自动回退词面规则），**仅面向主人私聊**叠加 8 种人类标准情绪（4 积极 + 4 消极，含 **3 条通用表驱动阶段链**：`18 h` 委屈链、`4 h` 正向余温链与 `3 h` 中度原则生气退烧链，且任意时刻严格单链互斥 ≤ 1）；
-  - `tanh` 软饱和、指数衰减、硬 TTL 兜底、≤70 字 Top-2 复合短句与 1–6 句私聊弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`；群聊与公域物理隔离）；读取上游置信度，**低置信度信号只作用于短暂表达，不推动长期情绪链**；**跨停机重启与系统休眠的离线空白时长仅用于自然衰减既有情绪，严禁误判为主人冷落而新触发委屈/失落**；
+  - `tanh` 软饱和、指数衰减、硬 TTL 兜底、≤70 字 Top-2 复合短句与 1–6 句私聊弹性篇幅（`ENABLE_AFFECT_FLAVORS=true`；群聊与公域物理隔离）；读取上游置信度，**低置信度信号只作用于短暂表达，不推动长期情绪链**；**直接只读消费 `v0.7.4.1` 的 `LifecycleRuntimeState.offline_gap_detected` / `SleepEpisode`**（不再维护第二套生命周期心跳），跨停机重启与系统休眠的离线空白时长仅用于自然衰减既有情绪，严禁误判为主人冷落而新触发委屈/失落；
   - 配套 3 项 0-Token 纯函数微机制（零新增表/列，仅主人私聊生效）：**感觉习惯化**（短窗重复同类刺激 $h \in [0.25, 1.0]$ 递减并指数恢复）、**告别闭合度**（`last_turn_closed_cleanly` 区分自然晚安道别与半途断线，防隔夜误触委屈/失落）、**情绪→拆泡节奏与表情包桶轻联动**（经 `ExpressionPlan` 调制 `pacing.py` 与表情包情绪桶有界偏置，中度生气单泡直出）；
   - **schema v10**：在 `global_state` 新增窄字段 `affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（窄字段原子更新，不覆写实时水位），并暴露不可变只读情绪快照（含极性与中度负情绪判定）供 v0.7.6 负情绪期降权防振荡。
 - **工具能力门禁、`ExecutionRequest` 副作用边界与防注入**：
@@ -210,7 +219,7 @@ flowchart LR
 > **前置门禁**：必须先通过 **v0.7.5 主人私聊情绪实测稳定** 验证；全部持久化复用 v0.7.1 `scheduler_state_store` 的按 key 窄 JSON 存储，**不升 schema v11**。严格遵守 [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) 的「单轮单向 × 跨轮闭环」与五条理智安全护栏。
 
 - **泛化预期引擎（仅主人私聊）**：
-  - 维护主人个性化 **EMA 常态基线**（常规活跃时段、互动间隔、回复密度等脱敏纯标量，冷启动期保守平滑；**显式排除进程停机与系统休眠离线空白段，绝不把关机/合盖间隔算入常态互动间隔或负面失落**）；
+  - 维护主人个性化 **EMA 常态基线**（常规活跃时段、互动间隔、回复密度等脱敏纯标量，冷启动期保守平滑；**沿用 `v0.7.4.1` / `v0.7.5` 透传的 `offline_gap_detected` 事实显式排除进程停机与系统休眠离线空白段，绝不把关机/合盖间隔算入常态互动间隔或负面失落**）；
   - 维护 **≤5 条带硬 TTL 的预期卡片**（如前瞻事件跟进或约定预期），到期自动清除不堆积执念；
   - 计算带置信度与误差方向的有界预测误差信号（惊喜 / 牵挂 / 落空），读取 v0.7.5 情绪只读快照并在**负情绪期（或 `P1`/`P6`）自动降权防振荡**；遵循元认知弃权原则，证据不足时不强行推断，**不把沉默默认判为负面反馈**。
 - **默认模式网 DMN（仅主人私聊）**：

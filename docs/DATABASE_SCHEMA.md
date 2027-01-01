@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库 `memory.db` 严格维持 **`schema_version = 9`**，v0.7.4 零主库 DDL 迁移），无需手动导入 `.sql` 文件。
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库 `memory.db` 严格维持 **`schema_version = 9`**，v0.7.4 与 v0.7.4.1 均零主库 DDL 迁移），无需手动导入 `.sql` 文件。
 >
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
@@ -70,7 +70,7 @@ python tools/reseal_persona.py
 | `memory_tombstones` | **v8 新增**：撤回/删除防复活墓碑（含归一化 `content_hash`，查询/候选入队/休眠巩固均自动过滤） | `id` 自增；索引 `(target_table, target_id)`、`(content_hash)` |
 | `token_budget_daily` | **v9 新增**：按本机本地日历日 `YYYY-MM-DD` 惰性建行的独立 Token 预算聚合计数（`used_tokens`、`reserved_tokens`，不依赖 `TokenLedger`，不含计费字段） | `local_date` |
 | `token_budget_claims` | **v9 新增**：单次模型调用的持久化预算预留单（幂等 `claim_id`、`background`/`group`/`owner_dm` 优先级、`reserved`/`settled`/`released`/`aborted` 状态机，重启遗留 `reserved` 自动转 `aborted` 释放预留） | `claim_id`；索引 `(local_date, status)`、`(status, created_at ASC)` |
-| `scheduler_runtime_state` | **v9 新增**：按命名空间 `state_key`（当前 `scheduler:*`，预留 `cognitive:*`）存取窄 JSON 对象的通用调度运行态表（单 key 原子 upsert、UTF-8 8192 字节上限、禁存敏感键与 `monotonic` 绝对值） | `state_key` |
+| `scheduler_runtime_state` | **v9 新增**：按命名空间 `state_key`（当前 `scheduler:*` 含 `scheduler:proactive`、`scheduler:bili_browse` 与 **v0.7.4.1 新增** `scheduler:lifecycle_heartbeat` 纯墙钟心跳；`cognitive:*` 含 `cognitive:memory_candidate_meta` 并预留 v0.7.6 复用）存取窄 JSON 对象的通用调度运行态表（单 key 原子 upsert、UTF-8 8192 字节上限、禁存敏感键与 `monotonic` 绝对值；未知遗留键保持惰性不迁移不消费） | `state_key` |
 
 ### 3. 核心表完整 DDL 参考
 
