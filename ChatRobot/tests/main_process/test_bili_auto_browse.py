@@ -280,6 +280,7 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
                         browse_calls += 1
                         return None
 
+                    assert brain._video_watcher_skill is not None
                     brain._video_watcher_skill.browse_by_topic = _failed_browse
                     failed_ts = 1_700_001_000
                     self.assertIsNone(
@@ -370,6 +371,7 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
                             error_category="budget_blocked_background",
                         )
 
+                    assert brain._video_watcher_skill is not None
                     brain._video_watcher_skill.browse_once = _midflight_budget_blocked
                     with self.assertLogs("muai.bili.scheduler", level="INFO") as post_logs:
                         res2 = await brain.run_bili_auto_browse_tick(
