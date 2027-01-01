@@ -503,10 +503,15 @@ def split_human_bubbles(
     return result or [cleaned]
 
 
-def compute_bubble_typing_delay(text: str, delay_scale: float = 1.0) -> float:
+def compute_bubble_typing_delay(
+    text: str,
+    delay_scale: float = 1.0,
+    *,
+    rng: random.Random | None = None,
+) -> float:
     """根据下一条气泡的字数模拟真人敲字停顿（约 0.6~2.4 秒，支持 [0.75, 1.35] 有界缩放）。"""
     base = 0.45 + len((text or "").strip()) * 0.08
-    jitter = random.uniform(-0.18, 0.22)
+    jitter = rng.uniform(-0.18, 0.22) if rng is not None else random.uniform(-0.18, 0.22)
     base_delay = max(_BUBBLE_TYPING_MIN_SECONDS, min(_BUBBLE_TYPING_MAX_SECONDS, base + jitter))
     if isinstance(delay_scale, bool):
         scale = 1.0

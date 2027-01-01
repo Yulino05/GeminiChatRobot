@@ -713,8 +713,12 @@ class TestAffectAndGovernanceIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIn("3–6 句", bundle_high.length_guidance)
             self.assertAlmostEqual(bundle_high.bubble_delay_scale, 0.85)
             self.assertLess(
-                compute_bubble_typing_delay("今天超级开心呀", delay_scale=0.85),
-                compute_bubble_typing_delay("今天超级开心呀", delay_scale=1.15),
+                compute_bubble_typing_delay(
+                    "今天超级开心呀", delay_scale=0.85, rng=random.Random(7)
+                ),
+                compute_bubble_typing_delay(
+                    "今天超级开心呀", delay_scale=1.15, rng=random.Random(7)
+                ),
             )
             biased_buckets = StickerManager.apply_affect_bucket_bias(
                 ["开心", "夸夸", "炸毛", "委屈", "_晚安"],
