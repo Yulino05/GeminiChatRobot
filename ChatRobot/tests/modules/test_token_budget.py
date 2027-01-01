@@ -378,6 +378,59 @@ class TestTokenBudgetUnit(unittest.TestCase):
                 budget.settle("closed.owner", BudgetUsage(input_tokens=10, output_tokens=5))
             self.assertEqual(settle_ctx.exception.reason, "budget_unavailable")
 
+    def test_can_afford_readonly_precheck_without_writing_claims(self) -> None:
+        cfg = TokenBudgetConfig(
+            daily_limit=1000,
+            owner_reserve=200,
+            input_reserve=100,
+            max_call_reservation=500,
+        )
+        with make_test_env() as env:
+            budget = TokenBudget(env.store.token_budget, cfg)
+            ok = budget.can_afford(priority=BudgetPriority.BACKGROUND, max_output_tokens=200)
+            self.assertTrue(ok.allowed)
+            self.assertEqual(ok.reason, "ok")
+            self.assertEqual(ok.remaining_tokens, 800)
+            self.assertEqual(ok.reserved_tokens, 300)
+            # 纯只读预检不得写入任何 daily 行或 claim
+            self.assertIsNone(budget.get_daily_usage())
+            self.assertEqual(env.store.token_budget.list_claims(), [])
+
+            # 消耗 700 后，background/group 剩余 100，不足 300 预留，owner_dm 仍可放行
+            dec = budget.reserve(
+                BudgetRequest(
+                    claim_id="precheck.consume.1",
+                    task_type="chat",
+                    priority=BudgetPriority.GROUP,
+                    is_owner_dm=False,
+                    reserved_tokens=700,
+                )
+            )
+            self.assertTrue(dec.allowed)
+            budget.settle(dec.claim_id, BudgetUsage(input_tokens=600, output_tokens=100))
+
+            bg_check = budget.can_afford(priority=BudgetPriority.BACKGROUND, max_output_tokens=200)
+            self.assertFalse(bg_check.allowed)
+            self.assertEqual(bg_check.reason, "budget_blocked_background")
+            self.assertEqual(bg_check.remaining_tokens, 100)
+
+            grp_check = budget.can_afford(priority=BudgetPriority.GROUP, max_output_tokens=200)
+            self.assertFalse(grp_check.allowed)
+            self.assertEqual(grp_check.reason, "budget_blocked_group")
+
+            owner_check = budget.can_afford(priority=BudgetPriority.OWNER_DM, max_output_tokens=200)
+            self.assertTrue(owner_check.allowed)
+            self.assertEqual(owner_check.remaining_tokens, 300)
+
+            # 仍只有 1 条真实 claim
+            self.assertEqual(len(env.store.token_budget.list_claims()), 1)
+
+        # repo=None 时 fail-closed 返回 budget_unavailable
+        no_repo = TokenBudget(None, cfg)
+        unavail = no_repo.can_afford(priority=BudgetPriority.BACKGROUND, max_output_tokens=100)
+        self.assertFalse(unavail.allowed)
+        self.assertEqual(unavail.reason, "budget_unavailable")
+
 
 class _BudgetStubProvider:
     def __init__(

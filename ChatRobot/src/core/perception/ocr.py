@@ -471,7 +471,7 @@ def build_rapidocr_params(
         raise FileNotFoundError("Failed to resolve verified local RapidOCR model paths")
 
     params: dict[str, Any] = {
-        "Global.log_level": "warning",
+        "Global.log_level": "error",
         "Det.model_path": str(det_path),
         "Rec.model_path": str(rec_path),
         "Cls.model_path": str(cls_path),
@@ -758,12 +758,17 @@ class LocalOcrPlugin:
                 return None
             img_arr, eff_w, eff_h = decoded
             raw_out = _invoke_ocr_backend(session.backend, img_arr)
-            return _build_ocr_result(
+            ocr_result = _build_ocr_result(
                 raw_out,
                 img_width=eff_w,
                 img_height=eff_h,
                 max_text_chars=max_text_chars,
             )
+            if ocr_result.fallback_reason == "no_text":
+                logger.debug(
+                    "本地 OCR 未检测到文字（fallback_reason=no_text, size=%dx%d）", eff_w, eff_h
+                )
+            return ocr_result
 
         def _unload(session: _LoadedOcrSession) -> None:
             if user_unloader is not None:

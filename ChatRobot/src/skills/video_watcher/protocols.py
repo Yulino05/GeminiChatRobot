@@ -62,7 +62,9 @@ class VideoSourceClient(Protocol):
     ) -> list[SourceSearchItem]: ...
     async def get_video(self, ref: SourceVideoRef) -> SourceVideo: ...
     async def get_subtitles(self, ref: SourceVideoRef, *, max_chars: int = 4000) -> list[str]: ...
-    async def get_comments(self, ref: SourceVideoRef, *, limit: int = 20) -> list[SourceComment]: ...
+    async def get_comments(
+        self, ref: SourceVideoRef, *, limit: int = 20
+    ) -> list[SourceComment]: ...
     async def aclose(self) -> None: ...
 
 
@@ -80,6 +82,7 @@ class BrowseStatus(StrEnum):
     SUCCESS = "success"
     EMPTY = "empty"
     FAILED = "failed"
+    BUDGET_BLOCKED = "budget_blocked"
 
 
 @dataclass(frozen=True)
@@ -91,7 +94,13 @@ class BrowseOutcome:
 
 
 __all__ = [
-    "BrowseOutcome", "BrowseStatus", "SourceComment", "SourceSearchItem",
-    "SourceVideo", "SourceVideoRef", "SummaryCaller", "VideoReportReader",
+    "BrowseOutcome",
+    "BrowseStatus",
+    "SourceComment",
+    "SourceSearchItem",
+    "SourceVideo",
+    "SourceVideoRef",
+    "SummaryCaller",
+    "VideoReportReader",
     "VideoSourceClient",
 ]

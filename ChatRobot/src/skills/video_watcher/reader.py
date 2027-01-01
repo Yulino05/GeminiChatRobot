@@ -26,6 +26,7 @@ from core.config import VIDEO_WATCHER_PROMPT_PATH
 from core.media import PreparedImage, _to_rgb_white_bg
 from core.memory.asset_store import AssetRepository
 from core.memory.timeline_store import TimelineRepository
+from core.token_budget import TokenBudgetExceeded
 from platform_constants import BILI_SOURCE_PLATFORM
 from skills.video_watcher.models import VideoReport
 from skills.video_watcher.protocols import (
@@ -370,6 +371,7 @@ class VideoWatcherReader:
         summary_text = ""
         hooks: tuple[str, ...] = ()
         analysis_succeeded = self._summary_caller is None
+        budget_blocked_reason = ""
         if self._summary_caller is not None:
             prompt = _format_objective_prompt(
                 info,
@@ -390,6 +392,9 @@ class VideoWatcherReader:
                 elif isinstance(raw, str) and raw.strip():
                     summary_text = raw.strip()[:260]
                 analysis_succeeded = bool(summary_text)
+            except TokenBudgetExceeded as exc:
+                budget_blocked_reason = str(exc.reason or "budget_blocked_background")
+                analysis_succeeded = False
             except Exception as exc:
                 logger.warning(
                     "视频客观汇总 LLM 调用失败，降级为标题+简介 (%s): %s", source_ref.source_id, exc
@@ -412,6 +417,7 @@ class VideoWatcherReader:
             video_focus=video_focus,
             source_platform=info.ref.source_platform,
             analysis_succeeded=analysis_succeeded,
+            budget_blocked_reason=budget_blocked_reason,
         )
 
         if analysis_succeeded and self.assets is not None:

@@ -25,6 +25,7 @@ class VideoReport:
     source_platform: str = BILI_SOURCE_PLATFORM
     analysis_succeeded: bool = True
     schema_version: int = 2
+    budget_blocked_reason: str = ""
 
     @property
     def cache_key(self) -> str:
@@ -32,6 +33,7 @@ class VideoReport:
 
     def to_cache_payload(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("budget_blocked_reason", None)
         data["hooks"] = list(self.hooks)
         return data
 

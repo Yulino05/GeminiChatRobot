@@ -533,6 +533,71 @@ class TokenBudget:
         except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError):
             return None
 
+    def can_afford(
+        self,
+        *,
+        priority: BudgetPriority | str,
+        max_output_tokens: int | None = None,
+        reserved_tokens: int | None = None,
+    ) -> BudgetDecision:
+        """只读预检当前本地日历日是否有足够预算发起指定优先级的调用（不写入 claim）。"""
+        local_date = self.current_local_date()
+        norm_priority = _normalize_priority(priority)
+        snapshot = self._read_valid_config()
+        if self._repo is None or snapshot is None:
+            return BudgetDecision(
+                allowed=False,
+                reason="budget_unavailable",
+                claim_id="",
+                local_date=local_date,
+                remaining_tokens=0,
+            )
+        effective_reserved = (
+            self.estimate_reservation(max_output_tokens=max_output_tokens)
+            if reserved_tokens is None
+            else _validate_non_negative_int("reserved_tokens", reserved_tokens)
+        )
+        try:
+            daily = self._repo.get_daily_usage_or_default(local_date)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError):
+            return BudgetDecision(
+                allowed=False,
+                reason="budget_unavailable",
+                claim_id="",
+                local_date=local_date,
+                remaining_tokens=0,
+            )
+        ceiling = (
+            snapshot.daily_limit
+            if norm_priority is BudgetPriority.OWNER_DM
+            else max(0, snapshot.daily_limit - snapshot.owner_reserve)
+        )
+        committed = daily.committed_tokens
+        remaining = max(0, ceiling - committed)
+        if committed + effective_reserved > ceiling:
+            if norm_priority is BudgetPriority.BACKGROUND:
+                reason = "budget_blocked_background"
+            elif norm_priority is BudgetPriority.GROUP:
+                reason = "budget_blocked_group"
+            else:
+                reason = "budget_exhausted"
+            return BudgetDecision(
+                allowed=False,
+                reason=reason,
+                claim_id="",
+                local_date=local_date,
+                remaining_tokens=remaining,
+                reserved_tokens=0,
+            )
+        return BudgetDecision(
+            allowed=True,
+            reason="ok",
+            claim_id="",
+            local_date=local_date,
+            remaining_tokens=remaining,
+            reserved_tokens=effective_reserved,
+        )
+
 
 __all__ = [
     "PRIORITY_ORDER",

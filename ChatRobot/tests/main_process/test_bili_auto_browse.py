@@ -304,6 +304,91 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
                     await brain.shutdown()
                 clear_readonly_tree(root)
 
+    async def test_auto_browse_budget_precheck_and_midflight_budget_blocked(self) -> None:
+        from core.token_budget import BudgetPriority, BudgetRequest, BudgetUsage
+        from skills.video_watcher.protocols import BrowseOutcome, BrowseStatus
+
+        handler, counters = _make_auto_browse_handler()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            brain: BotBrain | None = None
+            try:
+                cfg, brain, _sealed = self._build_env_and_brain(
+                    root,
+                    extra_env=(
+                        "TOKEN_BUDGET_DAILY_LIMIT=5000\n"
+                        "TOKEN_BUDGET_OWNER_RESERVE=1000\n"
+                        "TOKEN_BUDGET_INPUT_RESERVE=2000\n"
+                        "TOKEN_BUDGET_MAX_CALL_RESERVATION=4000\n"
+                    ),
+                )
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+                    self._attach_watcher(cfg, brain, http_client)
+                    cfg.enable_bili_auto_browse = True
+
+                    # 1) 预算在前置预检阶段已不足：零 B 站请求、不推进 cursor、不冷却兴趣、不进 900s 失败退避
+                    dec = brain.llm.token_budget.reserve(
+                        BudgetRequest(
+                            claim_id="bili.exhaust.bg",
+                            task_type="chat",
+                            priority=BudgetPriority.GROUP,
+                            is_owner_dm=False,
+                            reserved_tokens=3000,
+                        )
+                    )
+                    self.assertTrue(dec.allowed)
+                    brain.llm.token_budget.settle(
+                        dec.claim_id,
+                        BudgetUsage(input_tokens=2500, output_tokens=500),
+                    )
+                    cursor_before = (
+                        brain._learning_scheduler._runtime_ctx.bili_browse.interest_cursor
+                    )
+                    with self.assertLogs("muai.bili.scheduler", level="INFO") as pre_logs:
+                        res = await brain.run_bili_auto_browse_tick(
+                            now_ts=1_700_000_000, local_hour=14
+                        )
+                    self.assertIsNone(res)
+                    self.assertEqual(counters["search_calls"], 0)
+                    self.assertEqual(
+                        brain._learning_scheduler._runtime_ctx.bili_browse.interest_cursor,
+                        cursor_before,
+                    )
+                    self.assertEqual(brain._learning_scheduler._bili_interest_cooldowns, {})
+                    self.assertEqual(brain._bili_browse_failure_until_ts, 0)
+                    self.assertIn("前置预检", "\n".join(pre_logs.output))
+
+                    # 2) 拉取期间并发耗尽导致后置返回 BUDGET_BLOCKED：回滚 cursor 与冷却、不打 WARN、不进失败退避
+                    cfg.token_budget_daily_limit = 50000
+
+                    async def _midflight_budget_blocked(
+                        topic: str, *, limit: int = 5
+                    ) -> BrowseOutcome:
+                        del topic, limit
+                        return BrowseOutcome(
+                            BrowseStatus.BUDGET_BLOCKED,
+                            error_category="budget_blocked_background",
+                        )
+
+                    brain._video_watcher_skill.browse_once = _midflight_budget_blocked
+                    with self.assertLogs("muai.bili.scheduler", level="INFO") as post_logs:
+                        res2 = await brain.run_bili_auto_browse_tick(
+                            now_ts=1_700_000_100, local_hour=14
+                        )
+                    self.assertIsNone(res2)
+                    self.assertEqual(
+                        brain._learning_scheduler._runtime_ctx.bili_browse.interest_cursor,
+                        cursor_before,
+                    )
+                    self.assertEqual(brain._learning_scheduler._bili_interest_cooldowns, {})
+                    self.assertEqual(brain._bili_browse_failure_until_ts, 0)
+                    self.assertFalse(any("WARNING" in line for line in post_logs.output))
+                    self.assertIn("不进入失败退避", "\n".join(post_logs.output))
+            finally:
+                if brain is not None:
+                    await brain.shutdown()
+                clear_readonly_tree(root)
+
 
 if __name__ == "__main__":
     unittest.main()

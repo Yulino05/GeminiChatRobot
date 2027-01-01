@@ -37,7 +37,11 @@ from core.llm_providers import (
     ToolDefinition,
     sanitize_provider_error_message,
 )
-from core.llm_providers.gemini import _classify_gemini_error
+from core.llm_providers.gemini import (
+    _classify_gemini_error,
+    _parse_gemini_response,
+)
+from core.llm_providers.gemini import _extract_text as _gemini_extract_text
 from core.memory import MemoryStore
 
 
@@ -734,6 +738,55 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(err.safe_message, "Gemini 调用发生未分类异常")
             self.assertFalse(err.retryable)
             self.assertFalse(err.counts_toward_circuit)
+
+    def test_gemini_extract_text_skips_response_text_property_when_parts_present(self) -> None:
+        class _GuardedResponse:
+            def __init__(self, candidates: list[Any], fallback_text: str = "") -> None:
+                self.candidates = candidates
+                self._fallback_text = fallback_text
+                self.text_accessed = False
+                self.usage_metadata = None
+
+            @property
+            def text(self) -> str:
+                self.text_accessed = True
+                return self._fallback_text
+
+        # 1) 纯 function_call 响应：不触发 response.text 属性，且能正常提取 tool_calls
+        fc_part = SimpleNamespace(
+            thought=False,
+            text=None,
+            function_call=SimpleNamespace(name="feed_bot", args={"food_name": "小鱼干"}),
+        )
+        fc_resp = _GuardedResponse(
+            [SimpleNamespace(content=SimpleNamespace(parts=[fc_part]), finish_reason="STOP")]
+        )
+        self.assertEqual(_gemini_extract_text(fc_resp), "")
+        self.assertFalse(fc_resp.text_accessed)
+        parsed = _parse_gemini_response(
+            fc_resp,
+            schema=None,
+            capability=ProviderCapability.CHAT,
+            model="gemini-m",
+            provider="gemini",
+        )
+        self.assertFalse(fc_resp.text_accessed)
+        self.assertEqual(parsed.text, "")
+        self.assertEqual(len(parsed.tool_calls), 1)
+        self.assertEqual(parsed.tool_calls[0].name, "feed_bot")
+
+        # 2) 仅有 thought part 时同样不回退触发 response.text
+        thought_part = SimpleNamespace(thought=True, text="internal reasoning", function_call=None)
+        thought_resp = _GuardedResponse(
+            [SimpleNamespace(content=SimpleNamespace(parts=[thought_part]), finish_reason="STOP")]
+        )
+        self.assertEqual(_gemini_extract_text(thought_resp), "")
+        self.assertFalse(thought_resp.text_accessed)
+
+        # 3) 兼容无 candidates/无 parts 的轻量桩对象，回退读取 response.text
+        legacy_resp = _GuardedResponse([], fallback_text="  fallback ok  ")
+        self.assertEqual(_gemini_extract_text(legacy_resp), "fallback ok")
+        self.assertTrue(legacy_resp.text_accessed)
 
 
 class TestGeminiLLMTimeoutAndBudgetRelease(unittest.IsolatedAsyncioTestCase):

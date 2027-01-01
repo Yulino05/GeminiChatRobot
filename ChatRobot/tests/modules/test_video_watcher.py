@@ -56,8 +56,8 @@ class _FakeVideoSourceClient:
         self.calls.append("resolve")
         return [SourceVideoRef("demo", "demo-1", "https://example.test/demo-1")]
 
-    async def search(self, query: str, *, limit: int = 5) -> list[SourceSearchItem]:
-        del query
+    async def search(self, query: str, *, limit: int = 5, page: int = 1) -> list[SourceSearchItem]:
+        del query, page
         self.calls.append("search")
         return [
             SourceSearchItem(
@@ -348,7 +348,7 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
         llm_calls = 0
 
         async def _mock_summary_caller(
-            prompt: str, schema: dict[str, Any], images: Any
+            prompt: str, schema: Mapping[str, Any], images: Sequence[Any]
         ) -> dict[str, Any]:
             nonlocal llm_calls
             llm_calls += 1
@@ -405,7 +405,9 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(inj.disable_stickers_and_tools)
 
                     # 4. LLM 异常时自动降级为 tier0_metadata（标题+简介）
-                    async def _failing_llm(prompt: str, schema: dict[str, Any], images: Any) -> Any:
+                    async def _failing_llm(
+                        prompt: str, schema: Mapping[str, Any], images: Sequence[Any]
+                    ) -> Any:
                         raise TimeoutError("mock llm timeout")
 
                     class _RecordingAssets:
@@ -864,6 +866,41 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNone(expanded_rebound)
             self.assertEqual(backend.tcp_targets, [("93.184.216.34", 443), ("1.1.1.1", 443)])
+
+    async def test_browse_by_topic_returns_budget_blocked_without_penalizing_candidate(
+        self,
+    ) -> None:
+        from core.token_budget import BudgetDecision, TokenBudgetExceeded
+
+        class _BudgetBlockedLLM:
+            def __init__(self) -> None:
+                self.raise_flags: list[bool] = []
+
+            async def generate_structured_json(self, **kwargs: Any) -> Any:
+                self.raise_flags.append(bool(kwargs.get("raise_on_budget_exceeded")))
+                raise TokenBudgetExceeded(
+                    BudgetDecision(
+                        allowed=False,
+                        reason="budget_blocked_background",
+                        claim_id="claim.test",
+                        local_date="2027-01-01",
+                        remaining_tokens=100,
+                    )
+                )
+
+        client = _FakeVideoSourceClient()
+        llm = _BudgetBlockedLLM()
+        skill = VideoWatcherSkill(llm=llm, client=client)
+        outcome = await skill.browse_by_topic("演示", limit=5)
+
+        self.assertEqual(llm.raise_flags, [True])
+        self.assertEqual(outcome.status, BrowseStatus.BUDGET_BLOCKED)
+        self.assertEqual(outcome.error_category, "budget_blocked_background")
+        assert outcome.report is not None
+        self.assertFalse(outcome.report.analysis_succeeded)
+        self.assertEqual(outcome.report.budget_blocked_reason, "budget_blocked_background")
+        self.assertNotIn("budget_blocked_reason", outcome.report.to_cache_payload())
+        self.assertEqual(skill._candidate_failures, {})
 
 
 if __name__ == "__main__":

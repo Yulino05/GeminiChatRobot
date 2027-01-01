@@ -27,6 +27,7 @@ from core.lifecycle_wake import (
     detect_shutdown_gap,
     read_persisted_heartbeat,
 )
+from core.llm_context import apply_thinking_token_floor
 from core.memory import StoredMessage
 from core.memory.living_memory_store import is_writable_private_session
 from core.persona import ProactiveDecision, is_in_sleep_hours
@@ -36,6 +37,7 @@ from core.persona.affect_flavors import (
 )
 from core.runtime_context import RuntimeContext
 from core.simulation import ConsolidationReport, run_sleep_consolidation_batch
+from core.token_budget import BudgetPriority
 from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
 from skills.video_watcher.protocols import BrowseOutcome, BrowseStatus
 
@@ -622,6 +624,26 @@ class LearningScheduler:
         )
         if not eligible:
             return None
+
+        token_budget = getattr(getattr(b, "llm", None), "token_budget", None)
+        can_afford = getattr(token_budget, "can_afford", None)
+        if callable(can_afford):
+            bg_thinking_level = str(
+                getattr(b.cfg, "gemini_bg_thinking_level", "medium") or "medium"
+            )
+            min_output_tokens = apply_thinking_token_floor(800, bg_thinking_level)
+            precheck = can_afford(
+                priority=BudgetPriority.BACKGROUND,
+                max_output_tokens=min_output_tokens,
+            )
+            if not precheck.allowed:
+                logger.info(
+                    "自主探索[B站只读] 触发 Token 预算前置预检（reason=%s, remaining=%d），跳过本轮拉取",
+                    precheck.reason,
+                    precheck.remaining_tokens,
+                )
+                return None
+
         index = bili_state.interest_cursor % len(eligible)
         chosen_interest = eligible[index]
         next_cursor = (index + 1) % len(eligible)
@@ -629,6 +651,7 @@ class LearningScheduler:
             60,
             int(getattr(b.cfg, "bili_auto_browse_interest_cooldown_seconds", 21600)),
         )
+        prev_interest_cooldown = self._bili_interest_cooldowns.get(chosen_interest.topic)
         if not force:
             self._bili_interest_cooldowns[chosen_interest.topic] = ts + cooldown
         video_watcher = (
@@ -636,6 +659,7 @@ class LearningScheduler:
         )
         if video_watcher is None:
             return None
+        prev_cursor = bili_state.interest_cursor
         bili_state.interest_cursor = next_cursor
         global_attention = getattr(b, "global_attention", None)
         if global_attention is not None:
@@ -669,6 +693,18 @@ class LearningScheduler:
             logger.info(
                 "自主探索[B站只读] 本轮无可用候选，进入 %d 秒空结果退避",
                 _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
+            )
+            return None
+        if outcome.status == BrowseStatus.BUDGET_BLOCKED:
+            bili_state.interest_cursor = prev_cursor
+            if not force:
+                if prev_interest_cooldown is None:
+                    self._bili_interest_cooldowns.pop(chosen_interest.topic, None)
+                else:
+                    self._bili_interest_cooldowns[chosen_interest.topic] = prev_interest_cooldown
+            logger.info(
+                "自主探索[B站只读] 本轮因 Token 预算门禁跳过（reason=%s），不进入失败退避",
+                outcome.error_category or "budget_blocked_background",
             )
             return None
         if outcome.status != BrowseStatus.SUCCESS:

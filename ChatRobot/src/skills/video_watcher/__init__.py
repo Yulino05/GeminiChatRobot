@@ -108,6 +108,7 @@ class VideoWatcherSkill(BaseSkill):
                 operation="视频客观内容汇总",
                 thinking_level="minimal" if images else "medium",
                 images=images,
+                raise_on_budget_exceeded=True,
             )
 
         return _call
@@ -276,6 +277,12 @@ class VideoWatcherSkill(BaseSkill):
             )
             logger.warning("视频读取失败 (%s): %s", chosen_ref.source_id, exc)
             return self._browse_failure(exc)
+        if report.budget_blocked_reason:
+            return BrowseOutcome(
+                BrowseStatus.BUDGET_BLOCKED,
+                report=report,
+                error_category=report.budget_blocked_reason,
+            )
         if not report.analysis_succeeded:
             self._candidate_failures[chosen_ref.source_id] = (
                 self._candidate_failures.get(chosen_ref.source_id, 0) + 1

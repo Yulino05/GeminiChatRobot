@@ -2758,6 +2758,163 @@ class TestReplyPipelineLocalPerceptionWiring(unittest.IsolatedAsyncioTestCase):
             clear_readonly_tree(root)
             shutil.rmtree(td, ignore_errors=True)
 
+    async def test_budget_blocked_reply_skips_send_fallback_recall_and_tools(self) -> None:
+        td = tempfile.mkdtemp(prefix="muai_budget_blocked_reply_")
+        root = Path(td)
+        brain: BotBrain | None = None
+        try:
+            brain = self._create_brain(root)
+            adapter = StubChannelAdapter()
+            brain.register_adapter(adapter)
+            now_ts = int(time.time())
+
+            cand_id = brain.memory.living.upsert_memory_candidate(
+                "qq:dm:10001",
+                "主公喜欢乌龙茶",
+                subject_user_id="qq:user:10001",
+                category="preference",
+                confidence=0.9,
+                now_ts=now_ts - 3600,
+            )
+            brain.memory.living.promote_candidate_to_deep_memory(
+                cand_id,
+                now_ts=now_ts - 1800,
+            )
+            before_recalls = sum(
+                m.recall_count for m in brain.memory.living.get_active_deep_memories("qq:dm:10001")
+            )
+
+            next_result = ChatReplyResult(
+                text="",
+                budget_blocked_reason="budget_blocked_group",
+            )
+
+            async def _stub_chat(**kwargs: Any) -> ChatReplyResult:
+                del kwargs
+                return next_result
+
+            setattr(brain.llm, "chat_reply_with_tools", _stub_chat)  # noqa: B010
+
+            tool_exec_called = 0
+
+            async def _spy_tools(*args: Any, **kwargs: Any) -> bool:
+                del args, kwargs
+                nonlocal tool_exec_called
+                tool_exec_called += 1
+                return True
+
+            setattr(brain, "_try_execute_tool_calls", _spy_tools)  # noqa: B010
+
+            cases = [
+                # 1) 群聊随机插话（不误报“随机插话解析结果为空”）
+                (
+                    "qq:group:100001",
+                    "100001",
+                    "qq:user:20002",
+                    False,
+                    False,
+                    ChatReplyResult(text="", budget_blocked_reason="budget_blocked_group"),
+                ),
+                # 2) 群聊直呼 @bot（严禁误发“呜喵？”）
+                (
+                    "qq:group:100001",
+                    "100001",
+                    "qq:user:20002",
+                    False,
+                    True,
+                    ChatReplyResult(text="", budget_blocked_reason="budget_blocked_group"),
+                ),
+                # 3) 私聊预算耗尽（严禁误发“呜喵？”）
+                (
+                    "qq:dm:10001",
+                    "10001",
+                    "qq:user:10001",
+                    True,
+                    True,
+                    ChatReplyResult(text="", budget_blocked_reason="budget_exhausted"),
+                ),
+                # 4) budget_blocked_reason 优先于 failed（不触发瞬态失败兜底发送）
+                (
+                    "qq:dm:10001",
+                    "10001",
+                    "qq:user:10001",
+                    True,
+                    True,
+                    ChatReplyResult(
+                        text="",
+                        failed=True,
+                        error_fallback_text="系统出错啦",
+                        budget_blocked_reason="budget_exhausted",
+                    ),
+                ),
+                # 5) 携带 tool_calls 时同样跳过工具执行
+                (
+                    "qq:dm:10001",
+                    "10001",
+                    "qq:user:10001",
+                    True,
+                    True,
+                    ChatReplyResult(
+                        text="",
+                        tool_calls=[ToolCallRequest(name="feed_bot", args={"food_name": "小鱼干"})],
+                        budget_blocked_reason="budget_exhausted",
+                    ),
+                ),
+            ]
+
+            for idx, (sid, tid, uid, is_priv, is_dir, res) in enumerate(cases, start=1):
+                next_result = res
+                msg = IncomingMessage(
+                    platform="qq",
+                    session_id=sid,
+                    target_id=tid,
+                    user_id=uid,
+                    self_id="qq:user:999999",
+                    message_id=f"budget-blk-{idx}",
+                    nickname="测试用户",
+                    text="乌龙茶",
+                    display_content="乌龙茶",
+                    is_private=is_priv,
+                    is_at_bot=is_dir and not is_priv,
+                    created_at=now_ts + idx,
+                )
+                row_id = brain.memory.save_message(
+                    session_id=sid,
+                    message_id=msg.message_id,
+                    user_id=uid,
+                    nickname=msg.nickname,
+                    role="user",
+                    content=msg.display_content,
+                    created_at=msg.created_at,
+                )
+                item = brain._reply_pipeline.make_pending_item(
+                    adapter, msg, msg.display_content, row_id, is_direct=is_dir
+                )
+                with self.assertLogs("jiqimao.brain", level="INFO") as log_cm:
+                    await brain._reply_pipeline.flush_burst(sid, [item])
+                joined = "\n".join(log_cm.output)
+                self.assertIn("本轮回复触发 Token 预算门禁", joined)
+                self.assertNotIn("随机插话解析结果为空", joined)
+
+            self.assertEqual(adapter.sent_messages, [])
+            self.assertEqual(tool_exec_called, 0)
+            after_recalls = sum(
+                m.recall_count for m in brain.memory.living.get_active_deep_memories("qq:dm:10001")
+            )
+            self.assertEqual(after_recalls, before_recalls)
+            for sid in ("qq:group:100001", "qq:dm:10001"):
+                assistant_msgs = [
+                    m
+                    for m in brain.memory.get_recent_messages(sid, limit=20)
+                    if m.role == "assistant"
+                ]
+                self.assertEqual(assistant_msgs, [])
+        finally:
+            if brain is not None:
+                await brain.shutdown()
+            clear_readonly_tree(root)
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

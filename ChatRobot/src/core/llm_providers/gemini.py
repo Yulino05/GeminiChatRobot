@@ -706,8 +706,12 @@ def _schema_to_gemini_schema(value: Any) -> types.Schema:
 
 def _extract_text(response: Any) -> str:
     pieces: list[str] = []
+    saw_parts = False
     for candidate in getattr(response, "candidates", None) or []:
-        for part in getattr(getattr(candidate, "content", None), "parts", None) or []:
+        parts = getattr(getattr(candidate, "content", None), "parts", None) or []
+        if parts:
+            saw_parts = True
+        for part in parts:
             if getattr(part, "thought", False):
                 continue
             text = getattr(part, "text", None)
@@ -715,6 +719,8 @@ def _extract_text(response: Any) -> str:
                 pieces.append(str(text))
     if pieces:
         return "".join(pieces).strip()
+    if saw_parts:
+        return ""
     return str(getattr(response, "text", None) or "").strip()
 
 

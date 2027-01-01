@@ -2203,6 +2203,14 @@ class ReplyPipeline:
             logger.info("[%s] LLM 回复完成但唤醒代次已过期，静默丢弃", session_id)
             return guard_result
 
+        if reply_result.budget_blocked_reason:
+            logger.info(
+                "[%s] 本轮回复触发 Token 预算门禁（reason=%s），跳过发送与记忆/冷却更新",
+                session_id,
+                reply_result.budget_blocked_reason,
+            )
+            return guard_result
+
         if reply_result.failed:
             # 结构化失败出口：仅非随机插话（直呼/私聊）走纯瞬态发送，物理绕过记忆/情绪/拆泡/表情包/计数/冷却
             if (frame.is_direct or frame.is_private) and reply_result.error_fallback_text.strip():

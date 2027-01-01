@@ -1642,6 +1642,7 @@ class GeminiLLM:
         images: Sequence[PreparedImage] = (),
         session_id: str = "",
         budget_priority: BudgetPriority = BudgetPriority.BACKGROUND,
+        raise_on_budget_exceeded: bool = False,
     ) -> Any:
         """通用后台原生 Structured Outputs 调用（按槽位解析模型，支持多模态图片与故障切换）。"""
         slot = self._model_slot_for_operation(operation)
@@ -1702,6 +1703,8 @@ class GeminiLLM:
                 exc.decision.local_date,
                 exc.decision.remaining_tokens,
             )
+            if raise_on_budget_exceeded:
+                raise
             return None
         except Exception as exc:
             ev = self._report_error(

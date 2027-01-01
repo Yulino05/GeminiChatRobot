@@ -273,6 +273,7 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
             assert verification.manifest is not None
 
             params = build_rapidocr_params(models_dir, verification.manifest, 8)
+            self.assertEqual(params["Global.log_level"], "error")
             self.assertNotIn("Det.engine_type", params)
             self.assertEqual(
                 params["Det.model_path"], str((plugin_dir / "det_int8.onnx").resolve())
@@ -347,12 +348,14 @@ class TestLocalOcrPlugin(unittest.IsolatedAsyncioTestCase):
                         )
                     ),
                 )
-                blank_res = await plugin_blank.recognize_image(img_bytes)
+                with self.assertLogs("core.perception.ocr", level="DEBUG") as log_cm:
+                    blank_res = await plugin_blank.recognize_image(img_bytes)
                 self.assertIsNotNone(blank_res)
                 assert blank_res is not None
                 self.assertEqual(blank_res.lines, ())
                 self.assertEqual(blank_res.char_count, 0)
                 self.assertEqual(blank_res.fallback_reason, "no_text")
+                self.assertIn("fallback_reason=no_text", "\n".join(log_cm.output))
             finally:
                 await rt_blank.aclose()
 
