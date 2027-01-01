@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.5 待签收基线）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.5 基线）
 
-> **统计基线**：`v0.7.5` 待签收基线（8 维拟真人类情绪味道层、工具能力门禁与双层防 DNS Rebinding SSRF 防护、自适应思考、0-Token 自动联网搜索与主人私聊 `/看板`；主库 schema 升级至 **`v10`**，仅向 `global_state` 幂等增列窄字段 `affect_flavors_json`；**866 项**离线单测全通过，全仓 `mypy src` **141 源文件 0 错误**）
+> **统计基线**：`v0.7.5` 正式发布基线（8 维拟真人类情绪味道层、工具能力门禁与双层防 DNS Rebinding SSRF 防护、自适应思考、0-Token 自动联网搜索与主人私聊 `/看板`；主库 schema 升级至 **`v10`**，仅向 `global_state` 幂等增列窄字段 `affect_flavors_json`；**866 项**离线单测全通过，全仓 `mypy src` **141 源文件 0 错误**）
 >
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
@@ -86,7 +86,7 @@ flowchart TB
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.5 待签收基线）
+## 三、当前全部功能全景汇报（截至 v0.7.5 已发布）
 
 ### 1. 核心大脑、四段认知管线、自适应思考、工具门禁与双道公域门禁
 - **四段单向认知管线（`core/cognition/` + `core/reply_pipeline.py`）**：`ReplyPipeline.flush_burst()` 固定按「① 感知（产出深层只读 `PerceptionFrame`，冻结 `PreparedImage`、`MappingProxyType` 包装 `sensor_signals`、只读包装 `ScopedMemoryContext` 且公域物理强制空）→ ② 认知演化（产出不可变 `CognitionSnapshot`，公域前置短路，私域执行四源上下文减法、主人私聊内存 8 维情绪推演与非公域 0-Token 自动联网搜索）→ ③ 表达规划（无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`，挂载场景自适应 `thinking_level`、8 维情绪复合短句/弹性篇幅/拆泡缩放/表情包偏置，并对 `dynamic_tail_cue` 施加 `MAX_DYNAMIC_TAIL_CHARS = 2048` 句/换行边界硬裁剪，无活跃味道时字节零变化）→ ④ 模型与执行（执行期二次公域门禁 Gate 2 + `ProviderRouter` + `ExecutionGuard` 8 步工具能力门禁 + 私域实际注入后 `record_deep_memory_recall()` + `PublishGate` + 发送三态落库）」单向推进。
@@ -187,5 +187,5 @@ flowchart TB
 2. **内核四段认知管线与模型无关 Provider 组合层已发布（v0.7.2，schema 维持 v9）**：已落地 `core/cognition/` 四段不可变认知插槽与双道公域门禁、`core/protocol.py` 适配器窄接口、`core/wiring.py` 组合根、`core/llm_providers/router.py` 8 能力矩阵与显式主备故障切换、单 claim 预算语义，并彻底清理废弃 D2（留证见 [v0.7.2_release_report.md](release/v0.7.2_release_report.md)）。
 3. **活体记忆闭环与跨来源上下文减法已发布（v0.7.3，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）。
 4. **本地轻量感知两件套可选插件与桌面休眠韧性补丁已发布（v0.7.4 / v0.7.4.1，schema 维持 v9）**：`v0.7.4` 已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-base-zh-v1.5-int8` 768 维 Embedding、`RapidOCR`（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（留证见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)）；`v0.7.4.1` 已前置落地 `core/lifecycle_wake.py`（`SleepEpisode` / 45s `WakeProbe` / `scheduler:lifecycle_heartbeat` / 平台无关 2 态 Readiness Gate / 未外发取消）、结构化失败出口、发送三态、LLM 请求级超时与脱敏 cause 三元组及 OneBot 正常关机降噪（留证见 [v0.7.4.1_release_report.md](release/v0.7.4.1_release_report.md)）。
-5. **8 维拟真情绪味道层与安全治理已完成待签收（v0.7.5，schema v10）**：已落地纯计算 `affect_flavors.py`（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/离线空白只读护栏 + `AffectReadonlySummary` 只读契约）、`schema v10` 窄字段落盘与回滚演练、`ExecutionGuard` 8 步 AI 工具能力门禁、双层单向合规 SSRF/防 DNS Rebinding 防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、场景自适应 `thinking_level`、0-Token `AutoWebSearchCoordinator`、4 项离线回归指标 `core/eval_metrics.py` 与主人私聊 5 段 `/看板`（留证见 [v0.7.5_release_report.md](release/v0.7.5_release_report.md)，待维护者签收）；进入 `v0.7.6`（主人私聊泛化预期引擎与 0-Token DMN 默认模式网）前须通过留证中的主人私聊情绪实测出站门禁（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
+5. **8 维拟真情绪味道层与安全治理已发布（v0.7.5，schema v10）**：已落地纯计算 `affect_flavors.py`（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/离线空白只读护栏 + `AffectReadonlySummary` 只读契约）、`schema v10` 窄字段落盘与回滚演练、`ExecutionGuard` 8 步 AI 工具能力门禁、双层单向合规 SSRF/防 DNS Rebinding 防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、场景自适应 `thinking_level`、0-Token `AutoWebSearchCoordinator`、4 项离线回归指标 `core/eval_metrics.py` 与主人私聊 5 段 `/看板`（归档施工书见 [v0.7.5_affect_flavors_and_safety_governance_plan.md](archive/v0.7.5_affect_flavors_and_safety_governance_plan.md)，留证见 [v0.7.5_release_report.md](release/v0.7.5_release_report.md)）；进入 `v0.7.6`（主人私聊泛化预期引擎与 0-Token DMN 默认模式网）前须通过留证中的主人私聊情绪实测出站门禁（远景详见 [HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md)）。
 6. **独立载体与多模态扩展（v0.8.0+）**：根目录独立 `Desktop/` 控制台、标准感官插件边界与桌面看屏报错/看番字幕伴玩（直接复用 `v0.7.4` 冻结的 `CropRegion` / `recognize_region()` 与 `similarity.py`）；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。

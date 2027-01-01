@@ -1,13 +1,13 @@
-# MUAI 主路线图（v0.7.4.1 基线 → v1.0.0）
+# MUAI 主路线图（v0.7.5 基线 → v1.0.0）
 
-> **文档定位**：v0.7.4.1 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.7.4.1（桌面常态关机与休眠韧性补丁，schema v9 不变）** 已发布，全部离线验证、静态检查与归档留证已收口。
+> **文档定位**：v0.7.5 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
+> **当前基线**：**v0.7.5（拟真人类情绪味道层与安全治理，schema v10）** 已发布，全部离线验证、静态检查与归档留证已收口。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.7.4.1）
+## 一、已完成基线（✅ v0.6.1 – v0.7.5）
 
 实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
@@ -24,6 +24,7 @@
 | v0.7.3 | 活体记忆完整闭环与跨来源上下文减法：纯规则确定性生产与小纸条核销、单轨有界 `needs_approval`（20/7d）、主人私聊 `/记忆 待审\|通过\|拒绝` 前置零 SQL 审批、6 类记忆资产墓碑删除传播（解耦 `/总结`）、主回复四源去重与 2048 字符硬边界、`inspect-prompt` 升级 | v9（不变） | `docs/archive/v0.7.3_context_reduction_memory_plan.md` / `docs/release/v0.7.3_release_report.md` |
 | v0.7.4 | 本地轻量感知两件套可选插件（默认关闭）：`local-perception` 可选依赖组（`onnxruntime`、`tokenizers>=1.0`、`rapidocr>=3.0`）、`muai-local-onnx` 单 worker 受控 ONNX 执行器与 `manifest.py` SHA-256 校验、`similarity.py` 向量+词面回退、通用 `embedding`（当前 `bge-base-zh-v1.5-int8` 768 维）与 `ocr`（当前 `rapidocr-ppocrv6-small-onnx`，含 `CropRegion`）槽位、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 第 18 项检查与 `dev_cli.py verify-models` | v9（不变） | `docs/archive/v0.7.4_local_perception_plugins_plan.md` / `docs/release/v0.7.4_release_report.md` |
 | v0.7.4.1 | 桌面常态关机与休眠韧性补丁：`core/lifecycle_wake.py` 统一 `SleepEpisode` 与 45s 独立 `WakeProbe`、`scheduler:lifecycle_heartbeat` 先读后判再写、平台无关 2 态 Readiness Gate、未外发任务取消与 `wake_generation`、分段精力恢复、一次性私聊苏醒体感、结构化失败出口与发送三态（`SENT`/`FAILED`/`UNCONFIRMED`）、LLM 请求级超时与脱敏 cause 安全三元组、锁内 CAS 冷却回滚及 OneBot 正常关机降噪 | v9（不变） | `docs/archive/v0.7.4.1_desktop_sleep_resilience_plan.md` / `docs/release/v0.7.4.1_release_report.md` |
+| v0.7.5 | 拟真人类情绪味道层与安全治理：主人私聊专属 8 维情绪纯计算内核 `affect_flavors.py`（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/离线空白只读护栏）与 `schema v10` 窄字段 `affect_flavors_json`、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 门禁、双层单向合规 SSRF/防 DNS Rebinding 防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、场景自适应 `thinking_level`、0-Token `AutoWebSearchCoordinator`、4 项离线回归指标 `core/eval_metrics.py` 与主人私聊零写入 5 段 `/看板` | v10 | `docs/archive/v0.7.5_affect_flavors_and_safety_governance_plan.md` / `docs/release/v0.7.5_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -117,7 +118,7 @@ flowchart LR
 | **v0.7.3** | ✅ | 活体记忆完整闭环（纯规则生产、四源上下文减法、主人私聊零 SQL 审批、6 类资产墓碑删除传播，解耦 `/总结`；详见 [docs/archive/v0.7.3_context_reduction_memory_plan.md](archive/v0.7.3_context_reduction_memory_plan.md) 与 [docs/release/v0.7.3_release_report.md](release/v0.7.3_release_report.md)） | 不变（v9） |
 | **v0.7.4** | ✅ | 本地轻量感知两件套可选插件（模型无关通用 `embedding` / `ocr` 槽位与受控 ONNX 运行时，当前权重 `bge-base-zh-v1.5-int8` + `rapidocr-ppocrv6-small-onnx`；详见 [docs/archive/v0.7.4_local_perception_plugins_plan.md](archive/v0.7.4_local_perception_plugins_plan.md) 与 [docs/release/v0.7.4_release_report.md](release/v0.7.4_release_report.md)） | 不变（v9） |
 | **v0.7.4.1** | ✅ | 桌面常态关机与休眠韧性补丁（统一 `SleepEpisode` / 45s `WakeProbe` / 2 态 Readiness Gate / 结构化失败出口与发送三态 / LLM 超时与脱敏根因 / OneBot 降噪；详见 [docs/archive/v0.7.4.1_desktop_sleep_resilience_plan.md](archive/v0.7.4.1_desktop_sleep_resilience_plan.md) 与 [docs/release/v0.7.4.1_release_report.md](release/v0.7.4.1_release_report.md)） | 不变（v9） |
-| **v0.7.5** | 📋 | 8 维拟真人类情绪味道层 + 工具能力门禁 & SSRF 防护 + 自动联网搜索 | **v10** |
+| **v0.7.5** | ✅ | 8 维拟真人类情绪味道层 + `ExecutionGuard` 能力门禁 & 双层防 DNS Rebinding SSRF 防护 + 自适应 `thinking_level` + 0-Token 自动联网搜索 + 主人私聊 `/看板`（详见 [docs/archive/v0.7.5_affect_flavors_and_safety_governance_plan.md](archive/v0.7.5_affect_flavors_and_safety_governance_plan.md) 与 [docs/release/v0.7.5_release_report.md](release/v0.7.5_release_report.md)） | **v10（已发布）** |
 | **v0.7.6** | 📋 | **Reverie（心澜）**：泛化预期引擎（EMA 基线 + 有界预期卡片）+ 默认模式网 DMN（0-Token 碰撞 + 80/20 双出口，仅主人私聊，`Anima` 纪元收官） | 不变（v10） |
 | **v0.8.0** | 📋 | **Echo（映心）**：独立 `Desktop/` 生命载体 + 标准感官/插件边界（G4）+ 桌面看屏报错/看番字幕感知 + 预留重型多模态槽位 + 快通路 SN/轻量 ToM 雏形 + 按需运行时治理 | 视需要 |
 | **v0.9.0** | 📋 | Docker/Linux 自托管、代码数据分离、隐私扫描器、轻量模型校验清单、核心契约冻结 | 冻结 |
@@ -195,7 +196,9 @@ flowchart LR
 - **结构化失败出口、发送三态与 2 态 Readiness Gate**：LLM 失败经 `ChatReplyResult(failed, error_fallback_text)` 走纯瞬态发送，物理绕过记忆/情绪/拆泡/表情包/计数/冷却；四层解耦落地 `SendStatus(SENT/FAILED/UNCONFIRMED)` / `SendOutcome`（仅 `SENT` 写 `assistant` 历史并核销 `wake_hint`，`UNCONFIRMED` 严禁自动重发）；按作用域隔离的平台无关 2 态就绪门禁 + `wake_generation` 取消未外发在途任务（绝不强取消外发与 `outbound_intents`）。
 - **日常降噪与可观测性收口**：LLM 请求级超时（对话 `60s` / 后台 `90s`）、未知异常归类 `unknown_error`、脱敏 cause 安全三元组、锁内 CAS 冷却回滚、`ConnectionClosedOK` 降级 `INFO`、迟到 echo 脱敏 `status/retcode` 与可配置 NapCat 退避（默认 `15s`）。
 
-### v0.7.5　拟真人类情绪味道层 + 安全治理（schema v10）
+### v0.7.5　拟真人类情绪味道层 + 安全治理（schema v10，✅ 已发布）
+
+> 施工计划书已归档至 [docs/archive/v0.7.5_affect_flavors_and_safety_governance_plan.md](archive/v0.7.5_affect_flavors_and_safety_governance_plan.md)，完整离线发布留证与通往 v0.7.6 的主人私聊实测出站门禁见 [docs/release/v0.7.5_release_report.md](release/v0.7.5_release_report.md)。
 
 - **8 维正负双极拟真人类情绪味道层**（详见 [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md)）：
   - 依托 v0.7.2 `PerceptionFrame` / `ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位 + `LocalTextMatcher` 原型向量匹配（无 ONNX 自动回退词面规则），**仅面向主人私聊**叠加 8 种人类标准情绪（4 积极 + 4 消极，含 **3 条通用表驱动阶段链**：`18 h` 委屈链、`4 h` 正向余温链与 `3 h` 中度原则生气退烧链，且任意时刻严格单链互斥 ≤ 1）；
@@ -268,7 +271,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | B 站视频能力 | [docs/updatePlans/bili_video_capabilities_plan.md](updatePlans/bili_video_capabilities_plan.md) | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、按接口熔断、稀疏关键帧看视频、**顺路拆分 `adapters/bilibili/adapter.py`** | B 站 `doctor` 检查归 v0.7.1；不卡主线版本，按需在 v0.7.2 后任意窗口立项施工 |
 | 运行时治理 | [docs/updatePlans/runtime_architecture_governance_plan.md](updatePlans/runtime_architecture_governance_plan.md) | G1 同会话入站序号顺序提交、G2 阶段性能观测与等待预算、G3 增量持久化、G4 扩展边界 | `doctor` 归 v0.7.1；能力门禁/SSRF 归 v0.7.5；G4 归 v0.8.0；G1/G2/G3 按实测瓶颈择机合入 |
-| 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（5 潮汐 + 3 条表驱动阶段链：`18 h` 委屈链 / `4 h` 正向余温链 / `3 h` 中度生气退烧链，单链互斥 ≤ 1）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位（无 ONNX 回退规则），**主线归属 v0.7.5（schema v10）** |
+| 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（5 潮汐 + 3 条表驱动阶段链：`18 h` 委屈链 / `4 h` 正向余温链 / `3 h` 中度生气退烧链，单链互斥 ≤ 1）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位（无 ONNX 回退规则），**已于 v0.7.5（schema v10）落地发布** |
 | 人类认知回路远景 | [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) | 九大类人认知子系统（含远期 ToM / SN）、「单轮单向 × 跨轮闭环」原则与六条理智安全护栏 | 长期演化蓝图；泛化预期与 DMN 落地于 **v0.7.6**，快通路 SN 与轻量 ToM 雏形于 **v0.8.0** 起渐进接入 |
 | 日常陪伴与灵魂远景 | [docs/futureVision/DIGITAL_LIFE_COMPANION_VISION.md](futureVision/DIGITAL_LIFE_COMPANION_VISION.md) | 并行生活感、沉默共在、反完美主见、独立存续、时间纵深与八颗生命种子（纯文本愿景） | 项目底层精神与体验锚点，不直接对应单版排期 |
 
@@ -285,7 +288,7 @@ flowchart LR
 | v7 | v0.6.3 | `global_state` 新增 `mood_fast`、`mood_slow`、`activity_mode_since` | ✅ |
 | v8 | v0.6.4 | 活体记忆五表（`memory_candidates`、`deep_memories`、`prospective_notes`、`relation_state`、`memory_tombstones`）；`summaries` 覆盖区间列 | ✅ |
 | **v9** | **v0.7.1** | 独立 Token 预算计数表（`token_budget_daily`、`token_budget_claims`）与通用窄 JSON 调度运行态表（`scheduler_runtime_state`） | ✅ 已发布 |
-| **v10** | **v0.7.5** | `global_state.affect_flavors_json`（窄字段原子更新）；按需包含治理/审计列 | 📋 |
+| **v10** | **v0.7.5** | `global_state.affect_flavors_json TEXT NOT NULL DEFAULT '{}'`（窄字段原子更新） | ✅ 已发布 |
 | — | v0.9.0 | 不新增 schema，冻结核心契约 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |
 
