@@ -139,6 +139,107 @@ describe("SpriteCanvasRenderer pack switch bitmap lifecycle", () => {
     expect(freshSheetBitmap.closeSpy).toHaveBeenCalledTimes(1);
     expect(freshFallbackBitmap.closeSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("sets video.crossOrigin='anonymous' before src and falls back to center hit box if getImageData throws", async () => {
+    const propOrder: string[] = [];
+    const createdVideos: Array<{ crossOrigin: string; src: string }> = [];
+    const originalDoc = globalThis.document;
+    (globalThis as unknown as { document: unknown }).document = {
+      createElement: (tag: string) => {
+        if (tag === "video") {
+          let crossOriginVal = "";
+          let srcVal = "";
+          const vid = {
+            get crossOrigin() {
+              return crossOriginVal;
+            },
+            set crossOrigin(v: string) {
+              propOrder.push(`crossOrigin=${v}`);
+              crossOriginVal = v;
+            },
+            get src() {
+              return srcVal;
+            },
+            set src(v: string) {
+              propOrder.push(`src=${v}`);
+              srcVal = v;
+            },
+            muted: false,
+            playsInline: false,
+            loop: false,
+            preload: "",
+            paused: true,
+            readyState: 0,
+            play: vi.fn(async () => {}),
+            pause: vi.fn(),
+            removeAttribute: vi.fn(),
+            load: vi.fn(),
+          };
+          createdVideos.push(vid);
+          return vid;
+        }
+        return makeStubCanvas();
+      },
+    };
+
+    try {
+      const throwingHitCanvas = {
+        width: 340,
+        height: 380,
+        style: { width: "", height: "" },
+        getContext: () => ({
+          getImageData: () => {
+            throw new Error("SecurityError: tainted canvas");
+          },
+        }),
+      } as unknown as HTMLCanvasElement;
+
+      const renderer = new SpriteCanvasRenderer();
+      await renderer.init({
+        stageCanvas: makeStubCanvas(),
+        contactCanvas: makeStubCanvas(),
+        hitCanvas: throwingHitCanvas,
+        width: 340,
+        height: 380,
+      });
+
+      const base = createFallbackStaticManifest("idle.png");
+      const webmClips: AssetPackManifest["clips"] = {};
+      for (const clipId of CORE_24_CLIPS) {
+        webmClips[clipId] = {
+          ...base.clips[clipId],
+          files: [`clips/${clipId}.webm`],
+        };
+      }
+      await renderer.loadPack({
+        pack_id: "catgirl_default",
+        asset_base_url: "https://asset.localhost/D%3A/packs/catgirl_default",
+        is_fallback_static: false,
+        manifest: {
+          ...base,
+          packId: "catgirl_default",
+          assetKind: "webm",
+          clips: webmClips,
+        },
+      });
+
+      expect(createdVideos.length).toBeGreaterThan(0);
+      expect(createdVideos[0].crossOrigin).toBe("anonymous");
+      expect(propOrder[0]).toBe("crossOrigin=anonymous");
+      expect(propOrder[1]).toContain("src=https://asset.localhost/");
+
+      // Center body falls back to opaque (255) instead of locking click-through to 0
+      expect(renderer.sampleHitAlpha(170, 220)).toBe(255);
+      // Outer transparent corner remains click-through (0)
+      expect(renderer.sampleHitAlpha(10, 10)).toBe(0);
+      // Out-of-bounds remains 0
+      expect(renderer.sampleHitAlpha(-1, 200)).toBe(0);
+
+      renderer.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = originalDoc;
+    }
+  });
 });
 
 describe("mountPetWindow mid-init abort safety", () => {

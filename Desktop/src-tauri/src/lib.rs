@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -20,13 +20,14 @@ use tauri::{
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use window_win::{
     apply_pet_win32_styles, clamp_window_across_monitors, compute_edge_dock_position,
     compute_popover_position, enumerate_monitor_work_areas, get_cursor_pos, get_window_rect,
-    logical_point_to_physical, logical_size_to_physical, select_best_work_area,
-    ClickThroughRecoveryState, RectI32, WorkArea, PANEL_WINDOW_HEIGHT, PANEL_WINDOW_WIDTH,
-    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, POPOVER_WINDOW_HEIGHT, POPOVER_WINDOW_WIDTH,
+    is_left_mouse_button_down, logical_point_to_physical, logical_size_to_physical,
+    move_window_no_activate, select_best_work_area, ClickThroughRecoveryState, NativeDragController,
+    NativeDragStep, RectI32, WorkArea, PANEL_WINDOW_HEIGHT, PANEL_WINDOW_WIDTH, PET_WINDOW_HEIGHT,
+    PET_WINDOW_WIDTH, POPOVER_WINDOW_HEIGHT, POPOVER_WINDOW_WIDTH,
 };
 
 pub const EVENT_BRIDGE_EVENT: &str = "desktop://bridge-event";
@@ -79,6 +80,8 @@ pub struct AppState {
     pub prefs: Mutex<DesktopPrefs>,
     pub power_guard: Mutex<PowerGuardController>,
     pub click_through_recovery: Mutex<ClickThroughRecoveryState>,
+    pub native_drag: Mutex<NativeDragController>,
+    pub drag_notify: Arc<Notify>,
     pub assets_dir: PathBuf,
     pub shutdown_tx: watch::Sender<bool>,
     pub move_save_gen: AtomicU64,
@@ -98,6 +101,8 @@ impl AppState {
             prefs: Mutex::new(initial_prefs),
             power_guard: Mutex::new(power_guard),
             click_through_recovery: Mutex::new(ClickThroughRecoveryState::default()),
+            native_drag: Mutex::new(NativeDragController::default()),
+            drag_notify: Arc::new(Notify::new()),
             assets_dir: resolve_desktop_assets_dir(),
             shutdown_tx,
             move_save_gen: AtomicU64::new(0),
@@ -113,6 +118,13 @@ fn unix_now_secs_u64() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_now_millis_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -449,6 +461,12 @@ fn window_set_click_through(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
+    // Lock click-through OFF while left button is held or native drag is armed/active.
+    if enabled
+        && (lock_or_recover(&state.native_drag).is_active() || is_left_mouse_button_down())
+    {
+        return Ok(());
+    }
     if let Some(pet) = app.get_webview_window("pet") {
         apply_pet_click_through(&pet, &state, enabled)?;
     }
@@ -456,12 +474,36 @@ fn window_set_click_through(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn window_start_drag(app: AppHandle) -> Result<(), String> {
-    if let Some(pet) = app.get_webview_window("pet") {
-        pet.start_dragging()
-            .map_err(|_| "failed to start window drag".to_string())?;
+fn window_start_drag(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let Some(pet) = app.get_webview_window("pet") else {
+        return Ok(());
+    };
+    let _ = apply_pet_click_through(&pet, &state, false);
+
+    #[cfg(windows)]
+    {
+        let win_origin = window_hwnd_isize(&pet)
+            .and_then(get_window_rect)
+            .map(|r| (r.left, r.top))
+            .or_else(|| pet.outer_position().ok().map(|p| (p.x, p.y)));
+        let cursor = get_cursor_pos();
+        if let (Some(origin), Some(cursor_pos)) = (win_origin, cursor) {
+            let size = scaled_pet_size_px(&pet);
+            let btn_down = is_left_mouse_button_down();
+            lock_or_recover(&state.native_drag).arm(
+                origin,
+                size,
+                cursor_pos,
+                btn_down,
+                unix_now_millis_u64(),
+            );
+            state.drag_notify.notify_one();
+            return Ok(());
+        }
     }
-    Ok(())
+
+    pet.start_dragging()
+        .map_err(|_| "failed to start window drag".to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -471,6 +513,7 @@ fn window_set_position(
     x: i32,
     y: i32,
 ) -> Result<(), String> {
+    lock_or_recover(&state.native_drag).cancel();
     let areas = enumerate_monitor_work_areas();
     let (clamped_x, clamped_y) = if let Some(pet) = app.get_webview_window("pet") {
         let (pw, ph) = scaled_pet_size_px(&pet);
@@ -1108,31 +1151,92 @@ fn spawn_background_monitors(app: AppHandle, state: Arc<AppState>) {
 
 fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let drag_notify = Arc::clone(&state.drag_notify);
     tauri::async_runtime::spawn(async move {
-        let mut tick: u32 = 0;
-        let mut interval = tokio::time::interval(Duration::from_millis(60));
+        let mut last_recovery_check = Instant::now();
+        let mut last_fullscreen_check = Instant::now();
+        let mut cached_areas = enumerate_monitor_work_areas();
+        let mut was_drag_active = false;
+
         loop {
+            let drag_active = lock_or_recover(&state.native_drag).is_active();
+            let step_ms = if drag_active { 8 } else { 60 };
+
             tokio::select! {
-                _ = interval.tick() => {}
+                _ = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
+                _ = drag_notify.notified() => {}
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
                 }
             }
-            tick = tick.wrapping_add(1);
 
-            // Cursor re-entry recovery for `WS_EX_TRANSPARENT` pet window.
-            if let Some(pet) = app.get_webview_window("pet") {
-                if pet.is_visible().unwrap_or(false) {
+            let drag_now = lock_or_recover(&state.native_drag).is_active();
+            if drag_now && !was_drag_active {
+                // Refresh monitor work areas once at drag start so multi-monitor clamp is up to date.
+                cached_areas = enumerate_monitor_work_areas();
+            }
+            was_drag_active = drag_now;
+
+            if drag_now {
+                if let Some(pet) = app.get_webview_window("pet") {
                     if let (Some(hwnd), Some(cursor)) = (window_hwnd_isize(&pet), get_cursor_pos())
                     {
-                        if let Some(pet_rect) = get_window_rect(hwnd) {
-                            let needs_recover = lock_or_recover(&state.click_through_recovery)
-                                .needs_recovery_for_cursor(cursor, pet_rect);
-                            if needs_recover && apply_pet_click_through(&pet, &state, false).is_ok()
-                            {
-                                lock_or_recover(&state.click_through_recovery).mark_recovered();
+                        let btn_down = is_left_mouse_button_down();
+                        let step = lock_or_recover(&state.native_drag).poll(
+                            cursor,
+                            btn_down,
+                            &cached_areas,
+                            unix_now_millis_u64(),
+                        );
+                        match step {
+                            NativeDragStep::MoveTo(nx, ny) => {
+                                if !move_window_no_activate(hwnd, nx, ny) {
+                                    let _ = pet.set_position(PhysicalPosition::new(nx, ny));
+                                }
+                            }
+                            NativeDragStep::FinishedMoved(fx, fy) => {
+                                was_drag_active = false;
+                                let updated = {
+                                    let mut guard = lock_or_recover(&state.prefs);
+                                    guard.x = fx;
+                                    guard.y = fy;
+                                    guard.clone()
+                                };
+                                // Bump move_save_gen so any earlier WindowEvent::Moved debounce skips duplicate writes.
+                                state.move_save_gen.fetch_add(1, Ordering::SeqCst);
+                                if let Ok(saved) = state.prefs_store.save_atomic(&updated) {
+                                    let _ = app.emit(EVENT_PREFS_CHANGED, &saved);
+                                }
+                            }
+                            NativeDragStep::CancelledUnmoved => {
+                                was_drag_active = false;
+                            }
+                            NativeDragStep::Idle => {}
+                        }
+                    }
+                }
+            } else if last_recovery_check.elapsed() >= Duration::from_millis(55) {
+                last_recovery_check = Instant::now();
+                // Cursor re-entry recovery for `WS_EX_TRANSPARENT` pet window.
+                if let Some(pet) = app.get_webview_window("pet") {
+                    if pet.is_visible().unwrap_or(false) {
+                        if let (Some(hwnd), Some(cursor)) =
+                            (window_hwnd_isize(&pet), get_cursor_pos())
+                        {
+                            if let Some(pet_rect) = get_window_rect(hwnd) {
+                                let force_untransparent = is_left_mouse_button_down()
+                                    && lock_or_recover(&state.click_through_recovery)
+                                        .click_through_enabled;
+                                let needs_recover = force_untransparent
+                                    || lock_or_recover(&state.click_through_recovery)
+                                        .needs_recovery_for_cursor(cursor, pet_rect);
+                                if needs_recover
+                                    && apply_pet_click_through(&pet, &state, false).is_ok()
+                                {
+                                    lock_or_recover(&state.click_through_recovery).mark_recovered();
+                                }
                             }
                         }
                     }
@@ -1140,7 +1244,8 @@ fn spawn_win32_and_power_monitor(app: AppHandle, state: Arc<AppState>) {
             }
 
             // Fullscreen foreground app check every ~960ms.
-            if tick % 16 == 0 {
+            if last_fullscreen_check.elapsed() >= Duration::from_millis(960) {
+                last_fullscreen_check = Instant::now();
                 let mut own_hwnds: Vec<isize> = Vec::with_capacity(3);
                 for label in ["pet", "popover", "panel"] {
                     if let Some(win) = app.get_webview_window(label) {

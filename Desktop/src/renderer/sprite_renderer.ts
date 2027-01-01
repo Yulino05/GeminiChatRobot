@@ -96,6 +96,7 @@ export class SpriteCanvasRenderer implements PetRenderer {
   private pendingDecodeKeys = new Set<string>();
   private videoElements = new Map<string, HTMLVideoElement>();
   private activeVideoKey: string | null = null;
+  private lastDrawRect: { x: number; y: number; w: number; h: number } | null = null;
 
   constructor() {
     this.stateMachine = new PetActionStateMachine(this.manifest, "idle");
@@ -322,8 +323,20 @@ export class SpriteCanvasRenderer implements PetRenderer {
       const pixel = this.hitCtx.getImageData(x, y, 1, 1).data;
       return pixel[3] ?? 0;
     } catch {
-      return 0;
+      // Fallback to character center bounding box so a tainted/lost canvas never locks click-through.
+      return this.isPointInFallbackHitBox(stageX, stageY) ? 255 : 0;
     }
+  }
+
+  private isPointInFallbackHitBox(stageX: number, stageY: number): boolean {
+    if (this.lastDrawRect && this.lastDrawRect.w > 1 && this.lastDrawRect.h > 1) {
+      const nx = (stageX - this.lastDrawRect.x) / this.lastDrawRect.w;
+      const ny = (stageY - this.lastDrawRect.y) / this.lastDrawRect.h;
+      return nx >= 0.24 && nx <= 0.76 && ny >= 0.14 && ny <= 0.96;
+    }
+    const nx = stageX / Math.max(1, this.width);
+    const ny = stageY / Math.max(1, this.height);
+    return nx >= 0.3 && nx <= 0.7 && ny >= 0.22 && ny <= 0.94;
   }
 
   getMetrics(): RenderMetrics {
@@ -462,6 +475,7 @@ export class SpriteCanvasRenderer implements PetRenderer {
       breathState.breathOffsetY;
     const drawX = centerX - finalW * 0.5;
     const drawY = footY - finalH;
+    this.lastDrawRect = { x: drawX, y: drawY, w: finalW, h: finalH };
 
     // 1. Dedicated bottom contact shadow layer (contactCanvas)
     this.drawContactShadow(centerX, this.height - this.paddingBottom + 4, finalW, springState.offsetY);
@@ -683,6 +697,8 @@ export class SpriteCanvasRenderer implements PetRenderer {
     let video = this.videoElements.get(url);
     if (!video) {
       video = document.createElement("video");
+      // Must be set before `src` so cross-subdomain `https://asset.localhost` frames never taint hitCanvas.
+      video.crossOrigin = "anonymous";
       video.src = url;
       video.muted = true;
       video.playsInline = true;

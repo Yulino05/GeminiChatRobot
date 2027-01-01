@@ -51,6 +51,8 @@ export async function mountPetWindow(
   let bubbleTimer: ReturnType<typeof setTimeout> | null = null;
   let nightTimer: ReturnType<typeof setInterval> | null = null;
   let draggingWindow = false;
+  let pointerPressed = false;
+  let activePointerId: number | null = null;
   let disposed = false;
 
   let unsubSync: UnlistenFn | null = null;
@@ -228,33 +230,47 @@ export async function mountPetWindow(
     const rect = root.getBoundingClientRect();
     const x = ev.clientX - rect.left;
     const y = ev.clientY - rect.top;
+    const leftButtonHeld = pointerPressed || (ev.buttons & 1) !== 0;
 
-    if (isPointerOverOverlay(ev.target)) {
+    if (leftButtonHeld || draggingWindow) {
+      // Never toggle click-through while holding left button or dragging.
+      updateClickThrough(false);
+    } else if (isPointerOverOverlay(ev.target)) {
       updateClickThrough(false);
     } else {
       const now = performance.now();
+      let opaqueHit = lastClickThrough === false;
       if (now - lastHitCheckMs >= HIT_TEST_THROTTLE_MS) {
         lastHitCheckMs = now;
         const alpha = renderer.sampleHitAlpha(x, y);
-        updateClickThrough(alpha <= HIT_ALPHA_THRESHOLD);
+        opaqueHit = alpha > HIT_ALPHA_THRESHOLD;
+        updateClickThrough(!opaqueHit);
       }
+      if (opaqueHit) {
+        const hoverDetected = gestureDetector.onHoverMove(
+          { x, y, timeMs: ev.timeStamp },
+          stageBounds,
+        );
+        if (hoverDetected && hoverDetected.kind === "stroke") {
+          handleTouchInteraction(hoverDetected.zone, "stroke");
+        }
+      } else {
+        gestureDetector.cancel();
+      }
+    }
+
+    if (draggingWindow) {
+      renderer.triggerDrag(true, ev.movementX, ev.movementY);
+      return;
     }
 
     const detected = gestureDetector.onPointerMove(
       { x, y, timeMs: ev.timeStamp },
       stageBounds,
     );
-    if (!detected) {
-      return;
-    }
-    if (detected.kind === "drag") {
+    if (detected && detected.kind === "drag") {
       draggingWindow = true;
       renderer.triggerDrag(true, ev.movementX, ev.movementY);
-      void ipc.windowStartDrag().catch(() => {
-        // Ignore outside Tauri host.
-      });
-    } else if (detected.kind === "stroke") {
-      handleTouchInteraction(detected.zone, "stroke");
     }
   };
 
@@ -268,13 +284,36 @@ export async function mountPetWindow(
     if (renderer.sampleHitAlpha(x, y) <= HIT_ALPHA_THRESHOLD) {
       return;
     }
+    pointerPressed = true;
+    activePointerId = ev.pointerId;
+    updateClickThrough(false);
+    try {
+      root.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // Safe no-op in headless/jsdom tests.
+    }
     gestureDetector.onPointerDown({ x, y, timeMs: ev.timeStamp });
+    // Arm Rust 120Hz native Win32 drag immediately so WS_EX_NOACTIVATE dropped DOM pointermoves cannot stall drag.
+    void ipc.windowStartDrag().catch(() => {
+      // Ignore outside Tauri host.
+    });
   };
 
   const onPointerUp = (ev: PointerEvent): void => {
     if (isDisposed()) {
       return;
     }
+    if (activePointerId !== null) {
+      try {
+        if (root.hasPointerCapture?.(activePointerId)) {
+          root.releasePointerCapture?.(activePointerId);
+        }
+      } catch {
+        // Safe no-op outside browser capture.
+      }
+      activePointerId = null;
+    }
+    pointerPressed = false;
     const rect = root.getBoundingClientRect();
     const x = ev.clientX - rect.left;
     const y = ev.clientY - rect.top;
@@ -295,6 +334,19 @@ export async function mountPetWindow(
     if (isDisposed()) {
       return;
     }
+    if (pointerPressed || draggingWindow) {
+      // Native host drag stays active while left button is held even if cursor momentarily leaves bounds.
+      return;
+    }
+    gestureDetector.cancel();
+  };
+
+  const onPointerCancel = (): void => {
+    if (isDisposed()) {
+      return;
+    }
+    activePointerId = null;
+    pointerPressed = false;
     gestureDetector.cancel();
     if (draggingWindow) {
       draggingWindow = false;
@@ -386,6 +438,8 @@ export async function mountPetWindow(
     root.removeEventListener("pointerdown", onPointerDown);
     root.removeEventListener("pointerup", onPointerUp);
     root.removeEventListener("pointerleave", onPointerLeave);
+    root.removeEventListener("pointercancel", onPointerCancel);
+    root.removeEventListener("lostpointercapture", onPointerCancel);
     root.removeEventListener("contextmenu", onContextMenu);
     unsubSync?.();
     unsubSync = null;
@@ -412,6 +466,8 @@ export async function mountPetWindow(
   root.addEventListener("pointerdown", onPointerDown);
   root.addEventListener("pointerup", onPointerUp);
   root.addEventListener("pointerleave", onPointerLeave);
+  root.addEventListener("pointercancel", onPointerCancel);
+  root.addEventListener("lostpointercapture", onPointerCancel);
   root.addEventListener("contextmenu", onContextMenu);
 
   await renderer.init({
@@ -520,10 +576,19 @@ export async function mountPetWindow(
       return;
     }
     const packChanged = nextPrefs.pack_id !== prefs.pack_id;
+    const posChanged = nextPrefs.x !== prefs.x || nextPrefs.y !== prefs.y;
     const dockChanged =
       nextPrefs.docked !== prefs.docked ||
       nextPrefs.dock_side !== prefs.dock_side;
     prefs = nextPrefs;
+    if (posChanged && draggingWindow) {
+      // Safeguard if WS_EX_NOACTIVATE dropped pointerup when native drag committed.
+      pointerPressed = false;
+      activePointerId = null;
+      draggingWindow = false;
+      gestureDetector.cancel();
+      renderer.triggerDrag(false);
+    }
     if (dockChanged) {
       renderer.setEdgeDock(prefs.docked, prefs.dock_side);
     }

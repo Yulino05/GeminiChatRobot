@@ -132,7 +132,7 @@ describe("PetAudioPlayer", () => {
 describe("PetGestureDetector", () => {
   const bounds = { left: 20, top: 60, width: 200, height: 240 };
 
-  it("detects tap, double_tap, drag, and horizontal stroke across zones", () => {
+  it("detects tap, double_tap, 5px immediate drag, and unpressed hover stroke", () => {
     const detector = new PetGestureDetector();
 
     // Tap on head (y=80 -> normY ~ 0.08)
@@ -149,31 +149,34 @@ describe("PetGestureDetector", () => {
       zone: "head",
     });
 
-    // Horizontal back-and-forth rubbing on cheek -> stroke
-    detector.onPointerDown({ x: 110, y: 160, timeMs: 1000 });
-    expect(detector.onPointerMove({ x: 132, y: 160, timeMs: 1020 }, bounds)).toBeNull();
-    expect(detector.onPointerMove({ x: 104, y: 161, timeMs: 1040 }, bounds)).toBeNull();
-    expect(detector.onPointerMove({ x: 130, y: 160, timeMs: 1060 }, bounds)).toEqual({
+    // Unpressed hover rubbing back-and-forth on cheek -> stroke (decoupled from left-drag)
+    expect(detector.onHoverMove({ x: 110, y: 160, timeMs: 1000 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 132, y: 160, timeMs: 1020 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 104, y: 161, timeMs: 1040 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 130, y: 160, timeMs: 1060 }, bounds)).toEqual({
       kind: "stroke",
       zone: "cheek",
     });
-    expect(detector.onPointerUp({ x: 130, y: 160, timeMs: 1080 }, bounds)).toBeNull();
+    // Cooldown prevents immediate spam
+    expect(detector.onHoverMove({ x: 100, y: 160, timeMs: 1100 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 135, y: 160, timeMs: 1120 }, bounds)).toBeNull();
+    expect(detector.onHoverMove({ x: 100, y: 160, timeMs: 1140 }, bounds)).toBeNull();
 
-    // Vertical drag -> drag
+    // Left-button drag >= 5px in vertical direction -> immediate drag
     detector.onPointerDown({ x: 120, y: 220, timeMs: 2000 });
-    expect(detector.onPointerMove({ x: 122, y: 240, timeMs: 2020 }, bounds)).toEqual({
+    expect(detector.onPointerMove({ x: 121, y: 223, timeMs: 2010 }, bounds)).toBeNull();
+    expect(detector.onPointerMove({ x: 120, y: 226, timeMs: 2020 }, bounds)).toEqual({
       kind: "drag",
       zone: "body",
     });
-    expect(detector.onPointerUp({ x: 122, y: 240, timeMs: 2050 }, bounds)).toBeNull();
+    expect(detector.onPointerUp({ x: 120, y: 226, timeMs: 2050 }, bounds)).toBeNull();
 
-    // Purely horizontal monotonic drag (dy = 0) -> drag
+    // Purely horizontal left-button drag >= 5px (dy = 0) -> immediate drag without 28px stall
     detector.onPointerDown({ x: 110, y: 220, timeMs: 3000 });
-    expect(detector.onPointerMove({ x: 128, y: 220, timeMs: 3020 }, bounds)).toBeNull();
-    expect(detector.onPointerMove({ x: 145, y: 220, timeMs: 3040 }, bounds)).toEqual({
+    expect(detector.onPointerMove({ x: 115, y: 220, timeMs: 3020 }, bounds)).toEqual({
       kind: "drag",
       zone: "body",
     });
-    expect(detector.onPointerUp({ x: 145, y: 220, timeMs: 3060 }, bounds)).toBeNull();
+    expect(detector.onPointerUp({ x: 115, y: 220, timeMs: 3040 }, bounds)).toBeNull();
   });
 });

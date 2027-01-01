@@ -10,6 +10,9 @@ pub const PANEL_WINDOW_HEIGHT: i32 = 640;
 const EDGE_UNDOCK_NUDGE: i32 = 24;
 const POPOVER_GAP: i32 = 12;
 const REENTRY_MOVE_THRESHOLD_PX: i32 = 6;
+pub const NATIVE_DRAG_THRESHOLD_PX: i32 = 5;
+const UIPI_ARMED_IDLE_TIMEOUT_MS: u64 = 450;
+const UIPI_DRAGGING_IDLE_TIMEOUT_MS: u64 = 1_200;
 
 /// Inclusive-exclusive 2D integer rectangle in screen coordinates (physical or logical).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +317,182 @@ impl ClickThroughRecoveryState {
     }
 }
 
+/// Action emitted on each 120Hz tick of `NativeDragController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDragStep {
+    /// No active drag or no window movement needed on this tick.
+    Idle,
+    /// Move the pet window to clamped physical coordinates `(x, y)` using `SWP_NOACTIVATE`.
+    MoveTo(i32, i32),
+    /// Drag ended cleanly after moving; persist final `(x, y)` to `prefs.json`.
+    FinishedMoved(i32, i32),
+    /// Armed drag ended before crossing the 5px threshold (e.g. a normal click/tap).
+    CancelledUnmoved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeDragPhase {
+    Inactive,
+    Armed,
+    Dragging,
+}
+
+/// Pure, testable state machine for Win32 120Hz `GetCursorPos` + `GetAsyncKeyState(VK_LBUTTON)`
+/// native window dragging under `WS_EX_NOACTIVATE`.
+///
+/// Handles:
+/// - 5px arm-to-drag upgrade even when WebView2 drops DOM `pointermove` events;
+/// - Multi-monitor `WorkArea` clamping on every tick;
+/// - Normal release on `VK_LBUTTON` up (`saw_button_down == true`);
+/// - UIPI fallback when foreground is an elevated admin window (`GetAsyncKeyState` always 0):
+///   never aborts on frame 1; releases cleanly after cursor idle timeout.
+#[derive(Debug, Clone)]
+pub struct NativeDragController {
+    phase: NativeDragPhase,
+    win_start: (i32, i32),
+    mouse_start: (i32, i32),
+    last_cursor: (i32, i32),
+    last_win_pos: (i32, i32),
+    win_size: (i32, i32),
+    saw_button_down: bool,
+    last_motion_ms: u64,
+}
+
+impl Default for NativeDragController {
+    fn default() -> Self {
+        Self {
+            phase: NativeDragPhase::Inactive,
+            win_start: (0, 0),
+            mouse_start: (0, 0),
+            last_cursor: (0, 0),
+            last_win_pos: (0, 0),
+            win_size: (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT),
+            saw_button_down: false,
+            last_motion_ms: 0,
+        }
+    }
+}
+
+impl NativeDragController {
+    pub fn is_active(&self) -> bool {
+        !matches!(self.phase, NativeDragPhase::Inactive)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        matches!(self.phase, NativeDragPhase::Dragging)
+    }
+
+    /// Arms a potential drag on `pointerdown` without moving the window until cursor moves >= 5px.
+    pub fn arm(
+        &mut self,
+        win_origin: (i32, i32),
+        win_size: (i32, i32),
+        cursor: (i32, i32),
+        left_button_down: bool,
+        now_ms: u64,
+    ) {
+        self.phase = NativeDragPhase::Armed;
+        self.win_start = win_origin;
+        self.mouse_start = cursor;
+        self.last_cursor = cursor;
+        self.last_win_pos = win_origin;
+        self.win_size = (win_size.0.max(1), win_size.1.max(1));
+        self.saw_button_down = left_button_down;
+        self.last_motion_ms = now_ms;
+    }
+
+    pub fn cancel(&mut self) {
+        self.phase = NativeDragPhase::Inactive;
+        self.saw_button_down = false;
+    }
+
+    /// Advances the 120Hz native drag loop by one sample.
+    pub fn poll(
+        &mut self,
+        cursor: (i32, i32),
+        left_button_down: bool,
+        areas: &[WorkArea],
+        now_ms: u64,
+    ) -> NativeDragStep {
+        if !self.is_active() {
+            return NativeDragStep::Idle;
+        }
+
+        if left_button_down {
+            self.saw_button_down = true;
+        }
+
+        if cursor != self.last_cursor {
+            self.last_cursor = cursor;
+            self.last_motion_ms = now_ms;
+        }
+
+        // Normal Win32 release: button was observed down and is now released.
+        if self.saw_button_down && !left_button_down {
+            let was_dragging = matches!(self.phase, NativeDragPhase::Dragging);
+            let final_pos = self.last_win_pos;
+            self.cancel();
+            return if was_dragging {
+                NativeDragStep::FinishedMoved(final_pos.0, final_pos.1)
+            } else {
+                NativeDragStep::CancelledUnmoved
+            };
+        }
+
+        // UIPI elevated-window fallback: GetAsyncKeyState stays 0, so release on idle timeout.
+        if !self.saw_button_down && !left_button_down {
+            let idle_ms = now_ms.saturating_sub(self.last_motion_ms);
+            let timeout = if matches!(self.phase, NativeDragPhase::Dragging) {
+                UIPI_DRAGGING_IDLE_TIMEOUT_MS
+            } else {
+                UIPI_ARMED_IDLE_TIMEOUT_MS
+            };
+            if idle_ms >= timeout {
+                let was_dragging = matches!(self.phase, NativeDragPhase::Dragging);
+                let final_pos = self.last_win_pos;
+                self.cancel();
+                return if was_dragging {
+                    NativeDragStep::FinishedMoved(final_pos.0, final_pos.1)
+                } else {
+                    NativeDragStep::CancelledUnmoved
+                };
+            }
+        }
+
+        let dx = i64::from(cursor.0) - i64::from(self.mouse_start.0);
+        let dy = i64::from(cursor.1) - i64::from(self.mouse_start.1);
+
+        if matches!(self.phase, NativeDragPhase::Armed) {
+            let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            let threshold_sq = i64::from(NATIVE_DRAG_THRESHOLD_PX)
+                .saturating_mul(i64::from(NATIVE_DRAG_THRESHOLD_PX));
+            if dist_sq < threshold_sq {
+                return NativeDragStep::Idle;
+            }
+            self.phase = NativeDragPhase::Dragging;
+        }
+
+        let raw_x = (i64::from(self.win_start.0) + dx)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let raw_y = (i64::from(self.win_start.1) + dy)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let (clamped_x, clamped_y) = clamp_window_across_monitors(
+            raw_x,
+            raw_y,
+            self.win_size.0,
+            self.win_size.1,
+            areas,
+        );
+
+        if (clamped_x, clamped_y) != self.last_win_pos {
+            self.last_win_pos = (clamped_x, clamped_y);
+            NativeDragStep::MoveTo(clamped_x, clamped_y)
+        } else {
+            NativeDragStep::Idle
+        }
+    }
+}
+
 /// Pure transactional helper that updates extended window style and rolls back to `current`
 /// if `notify_frame_changed` (`SetWindowPos`) fails, keeping OS and WebView state consistent.
 pub fn apply_exstyle_with_rollback<FSet, FPos>(
@@ -499,6 +678,47 @@ pub fn get_window_rect(hwnd_raw: isize) -> Option<RectI32> {
 #[cfg(not(windows))]
 pub fn get_window_rect(_hwnd_raw: isize) -> Option<RectI32> {
     None
+}
+
+/// Checks whether the primary left mouse button is currently held down via Win32 `GetAsyncKeyState`.
+#[cfg(windows)]
+pub fn is_left_mouse_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { ((GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16) & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_left_mouse_button_down() -> bool {
+    false
+}
+
+/// Moves a Win32 window directly to physical `(x, y)` without activating or changing Z-order/size.
+#[cfg(windows)]
+pub fn move_window_no_activate(hwnd_raw: isize, x: i32, y: i32) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd_raw as HWND,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn move_window_no_activate(_hwnd_raw: isize, _x: i32, _y: i32) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -732,5 +952,70 @@ mod tests {
             *log.borrow(),
             vec!["set:0x800a0", "pos:fail", "set:0x80080", "pos:rollback"]
         );
+    }
+
+    #[test]
+    fn native_drag_upgrades_at_5px_clamps_work_area_and_finishes_on_button_up() {
+        let work = [RectI32::new(0, 0, 1920, 1040)];
+        let mut ctrl = NativeDragController::default();
+
+        ctrl.arm((500, 300), (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT), (600, 400), true, 100);
+        assert!(ctrl.is_active());
+        assert!(!ctrl.is_dragging());
+
+        // Small jitter (< 5px) stays armed and does not move window
+        assert_eq!(ctrl.poll((603, 402), true, &work, 108), NativeDragStep::Idle);
+        assert!(!ctrl.is_dragging());
+
+        // Crossing 5px immediately upgrades to dragging and moves window
+        assert_eq!(
+            ctrl.poll((606, 400), true, &work, 116),
+            NativeDragStep::MoveTo(506, 300)
+        );
+        assert!(ctrl.is_dragging());
+
+        // Overshooting taskbar/right edge is clamped strictly inside WorkArea
+        assert_eq!(
+            ctrl.poll((2600, 1400), true, &work, 124),
+            NativeDragStep::MoveTo(1920 - PET_WINDOW_WIDTH, 1040 - PET_WINDOW_HEIGHT)
+        );
+
+        // Releasing left button emits FinishedMoved with final clamped coordinates
+        assert_eq!(
+            ctrl.poll((2600, 1400), false, &work, 132),
+            NativeDragStep::FinishedMoved(1920 - PET_WINDOW_WIDTH, 1040 - PET_WINDOW_HEIGHT)
+        );
+        assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn native_drag_click_without_move_cancels_cleanly_and_uipi_fallback_does_not_abort_immediately() {
+        let work = [RectI32::new(0, 0, 1920, 1040)];
+        let mut ctrl = NativeDragController::default();
+
+        // Normal click (< 5px) cancels unmoved on button up
+        ctrl.arm((400, 200), (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT), (450, 250), true, 100);
+        assert_eq!(
+            ctrl.poll((451, 251), false, &work, 150),
+            NativeDragStep::CancelledUnmoved
+        );
+        assert!(!ctrl.is_active());
+
+        // UIPI scenario: GetAsyncKeyState returns false from frame 0
+        ctrl.arm((400, 200), (PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT), (450, 250), false, 1000);
+        assert_eq!(ctrl.poll((452, 250), false, &work, 1016), NativeDragStep::Idle);
+        assert!(ctrl.is_active(), "must not abort on first tick under UIPI");
+
+        // Moving >= 5px still drags smoothly under UIPI
+        assert_eq!(
+            ctrl.poll((480, 270), false, &work, 1032),
+            NativeDragStep::MoveTo(430, 220)
+        );
+        // Idle timeout cleanly finalizes the UIPI drag
+        assert_eq!(
+            ctrl.poll((480, 270), false, &work, 2300),
+            NativeDragStep::FinishedMoved(430, 220)
+        );
+        assert!(!ctrl.is_active());
     }
 }
