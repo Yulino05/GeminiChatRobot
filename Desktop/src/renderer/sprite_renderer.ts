@@ -892,7 +892,7 @@ export class SpriteCanvasRenderer implements PetRenderer {
     const pivotNormY = 0.9 - 0.66 * this.dragLiftBlend;
     const pivotX = centerX;
     const pivotY = drawY + finalH * pivotNormY;
-    const sleepTiltDeg = isSleeping ? Math.sin(breathState.breathWave * 1.4) * 2.1 : 0;
+    const sleepTiltDeg = isSleeping ? Math.sin(breathState.breathWave * 1.4) * 1.47 : 0;
     const dockPeekTiltDeg =
       this.docked && !this.dragging && !useSidePeekSheet
         ? (this.dockSide === "right" ? -1 : 1) * (3.5 + 3.0 * this.dockPeekBlend)

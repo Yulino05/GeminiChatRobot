@@ -213,13 +213,13 @@ export class BreathingBlinkController {
     const isSleeping = Boolean(options.isSleeping);
     const isLow = options.energyBand === "low";
     const speed = isSleeping ? 1.3 : isLow ? 1.55 : 1.95;
-    const amp = isSleeping ? 0.018 : isLow ? 0.014 : 0.015;
+    const amp = isSleeping ? 0.0126 : isLow ? 0.0098 : 0.0105;
 
     this.elapsed += dt * speed;
     const wave = Math.sin(this.elapsed);
     const breathScaleY = 1 + wave * amp;
-    const breathOffsetY = -wave * (isSleeping ? 1.9 : 1.4);
-    const breathOffsetX = Math.sin(this.elapsed * 0.5) * (isSleeping ? 0.5 : 0.85);
+    const breathOffsetY = -wave * (isSleeping ? 1.33 : 0.98);
+    const breathOffsetX = Math.sin(this.elapsed * 0.5) * (isSleeping ? 0.35 : 0.595);
 
     if (isSleeping) {
       return {
