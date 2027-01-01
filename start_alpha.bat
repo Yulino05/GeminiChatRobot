@@ -61,8 +61,8 @@ goto finish
 :desktop_not_built
 echo [3/3] 未找到已构建的 MUAI Desktop 桌宠（release/debug 均不存在），已跳过自动拉起。
 echo       MUAI 后台核心与 Supervisor 已在正常运行；如需启动或构建桌宠，请执行：
-echo         开发启动：cd Desktop ^&^& npm.cmd run tauri dev
-echo         正式构建：cd Desktop ^&^& npm.cmd run tauri build
+echo         开发启动：npm.cmd --prefix Desktop run build ^&^& cargo run --manifest-path Desktop\src-tauri\Cargo.toml
+echo         正式构建：npm.cmd --prefix Desktop run build ^&^& cargo build --manifest-path Desktop\src-tauri\Cargo.toml --release
 
 :finish
 echo.

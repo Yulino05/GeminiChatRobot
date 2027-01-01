@@ -1,6 +1,6 @@
 # MUAI 初次部署指南（First-Time Deployment）
 
-> 面向首次克隆本仓库的用户，按以下 6 步即可从零完成配置、封存实例并稳定启动（当前基线：**v0.7.1 · schema v9**）。
+> 面向首次克隆本仓库的用户，按以下 6 步即可从零完成配置、封存实例并稳定启动（当前基线：**v0.8.0 · schema v10**）。
 
 ---
 
@@ -56,18 +56,36 @@ python tools/reseal_persona.py
 ```
 
 - 该脚本会生成只读快照 `instances/mumu_main/id_snapshot.md` 及 SHA-256 指纹；
-- **不需要手动建数据库**：首次启动程序时会自动创建 `instances/mumu_main/memory.db`（schema v9），详细表结构见 [../DATABASE_SCHEMA.md](../DATABASE_SCHEMA.md)；
+- **不需要手动建数据库**：首次启动程序时会自动创建 `instances/mumu_main/memory.db`（schema v10），详细表结构见 [../DATABASE_SCHEMA.md](../DATABASE_SCHEMA.md)；
 - **启动前只读自检（推荐）**：执行 `python tools/doctor.py`（或 `--json`）可在**零写入、纯离线、完全脱敏**前提下快速检查配置、路径权限、SQLite 状态、磁盘与可选依赖；如需联网核验 NapCat 回执或 B 站只读凭证状态，再显式附加 `--live`。
 
 ---
 
 ## 4. 启动与停止
 
-### 方式 A：无黑框后台常驻 + 本机控制面板（推荐）
+### 方式 A：无黑框后台常驻 + `Desktop/` 陪伴桌宠与控制中心（推荐）
+- **开启桌面桥接（可选）**：如希望使用独立 `Desktop/` Tauri v2 桌宠与主人控制中心，请在 `ChatRobot/.env` 中设置（默认 `false` 保持无桌面部署兼容，保存后需重启核心生效）：
+  ```env
+  ENABLE_DESKTOP_BRIDGE=true
+  ```
 - **启动**：双击仓库根目录 `start_alpha.bat`
-  - 自动静默拉起 NapCat、无黑框后台守护进程（Supervisor + MUAI）并打开「星光陪伴」本机控制面板（`http://127.0.0.1:8765`）；
-  - 关闭浏览器页面**不会**停止后台机器人。
-- **彻底停止**：双击仓库根目录 `stop_alpha.bat`，按序安全关闭控制面板 → MUAI/Supervisor → NapCat。
+  - 自动静默拉起 NapCat、无黑框后台守护进程（Supervisor + MUAI）；如本机已构建 `Desktop/` 可执行文件则同时后台拉起桌宠，否则仅保持后台常驻并打印 `Desktop/` 启动指引；
+  - **关闭桌宠窗口不会停止后台 MUAI 核心与 Supervisor**。
+- **彻底停止**：双击仓库根目录 `stop_alpha.bat`，按序安全关闭 `Desktop 桌宠 → MUAI+Supervisor → NapCat`。
+- **独立运行 / 构建 `Desktop/`（Windows 10/11）**：
+  ```bash
+  # 1. 在仓库根目录安装前端依赖并执行离线自检
+  npm.cmd --prefix Desktop install
+  npm.cmd --prefix Desktop run check
+
+  # 2. （可选）离线导入本机外置 MIT 动作素材包（原片不入 Git；未导入时默认使用内置 fallback_static 占位图）
+  python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode webm --tier full
+
+  # 3. 调试运行或正式构建桌宠（需已安装 Rust/Cargo 与 MSVC Build Tools；上一步 run check 已生成 Desktop/dist）
+  cargo run --manifest-path Desktop/src-tauri/Cargo.toml
+  # 正式构建（产物位于 Desktop/src-tauri/target/release/muai-desktop.exe，构建后 start_alpha.bat 自动拉起）：
+  cargo build --manifest-path Desktop/src-tauri/Cargo.toml --release
+  ```
 - **常用命令行管理**（在 `ChatRobot/` 下）：
   ```bash
   python tools/muai_ctl.py status

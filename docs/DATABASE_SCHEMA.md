@@ -1,6 +1,6 @@
 # MUAI 数据库结构与自动构建说明
 
-> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库 `memory.db` 最新架构版本为 **`schema_version = 10`**，v0.7.5 仅向 `global_state` 幂等新增窄字段 `affect_flavors_json`），无需手动导入 `.sql` 文件。
+> **免手动建表**：本项目所有 SQLite 数据库均由代码在首次启动时**自动建表并执行幂等迁移**（当前主库 `memory.db` 最新架构版本为 **`schema_version = 10`**；`v0.7.5` 仅向 `global_state` 幂等新增窄字段 `affect_flavors_json`，**`v0.8.0` 维持 `schema_version = 10` 零迁移**），无需手动导入 `.sql` 文件。
 >
 > 本文档整理了仓库中全部持久化存储的真实表结构，便于开源部署、备份迁移与二次开发查阅。
 
@@ -25,10 +25,10 @@ python tools/reseal_persona.py
 
 主库中所有会话与用户主键均采用跨平台命名空间字符串（由 `core/identifiers.py` 规范化）：
 - **群聊 / 频道**：`{platform}:group:{raw_id}`（例如 `qq:group:100001`）
-- **私聊**：`{platform}:dm:{raw_id}`（例如 `qq:dm:10001`）
+- **私聊**：`{platform}:dm:{raw_id}`（例如 `qq:dm:10001`；启用 `ENABLE_DESKTOP_BRIDGE=true` 时桌面主人私聊固定为 `desktop:dm:owner`）
 - **内容消费**：`{platform}:feed:{name}`（`name` 限 `[A-Za-z0-9_-]{1,64}`，例如 `bilibili:feed:auto_browse`）
 - **公域线程**：`{platform}:thread:{opaque_key}`（`opaque_key` 限 `[A-Za-z0-9_-]{1,64}`，由适配器分配，不得为平台原生 ID 且不含冒号；`bilibili:group:<oid>` 为待迁移的历史格式，v0.6.2 起不再写入）
-- **用户**：`{platform}:user:{raw_id}`（例如 `qq:user:10001`、`bilibili:user:100000001`）
+- **用户**：`{platform}:user:{raw_id}`（例如 `qq:user:10001`、`bilibili:user:100000001`；桌面端保留 `desktop:user:owner` / `desktop:user:self`）
 
 ---
 
@@ -240,8 +240,15 @@ CREATE TABLE IF NOT EXISTS kb_index_meta (
 
 以下文件/目录均位于运行期目录并已加入 `.gitignore`（不随 Git 提交个人数据或大模型权重）：
 - `bot.lock`：OS 级单实例进程锁，防止误双开重复回复。
+- `desktop_bridge.json`（**v0.8.0 新增**）：`ENABLE_DESKTOP_BRIDGE=true` 时由 `DesktopBridgeServer` 启动原子写入、关闭时校验 `boot_id` 清理的本机回环发现文件（含 `protocol_version`、`boot_id`、`pid`、`host=127.0.0.1`、随机/指定 `port` 与随机 32 字节 Bearer Token），仅由独立 `Desktop/` Rust 壳（`bridge_proxy.rs`）读取并统一以 `Authorization: Bearer <token>` 请求头鉴权，前端 WebView 永不接触 Token 或文件路径。
+- `supervisor_ipc.json`：`tools/muai_supervisor.py` 启动时原子写入的本机回环 JSON-RPC 发现文件（含 `host`、`port`、`token`、`pid`），供 `muai_ctl.py`、`muai_mcp_bridge.py` 与 `Desktop/` 控制中心经 Rust 壳代理复用（启停核心、脱敏日志与 15 项白名单 `.env` 编辑）。
 - `bili_credentials.json`：B 站独立小号登录凭证（JSON，由 `tools/bili_login.py` 原子写入或手动配置）。
 - `bili_processed.json`：外设跨重启已处理事件防重表（JSON，由 `adapters/common/dedup.py` 维护，默认保留最近 10,000 条）。
 - `models/<plugin_id>/`（**v0.7.4 可选本地轻量感知通用模型槽位目录**，默认由 `LOCAL_MODELS_DIR=runtime/models` 指向）：包含 `embedding/`（当前使用 `bge-base-zh-v1.5-int8` 768 维）与 `ocr/`（当前使用 `rapidocr-ppocrv6-small-onnx`）两个模型无关槽位及各自 `meta.json`（`schema_version = 1`）安全清单；运行时绝不自动联网下载，须通过 `manifest.py` 资源上限、防路径穿越及逐文件 SHA-256 校验（可用 `python tools/dev_cli.py verify-models` 离线核验）。
 - `cache/sticker_ocr_index.json`（**v0.7.4 表情包 OCR 配文侧车缓存**）：由 `StickerOcrCache` 按表情包相对 POSIX 路径 + 文件 SHA-256 增量维护（含 `schema_version`、`ocr_model_version` 与 `items`），通过进程内 `threading.Lock` 串行协调与 `tempfile + fsync + os.replace` 原子写盘；绝不修改 `stickers/` 原始图片、绝不写入私域对话文本或向量，损坏时安全忽略并重建为空表。
 - `telemetry/`（默认关闭不创建）：启用 `ENABLE_INTERACTION_TELEMETRY=true` 后按 UTC 日期分片保存脱敏标量遥测 `telemetry_YYYY-MM-DD.jsonl` 与本地随机盐 `.salt`（按 `TELEMETRY_TTL_DAYS` 自动清理）。
+
+### 独立 `Desktop/` 本地偏好与零直连 SQLite 边界（v0.8.0）
+
+- **OS 本地偏好文件 `prefs.json`**：独立 `Desktop/` 桌宠自身的窗口坐标、缩放、贴边方向、一键隐身热键、静音、全屏自动暂停、深浅主题与素材包 ID，仅由 Rust 壳（`Desktop/src-tauri/src/prefs.rs`）原子持久化于操作系统本地应用配置目录的 `prefs.json`，**绝不写入 `ChatRobot/.env` 或业务数据库**。
+- **物理禁止直连业务 SQLite**：`Desktop/` 全部代码（前端 TypeScript、Tauri Rust 宿主及离线脚本）**绝不直接打开 `memory.db` 或 `knowledge.db`**，亦不直接读写 `ChatRobot/.env`；所有业务状态、活体记忆审批与配置编辑均经本机 `127.0.0.1` Bearer Token 回环桥接完成（已由 `ChatRobot/tests/modules/test_architecture_contracts.py` 自动化守卫锁死）。

@@ -1,6 +1,6 @@
 # MUAI · 暮暮（机器人本体）
 
-> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.7.5 · schema v10**）
+> **MUAI（Multi-platform Unified Agent Interface）** — 单一生命体跨平台陪伴机器人本体（当前架构基线：**v0.8.0 · schema v10**）
 
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B(%3F%3A%5C.%5B0-9%5D%2B)%3F)&replace=%241&label=version&color=blue)](../docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./pyproject.toml)
@@ -34,7 +34,7 @@
 - **独立本地 Token 预算门禁（`core/token_budget.py`）与单 claim 语义**：始终启用且与 `TokenLedger` 解耦，按本机本地日历日统计 `input_tokens + output_tokens`（不重复计入 `cached_tokens`），支持 4 项热重载键（`TOKEN_BUDGET_DAILY_LIMIT=100000`、`TOKEN_BUDGET_OWNER_RESERVE=20000`、`TOKEN_BUDGET_INPUT_RESERVE=2048`、`TOKEN_BUDGET_MAX_CALL_RESERVATION=8192`）；一次逻辑请求仅预占单个 claim（主败备成记双尝试 `TokenLedger` 但仅按最终成功用量结算一次预算、主备全败释放同一 claim）；超限时按 `background → group → owner_dm` 顺序确定性降级，缺失仓储或 `daily_limit < owner_reserve` 统一 fail-closed 拒发。
 - **可观测性与脱敏遥测**：三分流日志（`bot.log` / `error.log` / `http.log`）、`LLMErrorReporter` 按 `(provider, capability, operation, category)` 去重冷却脱敏告警（主败备成自动抑制告警，仅全败发送合并脱敏告警）、默认关闭的 `TokenLedger`（逐条记录真实 `provider` 与解析模型名）与 `TelemetryWriter` 交互遥测（已彻底清理废弃 D2 热评被动采集，同时保留视频阅读所需的 `BilibiliClient.get_hot_comments()`）。
 - **B 站视频阅读与评论区外设**：两段式视频理解（先客观汇总写入 `media_cache`，再交 `BotBrain` 主观评价，支持可选 Tier 2 `ffmpeg` 关键帧拼图与跨重启连续的低频只读自主刷 B 站）；评论区外设采用 `bilibili:thread:{opaque_key}` 隔离、唯一核心 `reduce_risk_state` + `scope_runtime_state` 风控（412 熔断跨重启拦截）、统一 HTTP/API/凭证 429 限流分类与按类别冷却脱敏告警（不误报 Cookie 失效、不改写凭证、不误触发 412 熔断）、0 Token 引战下限、实弹强制人工审批队列与缺失仓库 fail-closed。
-- **只读全仓自检与 Local Alpha 常驻运维（`tools/doctor.py`、`tools/muai_*` & `tools/alpha_panel/`）**：`tools/doctor.py` 提供默认 100% 离线只读零写入自检（SQLite URI `mode=ro`、JSON schema v1、严格脱敏、`--live` 显式网络只读）；独立进程 `muai_supervisor.py` 提供防双开、10 秒优雅退出、崩溃退避与 `FAILED` 人工恢复门禁，配合无黑框启动器 `muai_launcher.py`、Windows 计划任务托管、统一 IPC/CLI/MCP 薄客户端及纯离线本机控制面板 `alpha_panel`（仅绑 `127.0.0.1` + CSRF 校验，严禁直连业务 SQLite）。
+- **只读全仓自检、Local Alpha 常驻运维与独立 `Desktop/` 桥接（`tools/doctor.py`、`tools/muai_*` & `src/adapters/desktop/`）**：`tools/doctor.py` 提供默认 100% 离线只读零写入自检（SQLite URI `mode=ro`、JSON schema v1、严格脱敏、`--live` 显式网络只读）；独立进程 `muai_supervisor.py` 提供防双开、10 秒优雅退出、崩溃退避与 `FAILED` 人工恢复门禁，配合无黑框启动器 `muai_launcher.py`、Windows 计划任务托管与统一 IPC/CLI/MCP 薄客户端；原旧 Web 面板已于 `v0.8.0` 正式退役，由仓库根目录独立 `Desktop/` Tauri v2 陪伴桌宠与 4 视图主人控制中心替代（Python 侧通过 `src/adapters/desktop/` 极薄 `127.0.0.1` Bearer 头鉴权桥接，默认 `ENABLE_DESKTOP_BRIDGE=false`；`Desktop/` 严禁直连业务 SQLite 或 `.env`，关闭桌宠不影响后台核心）。
 
 ---
 
@@ -54,13 +54,13 @@ ChatRobot/
 ├── knowledge/                  # 外部领域攻略文档（.md/.txt/.pdf）
 ├── runtime/                    # 运行锁、凭证、共享向量库、遥测/数据集（默认关闭）
 ├── logs/                       # 三分流按天轮转日志（bot.log / error.log / http.log / llm_errors.log）
-├── tools/                      # 常驻运维（muai_supervisor / alpha_panel / muai_ctl / muai_mcp_bridge）、doctor 自检与开发工具
-├── tests/                      # 模块化离线测试套件（866 项，100% 离线，支持 unittest / pytest；全仓 mypy src 141 源文件 0 错误）
+├── tools/                      # 常驻运维（muai_supervisor / muai_launcher / muai_ctl / muai_mcp_bridge / muai_alpha_drill）、doctor 自检与开发工具
+├── tests/                      # 模块化离线测试套件（894 项，100% 离线，支持 unittest / pytest；全仓 mypy src 146 源文件 0 错误）
 └── src/                        # 四层单向解耦源码
     ├── main.py                 # 入口：三分流日志 + 单实例锁 + --control-stdio + 组合根装配启动
-    ├── core/                   # 【大脑】brain / wiring / protocol(AdapterHostPort + 三态发送) / cognition(四段认知插槽 + 自适应思考) / execution_guard(8步工具能力门禁) / network_guard(SSRF IP钉死 + 防注入包装) / auto_web_search(0-Token自动联网) / eval_metrics(4项离线回归指标) / lifecycle_wake / perception(可选本地 ONNX 两件套) / runtime_context / token_budget / doctor / path_policy / reply_pipeline / persona(含8维情绪 affect_flavors) / memory(v10) / simulation / llm_providers / commands(含主人私聊 /看板) / knowledge
+    ├── core/                   # 【大脑】brain / wiring / protocol(AdapterHostPort + DesktopBridgePorts + 三态发送) / cognition(四段认知插槽 + 自适应思考) / execution_guard(8步工具能力门禁) / network_guard(SSRF IP钉死 + 防注入包装) / auto_web_search(0-Token自动联网) / eval_metrics(4项离线回归指标) / lifecycle_wake / perception(可选本地 ONNX 两件套) / runtime_context / token_budget / doctor / path_policy / reply_pipeline / persona(含8维情绪 affect_flavors) / memory(v10) / simulation / llm_providers / commands(含主人私聊 /看板) / knowledge
     ├── integrations/           # 【协议层】common 凭证、只读执行器与 url_safety 短链防 SSRF / onebot_v11 / napcat / bilibili（零 core/adapters 依赖）
-    ├── adapters/               # 【外设层】common 通用护栏 / qq / bilibili（零 core.brain 导入）
+    ├── adapters/               # 【外设层】common 通用护栏 / qq / bilibili / desktop（127.0.0.1 Bearer 桥接；零 core.brain 导入）
     ├── skills/                 # 【技能层】star_citizen_guide / video_watcher
     └── actions/                # 【动作层】feed_bot / keyword_sticker / memory_recall / repeat_plus_one / bili_search（零厂商 SDK 导入）
 ```
@@ -94,7 +94,7 @@ pip install -e ".[local-perception]"
 >   - OCR 插件 ②（4 项）：`ENABLE_LOCAL_OCR`（默认 `true`）、`LOCAL_OCR_MIN_CONFIDENCE`（默认 `0.78`）、`LOCAL_OCR_MIN_CHARS`（默认 `12`）、`LOCAL_OCR_SKIP_CLOUD_VISION`（默认 `true`）
 
 ### 2. 配置 `.env` 与封存实例
-复制 `.env.example` 为 `.env` 并填写核心配置（除第 1 节连接与代理外，其余参数保存即热重载；v0.7.4.1 另提供 3 项桌面韧性调优键；**v0.7.5 新增 11 项全热重载治理与情绪键**：`ENABLE_AFFECT_FLAVORS=true`、`AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS=1200`、`AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD=0.60`、`ENABLE_ADAPTIVE_THINKING=true`、`ENABLE_AUTO_WEB_SEARCH=false`、`AUTO_WEB_SEARCH_COOLDOWN_SECONDS=180`、`AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION=8`、`AUTO_WEB_SEARCH_TIMEOUT_SECONDS=8.0`、`MEDIA_FETCH_MAX_REDIRECTS=3`、`TOOL_EXECUTION_MAX_CALLS_PER_TURN=2`、`TOOL_EXECUTION_COOLDOWN_SECONDS=3.0`，详见 `.env.example`）：
+复制 `.env.example` 为 `.env` 并填写核心配置（除第 1 节连接、代理与桌面桥接监听配置外，其余参数保存即热重载；**v0.8.0 新增 5 项桌面桥接配置键**：`ENABLE_DESKTOP_BRIDGE=false`、`DESKTOP_BRIDGE_HOST=127.0.0.1`、`DESKTOP_BRIDGE_PORT=0`（三项重启生效，非回环地址 fail-fast 拒启）及 `DESKTOP_TOUCH_COOLDOWN_SECONDS=20`、`DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS=1.0`（热重载），详见 `.env.example`）：
 ```env
 NAPCAT_WS_URL=ws://127.0.0.1:3001
 GEMINI_API_KEY=你的_Gemini_API_Key
@@ -111,13 +111,25 @@ python tools/reseal_persona.py --dry-run
 python tools/reseal_persona.py
 ```
 
-### 3. 启动与运维
-- **无黑框后台常驻（推荐）**：使用仓库根目录 `start_alpha.bat` / `stop_alpha.bat`，或通过 CLI 管理：
+### 3. 启动、运维与独立 `Desktop/` 桌宠陪伴端
+- **无黑框后台常驻（推荐）**：使用仓库根目录 `start_alpha.bat` / `stop_alpha.bat` 一键按序拉起或安全停机（NapCat + Supervisor/MUAI + 已构建的 `Desktop/` 桌宠），或通过 CLI 管理：
   ```bash
   python tools/muai_ctl.py status
   python tools/muai_ctl.py restart
-  python -m tools.alpha_panel
   ```
+- **独立 `Desktop/` 陪伴桌宠与主人控制中心（Windows 10/11，可选）**：
+  1. 在 `ChatRobot/.env` 中开启 `ENABLE_DESKTOP_BRIDGE=true`（默认 `false`）并重启核心；
+  2. （可选）在仓库根目录离线导入外置 MIT 动作素材包（原片不入 Git；未导入时默认使用内置 `fallback_static` 中性占位图）：
+     ```bash
+     python Desktop/scripts/import_asset_pack.py --source <pack_dir> --pack-id catgirl_default --mode webm --tier full
+     ```
+  3. 在仓库根目录安装前端依赖、执行离线自检并启动或构建桌宠（关闭桌宠**不会**停止后台 MUAI 核心与 Supervisor）：
+     ```bash
+     npm.cmd --prefix Desktop install
+     npm.cmd --prefix Desktop run check
+     cargo run --manifest-path Desktop/src-tauri/Cargo.toml                 # 调试运行
+     cargo build --manifest-path Desktop/src-tauri/Cargo.toml --release     # 正式构建 muai-desktop.exe
+     ```
 - **经典终端启动**：双击 `start.bat` 或执行 `python src/main.py`，按 `Ctrl+C` 安全停机。
 - **B 站小号登录（可选）**：运行 `python tools/bili_login.py` 扫码写入 `runtime/bili_credentials.json`。
 
@@ -166,10 +178,14 @@ python tools/reseal_persona.py
 在 `ChatRobot/` 目录下运行（全部 100% 离线，不访问真实网络/LLM/生产库）：
 
 ```bash
-# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 866 项单测）
+# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 894 项单测）
 python tools/verify_offline.py
 # 版本封板或推送前对齐远端 CI 检查范围：
 python tools/verify_offline.py --base origin/main
+# （在仓库根目录）独立 Desktop/ 前端与 Rust 离线自检：
+# npm.cmd --prefix Desktop run check
+# cargo check --manifest-path Desktop/src-tauri/Cargo.toml --offline
+# cargo test --manifest-path Desktop/src-tauri/Cargo.toml --offline
 
 # 2. 全量或定向单元测试
 python -m unittest discover -s tests -v

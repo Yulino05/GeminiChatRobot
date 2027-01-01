@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.7.5 基线）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.8.0 基线）
 
-> **统计基线**：`v0.7.5` 正式发布基线（8 维拟真人类情绪味道层、工具能力门禁与双层防 DNS Rebinding SSRF 防护、自适应思考、0-Token 自动联网搜索与主人私聊 `/看板`；主库 schema 升级至 **`v10`**，仅向 `global_state` 幂等增列窄字段 `affect_flavors_json`；**866 项**离线单测全通过，全仓 `mypy src` **141 源文件 0 错误**）
+> **统计基线**：`v0.8.0`（`v0.8` 纪元 · Echo 首版待签收基线：仓库根目录独立 `Desktop/` Tauri v2 Windows 陪伴桌宠与 4 视图主人可视化控制中心、`src/adapters/desktop/` `127.0.0.1` Bearer 头鉴权桥接、外置 MIT 素材离线导入工具，以及旧 `tools/alpha_panel/` 正式退役；主库 schema 维持 **`v10`** 零迁移；**894 项** Python 离线单测 + **46 项** Desktop 前端 Vitest 单测 + **27 项** Desktop Rust 单测全通过，全仓 `mypy src` **146 源文件 0 错误**）
 >
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
@@ -15,9 +15,9 @@ flowchart TB
   subgraph EXT["外部 / 独立外围进程（127.0.0.1 回环隔离）"]
     NAPCAT["NapCatQQ\n(OneBot v11 WS :3001)"]
     SUP["muai_supervisor.py\n(守护进程 + IPC Server)"]
-    PANEL["alpha_panel\n(本机控制面板 Web)"]
+    DESKTOP["Desktop/ Tauri v2 桌宠 & 控制中心\n(独立 Windows 进程 · bridge_proxy.rs\nBearer 头鉴权 · 零直连 SQLite/.env)"]
     CLI["muai_ctl.py / muai_mcp_bridge.py\n(CLI / MCP 薄客户端)"]
-    PANEL -->|"HTTP JSON-RPC"| SUP
+    DESKTOP -->|"HTTP JSON-RPC (Bearer)"| SUP
     CLI -->|"HTTP JSON-RPC"| SUP
   end
 
@@ -25,6 +25,7 @@ flowchart TB
     subgraph LOOP["主线程 MainThread（asyncio 单事件循环）"]
       QQ["QQAdapter + OneBotClient\n(WS 读循环 + 事件派发，仅依赖 AdapterHostPort)"]
       BILI["BilibiliAdapter\n(只读/评论轮询，仅依赖 AdapterHostPort)"]
+      DBRIDGE["DesktopAdapter + DesktopBridgeServer\n(127.0.0.1 HTTP+WS · 仅依赖 DesktopBridgePorts)"]
       BRAIN["BotBrain + RuntimeContext + core/wiring.py\n(入站编排 / 会话锁 / 组合根装配)"]
       PIPE["TriggerPolicy + ReplyPipeline\n(四段认知管线: PerceptionFrame -> CognitionSnapshot\n+ AutoWebSearch -> 纯函数 ExpressionPlanner\n(8维情绪/自适应思考) -> Gate 2 + ExecutionGuard + PublishGate)"]
       SCHED["LearningScheduler + WakeProbe (45s)\n(SleepEpisode 统一离线追赶 / 2 态 Readiness Gate /\n主动分享 / 反思 / 巩固 / 浏览 / 感知维护)"]
@@ -41,8 +42,10 @@ flowchart TB
   SUP -->|"stdin JSON shutdown"| STDIO
   STDIO -.->|"call_soon_threadsafe"| LOOP
   NAPCAT <-->|"WebSocket"| QQ
+  DESKTOP <-->|"HTTP + WS (127.0.0.1 Bearer)"| DBRIDGE
   QQ --> BRAIN
   BILI --> BRAIN
+  DBRIDGE --> BRAIN
   BRAIN --> PIPE
   BRAIN --> SCHED
   BRAIN --> PERC
@@ -82,11 +85,13 @@ flowchart TB
 | **动作与工具能力门禁（Function Calling）** | `core/execution_guard.py`, `actions/*`（`feed_bot`, `memory_recall`, `keyword_sticker`, `repeat_plus_one`） | 主线程协程 | 统一产出中性 `ToolDefinition`（零厂商 SDK 依赖）；全部经 `ActionRegistry` 执行的 AI 工具统一经 `ExecutionGuard` 8 步能力检查链（会话/公域 → 平台 → 权威 `ToolPolicySpec` 比对防伪造 `has_side_effect=False` → 目标白名单 → 并发原子额度/冷却 → 参数强 Schema 清洗 → 副作用 `outbound_intents` 预占 → 受控执行），损坏策略或缺失仓储一律 fail-closed | 会话锁 + 门禁状态锁 + `outbound_intents` 幂等预占 + 公域硬隔离 | 公域渠道物理跳过；只读工具不占 `outbound_intents` |
 | **可观测性（告警/账本/遥测）** | `core/llm_error_reporter.py`, `token_ledger.py`, `telemetry.py` | 主线程同步写盘 + 异步告警 | 写本地 JSONL/日志走短临界区；私聊告警经 `loop.create_task` 异步发送 | 各自独立 `threading.Lock` | 写入失败静默降级，不阻断主流程 |
 | **只读全仓诊断（Doctor）与离线回归指标** | `core/doctor.py`, `tools/doctor.py`, `core/eval_metrics.py`, `tools/eval_replay.py` | **独立只读 CLI 进程 / 纯函数** | `doctor.py` 默认 100% 离线只读零写入；通过 SQLite URI `mode=ro` + `PRAGMA query_only` 检查 schema v10（含 `global_state.affect_flavors_json` 列）/WAL/风控及第 18 项只读 `local_perception` 检查；`core/eval_metrics.py` 固化 4 项确定性离线回归指标并接入 `eval_replay.py` 报告 | 不实例化 `MemoryStore`，不建 WAL/日志/业务文件，不加载 ONNX 权重 | 纯只读脱敏输出（JSON schema v1），严禁写业务库或输出绝对路径与密钥 |
-| **本地常驻运维与面板** | `tools/muai_supervisor.py`, `muai_launcher.py`, `alpha_panel/*`, `muai_ctl.py`, `muai_mcp_bridge.py` | **独立进程** | 与主进程物理隔离；仅经本机 IPC 和 `--control-stdio` 交互，严禁直连业务 SQLite | 发现文件探活防双开 + Bearer Token + CSRF | 关闭面板/客户端不影响主进程 |
+| **桌面桥接适配器（v0.8.0）** | `adapters/desktop/{dto.py,bridge_server.py,adapter.py,factory.py}`, `core/protocol.py` (`DesktopBridgePorts`) | 主线程协程 (`asyncio`) | 仅当 `ENABLE_DESKTOP_BRIDGE=true` 时由 `src/main.py` 装配启动；仅绑 `127.0.0.1` 写 `runtime/desktop_bridge.json`，10 个 `/api/v1/*` 端点 + 单端口 RFC 6455 WS，严格 `Authorization: Bearer <token>` 请求头鉴权（禁 query Token），WS 强制 `(boot_id, event_seq)` 单调序号、每连接有界 64 队列背压与 `64 KiB` 单帧上限 | `asyncio.Lock`（私聊串行）+ 常量时间 Token 校验 + 有界发送队列 | 默认关闭；零 `core.brain` 导入（AST 守卫锁定）；公域/群聊零暴露 |
+| **独立 `Desktop/` 桌宠与控制中心（v0.8.0）** | `Desktop/src/**`（Vite + TypeScript + Canvas）, `Desktop/src-tauri/src/{lib,window_win,prefs,power_guard,bridge_proxy}.rs`, `Desktop/scripts/import_asset_pack.py` | **独立 Windows Tauri v2 进程** | 与 `ChatRobot` 主进程物理隔离；前端 WebView 永不接触 Bearer Token 或发现文件路径，统一由 Rust `bridge_proxy.rs` 携带 `Authorization: Bearer <token>` 连接 `desktop_bridge.json` 与 `supervisor_ipc.json`；视觉与窗口偏好仅写 OS 本地 `prefs.json` | 单实例锁 + Rust `lock_or_recover` + 原子 `ReplaceFileW` + 有界 24 条 `ImageBitmap` LRU `close()` | 物理禁止直连 `memory.db`/`knowledge.db`/`ChatRobot/.env`（AST 守卫锁定）；关闭桌宠不停后台核心 |
+| **本地常驻运维（Supervisor / CLI / MCP）** | `tools/muai_supervisor.py`, `muai_launcher.py`, `muai_ctl.py`, `muai_mcp_bridge.py`, `muai_alpha_drill.py` | **独立进程** | 与主进程物理隔离；仅经 `runtime/supervisor_ipc.json` 本机回环 IPC 和 `--control-stdio` 交互，严禁直连业务 SQLite（旧 `tools/alpha_panel/` 已于 `v0.8.0` 正式退役，由 `Desktop/` 控制中心替代） | 发现文件探活防双开 + Bearer Token | 关闭客户端或桌宠不影响主进程 |
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.7.5 已发布）
+## 三、当前全部功能全景汇报（截至 v0.8.0 待签收基线）
 
 ### 1. 核心大脑、四段认知管线、自适应思考、工具门禁与双道公域门禁
 - **四段单向认知管线（`core/cognition/` + `core/reply_pipeline.py`）**：`ReplyPipeline.flush_burst()` 固定按「① 感知（产出深层只读 `PerceptionFrame`，冻结 `PreparedImage`、`MappingProxyType` 包装 `sensor_signals`、只读包装 `ScopedMemoryContext` 且公域物理强制空）→ ② 认知演化（产出不可变 `CognitionSnapshot`，公域前置短路，私域执行四源上下文减法、主人私聊内存 8 维情绪推演与非公域 0-Token 自动联网搜索）→ ③ 表达规划（无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`，挂载场景自适应 `thinking_level`、8 维情绪复合短句/弹性篇幅/拆泡缩放/表情包偏置，并对 `dynamic_tail_cue` 施加 `MAX_DYNAMIC_TAIL_CHARS = 2048` 句/换行边界硬裁剪，无活跃味道时字节零变化）→ ④ 模型与执行（执行期二次公域门禁 Gate 2 + `ProviderRouter` + `ExecutionGuard` 8 步工具能力门禁 + 私域实际注入后 `record_deep_memory_recall()` + `PublishGate` + 发送三态落库）」单向推进。
@@ -168,16 +173,21 @@ flowchart TB
 - **QQ / NapCat 适配器**：四层解耦（OneBot v11 协议 → NapCat Gateway → `QQAdapter`），通过 `adapters/qq/factory.py` 唯一工厂装配，幂等优雅关闭。
 - **B 站评论区外设（单轨风控 + 统一 429 分类）**：支持二维码登录、WBI 签名缓存、`b23.tv` 展开、线程键 `bilibili:thread:{opaque_key}` 隔离；唯一核心 `reduce_risk_state` + `scope_runtime_state` 风控决策（412 熔断跨重启生效）、0 Token 引战拦截、细粒度护栏、实弹人工审批队列（上限 20 条 + TTL）与非 dry-run 缺仓库统一 fail-closed；统一识别 HTTP 429（`http_429_rate_limit` + `Retry-After` 1..3600s 限幅）、API 429（`api_429_rate_limit`）与凭证续期 429（`credential_rate_limited`），按类别冷却发送脱敏告警，绝不误报 Cookie 失效、不改写凭证文件、不误触发 412 写通道熔断。
   > 注：B 站真实账号实弹发布、真实 412/429 与真实去重因账号受限保持未验证例外状态。
+- **Desktop 桌面桥接适配器（`src/adapters/desktop/` · v0.8.0）**：由 `factory.py` 按 `ENABLE_DESKTOP_BRIDGE`（默认 `false`）装配，`DesktopAdapter` 在 `__init__` 末尾立即 `host.register_adapter(self)`，仅依赖 `core/protocol.py` 新增窄端口 `DesktopBridgePorts`（`DesktopStatePort` + `DesktopActionPort` + `DesktopMemoryApprovalPort` + `AdapterHostPort`），**零 `core.brain` 导入**；`DesktopBridgeServer` 仅绑 `127.0.0.1`（非回环启动 fail-fast 拒启），原子写 `runtime/desktop_bridge.json` 并统一执行唯一严格的 `Authorization: Bearer <token>` 请求头鉴权（严禁 URL query 传 Token），提供 10 个 `/api/v1/*` HTTP/WS 端点（`health`、`state`、`events`、`chat/send`、`actions/feed`、`events/touch`、`memory/pending|approve|reject`、`doctor/summary`）与 WS 4 条硬契约（`(boot_id, event_seq)` 单调递增、单客户端有界 64 队列满队断开、单帧 `64 KiB` 硬上限降级失效通知、断线/跳号全量重同步）；`dto.py` 提供脱敏只读快照与 `DesktopMicroState` 纯派生，零污染 `fixed_system_prefix`。仅当 `ENABLE_DESKTOP_BRIDGE=true` 时显式闭合 `desktop:user:owner` / `desktop:dm:owner` 主人身份（不开启 `identity_links`），合法共享主人记忆与 8 维情绪，群聊与公域物理零感知。
 
-### 9. 本地常驻运维与本机控制面板（Local Alpha，v0.6.5）
-- **守护与托管**：`tools/muai_supervisor.py`（10 秒优雅退出、防双开、崩溃退避与 `FAILED` 人工恢复门禁）、`tools/muai_launcher.py`（Windows 无黑框常驻）、`tools/muai_task_scheduler.py`（计划任务托管）。
-- **安全配置编辑**：`tools/muai_config_editor.py`（15 项白名单保注释 `.env.bak` 原子写回 + 敏感掩码防回写）。
-- **多端薄客户端与面板**：统一 IPC 客户端 `muai_ipc_client.py`、CLI `muai_ctl.py`、MCP stdio 桥接 `muai_mcp_bridge.py`、纯离线本机 Web 控制面板 `tools/alpha_panel/`（5 视图，仅绑 `127.0.0.1` + CSRF 校验）。
+### 9. 本地常驻运维与独立 `Desktop/` 陪伴桌宠及控制中心（v0.8.0）
+- **守护与托管**：`tools/muai_supervisor.py`（10 秒优雅退出、防双开、崩溃退避与 `FAILED` 人工恢复门禁）、`tools/muai_launcher.py`（Windows 无黑框常驻）、`tools/muai_task_scheduler.py`（计划任务托管）；配套 `start_alpha.bat` / `stop_alpha.bat` 一键按序拉起与优雅停止 `NapCat + Supervisor + Desktop`。
+- **安全配置编辑与多端薄客户端**：`tools/muai_config_editor.py`（15 项白名单保注释 `.env.bak` 原子写回 + 敏感掩码防回写）、统一 IPC 客户端 `muai_ipc_client.py`、CLI `muai_ctl.py` 与 MCP stdio 桥接 `muai_mcp_bridge.py`。
+- **旧 `tools/alpha_panel/` 正式退役**：旧版 Web 控制面板 `tools/alpha_panel/`（及其配套测试与本地 Web 入口）已于 `v0.8.0` 正式移除并由架构守卫锁定不再回流，全部运维与可视化能力由仓库根目录独立 `Desktop/` 子项目承接。
+- **独立 `Desktop/` Tauri v2 陪伴桌宠与 4 视图主人控制中心（Windows 10/11）**：
+  - **Rust 原生壳（`Desktop/src-tauri/`）**：单实例锁、原生系统托盘、三窗口生命周期（固定尺寸 `NoActivate` 不抢焦点的 `pet` 主宠窗 + 独立可聚焦 `popover` 轻聊/投喂窗 + 独立可聚焦 `panel` 控制中心窗）、Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 像素级穿透与光标恢复、`WorkArea` 钳制与副屏防越界、全屏自动暂停与 0.1s 全局一键隐身热键、`prefs.json`（OS 本地配置目录）原子持久化；**唯一回环代理 `bridge_proxy.rs`** 统一读取 `runtime/desktop_bridge.json` 与 `runtime/supervisor_ipc.json` 并携带 `Authorization: Bearer <token>` 请求头建连转发 Tauri IPC，前端 WebView 永不接触 Token 或发现文件路径，全栈严格零直连业务 SQLite / 零读写 `ChatRobot/.env`；关闭桌宠绝不停止后台 MUAI 核心与 Supervisor。
+  - **前端 Canvas 引擎与 4 视图控制中心（`Desktop/src/`）**：`Vite + TypeScript + Canvas` 实现抽象 `PetRenderer` 接口与 `SpriteCanvasRenderer`（Web Worker 后台 `ImageBitmap` 解码 + 有界 24 条 LRU `close()` 显存回收 + 双缓冲溶解 + `SpringDamper2D` Q 弹物理 + `Start → Loop → End` 三段动作机 + Core 24 动作映射 + 7 组音效）；`panel` 窗口落地 4 大主人视图（① 生命体与 8 维情绪透视、② 活体记忆一键审批流与墓碑防复活联动微光角标、③ 15 项白名单安全配置与 Supervisor 启停/`FAILED` 人工恢复、④ 脱敏实时日志筛选与只读 Doctor 诊断卡片）外加仅写本地 `prefs.json` 的桌面设置页。
+  - **外置 MIT 素材离线导入工具（`Desktop/scripts/import_asset_pack.py`）**：严格遵守零大体积原片入 Git 红线（`Desktop/assets/packs/` 列入 `.gitignore`），支持 `--mode spritesheet|webm` 与 `--tier core|full` 离线导入校验并生成 `manifest.json`；无素材包时自动回退至仓库内置中性原创占位图 `Desktop/assets/fallback/idle_placeholder.png`（`fallback_static`），`Desktop/THIRD_PARTY_LICENSES.md` 完整留存三方 MIT 许可与非商业二创提示。
 
 ### 10. 离线工程护栏与开发工具链
-- **统一离线验收入口与 AST 架构守卫**：`tools/verify_offline.py`（支持 `--base origin/main` 对齐远端 CI 检查范围）自动为离线子进程合并回环 `NO_PROXY`，串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（**866 项**）并输出机器可读 `[SUMMARY]`；`tests/modules/test_architecture_contracts.py` 通过 AST 自动化锁死四层单向依赖（含 `integrations/common/url_safety.py` 零导入 `core/`）、`core/` & `actions/` 仅 `core/llm_providers/gemini.py` 允许导入 `google.genai`，以及 `adapters/` 零导入 `core.brain`。
+- **统一离线验收入口与 AST 架构守卫**：`tools/verify_offline.py`（支持 `--base origin/main` 对齐远端 CI 检查范围）自动为离线子进程合并回环 `NO_PROXY`，串联增量 `ruff`、`ruff format`、`mypy` 与全量离线 `unittest`（**894 项**）并输出机器可读 `[SUMMARY]`；`Desktop/` 侧配套 `npm.cmd --prefix Desktop run check`（`tsc --noEmit` + **46 项** Vitest 单测 + `vite build`）与 `cargo check`/`cargo test --offline`（**27 项** Rust 单测）。`tests/modules/test_architecture_contracts.py` 通过 AST 与仓库扫描自动化锁死四层单向依赖（含 `integrations/common/url_safety.py` 零导入 `core/`）、`core/` & `actions/` 仅 `core/llm_providers/gemini.py` 允许导入 `google.genai`、`adapters/`（含 `adapters/desktop/`）零导入 `core.brain`、`Desktop/` 零业务 SQLite 与零 `.env` 直连，以及 `tools/alpha_panel/` 已退役无残留引用。
 - **只读全仓自检工具**：`tools/doctor.py`（`--json` / `--live` / `--bvid` / `--probe-send`）默认 100% 离线只读零写入，覆盖配置、跨平台路径、SQLite schema v10（含 `global_state.affect_flavors_json` 列）/WAL、磁盘、风控与能力、QQ、B 站凭证/视频、媒体可选依赖及第 18 项 `local_perception` 检查（只读检查 `find_spec` 与 `meta.json` SHA-256，不加载 ONNX 权重），输出严格脱敏 JSON schema v1 与标准退出码（`0`/`1`/`2`）。
-- **自助调试、4 项离线回归指标与仿真工具**：`tools/dev_cli.py inspect-prompt`（复用真实 `ExpressionPlanner` 与 `context_dedup.py`，输出 `fixed_prefix_sha256`、`thinking_level`、`affect_cue_chars`、`dynamic_tail_chars`、`dynamic_tail_within_cap`、脱敏 `dedup_summary` 与 `privacy_check`）、`tools/dev_cli.py verify-models [--models-dir <dir>] [--json]`（离线只读校验 `runtime/models/` 清单与 SHA-256，退出码 `0`/`1`/`2`、严格零绝对路径泄漏）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（接入 `core/eval_metrics.py` 4 项确定性离线回归指标：`context_redundancy_rate`、`customer_service_cliche_rate`、`trailing_question_rate`、`affect_length_fit_score`，`--dry-run` 与 `--live` 本地报告均输出且 live 报告不进 CI）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（常驻运维全链路演练）。
+- **自助调试、4 项离线回归指标与全链路演练工具**：`tools/dev_cli.py inspect-prompt`（复用真实 `ExpressionPlanner` 与 `context_dedup.py`，输出 `fixed_prefix_sha256`、`thinking_level`、`affect_cue_chars`、`dynamic_tail_chars`、`dynamic_tail_within_cap`、脱敏 `dedup_summary` 与 `privacy_check`）、`tools/dev_cli.py verify-models [--models-dir <dir>] [--json]`（离线只读校验 `runtime/models/` 清单与 SHA-256，退出码 `0`/`1`/`2`、严格零绝对路径泄漏）、`tools/simulate_state.py`（状态机离线仿真）、`tools/eval_replay.py`（接入 `core/eval_metrics.py` 4 项确定性离线回归指标：`context_redundancy_rate`、`customer_service_cliche_rate`、`trailing_question_rate`、`affect_length_fit_score`，`--dry-run` 与 `--live` 本地报告均输出且 live 报告不进 CI）、`tools/ml_data_audit.py`（只读数据盘点）、`tools/reseal_persona.py`（无损重封存）、`tools/muai_alpha_drill.py`（5 场景常驻运维全链路离线演练，覆盖 Supervisor + IPC + CLI + MCP + `DesktopBridgeServer` 回环鉴权与零泄露校验）。
 
 ---
 
@@ -188,4 +198,4 @@ flowchart TB
 3. **活体记忆闭环与跨来源上下文减法已发布（v0.7.3，schema 维持 v9）**：已收口私域确定性生产与小纸条核销、单轨有界 `needs_approval` 队列、主人私聊 `/记忆 待审|通过|拒绝` 前置零 SQL 审批与幂等审计、6 类记忆资产墓碑删除传播（彻底解耦 `/总结`）、主回复四源上下文减法与 `dynamic_tail_cue` 2048 字符硬边界，以及升级版 `inspect-prompt`（留证见 [v0.7.3_release_report.md](release/v0.7.3_release_report.md)）。
 4. **本地轻量感知两件套可选插件与桌面休眠韧性补丁已发布（v0.7.4 / v0.7.4.1，schema 维持 v9）**：`v0.7.4` 已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-base-zh-v1.5-int8` 768 维 Embedding、`RapidOCR`（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（留证见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)）；`v0.7.4.1` 已前置落地 `core/lifecycle_wake.py`（`SleepEpisode` / 45s `WakeProbe` / `scheduler:lifecycle_heartbeat` / 平台无关 2 态 Readiness Gate / 未外发取消）、结构化失败出口、发送三态、LLM 请求级超时与脱敏 cause 三元组及 OneBot 正常关机降噪（留证见 [v0.7.4.1_release_report.md](release/v0.7.4.1_release_report.md)）。
 5. **8 维拟真情绪味道层与安全治理已发布（v0.7.5，schema v10）**：已落地纯计算 `affect_flavors.py`（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/离线空白只读护栏 + `AffectReadonlySummary` 只读契约）、`schema v10` 窄字段落盘与回滚演练、`ExecutionGuard` 8 步 AI 工具能力门禁、双层单向合规 SSRF/防 DNS Rebinding 防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、场景自适应 `thinking_level`、0-Token `AutoWebSearchCoordinator`、4 项离线回归指标 `core/eval_metrics.py` 与主人私聊 5 段 `/看板`（归档施工书见 [v0.7.5_affect_flavors_and_safety_governance_plan.md](archive/v0.7.5_affect_flavors_and_safety_governance_plan.md)，留证见 [v0.7.5_release_report.md](release/v0.7.5_release_report.md)）。
-6. **独立桌面载体、Reverie 心澜与多模态扩展（`v0.8.0`–`v0.8.4`）**：`v0.8.0` 率先落地根目录独立 `Desktop/`（Tauri v2）陪伴桌宠 + `127.0.0.1` 桥接 `DesktopAdapter` + 主人可视化控制中心与记忆审批流，并借桌宠完成 `v0.7.5` 情绪实盘稳定验证；随后于 `v0.8.1`（原 `v0.7.6` 顺编）补齐主人私聊泛化预期引擎与 0-Token DMN，再经 `v0.8.2`–`v0.8.4` 依次推进 G4 感官扩展边界与离线模拟器、受控桌面看屏报错/伴看字幕（直接复用 `v0.7.4` 冻结的 `CropRegion` / `recognize_region()` 与 `similarity.py`）及快通路 SN/轻量 ToM 雏形；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。
+6. **独立桌面载体、Reverie 心澜与多模态扩展（`v0.8.0`–`v0.8.4`）**：`v0.8.0`（待签收，留证见 [v0.8.0_release_report.md](release/v0.8.0_release_report.md)）已离线落地根目录独立 `Desktop/`（Tauri v2）陪伴桌宠 + `src/adapters/desktop/` `127.0.0.1` Bearer 桥接 + 4 视图主人可视化控制中心与活体记忆审批流，并正式退役 `tools/alpha_panel/`；维护者签收后将借桌宠完成 1–2 周 `v0.7.5` 情绪实盘稳定观察，再进入 `v0.8.1`（Reverie：主人私聊泛化预期引擎与 0-Token DMN）及 `v0.8.2`–`v0.8.4`（G4 感官扩展边界与离线模拟器、受控桌面看屏报错/伴看字幕复用 `CropRegion`/`recognize_region()` 与 `similarity.py`、快通路 SN/轻量 ToM 雏形）；重型多模态（`SenseVoice-Small`/`CLIP`/`Reranker`/本地 LLM）不常驻核心，保留外置槽位；B 站实弹观察待账号恢复后补采。
