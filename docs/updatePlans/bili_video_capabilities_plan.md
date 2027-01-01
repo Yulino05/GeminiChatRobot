@@ -1,6 +1,11 @@
 # B 站视频能力支线计划（bili_video_capabilities_plan）
 
-> **文档定位**：独立支线计划，不依赖主线 schema，可插在任意两个主线版本之间交付。排期、schema 归属与冻结决策以 [`docs/ROADMAP.md`](../ROADMAP.md) 为唯一真相源（见其第十一章索引）。
+> **文档定位**：独立支线计划，不依赖主线 schema，可插在任意两个主线版本之间交付。排期、schema 归属与冻结决策以 [`docs/ROADMAP.md`](../ROADMAP.md) 为唯一真相源（见其第六章索引）。
+> **2027-01-02 重新定位**（见 ROADMAP 附录 D）：
+> - **读侧优先**：闲逛、看视频、AI 摘要、字幕、章节是她看世界的窗口，也是 `v0.8.1` 见闻口袋的主要来源。
+> - **写侧冻结**：实弹发评只维护不加新能力；评论雷达等写侧相关条目暂缓。
+> - `adapter.py` 的拆分仍归本支线。
+>
 > **基线**：v0.6.4（schema v8）。施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`，一次只执行一个 Phase，执行前先通读根目录 `AGENTS.md`。
 > **已移出本文的条目**：B 站 `doctor` 诊断并入 ROADMAP v0.7.1 的统一 `doctor`；B 站人工审批、线程会话、持久化熔断与出站幂等已在 v0.6.1 – v0.6.2 完成（见 `docs/UPDATELOG.md`）。
 

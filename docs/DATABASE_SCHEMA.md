@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS global_state (
 > **v10 `global_state.affect_flavors_json` 窄字段持久化与只读契约**：
 > - **幂等增列与回滚**：`v10_affect_flavors_column` 仅在 `PRAGMA table_info(global_state)` 不含 `affect_flavors_json` 时执行 `ALTER TABLE global_state ADD COLUMN affect_flavors_json TEXT NOT NULL DEFAULT '{}'`，升级前经 `sqlite3.Connection.backup()` 自动备份至 `backups/`；不提供降级 DDL，回滚统一通过 `restore_database_backup()` 恢复升级前 v9 快照。
 > - **窄字段原子更新红线**：`StateEngine.save_affect_flavors_json()` / `save_affect_flavors()` 仅执行 `UPDATE global_state SET affect_flavors_json = ? WHERE id = 1`（UTF-8 上限 `8192` 字节，超限或非法 JSON 拒绝落盘），**严禁覆写 `mood`/`mood_fast`/`mood_slow`/`energy`/`social_battery`/`satiety`/`updated_at` 等其他水位列**；常规 `StateEngine.save_state()` 亦严禁覆写 `affect_flavors_json`。读取遇损坏 JSON 时静默降级为空 `FlavorStateSnapshot()`。
-> - **`offline_gap_detected` 严禁落盘契约**：停机/OS 休眠离线空白判定结果 `offline_gap_detected` 由 `LifecycleRuntimeState` 在运行期实时注入并只读透传至 `AffectReadonlySummary`（供本版看板与 v0.7.6 预期引擎 EMA 剔除离线空白样本），**绝不序列化或持久化写入 `affect_flavors_json`**。
+> - **`offline_gap_detected` 严禁落盘契约**：停机/OS 休眠离线空白判定结果 `offline_gap_detected` 由 `LifecycleRuntimeState` 在运行期实时注入并只读透传至 `AffectReadonlySummary`（供本版看板与 v0.8.1 Reverie EMA 常态基线剔除离线空白样本），**绝不序列化或持久化写入 `affect_flavors_json`**。
 
 ```sql
 

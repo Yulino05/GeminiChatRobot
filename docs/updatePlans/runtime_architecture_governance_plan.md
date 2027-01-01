@@ -1,7 +1,12 @@
 # 运行时架构治理支线计划（runtime_architecture_governance_plan）
 
 > **文档定位**：独立支线计划，不依赖主线 schema，可按需合入对应主线版本。排期、schema 归属与冻结决策以 [`docs/ROADMAP.md`](../ROADMAP.md) 为唯一真相源（见其第六章索引）。
-> **当前排期映射（基线 `v0.7.5` / schema `v10`）**：**G4（扩展边界）→ `v0.8.2`**；**G1（同会话入站序号顺序提交）/ G2（阶段性能观测与等待预算）→ `v0.8.4` 按双端并发实测择机合入**；**G3（增量持久化）→ 按 SQLite 写入瓶颈实测后置**。施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`，一次只执行一个 Phase，执行前先通读根目录 `AGENTS.md`。
+> **当前排期映射（2027-01-02 重排，基线 `v0.8.0` / schema `v10`）**：
+> - **G4（扩展边界）**：归入工程轨，必须在体验版本 `v0.8.3` 之前合并。
+> - **G1（同会话入站序号顺序提交）/ G2（阶段性能观测与等待预算）**：依据单轮决策追踪采集的阶段耗时数据判断瓶颈，按需合入，最晚随 `v0.8.3`。
+> - **G3（增量持久化）**：按 SQLite 写入瓶颈实测后置。
+>
+> 注：本文第六节“明确不纳入客户端侧边栏、桌宠与 Sidecar”指的是扩展机制本身的范围，不影响 `v0.8.0` 已发布的独立 `Desktop/`。施工时另起 `docs/updatePlans/v<版本>_<topic>_plan.md`，一次只执行一个 Phase，执行前先通读根目录 `AGENTS.md`。
 > **已移出并完成的条目**：`doctor` 诊断 → 已于 `v0.7.1` 完成；工具能力门禁（`ExecutionGuard`）、双层 SSRF 防护与参数校验 → 已于 `v0.7.5` 完成；代码与数据目录分离、发布前隐私扫描 → ROADMAP `v0.9.0`；有序增量迁移与 `backup()`（`v0.6.1`）、最小 Reducer 与出站幂等（`v0.6.2`）已完成；旧 Phase 0 – 9 排期、`scope_simulation_state`、`context_windows`、`public_experience_log` 已作废。
 
 ---
