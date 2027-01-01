@@ -1,9 +1,12 @@
 import "./styles/theme.css";
 import { DesktopIpcClient } from "./bridge";
+import { mountPanelWindow } from "./windows/panel/panel_view";
+import { resolvePanelTab } from "./windows/panel/panel_controller";
 import { mountPetWindow } from "./windows/pet/pet_view";
 import { mountPopoverWindow } from "./windows/popover/popover_view";
 
 export type WindowKind = "pet" | "popover" | "panel";
+export { resolvePanelTab };
 
 export function resolveWindowKind(search: string = window.location.search): WindowKind {
   const params = new URLSearchParams(search);
@@ -12,25 +15,6 @@ export function resolveWindowKind(search: string = window.location.search): Wind
     return raw;
   }
   return "pet";
-}
-
-function mountPanelPlaceholder(container: HTMLElement): void {
-  const root = document.createElement("div");
-  root.className = "panel-placeholder";
-
-  const card = document.createElement("div");
-  card.className = "panel-placeholder-card";
-
-  const title = document.createElement("h1");
-  title.textContent = "MUAI 主人控制中心";
-
-  const desc = document.createElement("p");
-  desc.textContent =
-    "控制中心视图（情绪透视 / 记忆审批 / 安全配置 / 脱敏日志）将在 Phase 3 装配接入。";
-
-  card.append(title, desc);
-  root.append(card);
-  container.replaceChildren(root);
 }
 
 async function bootstrap(): Promise<void> {
@@ -44,7 +28,9 @@ async function bootstrap(): Promise<void> {
   if (kind === "popover") {
     await mountPopoverWindow(container, ipc);
   } else if (kind === "panel") {
-    mountPanelPlaceholder(container);
+    await mountPanelWindow(container, ipc, {
+      initialTab: resolvePanelTab(),
+    });
   } else {
     await mountPetWindow(container, ipc);
   }

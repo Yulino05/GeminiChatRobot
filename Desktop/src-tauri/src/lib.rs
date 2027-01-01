@@ -765,6 +765,9 @@ pub fn load_asset_pack_bundle(
         }
     }
     available_packs.sort();
+    if !available_packs.iter().any(|p| p == "fallback_static") {
+        available_packs.push("fallback_static".to_string());
+    }
 
     if let Some(raw_id) = requested_pack_id.map(str::trim).filter(|s| !s.is_empty()) {
         if is_safe_pack_id(raw_id) && raw_id != "fallback_static" {
@@ -1381,6 +1384,11 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains(&"demo_pack".to_string()));
+        assert!(loaded
+            .available_packs
+            .as_ref()
+            .unwrap()
+            .contains(&"fallback_static".to_string()));
 
         // Path traversal attempt falls back safely to fallback_static
         let traversal = load_asset_pack_bundle(dir.path(), Some("../secrets"));
