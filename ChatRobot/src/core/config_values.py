@@ -556,3 +556,48 @@ class LocalPerceptionConfig:
     local_ocr_min_confidence: float = LOCAL_OCR_MIN_CONFIDENCE_DEFAULT
     local_ocr_min_chars: int = LOCAL_OCR_MIN_CHARS_DEFAULT
     local_ocr_skip_cloud_vision: bool = True
+
+
+AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_DEFAULT: int = 1200
+AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MIN: int = 60
+AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MAX: int = 7200
+AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_DEFAULT: float = 0.60
+AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MIN: float = 0.10
+AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MAX: float = 0.95
+AUTO_WEB_SEARCH_COOLDOWN_SECONDS_DEFAULT: int = 180
+AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MIN: int = 30
+AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MAX: int = 3600
+AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_DEFAULT: int = 8
+AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MIN: int = 1
+AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MAX: int = 50
+AUTO_WEB_SEARCH_TIMEOUT_SECONDS_DEFAULT: float = 8.0
+AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MIN: float = 2.0
+AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MAX: float = 30.0
+MEDIA_FETCH_MAX_REDIRECTS_DEFAULT: int = 3
+MEDIA_FETCH_MAX_REDIRECTS_MIN: int = 0
+MEDIA_FETCH_MAX_REDIRECTS_MAX: int = 5
+TOOL_EXECUTION_MAX_CALLS_PER_TURN_DEFAULT: int = 2
+TOOL_EXECUTION_MAX_CALLS_PER_TURN_MIN: int = 1
+TOOL_EXECUTION_MAX_CALLS_PER_TURN_MAX: int = 5
+TOOL_EXECUTION_COOLDOWN_SECONDS_DEFAULT: float = 3.0
+TOOL_EXECUTION_COOLDOWN_SECONDS_MIN: float = 0.0
+TOOL_EXECUTION_COOLDOWN_SECONDS_MAX: float = 60.0
+
+
+@dataclass(frozen=True)
+class AffectGovernanceConfig:
+    """8 维情绪味道层、自适应思考、自动联网搜索与安全治理只读配置快照（均支持热重载）。"""
+
+    enable_affect_flavors: bool = True
+    affect_flavors_habituation_window_seconds: int = (
+        AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_DEFAULT
+    )
+    affect_flavors_low_confidence_threshold: float = AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_DEFAULT
+    enable_adaptive_thinking: bool = True
+    enable_auto_web_search: bool = False
+    auto_web_search_cooldown_seconds: int = AUTO_WEB_SEARCH_COOLDOWN_SECONDS_DEFAULT
+    auto_web_search_daily_limit_per_session: int = AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_DEFAULT
+    auto_web_search_timeout_seconds: float = AUTO_WEB_SEARCH_TIMEOUT_SECONDS_DEFAULT
+    media_fetch_max_redirects: int = MEDIA_FETCH_MAX_REDIRECTS_DEFAULT
+    tool_execution_max_calls_per_turn: int = TOOL_EXECUTION_MAX_CALLS_PER_TURN_DEFAULT
+    tool_execution_cooldown_seconds: float = TOOL_EXECUTION_COOLDOWN_SECONDS_DEFAULT

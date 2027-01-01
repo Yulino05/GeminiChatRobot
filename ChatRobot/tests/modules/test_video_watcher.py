@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import io
+import ssl
 import tempfile
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 from unittest.mock import patch
 
+import httpcore
 import httpx
 from google.genai import types
 from PIL import Image
@@ -199,12 +201,20 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
             cred_path = Path(td) / "bili_credentials.json"
             auth = BiliAuthManager(cred_path)
             async with httpx.AsyncClient(transport=transport) as http_client:
-                # 1. b23.tv 短链展开
-                expanded = await expand_b23_url("https://b23.tv/AbCd123", http_client)
+                # 1. b23.tv 短链展开（注入离线公网 DNS 解析器）
+                def _public_resolver(_host: str, _port: int) -> list[str]:
+                    return ["93.184.216.34"]
+
+                expanded = await expand_b23_url(
+                    "https://b23.tv/AbCd123",
+                    http_client,
+                    resolver=_public_resolver,
+                )
                 self.assertIn("BV1AB411c7mD", expanded or "")
                 bvids = await resolve_bvids_in_text(
                     "看看 https://b23.tv/AbCd123",
                     http_client=http_client,
+                    resolver=_public_resolver,
                 )
                 self.assertEqual(bvids, ["BV1AB411c7mD"])
 
@@ -701,6 +711,159 @@ class TestVideoWatcherAndBiliPhase1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.status.value, "success")
         assert outcome.report is not None
         self.assertEqual(outcome.report.source_id, "BVai202601")
+
+    async def test_b23_expand_blocks_private_off_domain_and_pins_ip_against_dns_rebinding(
+        self,
+    ) -> None:
+        # 1) 拦截跳向私网、IPv4-mapped IPv6、钓鱼域名（evilbilibili.com）及超跳重定向
+        def _handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/to-private":
+                return httpx.Response(302, headers={"Location": "http://127.0.0.1:8080/admin"})
+            if path == "/to-mapped-v6":
+                return httpx.Response(302, headers={"Location": "http://[::ffff:127.0.0.1]/secret"})
+            if path == "/to-phish":
+                return httpx.Response(
+                    302, headers={"Location": "https://evilbilibili.com/video/BV1xx411c7mD"}
+                )
+            if path == "/to-loop":
+                return httpx.Response(302, headers={"Location": "https://b23.tv/to-loop"})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            for bad_url in (
+                "https://b23.tv/to-private",
+                "https://b23.tv/to-mapped-v6",
+                "https://b23.tv/to-phish",
+                "https://b23.tv/to-loop",
+                "https://evilbilibili.com/AbCd123",
+            ):
+                expanded = await expand_b23_url(
+                    bad_url,
+                    http_client,
+                    max_redirects=2,
+                    resolver=lambda _h, _p: ["93.184.216.34"],
+                )
+                self.assertIsNone(expanded, msg=f"应拦截危险短链: {bad_url}")
+
+        # 2) 动态 DNS Rebinding 防护：可观测 fake AsyncNetworkBackend 断言实际 connect_tcp 目标为第 1 次公网 IP
+        class _Stream(httpcore.AsyncNetworkStream):
+            def __init__(
+                self,
+                raw: bytes,
+                on_tls: Callable[[str | None], None],
+                on_write: Callable[[bytes], None],
+            ) -> None:
+                self._raw = raw
+                self._pos = 0
+                self._on_tls = on_tls
+                self._on_write = on_write
+
+            async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+                del timeout
+                if self._pos >= len(self._raw):
+                    return b""
+                chunk = self._raw[self._pos : self._pos + max(1, max_bytes)]
+                self._pos += len(chunk)
+                return chunk
+
+            async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+                del timeout
+                self._on_write(buffer)
+
+            async def aclose(self) -> None:
+                return None
+
+            async def start_tls(
+                self,
+                ssl_context: ssl.SSLContext,
+                server_hostname: str | None = None,
+                timeout: float | None = None,
+            ) -> httpcore.AsyncNetworkStream:
+                del ssl_context, timeout
+                self._on_tls(server_hostname)
+                return self
+
+            def get_extra_info(self, info: str) -> Any:
+                del info
+                return None
+
+        class _Backend(httpcore.AsyncNetworkBackend):
+            def __init__(self, responses: list[bytes]) -> None:
+                self._responses = list(responses)
+                self.tcp_targets: list[tuple[str, int]] = []
+                self.tls_hostnames: list[str | None] = []
+                self.sent_payloads: list[bytes] = []
+
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> httpcore.AsyncNetworkStream:
+                del timeout, local_address, socket_options
+                self.tcp_targets.append((host, port))
+                return _Stream(
+                    self._responses.pop(0),
+                    self.tls_hostnames.append,
+                    self.sent_payloads.append,
+                )
+
+            async def connect_unix_socket(
+                self,
+                path: str,
+                timeout: float | None = None,
+                socket_options: Any = None,
+            ) -> httpcore.AsyncNetworkStream:
+                del path, timeout, socket_options
+                raise AssertionError("不应调用 connect_unix_socket")
+
+            async def sleep(self, seconds: float) -> None:
+                del seconds
+                return None
+
+        b23_calls = 0
+
+        def _rebinding_resolver(host: str, port: int) -> list[str]:
+            nonlocal b23_calls
+            del port
+            if host == "b23.tv":
+                b23_calls += 1
+                return ["93.184.216.34"] if b23_calls == 1 else ["10.0.0.8"]
+            if host == "www.bilibili.com":
+                return ["1.1.1.1"]
+            return ["127.0.0.1"]
+
+        hop1 = (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://www.bilibili.com/video/BV1AB411c7mD\r\n"
+            b"Content-Length: 0\r\n\r\n"
+        )
+        hop2 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        backend = _Backend([hop1, hop2])
+
+        with patch("socket.getaddrinfo", side_effect=AssertionError("不得回落系统默认 DNS")):
+            expanded_ok = await expand_b23_url(
+                "https://b23.tv/Safe123",
+                http_client=None,
+                resolver=_rebinding_resolver,
+                network_backend=backend,
+            )
+            self.assertEqual(expanded_ok, "https://www.bilibili.com/video/BV1AB411c7mD")
+            self.assertEqual(backend.tcp_targets, [("93.184.216.34", 443), ("1.1.1.1", 443)])
+            self.assertEqual(backend.tls_hostnames, ["b23.tv", "www.bilibili.com"])
+
+            # 第 2 次展开时 b23.tv 变脸为 10.0.0.8，必须在 connect_tcp 前拦截
+            expanded_rebound = await expand_b23_url(
+                "https://b23.tv/Safe123",
+                http_client=None,
+                resolver=_rebinding_resolver,
+                network_backend=backend,
+            )
+            self.assertIsNone(expanded_rebound)
+            self.assertEqual(backend.tcp_targets, [("93.184.216.34", 443), ("1.1.1.1", 443)])
 
 
 if __name__ == "__main__":

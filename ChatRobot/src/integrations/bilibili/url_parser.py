@@ -4,10 +4,23 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import TYPE_CHECKING
 
 import httpx
 
+from integrations.common.url_safety import (
+    DEFAULT_MAX_REDIRECTS,
+    RedirectDnsResolver,
+    safe_expand_redirect_url,
+)
+
+if TYPE_CHECKING:
+    import httpcore
+
 logger = logging.getLogger("muai.bili.url_parser")
+
+# B 站短链展开逐跳允许的域名后缀白名单
+BILI_SHORT_URL_ALLOWED_HOSTS: tuple[str, ...] = ("b23.tv", "bili2233.cn", "bilibili.com")
 
 # 标准 12 位 BV 号（BV + 10 位 Base58/字母数字）
 _BVID_RE = re.compile(r"(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])")
@@ -61,21 +74,27 @@ def normalize_bili_video_url(bvid: str) -> str:
 
 async def expand_b23_url(
     short_url: str,
-    http_client: httpx.AsyncClient,
+    http_client: httpx.AsyncClient | None = None,
     *,
     timeout: float = 8.0,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    resolver: RedirectDnsResolver | None = None,
+    network_backend: httpcore.AsyncNetworkBackend | None = None,
 ) -> str | None:
-    """安全跟踪重定向，将 `b23.tv` 等短链展开为真实目标 URL。"""
+    """安全逐跳跟踪重定向，将 `b23.tv` 等短链展开为白名单内的真实 B 站目标 URL。"""
     cleaned = (short_url or "").strip()
     if not cleaned:
         return None
     try:
-        resp = await http_client.get(
+        final_url = await safe_expand_redirect_url(
             cleaned,
-            follow_redirects=True,
+            http_client,
+            allowed_hosts=BILI_SHORT_URL_ALLOWED_HOSTS,
+            max_redirects=max_redirects,
             timeout=timeout,
+            resolver=resolver,
+            network_backend=network_backend,
         )
-        final_url = str(resp.url)
         return final_url or None
     except Exception as exc:
         logger.warning("展开 B 站短链失败 (%s): %s", cleaned, exc)
@@ -87,15 +106,24 @@ async def resolve_bvids_in_text(
     http_client: httpx.AsyncClient | None = None,
     *,
     max_short_links: int = 3,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    resolver: RedirectDnsResolver | None = None,
+    network_backend: httpcore.AsyncNetworkBackend | None = None,
 ) -> list[str]:
     """综合解析文本中的直链 BV 号与 `b23.tv` 短链，返回去重 BV 号列表。"""
     bvids = extract_all_bvids(text)
     seen = set(bvids)
 
-    if http_client is not None:
+    if http_client is not None or network_backend is not None:
         short_urls = extract_b23_urls(text)[: max(0, int(max_short_links))]
         for s_url in short_urls:
-            expanded = await expand_b23_url(s_url, http_client)
+            expanded = await expand_b23_url(
+                s_url,
+                http_client,
+                max_redirects=max_redirects,
+                resolver=resolver,
+                network_backend=network_backend,
+            )
             if not expanded:
                 continue
             for bvid in extract_all_bvids(expanded):

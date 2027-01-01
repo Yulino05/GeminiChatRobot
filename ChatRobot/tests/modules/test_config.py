@@ -13,6 +13,7 @@ from typing import Any, cast
 import tests  # noqa: F401
 from core.config import BASE_DIR, Settings
 from core.config_values import (
+    AffectGovernanceConfig,
     LLMConfig,
     LocalPerceptionConfig,
     MemoryConfig,
@@ -830,6 +831,144 @@ class TestConfigHotReload(unittest.TestCase):
             self.assertAlmostEqual(
                 cfg_valid.platform_config.napcat_reconnect_max_backoff_seconds, 25.0
             )
+
+    def test_v075_affect_and_governance_config_defaults_clamping_and_hot_reload(self) -> None:
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        expected_example_lines = (
+            "ENABLE_AFFECT_FLAVORS=true",
+            "AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS=1200",
+            "AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD=0.60",
+            "ENABLE_ADAPTIVE_THINKING=true",
+            "ENABLE_AUTO_WEB_SEARCH=false",
+            "AUTO_WEB_SEARCH_COOLDOWN_SECONDS=180",
+            "AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION=8",
+            "AUTO_WEB_SEARCH_TIMEOUT_SECONDS=8.0",
+            "MEDIA_FETCH_MAX_REDIRECTS=3",
+            "TOOL_EXECUTION_MAX_CALLS_PER_TURN=2",
+            "TOOL_EXECUTION_COOLDOWN_SECONDS=3.0",
+        )
+        for line in expected_example_lines:
+            self.assertIn(line, example)
+
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            env_path.write_text("", encoding="utf-8")
+            cfg = Settings(env_path=env_path)
+
+            # 1) 默认值与只读快照
+            self.assertTrue(cfg.enable_affect_flavors)
+            self.assertEqual(cfg.affect_flavors_habituation_window_seconds, 1200)
+            self.assertAlmostEqual(cfg.affect_flavors_low_confidence_threshold, 0.60)
+            self.assertTrue(cfg.enable_adaptive_thinking)
+            self.assertFalse(cfg.enable_auto_web_search)
+            self.assertEqual(cfg.auto_web_search_cooldown_seconds, 180)
+            self.assertEqual(cfg.auto_web_search_daily_limit_per_session, 8)
+            self.assertAlmostEqual(cfg.auto_web_search_timeout_seconds, 8.0)
+            self.assertEqual(cfg.media_fetch_max_redirects, 3)
+            self.assertEqual(cfg.tool_execution_max_calls_per_turn, 2)
+            self.assertAlmostEqual(cfg.tool_execution_cooldown_seconds, 3.0)
+
+            snap = cfg.affect_governance_config
+            self.assertIsInstance(snap, AffectGovernanceConfig)
+            self.assertEqual(len(fields(AffectGovernanceConfig)), 11)
+            self.assertEqual(snap.enable_auto_web_search, False)
+            self.assertEqual(snap.media_fetch_max_redirects, 3)
+            with self.assertRaises(FrozenInstanceError):
+                cast(Any, snap).enable_affect_flavors = False
+
+            # 2) 上界越界钳制与热重载
+            env_path.write_text(
+                "ENABLE_AFFECT_FLAVORS=false\n"
+                "AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS=99999\n"
+                "AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD=1.8\n"
+                "ENABLE_ADAPTIVE_THINKING=false\n"
+                "ENABLE_AUTO_WEB_SEARCH=true\n"
+                "AUTO_WEB_SEARCH_COOLDOWN_SECONDS=99999\n"
+                "AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION=999\n"
+                "AUTO_WEB_SEARCH_TIMEOUT_SECONDS=120.0\n"
+                "MEDIA_FETCH_MAX_REDIRECTS=20\n"
+                "TOOL_EXECUTION_MAX_CALLS_PER_TURN=99\n"
+                "TOOL_EXECUTION_COOLDOWN_SECONDS=120.0\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertFalse(cfg.enable_affect_flavors)
+            self.assertEqual(cfg.affect_flavors_habituation_window_seconds, 7200)
+            self.assertAlmostEqual(cfg.affect_flavors_low_confidence_threshold, 0.95)
+            self.assertFalse(cfg.enable_adaptive_thinking)
+            self.assertTrue(cfg.enable_auto_web_search)
+            self.assertEqual(cfg.auto_web_search_cooldown_seconds, 3600)
+            self.assertEqual(cfg.auto_web_search_daily_limit_per_session, 50)
+            self.assertAlmostEqual(cfg.auto_web_search_timeout_seconds, 30.0)
+            self.assertEqual(cfg.media_fetch_max_redirects, 5)
+            self.assertEqual(cfg.tool_execution_max_calls_per_turn, 5)
+            self.assertAlmostEqual(cfg.tool_execution_cooldown_seconds, 60.0)
+
+            # 3) 下界越界钳制
+            env_path.write_text(
+                "AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS=1\n"
+                "AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD=0.01\n"
+                "AUTO_WEB_SEARCH_COOLDOWN_SECONDS=1\n"
+                "AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION=0\n"
+                "AUTO_WEB_SEARCH_TIMEOUT_SECONDS=0.5\n"
+                "MEDIA_FETCH_MAX_REDIRECTS=-3\n"
+                "TOOL_EXECUTION_MAX_CALLS_PER_TURN=0\n"
+                "TOOL_EXECUTION_COOLDOWN_SECONDS=-5.0\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.affect_flavors_habituation_window_seconds, 60)
+            self.assertAlmostEqual(cfg.affect_flavors_low_confidence_threshold, 0.10)
+            self.assertEqual(cfg.auto_web_search_cooldown_seconds, 30)
+            self.assertEqual(cfg.auto_web_search_daily_limit_per_session, 1)
+            self.assertAlmostEqual(cfg.auto_web_search_timeout_seconds, 2.0)
+            self.assertEqual(cfg.media_fetch_max_redirects, 0)
+            self.assertEqual(cfg.tool_execution_max_calls_per_turn, 1)
+            self.assertAlmostEqual(cfg.tool_execution_cooldown_seconds, 0.0)
+
+            # 4) 非法值 / NaN / Inf 回退保留上一次有效值；缺省 bool 回退安全默认
+            env_path.write_text(
+                "AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS=bad\n"
+                "AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD=nan\n"
+                "AUTO_WEB_SEARCH_COOLDOWN_SECONDS=oops\n"
+                "AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION=abc\n"
+                "AUTO_WEB_SEARCH_TIMEOUT_SECONDS=inf\n"
+                "MEDIA_FETCH_MAX_REDIRECTS=nope\n"
+                "TOOL_EXECUTION_MAX_CALLS_PER_TURN=xyz\n"
+                "TOOL_EXECUTION_COOLDOWN_SECONDS=-inf\n",
+                encoding="utf-8",
+            )
+            mtime_ns = max(env_path.stat().st_mtime_ns, cfg._env_mtime_ns) + 2_000_000
+            os.utime(env_path, ns=(mtime_ns, mtime_ns))
+            self.assertTrue(cfg.reload_if_changed())
+            self.assertEqual(cfg.affect_flavors_habituation_window_seconds, 60)
+            self.assertAlmostEqual(cfg.affect_flavors_low_confidence_threshold, 0.10)
+            self.assertEqual(cfg.auto_web_search_cooldown_seconds, 30)
+            self.assertEqual(cfg.auto_web_search_daily_limit_per_session, 1)
+            self.assertAlmostEqual(cfg.auto_web_search_timeout_seconds, 2.0)
+            self.assertEqual(cfg.media_fetch_max_redirects, 0)
+            self.assertEqual(cfg.tool_execution_max_calls_per_turn, 1)
+            self.assertAlmostEqual(cfg.tool_execution_cooldown_seconds, 0.0)
+            self.assertTrue(cfg.enable_affect_flavors)
+            self.assertTrue(cfg.enable_adaptive_thinking)
+            self.assertFalse(cfg.enable_auto_web_search)
+
+            # 5) 构造器直接传越界值同样强制钳制
+            env_empty = Path(td) / ".env_empty"
+            env_empty.write_text("", encoding="utf-8")
+            cfg_clamped = Settings(
+                env_path=env_empty,
+                media_fetch_max_redirects=99,
+                tool_execution_max_calls_per_turn=99,
+                tool_execution_cooldown_seconds=999.0,
+            )
+            self.assertEqual(cfg_clamped.media_fetch_max_redirects, 5)
+            self.assertEqual(cfg_clamped.tool_execution_max_calls_per_turn, 5)
+            self.assertAlmostEqual(cfg_clamped.tool_execution_cooldown_seconds, 60.0)
 
 
 if __name__ == "__main__":

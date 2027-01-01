@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING
 
 from PIL import Image, ImageSequence
 
+from core.network_guard import DEFAULT_MAX_REDIRECTS, DnsResolver, safe_fetch_bytes
+
 if TYPE_CHECKING:
+    import httpcore
     import httpx
 
 logger = logging.getLogger(__name__)
@@ -134,30 +137,35 @@ def _process_image_sync(raw_bytes: bytes) -> bytes:
 
 async def download_and_prepare_image(
     url: str,
-    http_client: httpx.AsyncClient,
+    http_client: httpx.AsyncClient | None = None,
+    *,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    resolver: DnsResolver | None = None,
+    network_backend: httpcore.AsyncNetworkBackend | None = None,
 ) -> PreparedImage | None:
-    """异步下载并预处理单张图片或动图表情包。
+    """异步安全下载并预处理单张图片或动图表情包（带 SSRF、逐跳重定向与流式体积硬上限）。
 
     Args:
         url: 远端图片 URL。
-        http_client: 复用的异步 HTTP 客户端。
+        http_client: 可选复用的异步 HTTP 客户端（真实网络路径始终经 IP 钉死传输层建连）。
+        max_redirects: 最大允许逐跳重定向次数（默认 3，上限 5）。
+        resolver: 可选离线 DNS 解析器注入（单测用）。
+        network_backend: 可选底层 `httpcore.AsyncNetworkBackend` 注入（单测用）。
 
     Returns:
-        预处理后的 `PreparedImage`；超限或下载失败时返回 `None`。
+        预处理后的 `PreparedImage`；拦截、超限或下载失败时返回 `None`。
     """
     try:
-        resp = await http_client.get(
+        raw_bytes, _ = await safe_fetch_bytes(
             url,
-            follow_redirects=True,
+            http_client,
+            max_bytes=MAX_IMAGE_BYTES,
             timeout=_IMAGE_DOWNLOAD_TIMEOUT_SECONDS,
+            max_redirects=max_redirects,
+            resolver=resolver,
+            network_backend=network_backend,
         )
-        resp.raise_for_status()
-        if len(resp.content) > MAX_IMAGE_BYTES:
-            logger.warning("图片体积过大 (%d bytes)，跳过: %s", len(resp.content), url)
-            return None
-        processed, is_animated = await asyncio.to_thread(
-            _process_image_with_meta_sync, resp.content
-        )
+        processed, is_animated = await asyncio.to_thread(_process_image_with_meta_sync, raw_bytes)
         digest = hashlib.sha256(processed).hexdigest()
         return PreparedImage(
             data=processed,
@@ -173,8 +181,12 @@ async def download_and_prepare_image(
 
 async def download_and_prepare_images(
     urls: list[str],
-    http_client: httpx.AsyncClient,
+    http_client: httpx.AsyncClient | None = None,
     max_count: int = 3,
+    *,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    resolver: DnsResolver | None = None,
+    network_backend: httpcore.AsyncNetworkBackend | None = None,
 ) -> list[PreparedImage]:
     """批量下载并预处理最多 max_count 张图片（自动去重）。"""
     unique_urls: list[str] = []
@@ -186,7 +198,16 @@ async def download_and_prepare_images(
     if not unique_urls:
         return []
     results = await asyncio.gather(
-        *(download_and_prepare_image(u, http_client) for u in unique_urls)
+        *(
+            download_and_prepare_image(
+                u,
+                http_client,
+                max_redirects=max_redirects,
+                resolver=resolver,
+                network_backend=network_backend,
+            )
+            for u in unique_urls
+        )
     )
     return [img for img in results if img is not None]
 

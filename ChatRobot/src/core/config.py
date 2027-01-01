@@ -10,6 +10,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.config_values import (
+    AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_DEFAULT,
+    AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MAX,
+    AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MIN,
+    AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_DEFAULT,
+    AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MAX,
+    AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MIN,
+    AUTO_WEB_SEARCH_COOLDOWN_SECONDS_DEFAULT,
+    AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MAX,
+    AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MIN,
+    AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_DEFAULT,
+    AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MAX,
+    AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MIN,
+    AUTO_WEB_SEARCH_TIMEOUT_SECONDS_DEFAULT,
+    AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MAX,
+    AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MIN,
     LLM_BG_TIMEOUT_SECONDS_DEFAULT,
     LLM_BG_TIMEOUT_SECONDS_MAX,
     LLM_BG_TIMEOUT_SECONDS_MIN,
@@ -52,6 +67,9 @@ from core.config_values import (
     LOCAL_ONNX_TIMEOUT_SECONDS_DEFAULT,
     LOCAL_ONNX_TIMEOUT_SECONDS_MAX,
     LOCAL_ONNX_TIMEOUT_SECONDS_MIN,
+    MEDIA_FETCH_MAX_REDIRECTS_DEFAULT,
+    MEDIA_FETCH_MAX_REDIRECTS_MAX,
+    MEDIA_FETCH_MAX_REDIRECTS_MIN,
     NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_DEFAULT,
     NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MAX,
     NAPCAT_RECONNECT_MAX_BACKOFF_SECONDS_MIN,
@@ -65,6 +83,13 @@ from core.config_values import (
     TOKEN_BUDGET_MAX_CALL_RESERVATION_MIN,
     TOKEN_BUDGET_OWNER_RESERVE_DEFAULT,
     TOKEN_BUDGET_OWNER_RESERVE_MIN,
+    TOOL_EXECUTION_COOLDOWN_SECONDS_DEFAULT,
+    TOOL_EXECUTION_COOLDOWN_SECONDS_MAX,
+    TOOL_EXECUTION_COOLDOWN_SECONDS_MIN,
+    TOOL_EXECUTION_MAX_CALLS_PER_TURN_DEFAULT,
+    TOOL_EXECUTION_MAX_CALLS_PER_TURN_MAX,
+    TOOL_EXECUTION_MAX_CALLS_PER_TURN_MIN,
+    AffectGovernanceConfig,
     LLMConfig,
     LocalPerceptionConfig,
     MemoryConfig,
@@ -392,6 +417,21 @@ class Settings:
     local_ocr_min_chars: int = LOCAL_OCR_MIN_CHARS_DEFAULT
     local_ocr_skip_cloud_vision: bool = True
 
+    # 8 维情绪味道层、自适应思考、自动联网搜索与安全治理（均支持热重载）
+    enable_affect_flavors: bool = True
+    affect_flavors_habituation_window_seconds: int = (
+        AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_DEFAULT
+    )
+    affect_flavors_low_confidence_threshold: float = AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_DEFAULT
+    enable_adaptive_thinking: bool = True
+    enable_auto_web_search: bool = False
+    auto_web_search_cooldown_seconds: int = AUTO_WEB_SEARCH_COOLDOWN_SECONDS_DEFAULT
+    auto_web_search_daily_limit_per_session: int = AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_DEFAULT
+    auto_web_search_timeout_seconds: float = AUTO_WEB_SEARCH_TIMEOUT_SECONDS_DEFAULT
+    media_fetch_max_redirects: int = MEDIA_FETCH_MAX_REDIRECTS_DEFAULT
+    tool_execution_max_calls_per_turn: int = TOOL_EXECUTION_MAX_CALLS_PER_TURN_DEFAULT
+    tool_execution_cooldown_seconds: float = TOOL_EXECUTION_COOLDOWN_SECONDS_DEFAULT
+
     # 内部记录 .env 上次修改时间
     _env_mtime_ns: int = field(default=-1, init=False, repr=False)
 
@@ -556,6 +596,23 @@ class Settings:
             local_ocr_min_confidence=self.local_ocr_min_confidence,
             local_ocr_min_chars=self.local_ocr_min_chars,
             local_ocr_skip_cloud_vision=self.local_ocr_skip_cloud_vision,
+        )
+
+    @property
+    def affect_governance_config(self) -> AffectGovernanceConfig:
+        """返回 8 维情绪味道层、自适应思考、自动联网搜索与安全治理的只读配置快照。"""
+        return AffectGovernanceConfig(
+            enable_affect_flavors=self.enable_affect_flavors,
+            affect_flavors_habituation_window_seconds=self.affect_flavors_habituation_window_seconds,
+            affect_flavors_low_confidence_threshold=self.affect_flavors_low_confidence_threshold,
+            enable_adaptive_thinking=self.enable_adaptive_thinking,
+            enable_auto_web_search=self.enable_auto_web_search,
+            auto_web_search_cooldown_seconds=self.auto_web_search_cooldown_seconds,
+            auto_web_search_daily_limit_per_session=self.auto_web_search_daily_limit_per_session,
+            auto_web_search_timeout_seconds=self.auto_web_search_timeout_seconds,
+            media_fetch_max_redirects=self.media_fetch_max_redirects,
+            tool_execution_max_calls_per_turn=self.tool_execution_max_calls_per_turn,
+            tool_execution_cooldown_seconds=self.tool_execution_cooldown_seconds,
         )
 
     def _validate_failover_startup_config(self) -> None:
@@ -1389,6 +1446,124 @@ class Settings:
         self.local_ocr_skip_cloud_vision = _parse_bool(
             env.get("LOCAL_OCR_SKIP_CLOUD_VISION", ""),
             default=True,
+        )
+
+        # 8 维情绪味道层、自适应思考、自动联网搜索与安全治理（均支持热重载）
+        self.enable_affect_flavors = _parse_bool(
+            env.get("ENABLE_AFFECT_FLAVORS", ""),
+            default=True,
+        )
+        self.affect_flavors_habituation_window_seconds = _safe_int(
+            env.get("AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS", ""),
+            fallback=max(
+                AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MIN,
+                min(
+                    AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MAX,
+                    self.affect_flavors_habituation_window_seconds,
+                ),
+            ),
+            field_name="AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS",
+            min_val=AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MIN,
+            max_val=AFFECT_FLAVORS_HABITUATION_WINDOW_SECONDS_MAX,
+        )
+        self.affect_flavors_low_confidence_threshold = _safe_float(
+            env.get("AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD", ""),
+            fallback=max(
+                AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MIN,
+                min(
+                    AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MAX,
+                    self.affect_flavors_low_confidence_threshold,
+                ),
+            ),
+            field_name="AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD",
+            min_val=AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MIN,
+            max_val=AFFECT_FLAVORS_LOW_CONFIDENCE_THRESHOLD_MAX,
+        )
+        self.enable_adaptive_thinking = _parse_bool(
+            env.get("ENABLE_ADAPTIVE_THINKING", ""),
+            default=True,
+        )
+        self.enable_auto_web_search = _parse_bool(
+            env.get("ENABLE_AUTO_WEB_SEARCH", ""),
+            default=False,
+        )
+        self.auto_web_search_cooldown_seconds = _safe_int(
+            env.get("AUTO_WEB_SEARCH_COOLDOWN_SECONDS", ""),
+            fallback=max(
+                AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MIN,
+                min(
+                    AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MAX,
+                    self.auto_web_search_cooldown_seconds,
+                ),
+            ),
+            field_name="AUTO_WEB_SEARCH_COOLDOWN_SECONDS",
+            min_val=AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MIN,
+            max_val=AUTO_WEB_SEARCH_COOLDOWN_SECONDS_MAX,
+        )
+        self.auto_web_search_daily_limit_per_session = _safe_int(
+            env.get("AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION", ""),
+            fallback=max(
+                AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MIN,
+                min(
+                    AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MAX,
+                    self.auto_web_search_daily_limit_per_session,
+                ),
+            ),
+            field_name="AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION",
+            min_val=AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MIN,
+            max_val=AUTO_WEB_SEARCH_DAILY_LIMIT_PER_SESSION_MAX,
+        )
+        self.auto_web_search_timeout_seconds = _safe_float(
+            env.get("AUTO_WEB_SEARCH_TIMEOUT_SECONDS", ""),
+            fallback=max(
+                AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MIN,
+                min(
+                    AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MAX,
+                    self.auto_web_search_timeout_seconds,
+                ),
+            ),
+            field_name="AUTO_WEB_SEARCH_TIMEOUT_SECONDS",
+            min_val=AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MIN,
+            max_val=AUTO_WEB_SEARCH_TIMEOUT_SECONDS_MAX,
+        )
+        self.media_fetch_max_redirects = _safe_int(
+            env.get("MEDIA_FETCH_MAX_REDIRECTS", ""),
+            fallback=max(
+                MEDIA_FETCH_MAX_REDIRECTS_MIN,
+                min(
+                    MEDIA_FETCH_MAX_REDIRECTS_MAX,
+                    self.media_fetch_max_redirects,
+                ),
+            ),
+            field_name="MEDIA_FETCH_MAX_REDIRECTS",
+            min_val=MEDIA_FETCH_MAX_REDIRECTS_MIN,
+            max_val=MEDIA_FETCH_MAX_REDIRECTS_MAX,
+        )
+        self.tool_execution_max_calls_per_turn = _safe_int(
+            env.get("TOOL_EXECUTION_MAX_CALLS_PER_TURN", ""),
+            fallback=max(
+                TOOL_EXECUTION_MAX_CALLS_PER_TURN_MIN,
+                min(
+                    TOOL_EXECUTION_MAX_CALLS_PER_TURN_MAX,
+                    self.tool_execution_max_calls_per_turn,
+                ),
+            ),
+            field_name="TOOL_EXECUTION_MAX_CALLS_PER_TURN",
+            min_val=TOOL_EXECUTION_MAX_CALLS_PER_TURN_MIN,
+            max_val=TOOL_EXECUTION_MAX_CALLS_PER_TURN_MAX,
+        )
+        self.tool_execution_cooldown_seconds = _safe_float(
+            env.get("TOOL_EXECUTION_COOLDOWN_SECONDS", ""),
+            fallback=max(
+                TOOL_EXECUTION_COOLDOWN_SECONDS_MIN,
+                min(
+                    TOOL_EXECUTION_COOLDOWN_SECONDS_MAX,
+                    self.tool_execution_cooldown_seconds,
+                ),
+            ),
+            field_name="TOOL_EXECUTION_COOLDOWN_SECONDS",
+            min_val=TOOL_EXECUTION_COOLDOWN_SECONDS_MIN,
+            max_val=TOOL_EXECUTION_COOLDOWN_SECONDS_MAX,
         )
 
         self._env_mtime_ns = mtime_ns
