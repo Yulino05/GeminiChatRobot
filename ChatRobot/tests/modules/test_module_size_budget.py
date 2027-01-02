@@ -33,7 +33,7 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/core/perception/ocr.py": 803,
     "ChatRobot/src/core/persona/affect_flavors.py": 2048,
     "ChatRobot/src/core/persona/state.py": 1124,
-    "ChatRobot/src/core/reply_pipeline.py": 2349,
+    "ChatRobot/src/core/reply_pipeline.py": 2180,
     "ChatRobot/src/integrations/bilibili/client.py": 809,
 }
 

@@ -59,6 +59,7 @@ from core.persona.affect_flavors import (
     extract_affect_stimuli,
     render_affect_expression,
 )
+from core.pipeline.scratch import TurnScratch, get_active_turn_scratch, turn_scratch_scope
 from core.protocol import (
     ChannelAdapter,
     ChannelProfile,
@@ -93,7 +94,6 @@ _CHANGELOG_PROMPT_LIMIT: int = 4
 _GROUP_RELATIONS_LIMIT: int = 10
 _STICKER_SEND_DELAY_RANGE: tuple[float, float] = (0.4, 0.9)
 _LOG_REPLY_PREVIEW_CHARS: int = 80
-_MAX_PENDING_STAGE_TRACKING: int = 32
 _DEEP_MEMORY_SEMANTIC_CANDIDATE_LIMIT: int = 24
 _DEEP_MEMORY_SECTION_HEADER: str = "【本会话沉淀的深层记忆（仅作自然背景，切勿生硬背诵）】"
 _PROSPECTIVE_NOTE_SECTION_HEADER_PREFIX: str = "\n【本会话待自然跟进的小纸条"
@@ -307,175 +307,33 @@ class ReplyPipeline:
             else getattr(brain, "expression_planner", None) or ExpressionPlanner()
         )
         self._recent_stickers: dict[SessionId, deque[str]] = {}
-        self._deduped_deep_memories_by_cognition: dict[
-            int, tuple[object, tuple[DeepMemory, ...]]
-        ] = {}
-        self._injected_deep_memories_by_plan: dict[int, tuple[object, tuple[DeepMemory, ...]]] = {}
-        self._sticker_vectors_by_cognition: dict[
-            int,
-            tuple[
-                object,
-                dict[str, tuple[float, ...]] | None,
-                dict[str, tuple[float, ...]] | None,
-            ],
-        ] = {}
-        self._sticker_vectors_by_plan: dict[
-            int,
-            tuple[object, dict[str, tuple[float, ...]] | None],
-        ] = {}
         self._last_affect_cue_id: str = ""
-        self._affect_and_search_by_cognition: dict[
-            int,
-            tuple[object, FlavorStateSnapshot | None, str],
-        ] = {}
-        self._affect_and_search_by_plan: dict[
-            int,
-            tuple[object, FlavorStateSnapshot | None, str, str],
-        ] = {}
+        # 仅当单测直接脱离 flush_burst 串行调用四段方法时做单轮过渡，正常主路径严格走 ContextVar 隔离
+        self._standalone_turn: TurnScratch | None = None
 
-    @staticmethod
-    def _track_affect_and_search_for_cognition(
-        store: dict[int, tuple[object, FlavorStateSnapshot | None, str]],
-        owner_obj: object,
-        affect_snapshot: FlavorStateSnapshot | None,
-        web_search_context: str,
-    ) -> None:
-        key = id(owner_obj)
-        store.pop(key, None)
-        store[key] = (owner_obj, affect_snapshot, web_search_context)
-        while len(store) > _MAX_PENDING_STAGE_TRACKING:
-            oldest_key = next(iter(store))
-            store.pop(oldest_key, None)
-
-    @staticmethod
-    def _consume_affect_and_search_for_cognition(
-        store: dict[int, tuple[object, FlavorStateSnapshot | None, str]],
-        owner_obj: object,
-    ) -> tuple[FlavorStateSnapshot | None, str]:
-        entry = store.pop(id(owner_obj), None)
-        if entry is None:
-            return None, ""
-        tracked_obj, affect_snapshot, web_search_context = entry
-        if tracked_obj is not owner_obj:
-            return None, ""
-        return affect_snapshot, web_search_context
-
-    @staticmethod
-    def _track_affect_and_search_for_plan(
-        store: dict[int, tuple[object, FlavorStateSnapshot | None, str, str]],
-        owner_obj: object,
-        affect_snapshot: FlavorStateSnapshot | None,
-        web_search_context: str,
-        affect_cue_id: str,
-    ) -> None:
-        key = id(owner_obj)
-        store.pop(key, None)
-        store[key] = (owner_obj, affect_snapshot, web_search_context, affect_cue_id)
-        while len(store) > _MAX_PENDING_STAGE_TRACKING:
-            oldest_key = next(iter(store))
-            store.pop(oldest_key, None)
-
-    @staticmethod
-    def _consume_affect_and_search_for_plan(
-        store: dict[int, tuple[object, FlavorStateSnapshot | None, str, str]],
-        owner_obj: object,
-    ) -> tuple[FlavorStateSnapshot | None, str, str]:
-        entry = store.pop(id(owner_obj), None)
-        if entry is None:
-            return None, "", ""
-        tracked_obj, affect_snapshot, web_search_context, affect_cue_id = entry
-        if tracked_obj is not owner_obj:
-            return None, "", ""
-        return affect_snapshot, web_search_context, affect_cue_id
-
-    @staticmethod
-    def _track_sticker_vectors_for_cognition(
-        store: dict[
-            int,
-            tuple[
-                object,
-                dict[str, tuple[float, ...]] | None,
-                dict[str, tuple[float, ...]] | None,
-            ],
-        ],
-        owner_obj: object,
-        bucket_embeddings: dict[str, tuple[float, ...]] | None,
-        sticker_embeddings: dict[str, tuple[float, ...]] | None,
-    ) -> None:
-        key = id(owner_obj)
-        store.pop(key, None)
-        store[key] = (owner_obj, bucket_embeddings, sticker_embeddings)
-        while len(store) > _MAX_PENDING_STAGE_TRACKING:
-            oldest_key = next(iter(store))
-            store.pop(oldest_key, None)
-
-    @staticmethod
-    def _consume_sticker_vectors_for_cognition(
-        store: dict[
-            int,
-            tuple[
-                object,
-                dict[str, tuple[float, ...]] | None,
-                dict[str, tuple[float, ...]] | None,
-            ],
-        ],
-        owner_obj: object,
-    ) -> tuple[dict[str, tuple[float, ...]] | None, dict[str, tuple[float, ...]] | None]:
-        entry = store.pop(id(owner_obj), None)
-        if entry is None:
-            return None, None
-        tracked_obj, bucket_embs, sticker_embs = entry
-        if tracked_obj is not owner_obj:
-            return None, None
-        return bucket_embs, sticker_embs
-
-    @staticmethod
-    def _track_sticker_vectors_for_plan(
-        store: dict[int, tuple[object, dict[str, tuple[float, ...]] | None]],
-        owner_obj: object,
-        sticker_embeddings: dict[str, tuple[float, ...]] | None,
-    ) -> None:
-        key = id(owner_obj)
-        store.pop(key, None)
-        store[key] = (owner_obj, sticker_embeddings)
-        while len(store) > _MAX_PENDING_STAGE_TRACKING:
-            oldest_key = next(iter(store))
-            store.pop(oldest_key, None)
-
-    @staticmethod
-    def _consume_sticker_vectors_for_plan(
-        store: dict[int, tuple[object, dict[str, tuple[float, ...]] | None]],
-        owner_obj: object,
-    ) -> dict[str, tuple[float, ...]] | None:
-        entry = store.pop(id(owner_obj), None)
-        if entry is None:
-            return None
-        tracked_obj, sticker_embs = entry
-        return sticker_embs if tracked_obj is owner_obj else None
-
-    @staticmethod
-    def _track_stage_deep_memories(
-        store: dict[int, tuple[object, tuple[DeepMemory, ...]]],
-        owner_obj: object,
-        memories: tuple[DeepMemory, ...],
-    ) -> None:
-        key = id(owner_obj)
-        store.pop(key, None)
-        store[key] = (owner_obj, memories)
-        while len(store) > _MAX_PENDING_STAGE_TRACKING:
-            oldest_key = next(iter(store))
-            store.pop(oldest_key, None)
-
-    @staticmethod
-    def _consume_stage_deep_memories(
-        store: dict[int, tuple[object, tuple[DeepMemory, ...]]],
-        owner_obj: object,
-    ) -> tuple[DeepMemory, ...] | None:
-        entry = store.pop(id(owner_obj), None)
-        if entry is None:
-            return None
-        tracked_obj, memories = entry
-        return memories if tracked_obj is owner_obj else None
+    def _resolve_turn(
+        self,
+        turn: TurnScratch | None,
+        *,
+        create_standalone: bool = False,
+        consume_standalone: bool = False,
+    ) -> TurnScratch:
+        if turn is not None:
+            return turn
+        active = get_active_turn_scratch()
+        if active is not None:
+            return active
+        if create_standalone:
+            fresh = TurnScratch()
+            self._standalone_turn = fresh
+            return fresh
+        if consume_standalone:
+            existing = self._standalone_turn
+            self._standalone_turn = None
+            return existing if existing is not None else TurnScratch()
+        if self._standalone_turn is None:
+            self._standalone_turn = TurnScratch()
+        return self._standalone_turn
 
     @staticmethod
     def _resolve_actually_injected_deep_memories(
@@ -1121,12 +979,49 @@ class ReplyPipeline:
         except Exception as exc:
             logger.debug("运行遥测打点忽略异常: %s", type(exc).__name__)
 
+    @staticmethod
+    async def _run_local_ocr_stage(
+        local_perception: Any,
+        prepared_images: Sequence[PreparedImage],
+        *,
+        skip_cloud: bool,
+    ) -> tuple[list[PreparedImage], list[dict[str, Any]], list[str]]:
+        ocr_records: list[dict[str, Any]] = []
+        ocr_quote_blocks: list[str] = []
+        outbound_images: list[PreparedImage] = []
+        for img in prepared_images:
+            ocr_res = await local_perception.recognize_image(img.data)
+            intercepted = (
+                bool(
+                    local_perception.should_intercept_cloud_vision(
+                        ocr_res,
+                        is_animated=img.is_animated,
+                    )
+                )
+                if ocr_res is not None
+                else False
+            )
+            if ocr_res is not None:
+                ocr_records.append(
+                    ocr_res.to_sensor_dict(image_sha256=img.sha256, intercepted=intercepted)
+                )
+            if skip_cloud and intercepted and ocr_res is not None:
+                quote_block = format_ocr_quote_block(ocr_res)
+                if quote_block:
+                    ocr_quote_blocks.append(quote_block)
+                    continue
+            outbound_images.append(img)
+        return outbound_images, ocr_records, ocr_quote_blocks
+
     async def _perceive_burst(
         self,
         session_id: SessionId,
         items: list[_PendingMessageItem],
+        *,
+        turn: TurnScratch | None = None,
     ) -> PerceptionFrame:
         """阶段 ①（感知）：收集连发摘要、引用/图片、历史上下文与单向隐私膜快照，构建深层只读 `PerceptionFrame`。"""
+        self._resolve_turn(turn, create_standalone=True)
         b = self._brain
         last_item = items[-1]
         adapter = last_item.adapter
@@ -1166,35 +1061,11 @@ class ReplyPipeline:
             and local_perception is not None
             and bool(getattr(local_perception, "ocr_enabled", False))
         ):
-            ocr_records: list[dict[str, Any]] = []
-            ocr_quote_blocks: list[str] = []
-            skip_cloud = bool(getattr(b.cfg, "local_ocr_skip_cloud_vision", True))
-            outbound_images = []
-            for img in prepared_images:
-                ocr_res = await local_perception.recognize_image(img.data)
-                intercepted = (
-                    bool(
-                        local_perception.should_intercept_cloud_vision(
-                            ocr_res,
-                            is_animated=img.is_animated,
-                        )
-                    )
-                    if ocr_res is not None
-                    else False
-                )
-                if ocr_res is not None:
-                    ocr_records.append(
-                        ocr_res.to_sensor_dict(
-                            image_sha256=img.sha256,
-                            intercepted=intercepted,
-                        )
-                    )
-                if skip_cloud and intercepted and ocr_res is not None:
-                    quote_block = format_ocr_quote_block(ocr_res)
-                    if quote_block:
-                        ocr_quote_blocks.append(quote_block)
-                        continue
-                outbound_images.append(img)
+            outbound_images, ocr_records, ocr_quote_blocks = await self._run_local_ocr_stage(
+                local_perception,
+                prepared_images,
+                skip_cloud=bool(getattr(b.cfg, "local_ocr_skip_cloud_vision", True)),
+            )
             if ocr_records:
                 sensor_signals["ocr"] = tuple(ocr_records)
             if ocr_quote_blocks:
@@ -1347,8 +1218,10 @@ class ReplyPipeline:
         frame: PerceptionFrame,
         *,
         adapter: ChannelAdapter,
+        turn: TurnScratch | None = None,
     ) -> CognitionSnapshot:
         """阶段 ②（认知演化）：仅消费深层只读 `PerceptionFrame`，产出不可变 `CognitionSnapshot`。"""
+        active_turn = self._resolve_turn(turn)
         b = self._brain
         session_id = frame.scope.session_id
         is_public_scope = bool(
@@ -1775,33 +1648,22 @@ class ReplyPipeline:
             allow_tools=allow_tools,
             wake_hint=wake_hint,
         )
-        self._track_stage_deep_memories(
-            self._deduped_deep_memories_by_cognition,
-            cognition,
-            deduped_deep_memories,
-        )
-        if bucket_embeddings is not None or sticker_embeddings is not None:
-            self._track_sticker_vectors_for_cognition(
-                self._sticker_vectors_by_cognition,
-                cognition,
-                bucket_embeddings,
-                sticker_embeddings,
-            )
-        if candidate_affect_snapshot is not None or web_search_context:
-            self._track_affect_and_search_for_cognition(
-                self._affect_and_search_by_cognition,
-                cognition,
-                candidate_affect_snapshot,
-                web_search_context,
-            )
+        active_turn.deduped_deep_memories = deduped_deep_memories
+        active_turn.bucket_embeddings = bucket_embeddings
+        active_turn.sticker_embeddings = sticker_embeddings
+        active_turn.candidate_affect_snapshot = candidate_affect_snapshot
+        active_turn.web_search_context = web_search_context
         return cognition
 
     def _plan_expression(
         self,
         frame: PerceptionFrame,
         cognition: CognitionSnapshot,
+        *,
+        turn: TurnScratch | None = None,
     ) -> ExpressionPlan:
         """阶段 ③（表达规划）：准备纯值输入并交由无状态纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`（Gate 1）。"""
+        active_turn = self._resolve_turn(turn)
         b = self._brain
         session_id = frame.scope.session_id
         is_public_scope = bool(
@@ -1844,10 +1706,7 @@ class ReplyPipeline:
             candidate_deep_memories: tuple[DeepMemory, ...] = ()
             living_memory_tail = ""
         else:
-            tracked_deep = self._consume_stage_deep_memories(
-                self._deduped_deep_memories_by_cognition,
-                cognition,
-            )
+            tracked_deep = active_turn.deduped_deep_memories
             effective_deep = (
                 tracked_deep if tracked_deep is not None else frame.memory_snapshot.deep_memories
             )
@@ -1858,16 +1717,8 @@ class ReplyPipeline:
             )
             living_memory_tail = render_living_memory_tail(cast(Any, deduped_memory_snapshot))
 
-        bucket_embeddings, sticker_embeddings = self._consume_sticker_vectors_for_cognition(
-            self._sticker_vectors_by_cognition,
-            cognition,
-        )
-        candidate_affect_snapshot, web_search_context = (
-            self._consume_affect_and_search_for_cognition(
-                self._affect_and_search_by_cognition,
-                cognition,
-            )
-        )
+        bucket_embeddings = active_turn.bucket_embeddings
+        candidate_affect_snapshot = active_turn.candidate_affect_snapshot
         affect_bundle: AffectExpressionBundle | None = None
         if (
             frame.is_owner_dm
@@ -1951,25 +1802,10 @@ class ReplyPipeline:
                 candidate_deep_memories,
                 plan.dynamic_tail_cue,
             )
-            self._track_stage_deep_memories(
-                self._injected_deep_memories_by_plan,
-                plan,
-                actually_injected,
+            active_turn.injected_deep_memories = actually_injected
+            active_turn.planned_affect_cue_id = (
+                affect_bundle.cue_id if affect_bundle is not None else ""
             )
-            if sticker_embeddings is not None:
-                self._track_sticker_vectors_for_plan(
-                    self._sticker_vectors_by_plan,
-                    plan,
-                    sticker_embeddings,
-                )
-            if candidate_affect_snapshot is not None or web_search_context:
-                self._track_affect_and_search_for_plan(
-                    self._affect_and_search_by_plan,
-                    plan,
-                    candidate_affect_snapshot,
-                    web_search_context,
-                    (affect_bundle.cue_id if affect_bundle is not None else ""),
-                )
         return plan
 
     async def _execute_expression_plan(
@@ -1981,24 +1817,17 @@ class ReplyPipeline:
         adapter: ChannelAdapter,
         items: list[_PendingMessageItem] | None = None,
         entry_generation: int | None = None,
+        turn: TurnScratch | None = None,
     ) -> ExecutionGuardResult:
         """阶段 ④（模型与执行）：执行 Gate 2 二次公域门禁校验，再组装模型请求、处理工具回合、PublishGate、派发与遥测。"""
+        active_turn = self._resolve_turn(turn, consume_standalone=True)
         b = self._brain
         session_id = frame.scope.session_id
-        planned_injected_deep = self._consume_stage_deep_memories(
-            self._injected_deep_memories_by_plan,
-            plan,
-        )
-        sticker_embeddings = self._consume_sticker_vectors_for_plan(
-            self._sticker_vectors_by_plan,
-            plan,
-        )
-        candidate_affect_snapshot, web_search_context, planned_affect_cue_id = (
-            self._consume_affect_and_search_for_plan(
-                self._affect_and_search_by_plan,
-                plan,
-            )
-        )
+        planned_injected_deep = active_turn.injected_deep_memories
+        sticker_embeddings = active_turn.sticker_embeddings
+        candidate_affect_snapshot = active_turn.candidate_affect_snapshot
+        web_search_context = active_turn.web_search_context
+        planned_affect_cue_id = active_turn.planned_affect_cue_id
         is_public_scope = bool(
             frame.is_public_channel
             or adapter.capabilities.is_public_channel
@@ -2331,17 +2160,18 @@ class ReplyPipeline:
                 if lifecycle.wake_generation != entry_gen:
                     logger.info("[%s] 等锁期间唤醒代次已切换，丢弃过时批次", session_id)
                     return
-                frame = await self._perceive_burst(session_id, items)
-                cognition = await self._evolve_cognition(frame, adapter=adapter)
-                plan = self._plan_expression(frame, cognition)
-                await self._execute_expression_plan(
-                    frame,
-                    cognition,
-                    plan,
-                    adapter=adapter,
-                    items=items,
-                    entry_generation=entry_gen,
-                )
+                with turn_scratch_scope(TurnScratch()):
+                    frame = await self._perceive_burst(session_id, items)
+                    cognition = await self._evolve_cognition(frame, adapter=adapter)
+                    plan = self._plan_expression(frame, cognition)
+                    await self._execute_expression_plan(
+                        frame,
+                        cognition,
+                        plan,
+                        adapter=adapter,
+                        items=items,
+                        entry_generation=entry_gen,
+                    )
         except asyncio.CancelledError:
             if lifecycle.wake_generation != entry_gen:
                 logger.info("[%s] 在途生成因系统唤醒代次切换已取消并静默丢弃", session_id)
