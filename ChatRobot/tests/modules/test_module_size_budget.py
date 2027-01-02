@@ -44,12 +44,14 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
 LEGACY_DESKTOP_FILE_LINE_BUDGETS: dict[str, int] = {
     "Desktop/src/renderer/sprite_renderer.ts": 1468,
     "Desktop/src/types/manifest.ts": 914,
-    "Desktop/src/windows/panel/panel_controller.ts": 1254,
-    "Desktop/src/windows/panel/panel_view.ts": 2410,
-    "Desktop/src/windows/pet/pet_view.ts": 1625,
-    "Desktop/src-tauri/src/bridge_proxy.rs": 1736,
-    "Desktop/src-tauri/src/lib.rs": 1728,
-    "Desktop/src-tauri/src/window_win.rs": 1706,
+}
+
+# Slimmed Desktop entry hubs locked to P6A target caps (must not regress in P6B+).
+DESKTOP_HUB_FILE_LINE_BUDGETS: dict[str, int] = {
+    "Desktop/src/windows/panel/panel_controller.ts": 450,
+    "Desktop/src/windows/panel/panel_view.ts": 450,
+    "Desktop/src/windows/pet/pet_view.ts": 650,
+    "Desktop/src-tauri/src/lib.rs": 400,
 }
 
 # Existing Python functions/methods exceeding DEFAULT_MAX_PY_FUNCTION_LINES at baseline.
@@ -248,12 +250,20 @@ class ModuleSizeBudgetTests(unittest.TestCase):
 
     def test_desktop_source_file_line_budgets(self) -> None:
         violations: list[str] = []
+        seen: set[str] = set()
         for path in _desktop_source_files(REPOSITORY_ROOT):
             rel = path.relative_to(REPOSITORY_ROOT).as_posix()
-            budget = LEGACY_DESKTOP_FILE_LINE_BUDGETS.get(rel, DEFAULT_MAX_FILE_LINES)
+            seen.add(rel)
+            budget = DESKTOP_HUB_FILE_LINE_BUDGETS.get(
+                rel,
+                LEGACY_DESKTOP_FILE_LINE_BUDGETS.get(rel, DEFAULT_MAX_FILE_LINES),
+            )
             actual = _line_count(path)
             if actual > budget:
                 violations.append(f"{rel}: {actual} lines > budget {budget}")
+        missing_hubs = sorted(set(DESKTOP_HUB_FILE_LINE_BUDGETS) - seen)
+        for rel in missing_hubs:
+            violations.append(f"{rel}: expected Desktop hub file missing")
         self.assertEqual(
             violations, [], "Desktop file size budget exceeded:\n" + "\n".join(violations)
         )
