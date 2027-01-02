@@ -1,16 +1,17 @@
-"""MUAI 长期学习、B 站低频自主探索与主动陪伴后台调度器（从 BotBrain 抽离的协作器）。"""
+"""MUAI 长期学习、B 站低频自主探索与主动陪伴后台调度编排器。
+
+本模块聚焦节拍编排、2 态 Readiness Gate、休眠/重启离线追赶与既有对外门面签名；
+周期反思/巩固、视频学习、B 站自主浏览与本地感知维护等具体执行器已按域拆入 `core/scheduler/`。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from core.content_assets import StickerManager, StickerOcrEntry
 from core.identifiers import (
     SessionId,
     SessionKind,
@@ -27,19 +28,51 @@ from core.lifecycle_wake import (
     detect_shutdown_gap,
     read_persisted_heartbeat,
 )
-from core.llm_context import apply_thinking_token_floor
 from core.memory import StoredMessage
-from core.memory.living_memory import is_writable_private_session
-from core.persona import ProactiveDecision, is_in_sleep_hours
+from core.persona import ProactiveDecision
 from core.persona.affect_flavors import (
     HABITUATION_WINDOW_SECONDS_DEFAULT,
     advance_flavors,
 )
 from core.runtime_context import RuntimeContext
+from core.scheduler import (
+    BILI_BROWSE_FAILURE_BACKOFF_SECONDS as _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
+)
+from core.scheduler import (
+    LEARNING_DAILY_INTERVAL_SECONDS as _LEARNING_DAILY_INTERVAL_SECONDS,
+)
+from core.scheduler import (
+    LEARNING_MEDIA_PLACEHOLDERS as _LEARNING_MEDIA_PLACEHOLDERS,
+)
+from core.scheduler import (
+    LEARNING_SNIPPET_MAX_MESSAGES as _LEARNING_SNIPPET_MAX_MESSAGES,
+)
+from core.scheduler import (
+    build_watched_video_learning_material as _build_watched_video_learning_material,
+)
+from core.scheduler import (
+    format_desensitized_group_snippet as _format_desensitized_group_snippet,
+)
+from core.scheduler import (
+    learn_from_watched_videos as _learn_from_watched_videos,
+)
+from core.scheduler import (
+    resolve_primary_owner_dm_target as _resolve_primary_owner_dm_target,
+)
+from core.scheduler import (
+    run_bili_auto_browse_tick as _run_bili_auto_browse_tick,
+)
+from core.scheduler import (
+    run_learning_tick as _run_learning_tick,
+)
+from core.scheduler import (
+    run_local_perception_maintenance_tick as _run_local_perception_maintenance_tick,
+)
+from core.scheduler import (
+    run_sleep_consolidation_if_sleeping as _run_sleep_consolidation_if_sleeping,
+)
 from core.simulation import ConsolidationReport, run_sleep_consolidation_batch
-from core.token_budget import BudgetPriority
 from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
-from skills.video_watcher.protocols import BrowseOutcome, BrowseStatus
 
 if TYPE_CHECKING:
     from core.brain import BotBrain
@@ -48,19 +81,20 @@ logger = logging.getLogger("muai.bili.scheduler")
 
 _LEARNING_INITIAL_DELAY_SECONDS: float = 60.0
 _READINESS_RETRY_SLEEP_SECONDS: float = 10.0
-_LEARNING_DAILY_INTERVAL_SECONDS: int = 86400
-_BILI_BROWSE_FAILURE_BACKOFF_SECONDS: int = 15 * 60
-_LEARNING_SNIPPET_MAX_MESSAGES: int = 25
-_LEARNING_MEDIA_PLACEHOLDERS: frozenset[str] = frozenset(
-    {"", "[图片/表情包]", "[大表情]", "[QQ小黄脸]", "（发了一张表情包）", "[非文本消息]"}
-)
 _PROACTIVE_FAILURE_REASONS: frozenset[str] = frozenset(
     {"llm_error", "malformed_llm_output", "send_error", "send_failed", "error_backoff"}
 )
+__all__ = [
+    "LearningScheduler",
+    "_BILI_BROWSE_FAILURE_BACKOFF_SECONDS",
+    "_LEARNING_DAILY_INTERVAL_SECONDS",
+    "_LEARNING_MEDIA_PLACEHOLDERS",
+    "_LEARNING_SNIPPET_MAX_MESSAGES",
+]
 
 
 class LearningScheduler:
-    """负责 MUAI 四大长期学习模块、watched_video 学习闭环、自主只读刷 B 站与主动分享调度。"""
+    """负责 MUAI 后台节拍编排、2 态 Readiness Gate、休眠/重启离线追赶与任务执行器调度。"""
 
     def __init__(
         self,
@@ -105,16 +139,7 @@ class LearningScheduler:
         max_lines: int = _LEARNING_SNIPPET_MAX_MESSAGES,
     ) -> str:
         """将群聊消息整理为脱敏文本片段（去群号/去用户 ID/滤空图占位，供后台学习安全使用）。"""
-        lines: list[str] = []
-        for m in messages:
-            text = (m.content or "").strip()
-            if m.image_caption:
-                text = f"{text}（图：{m.image_caption}）" if text else f"（图：{m.image_caption}）"
-            if text in _LEARNING_MEDIA_PLACEHOLDERS:
-                continue
-            speaker = "我" if m.role == "assistant" else "群友"
-            lines.append(f"{speaker}: {text[:160]}")
-        return "\n".join(lines[-max(1, int(max_lines)) :])
+        return _format_desensitized_group_snippet(messages, max_lines=max_lines)
 
     def record_group_learning_activity(
         self,
@@ -170,17 +195,7 @@ class LearningScheduler:
 
     def _resolve_primary_owner_dm_target(self) -> tuple[SessionId, UserId] | None:
         """解析唯一可写的非公域主人私聊会话（公域或未配置主人时静默返回 None）。"""
-        owner_users = getattr(getattr(self._brain, "cfg", None), "owner_users", ())
-        for owner_uid in sorted(owner_users):
-            clean_uid = str(owner_uid or "").strip()
-            if not clean_uid:
-                continue
-            plat = extract_platform(clean_uid, default=DEFAULT_IM_PLATFORM)
-            dm_session_id = make_dm_session_id_for_user(clean_uid, default_platform=plat)
-            if not is_writable_private_session(dm_session_id):
-                continue
-            return dm_session_id, clean_uid
-        return None
+        return _resolve_primary_owner_dm_target(self._brain)
 
     async def run_proactive_tick(
         self,
@@ -222,341 +237,36 @@ class LearningScheduler:
         batch_size: int = 20,
     ) -> ConsolidationReport | None:
         """在 P1 休眠期执行单批确定性记忆巩固（先结算自然恢复，异常静默降级）。"""
-        b = self._brain
-        memory = getattr(b, "memory", None)
-        living_repo = getattr(memory, "living", None)
-        state_engine = getattr(b, "state_engine", None)
-        if living_repo is None or state_engine is None:
-            return None
-        try:
-            hour = time.localtime(ts).tm_hour
-            st = state_engine.advance_time(
-                ts,
-                local_hour=hour,
-                update_last_active=False,
-            )
-            sleep_hours = (
-                self._sleep_hours_getter()
-                if self._sleep_hours_getter is not None
-                else getattr(getattr(state_engine, "knobs", None), "sleep_hours", (0, 0))
-            )
-            if st.activity_mode != "休眠" and not is_in_sleep_hours(hour, sleep_hours):
-                return None
-            report = run_sleep_consolidation_batch(
-                living_repo,
-                now_ts=ts,
-                batch_size=batch_size,
-            )
-            if (
-                report.promoted_ids
-                or report.approval_required_ids
-                or report.memories_expired
-                or report.memories_revoked_by_tombstone
-                or report.notes_expired
-            ):
-                logger.info(
-                    "长期学习[休眠巩固] 晋升=%d 待审批=%d 记忆过期=%d 墓碑撤销=%d 纸条过期=%d",
-                    len(report.promoted_ids),
-                    len(report.approval_required_ids),
-                    report.memories_expired,
-                    report.memories_revoked_by_tombstone,
-                    report.notes_expired,
-                )
-            return report
-        except Exception as exc:
-            logger.warning("长期学习[休眠巩固] 异常（已静默降级）: %s", exc)
-            return None
+        return _run_sleep_consolidation_if_sleeping(
+            self._brain,
+            ts,
+            sleep_hours_getter=self._sleep_hours_getter,
+            batch_size=batch_size,
+        )
 
     async def run_learning_tick(self, now_ts: int | None = None) -> dict[str, Any]:
         """执行一轮 MUAI 四大长期学习模块调度（静默写库与日志，异常隔离不中断主循环）。"""
-        b = self._brain
-        ctx = self._runtime_ctx
-        ts = int(now_ts if now_ts is not None else time.time())
-        summary: dict[str, Any] = {
-            "interests_decayed": 0,
-            "interests_updated": 0,
-            "reflection_ran": False,
-            "drift_checked": False,
-            "knowledge_notes_written": 0,
-            "snapshot_created": False,
-            "sleep_consolidation": None,
-        }
-        async with ctx.get_learning_tick_lock():
-            summary["sleep_consolidation"] = self.run_sleep_consolidation_if_sleeping(ts)
-
-            # 1. 可培养兴趣演化 + 7 天静默遗忘衰减
-            if b.cfg.enable_interest_evolution:
-                if (ts - ctx.last_interest_decay_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS:
-                    try:
-                        decayed = b.interest_service.decay_stale_interests(ts)
-                        ctx.last_interest_decay_ts = ts
-                        summary["interests_decayed"] = decayed
-                        if decayed > 0:
-                            logger.info("长期学习[兴趣衰减] 已衰减 %d 条 7 天未提及兴趣", decayed)
-                    except Exception as exc:
-                        logger.warning("长期学习[兴趣衰减] 异常: %s", exc)
-
-                threshold = b.cfg.interest_evolution_interval_messages
-                ready_sids = [
-                    sid for sid, cnt in list(ctx.interest_pending_msgs.items()) if cnt >= threshold
-                ]
-                for sid in ready_sids:
-                    recent = b.memory.get_recent_messages(sid, limit=_LEARNING_SNIPPET_MAX_MESSAGES)
-                    snippet = self.format_desensitized_group_snippet(recent)
-                    if not snippet:
-                        ctx.interest_pending_msgs[sid] = 0
-                        continue
-                    prev_err_ts = b.interest_service._last_error_ts
-                    if (
-                        prev_err_ts > 0
-                        and (ts - prev_err_ts) < b.interest_service._error_cooldown_seconds
-                    ):
-                        continue
-                    try:
-                        updated = await b.interest_service.evaluate_and_update(
-                            snippet,
-                            now_ts=ts,
-                            weight=b.cfg.qq_interest_weight,
-                        )
-                        if b.interest_service._last_error_ts == prev_err_ts:
-                            ctx.interest_pending_msgs[sid] = 0
-                        summary["interests_updated"] += len(updated)
-                        if updated:
-                            logger.info(
-                                "长期学习[兴趣演化] 会话 %s 更新 %d 条兴趣: %s",
-                                sid,
-                                len(updated),
-                                "、".join(f"{it.topic}({it.score:.0f})" for it in updated),
-                            )
-                    except Exception as exc:
-                        logger.warning("长期学习[兴趣演化] 会话 %s 异常: %s", sid, exc)
-
-            # 2. 夜间反思与慢语义校准（零事件当日 0 Token 跳过；严禁读取私聊原话）
-            if b.cfg.enable_daily_reflection:
-                try:
-                    since_ts = ts - _LEARNING_DAILY_INTERVAL_SECONDS
-                    today_summaries = b.memory.get_recent_group_summaries_since(
-                        since_ts=since_ts,
-                        limit=6,
-                    )
-                    if not today_summaries:
-                        day_group_msgs = b.memory.get_recent_group_messages_since(
-                            since_ts=since_ts,
-                            limit=30,
-                        )
-                        fallback_snippet = self.format_desensitized_group_snippet(
-                            day_group_msgs,
-                            max_lines=12,
-                        )
-                        if fallback_snippet:
-                            today_summaries = [fallback_snippet]
-                    owner_target = self._resolve_primary_owner_dm_target()
-                    owner_dm_sid = owner_target[0] if owner_target is not None else None
-                    owner_uid = owner_target[1] if owner_target is not None else ""
-                    refl = await b.reflection_service.run_daily_reflection(
-                        now_ts=ts,
-                        today_summaries=today_summaries,
-                        trigger_hour=b.cfg.reflection_trigger_hour,
-                        living_repo=getattr(b.memory, "living", None),
-                        owner_dm_session_id=owner_dm_sid,
-                        owner_user_id=owner_uid,
-                    )
-                    if refl is not None:
-                        summary["reflection_ran"] = True
-                        logger.info(
-                            "长期学习[夜间反思] 已生成日记 (event_id=%d, mood_shift=%+d)",
-                            refl.timeline_event_id,
-                            refl.tomorrow_mood_shift,
-                        )
-                except Exception as exc:
-                    logger.warning("长期学习[夜间反思] 异常: %s", exc)
-
-            # 3. 独立周度风格漂移检查（每 7 天对照 id_snapshot.md，严禁修改快照）
-            if b.cfg.enable_weekly_drift_check:
-                try:
-                    drift = await b.reflection_service.run_weekly_drift_check(now_ts=ts)
-                    if drift is not None:
-                        summary["drift_checked"] = True
-                        logger.info(
-                            "长期学习[周度漂移检查] 完成 (has_drift=%s, tag=%s)",
-                            drift.has_drift,
-                            drift.drift_tag,
-                        )
-                except Exception as exc:
-                    logger.warning("长期学习[周度漂移检查] 异常: %s", exc)
-
-            # 4. 实例自我知识库自动归档（prepare->validate->commit）与定期 zip 快照
-            if b.cfg.enable_self_knowledge_maintenance:
-                kb_threshold = b.cfg.self_knowledge_interval_messages
-                ready_kb_sids = [
-                    sid
-                    for sid, cnt in list(ctx.knowledge_pending_msgs.items())
-                    if cnt >= kb_threshold
-                ]
-                kb_caller = b._make_bg_structured_caller("自我知识库维护")
-                for sid in ready_kb_sids:
-                    recent = b.memory.get_recent_messages(sid, limit=_LEARNING_SNIPPET_MAX_MESSAGES)
-                    snippet = self.format_desensitized_group_snippet(recent)
-                    if not snippet:
-                        ctx.knowledge_pending_msgs[sid] = 0
-                        continue
-                    try:
-                        decision, note = await b.knowledge_maintainer.process_candidate(
-                            raw_content=snippet,
-                            source_trust="medium",
-                            source_ref=f"group_batch:{ts}",
-                            llm_caller=kb_caller,
-                            now_ts=ts,
-                        )
-                        if decision.rejected_reason != "empty_or_malformed_proposal":
-                            ctx.knowledge_pending_msgs[sid] = 0
-                        if note is not None:
-                            summary["knowledge_notes_written"] += 1
-                            logger.info(
-                                "长期学习[自我知识库] %s 笔记 %s (%s)",
-                                decision.action,
-                                note.id,
-                                note.title,
-                            )
-                    except Exception as exc:
-                        logger.warning("长期学习[自我知识库] 会话 %s 异常: %s", sid, exc)
-
-            # 4.5 纳入近期未学习过的 B 站视频（watched_video）客观摘要，以标准权重 1.0 参与兴趣与知识演化
-            await self.learn_from_watched_videos(ts, summary)
-
-            if b.cfg.enable_self_knowledge_maintenance:
-                if (summary["reflection_ran"] or summary["knowledge_notes_written"] > 0) and (
-                    (ts - ctx.last_snapshot_ts) >= _LEARNING_DAILY_INTERVAL_SECONDS
-                ):
-                    try:
-                        snap = b.knowledge_maintainer.create_snapshot(now_ts=ts)
-                        ctx.last_snapshot_ts = ts
-                        summary["snapshot_created"] = True
-                        logger.info(
-                            "长期学习[实例快照] 已创建备份 %s (%d bytes)",
-                            snap.snapshot_id,
-                            snap.size_bytes,
-                        )
-                    except Exception as exc:
-                        logger.warning("长期学习[实例快照] 备份失败: %s", exc)
-
-        return summary
+        return await _run_learning_tick(
+            self._brain,
+            self._runtime_ctx,
+            now_ts=now_ts,
+            sleep_consolidation_fn=self.run_sleep_consolidation_if_sleeping,
+            video_learning_fn=self.learn_from_watched_videos,
+        )
 
     def build_watched_video_learning_material(self, bvid_ref: str, fallback_summary: str) -> str:
         """优先读取 media_cache 中的视频客观资料，缺失时退回时间线摘要。"""
-        clean_ref = (bvid_ref or "").strip()
-        if clean_ref:
-            cache_key = clean_ref if clean_ref.startswith("video:") else f"video:bili:{clean_ref}"
-            data = self._brain.memory.assets.get_media_cache(cache_key)
-            if isinstance(data, dict):
-                title = str(data.get("title") or "").strip()
-                author = str(data.get("author") or "").strip()
-                obj_summary = str(data.get("summary") or "").strip()
-                hooks = data.get("hooks") if isinstance(data.get("hooks"), list) else []
-                parts = [
-                    f"观看视频：《{title}》（UP主：{author}）" if title else "",
-                    f"客观摘要：{obj_summary}" if obj_summary else "",
-                    f"看点：{'；'.join(str(h) for h in hooks[:4])}" if hooks else "",
-                ]
-                text = "\n".join(p for p in parts if p).strip()
-                if text:
-                    return text
-        return (fallback_summary or "").strip()
+        return _build_watched_video_learning_material(self._brain, bvid_ref, fallback_summary)
 
     async def learn_from_watched_videos(self, ts: int, summary: dict[str, Any]) -> None:
         """抽取近期未学习过的 watched_video 客观摘要（按 source_ref_id 去重），送入兴趣与知识维护。"""
-        b = self._brain
-        ctx = self._runtime_ctx
-        if not b.cfg.enable_interest_evolution and not b.cfg.enable_self_knowledge_maintenance:
-            return
-        since_ts = ts - 7 * _LEARNING_DAILY_INTERVAL_SECONDS
-        video_events = b.memory.timeline.get_recent_events(
-            limit=20,
-            event_types=("watched_video",),
-            since_ts=since_ts,
+        await _learn_from_watched_videos(
+            self._brain,
+            self._runtime_ctx,
+            ts,
+            summary,
+            material_builder=self.build_watched_video_learning_material,
         )
-        if not video_events:
-            return
-
-        kb_caller = (
-            b._make_bg_structured_caller("视频知识归档")
-            if b.cfg.enable_self_knowledge_maintenance
-            else None
-        )
-        for ev in reversed(video_events):
-            ref_key = (ev.source_ref_id or "").strip() or f"tl:{ev.id}"
-            if ref_key in ctx.learned_video_refs:
-                continue
-            cache_marker_key = f"learned_video:{ref_key}"
-            if b.memory.assets.get_media_cache(cache_marker_key) is not None:
-                ctx.learned_video_refs.add(ref_key)
-                continue
-
-            material = self.build_watched_video_learning_material(
-                ev.source_ref_id,
-                ev.first_person_summary,
-            )
-            if not material:
-                ctx.learned_video_refs.add(ref_key)
-                b.memory.assets.save_media_cache(cache_marker_key, {"learned_at": ts})
-                continue
-
-            had_error = False
-            if b.cfg.enable_interest_evolution:
-                prev_err_ts = b.interest_service._last_error_ts
-                if (
-                    prev_err_ts > 0
-                    and (ts - prev_err_ts) < b.interest_service._error_cooldown_seconds
-                ):
-                    had_error = True
-                else:
-                    try:
-                        updated = await b.interest_service.evaluate_and_update(
-                            material,
-                            now_ts=ts,
-                            weight=1.0,
-                        )
-                        if b.interest_service._last_error_ts != prev_err_ts:
-                            had_error = True
-                        summary["interests_updated"] += len(updated)
-                        if updated:
-                            logger.info(
-                                "长期学习[视频兴趣] %s 更新 %d 条兴趣: %s",
-                                ref_key,
-                                len(updated),
-                                "、".join(f"{it.topic}({it.score:.0f})" for it in updated),
-                            )
-                    except Exception as exc:
-                        had_error = True
-                        logger.warning("长期学习[视频兴趣] %s 异常: %s", ref_key, exc)
-
-            if b.cfg.enable_self_knowledge_maintenance and kb_caller is not None:
-                try:
-                    decision, note = await b.knowledge_maintainer.process_candidate(
-                        raw_content=material,
-                        source_trust="medium",
-                        source_ref=f"watched_video:{ref_key}",
-                        llm_caller=kb_caller,
-                        now_ts=ts,
-                    )
-                    if decision.rejected_reason == "empty_or_malformed_proposal":
-                        had_error = True
-                    if note is not None:
-                        summary["knowledge_notes_written"] += 1
-                        logger.info(
-                            "长期学习[视频知识] %s %s 笔记 %s (%s)",
-                            ref_key,
-                            decision.action,
-                            note.id,
-                            note.title,
-                        )
-                except Exception as exc:
-                    had_error = True
-                    logger.warning("长期学习[视频知识] %s 异常: %s", ref_key, exc)
-
-            if not had_error:
-                ctx.learned_video_refs.add(ref_key)
-                b.memory.assets.save_media_cache(cache_marker_key, {"learned_at": ts})
 
     async def run_bili_auto_browse_tick(
         self,
@@ -566,181 +276,18 @@ class LearningScheduler:
         force: bool = False,
     ) -> Any:
         """低频自主刷 B 站并汇总报告，成功后仅通知专用评论回调，并在成功/失败/空结果边界持久化调度态。"""
-        b = self._brain
-        ctx = self._runtime_ctx
-        bili_state = ctx.bili_browse
-        ts = int(now_ts if now_ts is not None else time.time())
-        if bili_state.failure_until_ts > ts:
-            return None
-        if bili_state.empty_backoff_until_ts > ts:
-            return None
-        if not force:
-            if not b.cfg.enable_bili_auto_browse:
-                return None
-            grace_seconds = max(
-                0,
-                min(
-                    86400,
-                    int(getattr(b.cfg, "bili_auto_browse_startup_grace_seconds", 1800)),
-                ),
-            )
-            if grace_seconds > 0 and (ts - self._started_at_ts) < grace_seconds:
-                return None
-            hour = int(local_hour) % 24 if local_hour is not None else time.localtime(ts).tm_hour
-            sleep_hours = (
-                self._sleep_hours_getter() if self._sleep_hours_getter is not None else (0, 0)
-            )
-            if is_in_sleep_hours(hour, sleep_hours):
-                return None
-            # 先按当前时间结算自然精力恢复与模式切换，避免清晨刚出休眠时段被昨夜快照误判跳过
-            st = b.state_engine.advance_time(
-                ts,
-                local_hour=hour,
-                update_last_active=False,
-            )
-            if st.energy <= 35.0 or st.activity_mode == "休眠":
-                return None
-            bili_adapter = ctx.adapters.get(BILI_PLATFORM_NAME)
-            cb = getattr(bili_adapter, "circuit_breaker", None)
-            if cb is not None and cb.is_open():
-                return None
-            base_sec = max(1800.0, float(b.cfg.bili_auto_browse_interval_hours) * 3600.0)
-            needed = bili_state.next_interval_sec or base_sec
-            if bili_state.last_browse_ts > 0 and (ts - bili_state.last_browse_ts) < needed:
-                return None
-
-        interests = b.memory.interests.list_interests(limit=5, min_score=60.0)
-        if not interests:
-            return None
-
-        eligible = (
-            list(interests)
-            if force
-            else [
-                interest
-                for interest in interests
-                if self._bili_interest_cooldowns.get(interest.topic, 0) <= ts
-            ]
+        return await _run_bili_auto_browse_tick(
+            self._brain,
+            self._runtime_ctx,
+            now_ts=now_ts,
+            local_hour=local_hour,
+            force=force,
+            started_at_ts=self._started_at_ts,
+            interest_cooldowns=self._bili_interest_cooldowns,
+            video_watcher_getter=self._video_watcher_getter,
+            sleep_hours_getter=self._sleep_hours_getter,
+            bili_comment_callback=self._bili_comment_callback,
         )
-        if not eligible:
-            return None
-
-        token_budget = getattr(getattr(b, "llm", None), "token_budget", None)
-        can_afford = getattr(token_budget, "can_afford", None)
-        if callable(can_afford):
-            bg_thinking_level = str(
-                getattr(b.cfg, "gemini_bg_thinking_level", "medium") or "medium"
-            )
-            min_output_tokens = apply_thinking_token_floor(800, bg_thinking_level)
-            precheck = can_afford(
-                priority=BudgetPriority.BACKGROUND,
-                max_output_tokens=min_output_tokens,
-            )
-            if not precheck.allowed:
-                logger.info(
-                    "自主探索[B站只读] 触发 Token 预算前置预检（reason=%s, remaining=%d），跳过本轮拉取",
-                    precheck.reason,
-                    precheck.remaining_tokens,
-                )
-                return None
-
-        index = bili_state.interest_cursor % len(eligible)
-        chosen_interest = eligible[index]
-        next_cursor = (index + 1) % len(eligible)
-        cooldown = max(
-            60,
-            int(getattr(b.cfg, "bili_auto_browse_interest_cooldown_seconds", 21600)),
-        )
-        prev_interest_cooldown = self._bili_interest_cooldowns.get(chosen_interest.topic)
-        if not force:
-            self._bili_interest_cooldowns[chosen_interest.topic] = ts + cooldown
-        video_watcher = (
-            self._video_watcher_getter() if self._video_watcher_getter is not None else None
-        )
-        if video_watcher is None:
-            return None
-        prev_cursor = bili_state.interest_cursor
-        bili_state.interest_cursor = next_cursor
-        global_attention = getattr(b, "global_attention", None)
-        if global_attention is not None:
-            global_attention.record_activity(
-                "bilibili:feed:auto_browse",
-                weight=0.25,
-                hold_seconds=45.0,
-            )
-        try:
-            outcome = await video_watcher.browse_once(chosen_interest.topic, limit=5)
-        except Exception as exc:
-            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
-            ctx.persist_bili_browse_state(now_ts=ts)
-            logger.warning(
-                "自主探索[B站只读] 本轮异常，进入 %d 秒独立退避: %s",
-                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
-                type(exc).__name__,
-            )
-            return None
-        if not isinstance(outcome, BrowseOutcome):
-            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
-            ctx.persist_bili_browse_state(now_ts=ts)
-            logger.warning(
-                "自主探索[B站只读] 本轮失败，进入 %d 秒独立退避",
-                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
-            )
-            return None
-        if outcome.status == BrowseStatus.EMPTY:
-            bili_state.empty_backoff_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
-            ctx.persist_bili_browse_state(now_ts=ts)
-            logger.info(
-                "自主探索[B站只读] 本轮无可用候选，进入 %d 秒空结果退避",
-                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
-            )
-            return None
-        if outcome.status == BrowseStatus.BUDGET_BLOCKED:
-            bili_state.interest_cursor = prev_cursor
-            if not force:
-                if prev_interest_cooldown is None:
-                    self._bili_interest_cooldowns.pop(chosen_interest.topic, None)
-                else:
-                    self._bili_interest_cooldowns[chosen_interest.topic] = prev_interest_cooldown
-            logger.info(
-                "自主探索[B站只读] 本轮因 Token 预算门禁跳过（reason=%s），不进入失败退避",
-                outcome.error_category or "budget_blocked_background",
-            )
-            return None
-        if outcome.status != BrowseStatus.SUCCESS:
-            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
-            ctx.persist_bili_browse_state(now_ts=ts)
-            logger.warning(
-                "自主探索[B站只读] 本轮失败，进入 %d 秒独立退避",
-                _BILI_BROWSE_FAILURE_BACKOFF_SECONDS,
-            )
-            return outcome.report
-        report = outcome.report
-        if report is None or not getattr(report, "analysis_succeeded", True):
-            bili_state.failure_until_ts = ts + _BILI_BROWSE_FAILURE_BACKOFF_SECONDS
-            ctx.persist_bili_browse_state(now_ts=ts)
-            return report
-        bili_state.failure_until_ts = 0
-        bili_state.empty_backoff_until_ts = 0
-        bili_state.last_browse_ts = ts
-        base_sec = max(1800.0, float(b.cfg.bili_auto_browse_interval_hours) * 3600.0)
-        bili_state.next_interval_sec = base_sec * random.uniform(0.85, 1.15)
-        ctx.persist_bili_browse_state(now_ts=ts)
-        if report is not None:
-            if not force and self._bili_comment_callback is not None:
-                try:
-                    callback_result = self._bili_comment_callback(report)
-                    if asyncio.iscoroutine(callback_result):
-                        await callback_result
-                except Exception as exc:
-                    logger.warning("自主评论回调失败，已静默降级: %s", type(exc).__name__)
-            logger.info(
-                "自主探索[B站只读] 按兴趣「%s」浏览了《%s》(%s)，已入库待择机分享给主公",
-                chosen_interest.topic,
-                report.title,
-                report.source_id,
-            )
-        return report
 
     async def run_local_perception_maintenance_tick(
         self,
@@ -749,92 +296,11 @@ class LearningScheduler:
         max_stickers: int = 10,
     ) -> dict[str, Any]:
         """后台低频本地感知维护：释放空闲 ONNX 会话并按低预算增量刷新表情包 OCR 侧车缓存。"""
-        b = self._brain
-        summary: dict[str, Any] = {
-            "unloaded_plugins": (),
-            "stickers_scanned": 0,
-            "stickers_updated": 0,
-            "stickers_pruned": 0,
-        }
-        local_perception = getattr(b, "local_perception", None)
-        if local_perception is None:
-            return summary
-
-        try:
-            unloaded = local_perception.unload_if_idle(now_mono=now_mono)
-            summary["unloaded_plugins"] = tuple(unloaded) if unloaded else ()
-        except Exception as exc:
-            logger.warning("本地感知空闲卸载异常（已静默降级）: %s", type(exc).__name__)
-
-        sticker_ocr_cache = getattr(b, "sticker_ocr_cache", None)
-        if not getattr(local_perception, "ocr_enabled", False) or sticker_ocr_cache is None:
-            return summary
-
-        raw_stickers_dir = getattr(getattr(b, "cfg", None), "stickers_dir", None)
-        if raw_stickers_dir is None:
-            return summary
-        stickers_dir = Path(raw_stickers_dir)
-
-        try:
-            ocr_plugin = getattr(local_perception, "ocr", None)
-            ocr_model_ver = str(getattr(ocr_plugin, "model_version", "") or "")
-            budget = max(0, int(max_stickers))
-            targets = sticker_ocr_cache.list_stale_or_missing(
-                stickers_dir,
-                max_items=budget,
-                ocr_model_version=(ocr_model_ver or None),
-            )
-            summary["stickers_scanned"] = len(targets)
-
-            new_entries: list[StickerOcrEntry] = []
-            now_ts = int(time.time())
-            for target in targets:
-                try:
-                    raw_bytes = target.file_path.read_bytes()
-                except OSError:
-                    continue
-                ocr_res = await local_perception.recognize_image(raw_bytes)
-                if ocr_res is None:
-                    continue
-                new_entries.append(
-                    StickerOcrEntry(
-                        rel_path=target.rel_path,
-                        sha256=target.sha256,
-                        text=ocr_res.full_text,
-                        confidence=ocr_res.avg_confidence,
-                        updated_at=now_ts,
-                    )
-                )
-
-            refreshed_model_ver = str(getattr(ocr_plugin, "model_version", "") or ocr_model_ver)
-            if new_entries:
-                summary["stickers_updated"] = sticker_ocr_cache.upsert_entries(
-                    new_entries,
-                    ocr_model_version=(refreshed_model_ver or None),
-                )
-
-            if stickers_dir.is_dir():
-                sticker_mgr = getattr(b, "stickers", None)
-                if (
-                    not isinstance(sticker_mgr, StickerManager)
-                    or sticker_mgr.stickers_dir != stickers_dir
-                ):
-                    sticker_mgr = StickerManager(stickers_dir)
-                categories, _ = sticker_mgr.scan_catalog()
-                existing_rel_paths: list[str] = []
-                for files in categories.values():
-                    for file_path in files:
-                        try:
-                            existing_rel_paths.append(
-                                file_path.relative_to(stickers_dir).as_posix()
-                            )
-                        except ValueError:
-                            continue
-                summary["stickers_pruned"] = sticker_ocr_cache.prune_missing(existing_rel_paths)
-        except Exception as exc:
-            logger.warning("表情包 OCR 侧车缓存增量维护异常（已静默降级）: %s", type(exc).__name__)
-
-        return summary
+        return await _run_local_perception_maintenance_tick(
+            self._brain,
+            now_mono=now_mono,
+            max_stickers=max_stickers,
+        )
 
     async def handle_sleep_episode(
         self,

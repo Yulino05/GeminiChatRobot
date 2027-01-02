@@ -159,7 +159,7 @@ class TestStickerOcrCache(unittest.TestCase):
             )
             original_disk = cache_path.read_text(encoding="utf-8")
 
-            with patch("core.content_assets.os.replace", side_effect=OSError("disk full")):
+            with patch("core.assets.sticker_ocr.os.replace", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
                     cache.upsert_entries(
                         {"b.png": {"sha256": "b" * 64, "text": "新配文", "confidence": 0.9}},

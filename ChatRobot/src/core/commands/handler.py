@@ -10,17 +10,17 @@ from datetime import datetime
 from typing import Any
 
 from actions import ActionRegistry
-from core.changelog_tool import ChangelogManager
-from core.commands.admin_cmds import AdminCommandsMixin
-from core.commands.bili_cmds import BilibiliCommandsMixin
-from core.commands.memory_cmds import MemoryCommandsMixin
-from core.config import Settings
-from core.content_assets import (
+from core.assets import (
     CatchphraseManager,
     FoodLexiconManager,
     MemeManager,
     StickerManager,
 )
+from core.changelog_tool import ChangelogManager
+from core.commands.admin_cmds import AdminCommandsMixin
+from core.commands.bili_cmds import BilibiliCommandsMixin
+from core.commands.memory_cmds import MemoryCommandsMixin
+from core.config import Settings
 from core.identifiers import (
     ExternalMessageId,
     ExternalMessageIdInput,

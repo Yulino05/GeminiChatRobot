@@ -19,6 +19,7 @@ DEFAULT_MAX_PY_FUNCTION_LINES = 150
 COGNITION_COLLECTOR_MAX_FILE_LINES = 300
 PIPELINE_ORCHESTRATOR_MAX_FILE_LINES = 700
 BRIDGE_SERVER_MAX_FILE_LINES = 700
+LEARNING_SCHEDULER_MAX_FILE_LINES = 600
 BRAIN_INIT_MAX_LINES = 80
 
 # Existing files exceeding DEFAULT_MAX_FILE_LINES at baseline (v0.8.0 / c1fed4b).
@@ -29,10 +30,8 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/core/brain.py": 874,
     "ChatRobot/src/core/cognition/expression.py": 809,
     "ChatRobot/src/core/config.py": 825,
-    "ChatRobot/src/core/content_assets.py": 1376,
     "ChatRobot/src/core/execution_guard.py": 876,
     "ChatRobot/src/core/knowledge/store.py": 921,
-    "ChatRobot/src/core/learning_scheduler.py": 1111,
     "ChatRobot/src/core/llm.py": 986,
     "ChatRobot/src/core/memory/memory_production.py": 1275,
     "ChatRobot/src/core/perception/ocr.py": 803,
@@ -69,8 +68,6 @@ LEGACY_PY_FUNCTION_LINE_BUDGETS: dict[tuple[str, str], int] = {
     ("core/context_attention.py", "select"): 169,
     ("core/execution_guard.py", "execute"): 161,
     ("core/knowledge/store.py", "sync_index"): 179,
-    ("core/learning_scheduler.py", "run_bili_auto_browse_tick"): 183,
-    ("core/learning_scheduler.py", "run_learning_tick"): 174,
     ("core/llm_context.py", "build_chat_prompt"): 332,
     ("core/memory/privacy_membrane.py", "assemble"): 168,
     ("core/memory/token_budget_store.py", "reserve"): 165,
@@ -173,6 +170,19 @@ def _legacy_living_memory_store_import_violations(source_root: Path) -> list[str
         rel = path.relative_to(source_root).as_posix()
         for target in _import_targets(path, source_root):
             if _matches_module(target, "core.memory.living_memory_store"):
+                violations.append(f"{rel}: legacy import {target}")
+    return violations
+
+
+def _legacy_content_assets_import_violations(source_root: Path) -> list[str]:
+    violations: list[str] = []
+    shell_path = (source_root / "core" / "content_assets.py").resolve()
+    for path in sorted(source_root.rglob("*.py")):
+        if path.resolve() == shell_path:
+            continue
+        rel = path.relative_to(source_root).as_posix()
+        for target in _import_targets(path, source_root):
+            if _matches_module(target, "core.content_assets"):
                 violations.append(f"{rel}: legacy import {target}")
     return violations
 
@@ -339,6 +349,13 @@ class ModuleSizeBudgetTests(unittest.TestCase):
                 f"adapters/desktop/bridge_server.py: {bridge_server_lines} lines > budget "
                 f"{BRIDGE_SERVER_MAX_FILE_LINES}"
             )
+        learning_scheduler_path = SRC_ROOT / "core" / "learning_scheduler.py"
+        learning_scheduler_lines = _line_count(learning_scheduler_path)
+        if learning_scheduler_lines > LEARNING_SCHEDULER_MAX_FILE_LINES:
+            violations.append(
+                f"core/learning_scheduler.py: {learning_scheduler_lines} lines > budget "
+                f"{LEARNING_SCHEDULER_MAX_FILE_LINES}"
+            )
         brain_path = SRC_ROOT / "core" / "brain.py"
         brain_tree = ast.parse(brain_path.read_text(encoding="utf-8"), filename=str(brain_path))
         found_brain_init = False
@@ -404,10 +421,14 @@ class ModuleSizeBudgetTests(unittest.TestCase):
 
     def test_pipeline_and_wiring_never_import_core_brain_or_compat_shell(self) -> None:
         pipeline_files = list(sorted((SRC_ROOT / "core" / "pipeline").rglob("*.py")))
+        scheduler_files = list(sorted((SRC_ROOT / "core" / "scheduler").rglob("*.py")))
         wiring_file = SRC_ROOT / "core" / "wiring.py"
-        violations = _forbidden_brain_coupling_violations([*pipeline_files, wiring_file], SRC_ROOT)
+        violations = _forbidden_brain_coupling_violations(
+            [*pipeline_files, *scheduler_files, wiring_file], SRC_ROOT
+        )
         violations.extend(_legacy_reply_pipeline_import_violations(SRC_ROOT))
         violations.extend(_legacy_living_memory_store_import_violations(SRC_ROOT))
+        violations.extend(_legacy_content_assets_import_violations(SRC_ROOT))
         self.assertEqual(
             violations,
             [],
@@ -556,6 +577,20 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             )
             lm_legacy_violations = _legacy_living_memory_store_import_violations(src)
 
+            (src / "core" / "content_assets.py").write_text(
+                "from core.assets import StickerManager\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_assets_from.py").write_text(
+                "from core.content_assets import StickerManager\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_assets_mod.py").write_text(
+                "from core import content_assets\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_assets_rel.py").write_text(
+                "from . import content_assets\n", encoding="utf-8"
+            )
+            assets_legacy_violations = _legacy_content_assets_import_violations(src)
+
         self.assertEqual(
             {v.split(":", 1)[0] for v in brain_violations},
             {
@@ -578,6 +613,14 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             {
                 "core/memory/bad_lm_rel.py",
                 "core/bad_lm_from.py",
+            },
+        )
+        self.assertEqual(
+            {v.split(":", 1)[0] for v in assets_legacy_violations},
+            {
+                "core/bad_assets_from.py",
+                "core/bad_assets_mod.py",
+                "core/bad_assets_rel.py",
             },
         )
 

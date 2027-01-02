@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from core.content_assets import (
+from core.assets import (
     CatchphraseEntry,
     CatchphraseManager,
     MemeManager,

@@ -733,6 +733,26 @@ class TestLearningScheduler(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("offline_gap_detected", raw_json)
             self.assertIn(f'"silence_anchor_ts":{wake_ts}', raw_json)
 
+    def test_scheduler_executors_split_preserves_facade_delegation_and_seams(self) -> None:
+        import core.scheduler as scheduler_pkg
+
+        for name in (
+            "build_watched_video_learning_material",
+            "format_desensitized_group_snippet",
+            "learn_from_watched_videos",
+            "resolve_primary_owner_dm_target",
+            "run_bili_auto_browse_tick",
+            "run_learning_tick",
+            "run_local_perception_maintenance_tick",
+            "run_sleep_consolidation_if_sleeping",
+        ):
+            self.assertTrue(hasattr(scheduler_pkg, name), f"core.scheduler missing {name}")
+
+        self.assertEqual(
+            LearningScheduler.format_desensitized_group_snippet([]),
+            scheduler_pkg.format_desensitized_group_snippet([]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

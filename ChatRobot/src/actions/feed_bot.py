@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from actions.base import ActionContext, ActionTool
-from core.content_assets import FoodLexiconManager, StickerManager
+from core.assets import FoodLexiconManager, StickerManager
 from core.identifiers import ExternalMessageId
 from core.llm_providers.protocol import ToolDefinition
 

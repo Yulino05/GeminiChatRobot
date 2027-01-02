@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, cast
 
+from core.assets import extract_sticker_tag
 from core.cognition import (
     CognitionSnapshot,
     ExecutionGuardResult,
@@ -18,7 +19,6 @@ from core.cognition import (
     PerceptionFrame,
     guard_expression_plan_for_execution,
 )
-from core.content_assets import extract_sticker_tag
 from core.llm import MAX_TOOL_ROUNDS, ChatReplyResult
 from core.memory import MAX_INJECTED_DEEP_MEMORIES
 from core.pipeline.cognition.signals import extract_query_embedding

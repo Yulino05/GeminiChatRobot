@@ -33,13 +33,17 @@ class TestContentAssets(unittest.TestCase):
             self.assertEqual(mgr.pick_sticker("24"), img_24)
             self.assertEqual(mgr.pick_sticker("26"), img_flat)
 
-            clean, chosen = extract_sticker_tag("好耶一起去玩喵！ [表情:开心]", cats, sticker_manager=mgr)
+            clean, chosen = extract_sticker_tag(
+                "好耶一起去玩喵！ [表情:开心]", cats, sticker_manager=mgr
+            )
             self.assertEqual((clean, chosen), ("好耶一起去玩喵！", "开心"))
 
             clean_only, chosen_only = extract_sticker_tag("[表情:开心]", cats, sticker_manager=mgr)
             self.assertEqual((clean_only, chosen_only), ("", "开心"))
 
-            clean_flat, chosen_flat = extract_sticker_tag("呜呜 [表情:26_软萌委屈_🥺]", cats, sticker_manager=mgr)
+            clean_flat, chosen_flat = extract_sticker_tag(
+                "呜呜 [表情:26_软萌委屈_🥺]", cats, sticker_manager=mgr
+            )
             self.assertEqual((clean_flat, chosen_flat), ("呜呜", "软萌委屈"))
             self.assertEqual(mgr.pick_sticker("软萌委屈"), img_flat)
 
@@ -48,10 +52,14 @@ class TestContentAssets(unittest.TestCase):
             )
             self.assertEqual((clean_mimic, chosen_mimic), ("哼才不是呢", "软萌委屈"))
 
-            clean_bare, chosen_bare = extract_sticker_tag("看我卖萌 [表情包] ✨", [], sticker_manager=mgr)
+            clean_bare, chosen_bare = extract_sticker_tag(
+                "看我卖萌 [表情包] ✨", [], sticker_manager=mgr
+            )
             self.assertEqual((clean_bare, chosen_bare), ("看我卖萌  ✨", None))
 
-            clean_bad, chosen_bad = extract_sticker_tag("哼哼 [表情:不存在的情绪]", cats, sticker_manager=mgr)
+            clean_bad, chosen_bad = extract_sticker_tag(
+                "哼哼 [表情:不存在的情绪]", cats, sticker_manager=mgr
+            )
             self.assertEqual((clean_bad, chosen_bad), ("哼哼", None))
 
             clean_backtick, chosen_backtick = extract_sticker_tag(
@@ -68,7 +76,9 @@ class TestContentAssets(unittest.TestCase):
             # 会话级冷却隔离
             mgr.mark_used(100001, "软萌委屈")
             self.assertEqual(set(mgr.get_shuffled_candidates(100001)), {"开心", "气到消音"})
-            self.assertEqual(set(mgr.get_shuffled_candidates(100002)), {"开心", "软萌委屈", "气到消音"})
+            self.assertEqual(
+                set(mgr.get_shuffled_candidates(100002)), {"开心", "软萌委屈", "气到消音"}
+            )
 
     def test_catchphrase_and_meme_managers(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -109,9 +119,7 @@ class TestContentAssets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             meme_file = Path(tmpdir) / "memes.txt"
             meme_file.write_text(
-                "30k | 断线梗 | 静默\n"
-                "大熊座呱呱坠地 | 剖腹产梗 | 静默\n"
-                "猫 | 单字不应误撞 | 静默\n",
+                "30k | 断线梗 | 静默\n大熊座呱呱坠地 | 剖腹产梗 | 静默\n猫 | 单字不应误撞 | 静默\n",
                 encoding="utf-8",
             )
             mgr = MemeManager(meme_file)
@@ -127,6 +135,26 @@ class TestContentAssets(unittest.TestCase):
 
             hits, _ = mgr.match_text("日常聊点猫粮和天气")
             self.assertEqual(hits, [])
+
+    def test_compat_shell_reexports_identical_symbols_from_core_assets(self) -> None:
+        import core.assets as assets_pkg
+        import core.assets.catchphrases as catchphrases_mod
+        import core.assets.foods as foods_mod
+        import core.assets.lore as lore_mod
+        import core.assets.memes as memes_mod
+        import core.assets.sticker_ocr as sticker_ocr_mod
+        import core.assets.stickers as stickers_mod
+        import core.content_assets as compat_mod
+
+        for name in assets_pkg.__all__:
+            self.assertTrue(hasattr(compat_mod, name), f"compat shell missing {name}")
+            self.assertIs(getattr(compat_mod, name), getattr(assets_pkg, name))
+        self.assertIs(compat_mod.PersonaLoreManager, lore_mod.PersonaLoreManager)
+        self.assertIs(compat_mod.StickerManager, stickers_mod.StickerManager)
+        self.assertIs(compat_mod.StickerOcrCache, sticker_ocr_mod.StickerOcrCache)
+        self.assertIs(compat_mod.CatchphraseManager, catchphrases_mod.CatchphraseManager)
+        self.assertIs(compat_mod.MemeManager, memes_mod.MemeManager)
+        self.assertIs(compat_mod.FoodLexiconManager, foods_mod.FoodLexiconManager)
 
 
 if __name__ == "__main__":

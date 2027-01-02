@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from actions.base import ActionContext, ActionTool
-from core.content_assets import StickerManager
+from core.assets import StickerManager
 from core.identifiers import ExternalMessageId, UserId, normalize_user_id
 from core.llm_providers.protocol import ToolDefinition
 

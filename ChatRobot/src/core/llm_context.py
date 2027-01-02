@@ -441,7 +441,7 @@ def build_chat_prompt(
 
     sticker_hint = ""
     if available_stickers:
-        from core.content_assets import StickerManager
+        from core.assets import StickerManager
 
         if native_mode and str(getattr(settings, "prompt_profile", "full")).lower() == "slim":
             # 原生多轮 Slim 只需要候选标签，详细释义会把尾部膨胀成 14 行。

@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 
+from core.assets import StickerManager, extract_sticker_tag
 from core.config import Settings
-from core.content_assets import StickerManager, extract_sticker_tag
 from core.knowledge import KnowledgeBase
 from core.llm import ModelGateway
 from core.memory import MemoryStore

@@ -314,7 +314,7 @@ class TestTurnTraceCore(unittest.IsolatedAsyncioTestCase):
                     is_owner_turn=True,
                 )
             )
-            brain.persona_lore._entries = None  # force clean load
+            brain.persona_lore._cached_sig = None  # force clean load
             with (
                 patch.object(brain.persona_lore, "match", return_value=["SENTINEL_LORE_55123"]),
                 patch.object(

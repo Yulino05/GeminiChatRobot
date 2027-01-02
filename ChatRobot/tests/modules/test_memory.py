@@ -433,7 +433,7 @@ class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
                 catchphrases=CatchphraseManager(root / "catchphrases.txt"),
                 memes=MemeManager(root / "memes.json"),
                 interjection=DynamicInterjectionTracker(),
-                debouncer=MessageDebouncer(on_flush=_noop_flush, get_delay=lambda _: 0.0),
+                debouncer=MessageDebouncer(on_flush=_noop_flush, get_delay=lambda: 0.0),
                 actions=ActionRegistry(),
                 growth=ProfileGrowthService(
                     cfg=cfg,

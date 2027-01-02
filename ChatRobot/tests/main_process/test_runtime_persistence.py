@@ -398,7 +398,7 @@ class TestRuntimePersistence(unittest.IsolatedAsyncioTestCase):
                 )
                 brain1._learning_scheduler._video_watcher_getter = lambda: watcher1
 
-                with patch("core.learning_scheduler.random.uniform", return_value=1.05):
+                with patch("core.scheduler.bili_browse.random.uniform", return_value=1.05):
                     rep1 = await brain1.run_bili_auto_browse_tick(now_ts=t0, local_hour=10)
                 self.assertIsNotNone(rep1)
                 self.assertEqual(watcher1.topics, ["星际公民"])
@@ -645,6 +645,7 @@ class TestRuntimePersistence(unittest.IsolatedAsyncioTestCase):
     def test_four_collaborators_decoupled_from_migrated_brain_private_state_fields(self) -> None:
         collaborator_files = (
             _SRC_CORE_ROOT / "learning_scheduler.py",
+            *sorted((_SRC_CORE_ROOT / "scheduler").glob("*.py")),
             _SRC_CORE_ROOT / "reply_pipeline.py",
             _SRC_CORE_ROOT / "trigger_policy.py",
             _SRC_CORE_ROOT / "brain_dispatch.py",

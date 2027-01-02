@@ -23,13 +23,7 @@ from actions import (
     MemoryRecallAction,
     RepeatPlusOneAction,
 )
-from core.auto_web_search import AutoWebSearchCoordinator
-from core.brain_runtime import BrainRuntime
-from core.changelog_tool import ChangelogManager
-from core.cognition import ExpressionPlanner
-from core.commands import CommandHandler
-from core.config import Settings
-from core.content_assets import (
+from core.assets import (
     CatchphraseManager,
     FoodLexiconManager,
     MemeManager,
@@ -37,6 +31,12 @@ from core.content_assets import (
     StickerManager,
     StickerOcrCache,
 )
+from core.auto_web_search import AutoWebSearchCoordinator
+from core.brain_runtime import BrainRuntime
+from core.changelog_tool import ChangelogManager
+from core.cognition import ExpressionPlanner
+from core.commands import CommandHandler
+from core.config import Settings
 from core.context_attention import AttentionKeywordManager, ContextAttentionEngine
 from core.desktop_service import DesktopBridgeService
 from core.execution_guard import ExecutionGuard

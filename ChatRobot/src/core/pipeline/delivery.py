@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from core.content_assets import extract_sticker_tag
+from core.assets import extract_sticker_tag
 from core.identifiers import ExternalMessageId, SessionId
 from core.memory import DeepMemory
 from core.pacing import (

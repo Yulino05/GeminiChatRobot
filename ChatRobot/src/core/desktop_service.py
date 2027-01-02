@@ -14,10 +14,10 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core.assets import FoodLexiconManager
 from core.auto_web_search import AutoWebSearchCoordinator
 from core.config import Settings
 from core.config_values import validate_desktop_bridge_host
-from core.content_assets import FoodLexiconManager
 from core.doctor import DoctorCheckResult, DoctorMode, DoctorReport, DoctorStatus
 from core.identifiers import (
     DESKTOP_OWNER_SESSION_ID,
