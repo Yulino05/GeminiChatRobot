@@ -18,7 +18,7 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.memory import MemoryStore
 from core.pacing import format_current_time
 
@@ -120,7 +120,10 @@ def infer_owner_memory_category(text: str, event_mmdd: str = "") -> str:
         return "纪念日"
     if any(cue in clean for cue in ("记住", "别忘了", "以后", "约定", "喊我", "叫我")):
         return "约定"
-    if any(cue in clean for cue in ("生病", "感冒", "发烧", "出差", "考试", "放假", "旅游", "搬家", "最近", "这周")):
+    if any(
+        cue in clean
+        for cue in ("生病", "感冒", "发烧", "出差", "考试", "放假", "旅游", "搬家", "最近", "这周")
+    ):
         return "近况"
     return "偏好"
 
@@ -130,7 +133,10 @@ def _anniversary_distance_days(now_ts: int, event_mmdd: str) -> int | None:
     try:
         month, day = (int(part) for part in str(event_mmdd).split("-", 1))
         now_date = datetime.fromtimestamp(now_ts).date()
-        candidates = [datetime(year, month, day).date() for year in (now_date.year - 1, now_date.year, now_date.year + 1)]
+        candidates = [
+            datetime(year, month, day).date()
+            for year in (now_date.year - 1, now_date.year, now_date.year + 1)
+        ]
     except (TypeError, ValueError):
         return None
     return min(abs((candidate - now_date).days) for candidate in candidates)
@@ -144,7 +150,7 @@ class OwnerMemoryService:
         *,
         cfg: Settings,
         memory: MemoryStore,
-        llm: GeminiLLM,
+        llm: ModelGateway,
         spawn_task: Callable[[Any], Any],
     ) -> None:
         self.cfg = cfg
@@ -174,9 +180,7 @@ class OwnerMemoryService:
         if clean and any(cue in clean for cue in _IMMEDIATE_MEMORY_CUES):
             if oid not in self._scheduled_delayed:
                 self._scheduled_delayed.add(oid)
-                self._spawn_task(
-                    self._delayed_sync(sid, oid, delay=_IMMEDIATE_SYNC_DELAY_SECONDS)
-                )
+                self._spawn_task(self._delayed_sync(sid, oid, delay=_IMMEDIATE_SYNC_DELAY_SECONDS))
             return
 
         last_id = self.memory.get_last_owner_mem_msg_id(sid)
@@ -184,7 +188,9 @@ class OwnerMemoryService:
         if pending_cnt >= self.cfg.owner_memory_sync_interval:
             self._spawn_task(self.sync_from_private(sid, oid, manual=False))
 
-    async def _delayed_sync(self, session_id: SessionId, owner_id: UserId, delay: float = 1.8) -> None:
+    async def _delayed_sync(
+        self, session_id: SessionId, owner_id: UserId, delay: float = 1.8
+    ) -> None:
         try:
             await asyncio.sleep(delay)
             await self.sync_from_private(session_id, owner_id, manual=False)
@@ -230,8 +236,7 @@ class OwnerMemoryService:
 
             # 若本批私聊中主人出现任何保密/私密提示词，整批提取结果一律强制标记为仅限私聊（fail-closed）
             batch_has_secret_cue = any(
-                any(cue in (m.content or "") for cue in _SECRET_GUARD_CUES)
-                for m in user_msgs
+                any(cue in (m.content or "") for cue in _SECRET_GUARD_CUES) for m in user_msgs
             )
 
             now = int(time.time())
@@ -241,7 +246,11 @@ class OwnerMemoryService:
                 if not content:
                     continue
                 raw_cat = str(item.get("category", "偏好")).strip()
-                category = raw_cat if raw_cat in _VALID_CATEGORIES else infer_owner_memory_category(content)
+                category = (
+                    raw_cat
+                    if raw_cat in _VALID_CATEGORIES
+                    else infer_owner_memory_category(content)
+                )
                 event_mmdd = normalize_mmdd(str(item.get("event_mmdd", "")))
                 if not event_mmdd and category == "纪念日":
                     event_mmdd = extract_mmdd_from_text(content, now_ts=now)
@@ -320,8 +329,12 @@ class OwnerMemoryService:
         today_mmdd = datetime.fromtimestamp(now).strftime("%m-%d")
         anniversary_near: dict[int, bool] = {}
         for memory in memories:
-            distance = _anniversary_distance_days(now, memory.event_mmdd) if memory.event_mmdd else None
-            anniversary_near[id(memory)] = distance is not None and distance <= _ANNIVERSARY_NEAR_DAYS
+            distance = (
+                _anniversary_distance_days(now, memory.event_mmdd) if memory.event_mmdd else None
+            )
+            anniversary_near[id(memory)] = (
+                distance is not None and distance <= _ANNIVERSARY_NEAR_DAYS
+            )
         has_today_anniversary = any(m.event_mmdd == today_mmdd for m in memories)
 
         if not is_private:
@@ -339,7 +352,9 @@ class OwnerMemoryService:
                 if not memories:
                     return ""
                 has_today_anniversary = any(m.event_mmdd == today_mmdd for m in memories)
-            if not (owner_present or has_today_anniversary or mentioned_owner or anniversary_related):
+            if not (
+                owner_present or has_today_anniversary or mentioned_owner or anniversary_related
+            ):
                 return ""
 
         lines: list[str] = []

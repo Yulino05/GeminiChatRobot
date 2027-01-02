@@ -7,7 +7,7 @@
 - `sensor_signals` 在构造期深拷贝并递归冻结为 `MappingProxyType`，防止上游或下游就地篡改；
 - 公域渠道（`scope.is_public_channel` 或 `MemoryReadScope.PUBLIC_READONLY`）下物理强制清空
   全部私域记忆字段；
-- 纯数据与纯校验模块：严禁导入 `BotBrain`、数据库、`GeminiLLM`、`adapters` 或 `integrations`。
+- 纯数据与纯校验模块：严禁导入 `BotBrain`、数据库、`ModelGateway`、`adapters` 或 `integrations`。
 """
 
 from __future__ import annotations

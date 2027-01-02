@@ -63,7 +63,7 @@ def run_unit_tests(pattern: str = "test_*.py", verbosity: int = 2) -> bool:
 # === 2. 终端交互式模拟群聊（测试 Gemini 人设、本地表情包识别、/总结） ===
 async def run_interactive_chat() -> None:
     from core.config import settings
-    from core.llm import GeminiLLM
+    from core.llm import ModelGateway
 
     if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
         print("错误：请先在根目录创建 .env 并填入有效的 GEMINI_API_KEY。")
@@ -71,7 +71,7 @@ async def run_interactive_chat() -> None:
 
     test_db_path = BASE_DIR / "runtime" / "memory_test.db"
     store = MemoryStore(test_db_path)
-    llm = GeminiLLM(settings)
+    llm = ModelGateway(settings)
     session_id = "qq:group:100001"
 
     print("=" * 60)

@@ -13,7 +13,7 @@ from typing import Any
 import tests  # noqa: F401
 from core.config import Settings
 from core.config_values import TokenBudgetConfig
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.llm_error_reporter import LLMErrorReporter
 from core.llm_providers import (
     EmbeddingResponse,
@@ -541,7 +541,7 @@ class TestSingleClaimFailoverBudgetSemantics(unittest.IsolatedAsyncioTestCase):
                 )
                 fallback = _BudgetStubProvider("openai_compat", model="compat-chat")
                 router = ProviderRouter(primary=primary, fallback=fallback)
-                llm = GeminiLLM(
+                llm = ModelGateway(
                     settings,
                     token_ledger=ledger,
                     budget_store=store.token_budget,
@@ -631,7 +631,7 @@ class TestSingleClaimFailoverBudgetSemantics(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 router = ProviderRouter(primary=primary, fallback=fallback)
-                llm = GeminiLLM(
+                llm = ModelGateway(
                     settings,
                     error_reporter=reporter,
                     token_ledger=ledger,
@@ -719,7 +719,7 @@ class TestSingleClaimFailoverBudgetSemantics(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 router_dual = ProviderRouter(primary=primary, fallback=fallback)
-                llm_dual = GeminiLLM(
+                llm_dual = ModelGateway(
                     settings,
                     token_ledger=ledger,
                     budget_store=store.token_budget,
@@ -746,7 +746,7 @@ class TestSingleClaimFailoverBudgetSemantics(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 router_single = ProviderRouter(primary=primary_only, fallback=None)
-                llm_single = GeminiLLM(
+                llm_single = ModelGateway(
                     settings,
                     token_ledger=ledger,
                     budget_store=store.token_budget,
@@ -793,7 +793,7 @@ class TestSingleClaimFailoverBudgetSemantics(unittest.IsolatedAsyncioTestCase):
                     embed_outcomes=[asyncio.CancelledError()],
                 )
                 router = ProviderRouter(primary=cancelling_provider, fallback=None)
-                llm = GeminiLLM(
+                llm = ModelGateway(
                     settings,
                     token_ledger=ledger,
                     budget_store=store.token_budget,

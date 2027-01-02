@@ -10,7 +10,7 @@ from pathlib import Path
 import tests  # noqa: F401
 from core.config import Settings
 from core.content_assets import StickerManager
-from core.llm import ChatReplyResult, GeminiLLM
+from core.llm import ChatReplyResult, ModelGateway
 from core.memory import MemoryStore
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
 from skills import SkillCommandContext, SkillRegistry, StarCitizenGuideSkill
@@ -75,7 +75,7 @@ class TestSkillsAndPromptTemplates(unittest.IsolatedAsyncioTestCase):
                 stickers_dir=root / "stickers",
             )
             memory = MemoryStore(root / "memory.db")
-            llm = GeminiLLM(cfg, budget_store=memory.token_budget)
+            llm = ModelGateway(cfg, budget_store=memory.token_budget)
 
             captured_llm_kwargs: list[dict] = []
 

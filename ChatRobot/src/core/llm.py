@@ -1,45 +1,32 @@
-"""供应商无关的多模态对话、图片/表情包理解、结构化档案提炼与聊天总结统一门面。
+"""供应商无关的模型网关 `ModelGateway`：统一承载预算门禁、路由超时、账本记账与领域任务委托。
 
 所有模型调用统一经由 `ProviderRouter` 执行中性协议请求；本模块不导入任何具体厂商
-SDK，也不包含厂商类型分支。所有人设语气词、任务提示词与兜底台词均由 `prompts/` 热加载。
+SDK，也不包含厂商类型分支。具体对话、识图、总结、画像/主人记忆抽取、联网搜索与后台
+结构化任务均拆入 `core/llm_tasks/`，由 `ModelGateway` 保持 100% 兼容门面。
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, TypeVar
 
 from core.config import Settings
-from core.llm_context import CAPTION_MAX_OUTPUT_TOKENS as _CAPTION_MAX_OUTPUT_TOKENS
 from core.llm_context import DEFAULT_EMBED_DIM as _DEFAULT_EMBED_DIM
 from core.llm_context import (
     MAX_TOOL_ROUNDS,
     OWNER_MEMORIES_SCHEMA,
     PROFILE_RELATIONS_SCHEMA,
     apply_thinking_token_floor,
-    build_chat_prompt,
     build_thinking_config,
     extract_text,
     format_history,
     format_profiles,
     format_relations,
 )
-from core.llm_context import ONLINE_SEARCH_MAX_OUTPUT_TOKENS as _ONLINE_SEARCH_MAX_OUTPUT_TOKENS
-from core.llm_context import (
-    OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS as _OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
-)
-from core.llm_context import PROFILE_EXTRACT_MAX_OUTPUT_TOKENS as _PROFILE_EXTRACT_MAX_OUTPUT_TOKENS
-from core.llm_context import SUMMARY_MAX_OUTPUT_TOKENS as _SUMMARY_MAX_OUTPUT_TOKENS
-from core.llm_context import TEMP_ONLINE_LOOKUP as _TEMP_ONLINE_LOOKUP
-from core.llm_context import TEMP_STRUCTURED as _TEMP_STRUCTURED
-from core.llm_context import TEMP_SUMMARY as _TEMP_SUMMARY
 from core.llm_context import coerce_contents_to_messages as _coerce_contents_to_messages
 from core.llm_context import extract_function_calls as _extract_function_call_data
 from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
@@ -52,15 +39,36 @@ from core.llm_providers import (
     ProviderAttempt,
     ProviderCapability,
     ProviderError,
-    ProviderMessage,
-    ProviderPart,
     ProviderRouter,
+    RoutedEmbedResult,
+    RoutedGenerateResult,
     RoutedProviderError,
-    ToolCall,
     ToolDefinition,
     create_llm_router,
     normalize_model_slot,
 )
+from core.llm_tasks import (
+    ACTIVE_CHAT_ROUTE_STATS as _ACTIVE_CHAT_ROUTE_STATS,
+)
+from core.llm_tasks import (
+    ChatReplyResult,
+    ToolCallRequest,
+    ToolExecutor,
+    ensure_structured_response_completed,
+    model_slot_for_operation,
+    run_chat_reply_with_tools,
+    task_type_for_operation,
+    validate_memory_items,
+    validate_profile_items,
+    validate_relation_items,
+)
+from core.llm_tasks import describe_images as _run_describe_images
+from core.llm_tasks import embed_texts as _run_embed_texts
+from core.llm_tasks import extract_owner_memories as _run_extract_owner_memories
+from core.llm_tasks import extract_profiles_and_relations as _run_extract_profiles_and_relations
+from core.llm_tasks import generate_structured_json as _run_generate_structured_json
+from core.llm_tasks import search_online as _run_search_online
+from core.llm_tasks import summarize_chat as _run_summarize_chat
 from core.memory import (
     OwnerMemory,
     StoredMessage,
@@ -68,7 +76,7 @@ from core.memory import (
     UserProfile,
     UserRelation,
 )
-from core.pacing import PreparedImage, format_current_time
+from core.pacing import PreparedImage
 from core.prompt_templates import DEFAULT_LLM_TEMPLATES, PromptTemplateManager
 from core.token_budget import (
     BudgetDecision,
@@ -81,40 +89,13 @@ from core.token_ledger import TokenLedger, TokenUsageRecord
 
 logger = logging.getLogger(__name__)
 
-_ACTIVE_CHAT_ROUTE_STATS: ContextVar[dict[str, Any] | None] = ContextVar(
-    "muai_active_chat_route_stats", default=None
-)
+_RoutedT = TypeVar("_RoutedT", RoutedGenerateResult, RoutedEmbedResult)
 __all_schemas__ = (PROFILE_RELATIONS_SCHEMA, OWNER_MEMORIES_SCHEMA)
 
 
-@dataclass
-class ToolCallRequest:
-    name: str
-    args: dict[str, Any] = field(default_factory=dict)
+class ModelGateway:
+    """供应商无关模型网关（原 `GeminiLLM`）：统一治理路由、预算、账本与领域任务入口。"""
 
-
-@dataclass
-class ChatReplyResult:
-    text: str
-    tool_calls: list[ToolCallRequest] = field(default_factory=list)
-    thinking_level: str = ""
-    latency_sec: float = 0.0
-    thinking_tokens: int | None = None
-    budget_blocked_reason: str = ""
-    failed: bool = False
-    error_fallback_text: str = ""
-    provider_slot: str = ""
-    route_name: str = ""
-    fallback_used: bool = False
-    tokens_in: int = 0
-    tokens_out: int = 0
-    structured_failure: str = ""
-
-
-ToolExecutor = Callable[[ToolCallRequest], Awaitable[dict[str, Any] | None]]
-
-
-class GeminiLLM:
     def __init__(
         self,
         settings: Settings,
@@ -330,29 +311,11 @@ class GeminiLLM:
 
     @staticmethod
     def _task_type_for_operation(operation: str) -> str:
-        text = str(operation or "")
-        if "视频" in text:
-            return "video_summary"
-        if "主人" in text or "记忆" in text:
-            return "owner_memory"
-        if "群友" in text or "档案" in text:
-            return "profile_growth"
-        if "兴趣" in text:
-            return "interest"
-        if "反思" in text or "漂移" in text:
-            return "reflection"
-        if "总结" in text:
-            return "summary"
-        return "summary"
+        return task_type_for_operation(operation)
 
     @staticmethod
     def _model_slot_for_operation(operation: str) -> ModelSlot:
-        text = str(operation or "")
-        if "反思" in text or "漂移" in text:
-            return ModelSlot.REFLECTION
-        if "总结" in text and "视频" not in text:
-            return ModelSlot.SUMMARY
-        return ModelSlot.BACKGROUND
+        return model_slot_for_operation(operation)
 
     @staticmethod
     def _model_slot_for_task_type(task_type: str) -> ModelSlot:
@@ -497,6 +460,88 @@ class GeminiLLM:
             model_slot=slot,
         )
 
+    async def _execute_routed_call(
+        self,
+        *,
+        budget_task_type: str,
+        ledger_task_type: str,
+        priority: BudgetPriority,
+        max_output_tokens: int | None,
+        outer_timeout: float,
+        capability: ProviderCapability,
+        timeout_model: str,
+        fallback_model: str,
+        timeout_message: str,
+        route_coro_factory: Callable[[], Awaitable[_RoutedT]],
+    ) -> tuple[_RoutedT, BudgetUsage]:
+        """执行单 claim 预算预占、路由超时控制、尝试记账与单次结算/全败释放。"""
+        budget_request = self.token_budget.build_request(
+            task_type=budget_task_type,
+            priority=priority,
+            max_output_tokens=max_output_tokens,
+        )
+        decision = self.token_budget.reserve(budget_request)
+        self.last_budget_decision = decision
+        if not decision.allowed:
+            raise TokenBudgetExceeded(decision)
+
+        started = time.monotonic()
+        claim_settled = False
+        try:
+            try:
+                routed = await asyncio.wait_for(route_coro_factory(), timeout=outer_timeout)
+            except TimeoutError as exc:
+                timeout_err = ProviderError(
+                    "timeout",
+                    timeout_message,
+                    capability=capability,
+                    provider=self.router.primary_name,
+                    model=timeout_model,
+                )
+                self._record_attempts(
+                    attempts=(),
+                    task_type=ledger_task_type,
+                    fallback_model=timeout_err.model,
+                    fallback_error_category=timeout_err.category,
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
+                )
+                raise timeout_err from exc
+            except RoutedProviderError as exc:
+                self._record_attempts(
+                    attempts=exc.attempts,
+                    task_type=ledger_task_type,
+                    fallback_model=fallback_model,
+                    fallback_error_category=exc.category,
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
+                )
+                raise
+            except Exception as exc:
+                self._record_attempts(
+                    attempts=(),
+                    task_type=ledger_task_type,
+                    fallback_model=fallback_model,
+                    fallback_error_category=str(getattr(exc, "category", "") or type(exc).__name__),
+                    fallback_latency_sec=max(0.0, time.monotonic() - started),
+                )
+                raise
+
+            self._record_attempts(
+                attempts=routed.attempts,
+                task_type=ledger_task_type,
+                fallback_model=routed.response.model or fallback_model,
+            )
+            budget_usage = self._extract_budget_usage(routed.response)
+            self.token_budget.settle(
+                decision.claim_id,
+                budget_usage,
+                reserved_tokens=decision.reserved_tokens,
+            )
+            claim_settled = True
+            return routed, budget_usage
+        finally:
+            if not claim_settled:
+                self.token_budget.release(decision.claim_id)
+
     async def _generate_content(
         self,
         request: LLMRequest | None = None,
@@ -526,20 +571,11 @@ class GeminiLLM:
             if max_output_tokens is not None
             else effective_request.max_output_tokens
         )
-        budget_request = self.token_budget.build_request(
-            task_type=task_type,
-            priority=priority,
-            max_output_tokens=effective_max_output,
-        )
-        decision = self.token_budget.reserve(budget_request)
-        self.last_budget_decision = decision
-        if not decision.allowed:
-            raise TokenBudgetExceeded(decision)
-
+        capability = effective_request.effective_capability()
         resolved_timeout = self._resolve_request_timeout(
             task_type=task_type,
             slot=effective_request.model_slot,
-            capability=effective_request.effective_capability(),
+            capability=capability,
         )
         if (
             timeout_override is not None
@@ -552,76 +588,31 @@ class GeminiLLM:
         else:
             timeout_seconds = resolved_timeout
             outer_timeout = self._resolve_outer_route_timeout(timeout_seconds)
-        started = time.monotonic()
-        claim_settled = False
-        try:
-            try:
-                routed = await asyncio.wait_for(
-                    self.router.route_generate(effective_request),
-                    timeout=outer_timeout,
-                )
-            except TimeoutError as exc:
-                timeout_err = ProviderError(
-                    "timeout",
-                    f"LLM 请求超时（>{timeout_seconds:.1f}s）",
-                    capability=effective_request.effective_capability(),
-                    provider=self.router.primary_name,
-                    model=effective_request.model
-                    or self._resolve_primary_model(
-                        normalize_model_slot(effective_request.model_slot)
-                    ),
-                )
-                self._record_attempts(
-                    attempts=(),
-                    task_type=task_type,
-                    fallback_model=timeout_err.model,
-                    fallback_error_category=timeout_err.category,
-                    fallback_latency_sec=max(0.0, time.monotonic() - started),
-                )
-                raise timeout_err from exc
-            except RoutedProviderError as exc:
-                self._record_attempts(
-                    attempts=exc.attempts,
-                    task_type=task_type,
-                    fallback_model=effective_request.model,
-                    fallback_error_category=exc.category,
-                    fallback_latency_sec=max(0.0, time.monotonic() - started),
-                )
-                raise
-            except Exception as exc:
-                self._record_attempts(
-                    attempts=(),
-                    task_type=task_type,
-                    fallback_model=effective_request.model,
-                    fallback_error_category=str(getattr(exc, "category", "") or type(exc).__name__),
-                    fallback_latency_sec=max(0.0, time.monotonic() - started),
-                )
-                raise
 
-            self._record_attempts(
-                attempts=routed.attempts,
-                task_type=task_type,
-                fallback_model=routed.response.model or effective_request.model,
+        timeout_model = effective_request.model or self._resolve_primary_model(
+            normalize_model_slot(effective_request.model_slot)
+        )
+        routed, budget_usage = await self._execute_routed_call(
+            budget_task_type=task_type,
+            ledger_task_type=task_type,
+            priority=priority,
+            max_output_tokens=effective_max_output,
+            outer_timeout=outer_timeout,
+            capability=capability,
+            timeout_model=timeout_model,
+            fallback_model=effective_request.model,
+            timeout_message=f"LLM 请求超时（>{timeout_seconds:.1f}s）",
+            route_coro_factory=lambda: self.router.route_generate(effective_request),
+        )
+        route_stats = _ACTIVE_CHAT_ROUTE_STATS.get()
+        if route_stats is not None and task_type == "chat":
+            route_stats["used_fallback"] = bool(
+                route_stats["used_fallback"] or routed.used_fallback
             )
-            budget_usage = self._extract_budget_usage(routed.response)
-            self.token_budget.settle(
-                decision.claim_id,
-                budget_usage,
-                reserved_tokens=decision.reserved_tokens,
-            )
-            claim_settled = True
-            route_stats = _ACTIVE_CHAT_ROUTE_STATS.get()
-            if route_stats is not None:
-                route_stats["used_fallback"] = bool(
-                    route_stats["used_fallback"] or routed.used_fallback
-                )
-                route_stats["route_name"] = routed.response.provider or route_stats["route_name"]
-                route_stats["tokens_in"] += budget_usage.input_tokens
-                route_stats["tokens_out"] += budget_usage.output_tokens
-                route_stats["recorded"] = True
-        finally:
-            if not claim_settled:
-                self.token_budget.release(decision.claim_id)
+            route_stats["route_name"] = routed.response.provider or route_stats["route_name"]
+            route_stats["tokens_in"] += budget_usage.input_tokens
+            route_stats["tokens_out"] += budget_usage.output_tokens
+            route_stats["recorded"] = True
 
         if routed.used_fallback:
             logger.info(
@@ -643,87 +634,30 @@ class GeminiLLM:
         priority: BudgetPriority = BudgetPriority.BACKGROUND,
     ) -> EmbeddingResponse:
         """经 ProviderRouter 执行一次逻辑向量化请求，严格保证单 claim 预占/单次结算/全败释放。"""
-        budget_request = self.token_budget.build_request(
-            task_type="embed",
-            priority=priority,
-            max_output_tokens=0,
-        )
-        decision = self.token_budget.reserve(budget_request)
-        self.last_budget_decision = decision
-        if not decision.allowed:
-            raise TokenBudgetExceeded(decision)
-
         timeout_seconds = self._resolve_request_timeout(
             task_type="embed",
             slot=model_slot,
             capability=ProviderCapability.EMBEDDING,
         )
         outer_timeout = self._resolve_outer_route_timeout(timeout_seconds)
-        started = time.monotonic()
-        claim_settled = False
-        try:
-            try:
-                routed = await asyncio.wait_for(
-                    self.router.route_embed(
-                        texts,
-                        model=model,
-                        output_dim=output_dim,
-                        task_type=task_type,
-                        model_slot=model_slot,
-                    ),
-                    timeout=outer_timeout,
-                )
-            except TimeoutError as exc:
-                timeout_err = ProviderError(
-                    "timeout",
-                    f"LLM 向量请求超时（>{timeout_seconds:.1f}s）",
-                    capability=ProviderCapability.EMBEDDING,
-                    provider=self.router.primary_name,
-                    model=model or self._resolve_primary_model(model_slot),
-                )
-                self._record_attempts(
-                    attempts=(),
-                    task_type="interest",
-                    fallback_model=timeout_err.model,
-                    fallback_error_category=timeout_err.category,
-                    fallback_latency_sec=max(0.0, time.monotonic() - started),
-                )
-                raise timeout_err from exc
-            except RoutedProviderError as exc:
-                self._record_attempts(
-                    attempts=exc.attempts,
-                    task_type="interest",
-                    fallback_model=model,
-                    fallback_error_category=exc.category,
-                    fallback_latency_sec=max(0.0, time.monotonic() - started),
-                )
-                raise
-            except Exception as exc:
-                self._record_attempts(
-                    attempts=(),
-                    task_type="interest",
-                    fallback_model=model,
-                    fallback_error_category=str(getattr(exc, "category", "") or type(exc).__name__),
-                    fallback_latency_sec=max(0.0, time.monotonic() - started),
-                )
-                raise
-
-            self._record_attempts(
-                attempts=routed.attempts,
-                task_type="interest",
-                fallback_model=routed.response.model or model,
-            )
-            budget_usage = self._extract_budget_usage(routed.response)
-            self.token_budget.settle(
-                decision.claim_id,
-                budget_usage,
-                reserved_tokens=decision.reserved_tokens,
-            )
-            claim_settled = True
-        finally:
-            if not claim_settled:
-                self.token_budget.release(decision.claim_id)
-
+        routed, _ = await self._execute_routed_call(
+            budget_task_type="embed",
+            ledger_task_type="interest",
+            priority=priority,
+            max_output_tokens=0,
+            outer_timeout=outer_timeout,
+            capability=ProviderCapability.EMBEDDING,
+            timeout_model=model or self._resolve_primary_model(model_slot),
+            fallback_model=model,
+            timeout_message=f"LLM 向量请求超时（>{timeout_seconds:.1f}s）",
+            route_coro_factory=lambda: self.router.route_embed(
+                texts,
+                model=model,
+                output_dim=output_dim,
+                task_type=task_type,
+                model_slot=model_slot,
+            ),
+        )
         if routed.used_fallback:
             logger.info(
                 "LLM 能力 embedding 主通道失败后已由备用通道 %s(%s) 接管成功（已抑制主人私聊告警）",
@@ -773,19 +707,7 @@ class GeminiLLM:
 
     @staticmethod
     def _ensure_structured_response_completed(response: Any) -> None:
-        """Reject truncated structured output before attempting local JSON parsing."""
-        if isinstance(response, LLMResponse):
-            reason_name = response.finish_reason.upper()
-            if reason_name.endswith("MAX_TOKENS") or reason_name == "LENGTH":
-                raise ValueError("结构化输出因 MAX_TOKENS 截断")
-            return
-        for candidate in getattr(response, "candidates", None) or []:
-            reason = getattr(candidate, "finish_reason", None)
-            if reason is None:
-                reason = getattr(candidate, "finishReason", None)
-            reason_name = str(getattr(reason, "name", reason) or "").upper()
-            if reason_name.endswith("MAX_TOKENS"):
-                raise ValueError("结构化输出因 MAX_TOKENS 截断")
+        ensure_structured_response_completed(response)
 
     @staticmethod
     def _extract_function_calls(response: Any) -> list[ToolCallRequest]:
@@ -813,124 +735,15 @@ class GeminiLLM:
 
     @staticmethod
     def _validate_profile_items(raw_items: list[Any]) -> list[dict[str, Any]]:
-        validated: list[dict[str, Any]] = []
-        for item in raw_items:
-            if not isinstance(item, dict) or "user_id" not in item or "traits" not in item:
-                raise ValueError("profiles 项缺少 user_id 或 traits")
-            if not isinstance(item["user_id"], str) or not isinstance(item["traits"], str):
-                raise ValueError("profiles 项字段类型错误")
-            validated.append(dict(item))
-        return validated
+        return validate_profile_items(raw_items)
 
     @staticmethod
     def _validate_relation_items(raw_items: list[Any]) -> list[dict[str, Any]]:
-        validated: list[dict[str, Any]] = []
-        for item in raw_items:
-            required = ("user_a", "user_b", "relation")
-            if not isinstance(item, dict) or any(key not in item for key in required):
-                raise ValueError("relations 项缺少 user_a、user_b 或 relation")
-            if any(not isinstance(item[key], str) for key in required):
-                raise ValueError("relations 项字段类型错误")
-            validated.append(dict(item))
-        return validated
+        return validate_relation_items(raw_items)
 
     @staticmethod
     def _validate_memory_items(raw_items: list[Any]) -> list[dict[str, Any]]:
-        validated: list[dict[str, Any]] = []
-        required = ("category", "content", "share_in_group", "event_mmdd", "ttl_days")
-        for item in raw_items:
-            if not isinstance(item, dict) or any(key not in item for key in required):
-                raise ValueError("memories 项缺少必填字段")
-            if not isinstance(item["category"], str) or not isinstance(item["content"], str):
-                raise ValueError("memories 项 category 或 content 类型错误")
-            if not isinstance(item["share_in_group"], bool):
-                raise ValueError("memories 项 share_in_group 类型错误")
-            if item["event_mmdd"] is not None and not isinstance(item["event_mmdd"], str):
-                raise ValueError("memories 项 event_mmdd 类型错误")
-            if item["ttl_days"] is not None and (
-                isinstance(item["ttl_days"], bool) or not isinstance(item["ttl_days"], int)
-            ):
-                raise ValueError("memories 项 ttl_days 类型错误")
-            validated.append(dict(item))
-        return validated
-
-    def _finalize_chat_reply(
-        self,
-        *,
-        response: LLMResponse,
-        reply: str,
-        tool_calls: list[ToolCallRequest],
-        thinking_level: str,
-        latency_sec: float,
-        route_stats: dict[str, Any],
-        tpl: PromptTemplateManager,
-    ) -> ChatReplyResult:
-        if not route_stats["recorded"]:
-            usage_obj = self._extract_budget_usage(response)
-            route_stats["route_name"] = response.provider or getattr(
-                self.router, "primary_name", ""
-            )
-            route_stats["tokens_in"] = usage_obj.input_tokens
-            route_stats["tokens_out"] = usage_obj.output_tokens
-        used_fb = bool(route_stats["used_fallback"])
-        is_empty = not reply and not tool_calls
-        return ChatReplyResult(
-            text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
-            if is_empty
-            else reply,
-            tool_calls=[] if is_empty else tool_calls,
-            thinking_level=thinking_level,
-            latency_sec=latency_sec,
-            thinking_tokens=response.thoughts_token_count,
-            provider_slot="fallback" if used_fb else "primary",
-            route_name=str(route_stats["route_name"] or ""),
-            fallback_used=used_fb,
-            tokens_in=int(route_stats["tokens_in"]),
-            tokens_out=int(route_stats["tokens_out"]),
-            structured_failure="empty_reply" if is_empty else "",
-        )
-
-    def _handle_chat_reply_error(
-        self,
-        exc: Exception,
-        *,
-        chat_thinking_level: str,
-        latency_sec: float,
-        session_id: str,
-        should_notify_error: Callable[[], bool] | None,
-        route_stats: dict[str, Any],
-        tpl: PromptTemplateManager,
-    ) -> ChatReplyResult:
-        notify_allowed = True
-        if should_notify_error is not None:
-            try:
-                notify_allowed = bool(should_notify_error())
-            except Exception:
-                notify_allowed = False
-        fail_cat = str(getattr(exc, "category", "") or type(exc).__name__)
-        if notify_allowed:
-            ev = self._report_error(
-                operation="对话回复",
-                model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
-                exc=exc,
-                session_id=session_id,
-                capability=ProviderCapability.CHAT.value,
-            )
-            fail_cat = ev.category
-            logger.error("调用 LLM 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
-        else:
-            logger.info("对话回复失败但调用代次已过期，抑制告警上报: %s", type(exc).__name__)
-        return ChatReplyResult(
-            text="",
-            thinking_level=chat_thinking_level,
-            latency_sec=latency_sec,
-            failed=True,
-            error_fallback_text=tpl.render("reply_error_fallback", bot_name=self.settings.bot_name),
-            provider_slot="fallback" if route_stats["used_fallback"] else "primary",
-            route_name=str(route_stats["route_name"] or getattr(self.router, "primary_name", "")),
-            fallback_used=bool(route_stats["used_fallback"]),
-            structured_failure=fail_cat,
-        )
+        return validate_memory_items(raw_items)
 
     async def chat_reply_with_tools(
         self,
@@ -976,10 +789,8 @@ class GeminiLLM:
         web_search_context: str = "",
     ) -> ChatReplyResult:
         """结合上下文、身份卡片、成员档案、技能注入上下文与多模态图片生成回复。"""
-        tpl = self._templates()
-        prompt_data = build_chat_prompt(
-            settings=self.settings,
-            templates=tpl,
+        return await run_chat_reply_with_tools(
+            self,
             recent_messages=recent_messages,
             current_sender=current_sender,
             current_content=current_content,
@@ -1010,173 +821,16 @@ class GeminiLLM:
             dynamic_tail_cue=dynamic_tail_cue,
             function_declarations=function_declarations,
             native_contents=native_contents,
+            tool_executor=tool_executor,
+            max_tool_rounds=max_tool_rounds,
+            session_id=session_id,
+            budget_priority=budget_priority,
+            should_notify_error=should_notify_error,
             thinking_level_override=thinking_level_override,
             affect_length_guidance=affect_length_guidance,
             affect_max_output_tokens=affect_max_output_tokens,
             web_search_context=web_search_context,
         )
-        chat_thinking_level = prompt_data.thinking_level
-        call_priority = self._resolve_chat_priority(
-            is_private=is_private,
-            current_sender_is_owner=current_sender_is_owner,
-            budget_priority=budget_priority,
-        )
-        base_request = prompt_data.to_llm_request(
-            model="",
-            model_slot=ModelSlot.CHAT,
-            capability=ProviderCapability.CHAT,
-        )
-        messages: list[ProviderMessage] = list(base_request.messages)
-
-        t0 = time.monotonic()
-        route_stats: dict[str, Any] = {
-            "used_fallback": False,
-            "route_name": "",
-            "tokens_in": 0,
-            "tokens_out": 0,
-            "recorded": False,
-        }
-        stats_token = _ACTIVE_CHAT_ROUTE_STATS.set(route_stats)
-        try:
-            response = await self._generate_content(
-                base_request,
-                task_type="chat",
-                priority=call_priority,
-            )
-            latency_sec = max(0.0, time.monotonic() - t0)
-            raw_calls: list[ToolCall] = list(response.tool_calls)
-            tool_calls = self._extract_function_calls(response)
-            reply = self._extract_text(response)
-
-            # 只有显式传入只读 executor 时才进入工具回合。动作类工具仍由
-            # BotBrain 的确定性路径处理，避免副作用动作被重复执行。
-            rounds = 0
-            max_rounds = max(0, min(MAX_TOOL_ROUNDS, int(max_tool_rounds)))
-            deferred_action_seen = False
-            while tool_executor is not None and tool_calls and rounds < max_rounds:
-                round_results: list[tuple[ToolCall, dict[str, Any]]] = []
-                deferred_action = False
-                failed_result = False
-                for idx, call in enumerate(tool_calls):
-                    orig_call = (
-                        raw_calls[idx]
-                        if idx < len(raw_calls)
-                        else ToolCall(name=call.name, arguments=dict(call.args))
-                    )
-                    try:
-                        result = await asyncio.wait_for(tool_executor(call), timeout=8.0)
-                    except TimeoutError:
-                        logger.warning("Function Calling 工具 %s 超时，静默回退", call.name)
-                        result = None
-                    except Exception as exc:
-                        logger.warning(
-                            "Function Calling 工具 %s 失败，静默回退: %s", call.name, exc
-                        )
-                        result = None
-                    if result is None:
-                        failed_result = True
-                        break
-                    if not isinstance(result, dict) or not result:
-                        logger.warning("Function Calling 工具 %s 返回空结果，静默回退", call.name)
-                        failed_result = True
-                        break
-                    if result.get("_defer"):
-                        deferred_action = True
-                        break
-                    round_results.append((orig_call, result))
-                if deferred_action:
-                    deferred_action_seen = True
-                    break
-                if failed_result or not round_results:
-                    tool_calls = []
-                    reply = reply or tpl.render(
-                        "reply_empty_fallback", bot_name=self.settings.bot_name
-                    )
-                    break
-
-                model_parts: list[ProviderPart] = []
-                if reply:
-                    model_parts.append(ProviderPart(kind="text", text=reply))
-                for orig_call, _ in round_results:
-                    model_parts.append(
-                        ProviderPart(
-                            kind="tool_call",
-                            name=orig_call.name,
-                            arguments=dict(orig_call.arguments),
-                            call_id=orig_call.call_id,
-                        )
-                    )
-                messages.append(ProviderMessage(role="model", parts=tuple(model_parts)))
-                messages.append(
-                    ProviderMessage(
-                        role="tool",
-                        parts=tuple(
-                            ProviderPart(
-                                kind="tool_result",
-                                name=orig_call.name,
-                                call_id=orig_call.call_id,
-                                response=result,
-                            )
-                            for orig_call, result in round_results
-                        ),
-                    )
-                )
-                next_request = replace(base_request, messages=tuple(messages))
-                response = await self._generate_content(
-                    next_request,
-                    task_type="chat",
-                    priority=call_priority,
-                )
-                rounds += 1
-                raw_calls = list(response.tool_calls)
-                tool_calls = self._extract_function_calls(response)
-                reply = self._extract_text(response)
-
-            if (
-                tool_executor is not None
-                and tool_calls
-                and not deferred_action_seen
-                and rounds >= max_rounds
-            ):
-                logger.warning(
-                    "Function Calling 达到 max_tool_rounds=%d，截断后续工具调用", max_rounds
-                )
-                tool_calls = []
-                reply = reply or tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
-
-            return self._finalize_chat_reply(
-                response=response,
-                reply=reply,
-                tool_calls=tool_calls,
-                thinking_level=chat_thinking_level,
-                latency_sec=latency_sec,
-                route_stats=route_stats,
-                tpl=tpl,
-            )
-        except TokenBudgetExceeded as exc:
-            self.last_budget_decision = exc.decision
-            logger.info(
-                "对话回复触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
-                exc.reason,
-                call_priority.value,
-                exc.decision.local_date,
-                exc.decision.remaining_tokens,
-            )
-            return ChatReplyResult(
-                text="", budget_blocked_reason=exc.reason, structured_failure="budget_blocked"
-            )
-        except Exception as exc:
-            return self._handle_chat_reply_error(
-                exc,
-                chat_thinking_level=chat_thinking_level,
-                latency_sec=max(0.0, time.monotonic() - t0),
-                session_id=session_id,
-                should_notify_error=should_notify_error,
-                route_stats=route_stats,
-                tpl=tpl,
-            )
-        finally:
-            _ACTIVE_CHAT_ROUTE_STATS.reset(stats_token)
 
     async def describe_images(
         self,
@@ -1185,55 +839,7 @@ class GeminiLLM:
         session_id: str = "",
     ) -> str:
         """为聊天中的图片/表情包生成极简客观描述，存入 Memory.db 供后续总结使用。"""
-        if not images:
-            return ""
-        tpl = self._templates()
-        parts: list[ProviderPart] = [
-            ProviderPart(kind="text", text=tpl.get("image_caption_prompt"))
-        ]
-        for img in images:
-            parts.append(ProviderPart(kind="image", data=img.data, mime_type=img.mime_type))
-
-        # 25 字内后台静默识图固定使用 minimal 思考档，砍掉多余思考 Token 并提速
-        caption_thinking_level = "minimal"
-        request = LLMRequest(
-            model="",
-            messages=(ProviderMessage(role="user", parts=tuple(parts)),),
-            temperature=_TEMP_STRUCTURED,
-            thinking_level=caption_thinking_level,
-            max_output_tokens=self._apply_thinking_token_floor(
-                _CAPTION_MAX_OUTPUT_TOKENS,
-                caption_thinking_level,
-            ),
-            capability=ProviderCapability.VISION,
-            model_slot=ModelSlot.BACKGROUND,
-        )
-        try:
-            response = await self._generate_content(
-                request,
-                task_type="image_caption",
-                priority=BudgetPriority.BACKGROUND,
-            )
-            return self._extract_text(response)
-        except TokenBudgetExceeded as exc:
-            self.last_budget_decision = exc.decision
-            logger.info(
-                "后台图片描述触发 Token 预算门禁（reason=%s, local_date=%s, remaining=%d）",
-                exc.reason,
-                exc.decision.local_date,
-                exc.decision.remaining_tokens,
-            )
-            return ""
-        except Exception as exc:
-            ev = self._report_error(
-                operation="后台图片描述",
-                model=self._resolve_reported_model(exc, slot=ModelSlot.BACKGROUND),
-                exc=exc,
-                session_id=session_id,
-                capability=ProviderCapability.VISION.value,
-            )
-            logger.warning("后台图片描述生成失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
-            return ""
+        return await _run_describe_images(self, images, session_id=session_id)
 
     async def summarize_chat(
         self,
@@ -1246,74 +852,15 @@ class GeminiLLM:
         budget_priority: BudgetPriority | None = None,
     ) -> str:
         """分析并总结指定区间的群聊或私聊记录。"""
-        tpl = self._templates()
-        if not messages:
-            return tpl.render(
-                "summary_empty_reply",
-                scope_label=scope_label,
-                bot_name=self.settings.bot_name,
-            )
-
-        transcript = self._format_history(messages)
-        chat_type = "一对一私聊" if is_private else "群聊"
-        prompt = (
-            f"当前时间：{format_current_time()}\n"
-            f"以下是【{scope_label}】的{chat_type}记录（共 {len(messages)} 条）：\n\n"
-            f"{transcript}\n\n"
-            "请按要求生成聊天分析与总结："
-        )
-
-        call_priority = self._resolve_chat_priority(
+        return await _run_summarize_chat(
+            self,
+            messages=messages,
+            scope_label=scope_label,
             is_private=is_private,
+            session_id=session_id,
             current_sender_is_owner=current_sender_is_owner,
             budget_priority=budget_priority,
         )
-        bg_thinking_level = getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium"
-        request = LLMRequest(
-            model="",
-            messages=(
-                ProviderMessage(role="user", parts=(ProviderPart(kind="text", text=prompt),)),
-            ),
-            system_instruction=self.settings.summary_prompt,
-            temperature=_TEMP_SUMMARY,
-            thinking_level=bg_thinking_level,
-            max_output_tokens=self._apply_thinking_token_floor(
-                _SUMMARY_MAX_OUTPUT_TOKENS,
-                bg_thinking_level,
-            ),
-            capability=ProviderCapability.CHAT,
-            model_slot=ModelSlot.SUMMARY,
-        )
-        try:
-            response = await self._generate_content(
-                request,
-                task_type="summary",
-                priority=call_priority,
-            )
-            result = self._extract_text(response)
-            return result or tpl.render("summary_fallback", bot_name=self.settings.bot_name)
-        except TokenBudgetExceeded as exc:
-            self.last_budget_decision = exc.decision
-            logger.info(
-                "聊天记录总结触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
-                exc.reason,
-                call_priority.value,
-                exc.decision.local_date,
-                exc.decision.remaining_tokens,
-            )
-            return tpl.render("summary_fallback", bot_name=self.settings.bot_name)
-        except Exception as exc:
-            ev = self._report_error(
-                operation="聊天记录总结",
-                model=self._resolve_reported_model(exc, slot=ModelSlot.SUMMARY),
-                exc=exc,
-                session_id=session_id,
-                capability=ProviderCapability.CHAT.value,
-            )
-            logger.error(
-                "调用 LLM 聊天总结接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
-            )
-            return tpl.render("summary_error_fallback", bot_name=self.settings.bot_name)
 
     async def embed_texts(
         self,
@@ -1323,42 +870,12 @@ class GeminiLLM:
         output_dim: int = _DEFAULT_EMBED_DIM,
     ) -> list[list[float]] | None:
         """批量生成文本语义向量，供知识库技能 RAG 检索使用。"""
-        if not texts:
-            return []
-        try:
-            resp = await self._embed_content(
-                list(texts),
-                model="",
-                output_dim=output_dim,
-                task_type=task_type,
-                model_slot=ModelSlot.EMBEDDING,
-                priority=BudgetPriority.BACKGROUND,
-            )
-            vectors = [list(vector) for vector in resp.vectors]
-            return vectors if len(vectors) == len(texts) else None
-        except TokenBudgetExceeded as exc:
-            self.last_budget_decision = exc.decision
-            logger.info(
-                "知识库向量化触发 Token 预算门禁（reason=%s, local_date=%s, remaining=%d）",
-                exc.reason,
-                exc.decision.local_date,
-                exc.decision.remaining_tokens,
-            )
-            return None
-        except Exception as exc:
-            ev = self._report_error(
-                operation="知识库向量化(Embedding)",
-                model=self._resolve_reported_model(exc, slot=ModelSlot.EMBEDDING),
-                exc=exc,
-                capability=ProviderCapability.EMBEDDING.value,
-            )
-            logger.warning(
-                "调用 LLM Embedding 失败，回退关键词检索 [%s] %s: %s",
-                ev.error_id,
-                ev.category,
-                ev.summary,
-            )
-            return None
+        return await _run_embed_texts(
+            self,
+            texts,
+            task_type=task_type,
+            output_dim=output_dim,
+        )
 
     async def extract_profiles_and_relations(
         self,
@@ -1369,52 +886,13 @@ class GeminiLLM:
         session_id: str = "",
     ) -> dict[str, list[dict[str, Any]]] | None:
         """从近期群聊中低频提炼确定性高的成员性格/喜好与成员间关系（返回严格 JSON）。"""
-        if not messages:
-            return {"profiles": [], "relations": []}
-
-        transcript = self._format_history(messages)
-        old_profiles = self._format_profiles(existing_profiles) or "（暂无）"
-        old_relations = self._format_relations(existing_relations) or "（暂无）"
-
-        prompt = self._templates().render(
-            "profile_extract_prompt",
-            old_profiles=old_profiles,
-            old_relations=old_relations,
-            transcript=transcript,
-        )
-
-        data = await self.generate_structured_json(
-            prompt=prompt,
-            response_schema=PROFILE_RELATIONS_SCHEMA,
-            operation="群友性格与关系提炼",
-            temperature=_TEMP_STRUCTURED,
-            max_output_tokens=_PROFILE_EXTRACT_MAX_OUTPUT_TOKENS,
-            thinking_level=getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium",
+        return await _run_extract_profiles_and_relations(
+            self,
+            messages=messages,
+            existing_profiles=existing_profiles,
+            existing_relations=existing_relations,
             session_id=session_id,
         )
-        if data is None:
-            return None
-        try:
-            if not isinstance(data, dict):
-                raise ValueError("群友提炼结果根对象不是 object")
-            raw_profiles = data["profiles"]
-            raw_relations = data["relations"]
-            if not isinstance(raw_profiles, list) or not isinstance(raw_relations, list):
-                raise ValueError("群友提炼结果缺少 profiles 或 relations 数组")
-            profiles = self._validate_profile_items(raw_profiles)
-            relations = self._validate_relation_items(raw_relations)
-            return {"profiles": profiles, "relations": relations}
-        except (KeyError, TypeError, ValueError) as exc:
-            ev = self._report_error(
-                operation="群友性格与关系提炼本地校验",
-                model=self._resolve_primary_model(ModelSlot.BACKGROUND),
-                exc=exc,
-                session_id=session_id,
-                provider=self.router.primary_name,
-                capability=ProviderCapability.BACKGROUND_STRUCTURED.value,
-            )
-            logger.warning("群友提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
-            return None
 
     async def extract_owner_memories(
         self,
@@ -1425,55 +903,13 @@ class GeminiLLM:
         session_id: str = "",
     ) -> list[dict[str, Any]] | None:
         """从主人私聊中提炼高价值深层记忆胶囊，自动分级私密性。"""
-        if not messages:
-            return []
-
-        transcript = self._format_history(messages)
-        if existing_memories:
-            old_lines = [
-                f"- [{m.category}]{'(' + m.event_mmdd + ')' if m.event_mmdd else ''} {m.content}"
-                f"（{'可跨群' if m.share_in_group else '仅私聊'}）"
-                for m in existing_memories
-            ]
-            old_block = "\n".join(old_lines)
-        else:
-            old_block = "（暂无）"
-
-        prompt = self._templates().render(
-            "owner_memory_extract_prompt",
+        return await _run_extract_owner_memories(
+            self,
+            messages=messages,
+            existing_memories=existing_memories,
             current_time_str=current_time_str,
-            old_block=old_block,
-            transcript=transcript,
-        )
-
-        data = await self.generate_structured_json(
-            prompt=prompt,
-            response_schema=OWNER_MEMORIES_SCHEMA,
-            operation="主人深层记忆提炼",
-            temperature=_TEMP_STRUCTURED,
-            max_output_tokens=_OWNER_MEM_EXTRACT_MAX_OUTPUT_TOKENS,
-            thinking_level=getattr(self.settings, "gemini_bg_thinking_level", "medium") or "medium",
             session_id=session_id,
         )
-        if data is None:
-            return None
-        try:
-            if not isinstance(data, dict) or not isinstance(data["memories"], list):
-                raise ValueError("主人记忆提炼结果缺少 memories 数组")
-            return self._validate_memory_items(data["memories"])
-        except (KeyError, TypeError, ValueError) as exc:
-            ev = self._report_error(
-                operation="主人深层记忆提炼本地校验",
-                model=self._resolve_primary_model(ModelSlot.BACKGROUND),
-                exc=exc,
-                session_id=session_id,
-                provider=self.router.primary_name,
-                capability=ProviderCapability.BACKGROUND_STRUCTURED.value,
-            )
-            logger.warning(
-                "主人记忆提炼结果校验失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
-            )
-            return None
 
     async def search_online(
         self,
@@ -1488,129 +924,17 @@ class GeminiLLM:
         timeout: float | None = None,
     ) -> str:
         """通过具备 web_search 能力的 Provider 执行联网搜索通用信息、热点或热梗。"""
-        tpl = self._templates()
-        call_priority = self._resolve_chat_priority(
+        return await _run_search_online(
+            self,
+            query=query,
+            speaker_card=speaker_card,
             is_private=is_private,
+            session_id=session_id,
             current_sender_is_owner=current_sender_is_owner,
             budget_priority=budget_priority,
+            raw_context_mode=raw_context_mode,
+            timeout=timeout,
         )
-        if raw_context_mode:
-            sections = [
-                f"【当前时间】\n{format_current_time()}",
-                (
-                    "【联网事实摘要任务】\n"
-                    "请联网检索以下问题并返回精简、客观的事实摘要（200~350 字内，纯文本要点，"
-                    "保留关键日期与数据，不要寒暄、不要角色扮演、不要反问，"
-                    "若无可靠结果直接返回空串）：\n"
-                    f"{query}"
-                ),
-            ]
-            search_thinking_level = "low"
-            request = LLMRequest(
-                model="",
-                messages=(
-                    ProviderMessage(
-                        role="user",
-                        parts=(ProviderPart(kind="text", text="\n\n".join(sections)),),
-                    ),
-                ),
-                system_instruction="",
-                temperature=_TEMP_STRUCTURED,
-                thinking_level=search_thinking_level,
-                max_output_tokens=self._apply_thinking_token_floor(
-                    _ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
-                    search_thinking_level,
-                ),
-                use_web_search=True,
-                capability=ProviderCapability.WEB_SEARCH,
-                model_slot=ModelSlot.CHAT,
-            )
-            try:
-                response = await self._generate_content(
-                    request,
-                    task_type="chat",
-                    priority=call_priority,
-                    timeout_override=timeout,
-                )
-                return self._extract_text(response).strip()
-            except TokenBudgetExceeded as exc:
-                self.last_budget_decision = exc.decision
-                logger.debug(
-                    "自动联网搜索触发 Token 预算门禁，静默降级（reason=%s, remaining=%d）",
-                    exc.reason,
-                    exc.decision.remaining_tokens,
-                )
-                return ""
-            except Exception as exc:
-                logger.debug(
-                    "自动联网搜索失败，静默降级继续主回复（%s）",
-                    type(exc).__name__,
-                )
-                return ""
-
-        sections = [f"【当前时间】\n{format_current_time()}"]
-        if speaker_card:
-            sections.append(f"【当前提问对象】\n{speaker_card}")
-        chat_scene = "私聊" if is_private else "群聊"
-        sections.append(
-            tpl.render(
-                "online_lookup_prompt",
-                chat_scene=chat_scene,
-                query=query,
-                bot_name=self.settings.bot_name,
-            )
-        )
-        chat_thinking_level = getattr(self.settings, "gemini_thinking_level", "low") or "low"
-        request = LLMRequest(
-            model="",
-            messages=(
-                ProviderMessage(
-                    role="user",
-                    parts=(ProviderPart(kind="text", text="\n\n".join(sections)),),
-                ),
-            ),
-            system_instruction=self.settings.system_prompt,
-            temperature=_TEMP_ONLINE_LOOKUP,
-            thinking_level=chat_thinking_level,
-            max_output_tokens=self._apply_thinking_token_floor(
-                _ONLINE_SEARCH_MAX_OUTPUT_TOKENS,
-                chat_thinking_level,
-            ),
-            use_web_search=True,
-            capability=ProviderCapability.WEB_SEARCH,
-            model_slot=ModelSlot.CHAT,
-        )
-        try:
-            response = await self._generate_content(
-                request,
-                task_type="chat",
-                priority=call_priority,
-                timeout_override=timeout,
-            )
-            text = self._extract_text(response)
-            return text or tpl.render(
-                "online_lookup_empty", query=query, bot_name=self.settings.bot_name
-            )
-        except TokenBudgetExceeded as exc:
-            self.last_budget_decision = exc.decision
-            logger.info(
-                "联网搜索触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
-                exc.reason,
-                call_priority.value,
-                exc.decision.local_date,
-                exc.decision.remaining_tokens,
-            )
-            return tpl.render("online_lookup_empty", query=query, bot_name=self.settings.bot_name)
-        except Exception as exc:
-            ev = self._report_error(
-                operation=f"联网搜索({query[:24]})",
-                model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
-                exc=exc,
-                session_id=session_id,
-                capability=ProviderCapability.WEB_SEARCH.value,
-            )
-            logger.error("联网搜索失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
-            return tpl.render("online_lookup_error", query=query, bot_name=self.settings.bot_name)
 
     async def generate_structured_json(
         self,
@@ -1628,78 +952,35 @@ class GeminiLLM:
         raise_on_budget_exceeded: bool = False,
     ) -> Any:
         """通用后台原生 Structured Outputs 调用（按槽位解析模型，支持多模态图片与故障切换）。"""
-        slot = self._model_slot_for_operation(operation)
-        raw_override = (model_override or "").strip()
-        gemini_slot_defaults = {
-            self.settings.gemini_model,
-            self.settings.bg_model,
-            self.settings.reflection_model,
-            self.settings.summary_model,
-        }
-        if raw_override and (
-            self.router.primary_name == "gemini" or raw_override not in gemini_slot_defaults
-        ):
-            explicit_model = raw_override
-        else:
-            explicit_model = ""
-        temp = self.settings.gemini_bg_temperature if temperature is None else float(temperature)
-        effective_level = (
-            (thinking_level or "").strip().lower()
-            or getattr(self.settings, "gemini_bg_thinking_level", "medium")
-            or "medium"
-        )
-        parts: list[ProviderPart] = [ProviderPart(kind="text", text=prompt)]
-        for img in images:
-            parts.append(ProviderPart(kind="image", data=img.data, mime_type=img.mime_type))
-
-        request = LLMRequest(
-            model=explicit_model,
-            messages=(ProviderMessage(role="user", parts=tuple(parts)),),
-            temperature=temp,
-            thinking_level=effective_level,
-            max_output_tokens=self._apply_thinking_token_floor(max_output_tokens, effective_level),
+        return await _run_generate_structured_json(
+            self,
+            prompt=prompt,
             response_schema=response_schema,
-            capability=ProviderCapability.BACKGROUND_STRUCTURED,
-            model_slot=slot,
+            operation=operation,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            thinking_level=thinking_level,
+            model_override=model_override,
+            images=images,
+            session_id=session_id,
+            budget_priority=budget_priority,
+            raise_on_budget_exceeded=raise_on_budget_exceeded,
         )
 
-        call_priority = BudgetPriority(budget_priority)
-        try:
-            response = await self._generate_content(
-                request,
-                task_type=self._task_type_for_operation(operation),
-                priority=call_priority,
-            )
-            self._ensure_structured_response_completed(response)
-            if response.raw_json is not None:
-                return response.raw_json
-            raw = self._extract_text(response)
-            if not raw:
-                raise ValueError("结构化输出为空")
-            return json.loads(raw)
-        except TokenBudgetExceeded as exc:
-            self.last_budget_decision = exc.decision
-            logger.info(
-                "后台结构化任务触发 Token 预算门禁（reason=%s, priority=%s, local_date=%s, remaining=%d）",
-                exc.reason,
-                call_priority.value,
-                exc.decision.local_date,
-                exc.decision.remaining_tokens,
-            )
-            if raise_on_budget_exceeded:
-                raise
-            return None
-        except Exception as exc:
-            ev = self._report_error(
-                operation=operation,
-                model=self._resolve_reported_model(
-                    exc,
-                    slot=slot,
-                    explicit_model=explicit_model,
-                ),
-                exc=exc,
-                session_id=session_id,
-                capability=ProviderCapability.BACKGROUND_STRUCTURED.value,
-            )
-            logger.warning("%s失败 [%s] %s: %s", operation, ev.error_id, ev.category, ev.summary)
-            return None
+
+# 兼容别名：供外部调用方与过渡期测试平滑迁移，计划于 v0.9.0 契约冻结时删除。
+GeminiLLM = ModelGateway
+
+__all__ = [
+    "ChatReplyResult",
+    "GeminiLLM",
+    "MAX_TOOL_ROUNDS",
+    "ModelGateway",
+    "OWNER_MEMORIES_SCHEMA",
+    "PROFILE_RELATIONS_SCHEMA",
+    "ToolCallRequest",
+    "ToolExecutor",
+    "_ACTIVE_CHAT_ROUTE_STATS",
+    "_coerce_contents_to_messages",
+    "__all_schemas__",
+]

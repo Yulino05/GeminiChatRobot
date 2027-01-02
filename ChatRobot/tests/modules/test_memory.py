@@ -17,7 +17,7 @@ from core.commands.handler import CommandContext, CommandHandler
 from core.config import Settings
 from core.content_assets import CatchphraseManager, MemeManager, StickerManager
 from core.learning_scheduler import LearningScheduler
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.memory import (
     LATEST_SCHEMA_VERSION,
     AssetRepository,
@@ -414,7 +414,7 @@ class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
                     del kwargs
                     return "指令生成的群聊纪要"
 
-            llm_stub = cast(GeminiLLM, _StubSummaryLLM())
+            llm_stub = cast(ModelGateway, _StubSummaryLLM())
             sent_replies: list[str] = []
 
             async def _fake_send_text(**kwargs: Any) -> str:
@@ -439,13 +439,13 @@ class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
                     cfg=cfg,
                     memory=self.store,
                     llm=llm_stub,
-                    spawn_task=lambda c: c.close(),
+                    spawn_task=lambda c: getattr(c, "close", lambda: None)(),
                 ),
                 owner_memory=OwnerMemoryService(
                     cfg=cfg,
                     memory=self.store,
                     llm=llm_stub,
-                    spawn_task=lambda c: c.close(),
+                    spawn_task=lambda c: getattr(c, "close", lambda: None)(),
                 ),
                 changelog=ChangelogManager(root / "UPDATELOG.md"),
                 muted_sessions=set(),
@@ -610,7 +610,7 @@ class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
             growth = ProfileGrowthService(
                 cfg=cfg,
                 memory=self.store,
-                llm=cast(GeminiLLM, _StubGrowthLLM()),
+                llm=cast(ModelGateway, _StubGrowthLLM()),
                 spawn_task=_capture_task,
             )
 

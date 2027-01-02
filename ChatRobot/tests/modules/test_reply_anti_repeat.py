@@ -19,7 +19,7 @@ from core.brain import BotBrain
 from core.config import BASE_DIR, STICKERS_DIR, Settings
 from core.content_assets import StickerManager, extract_sticker_tag
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
-from core.llm import ChatReplyResult, GeminiLLM
+from core.llm import ChatReplyResult, ModelGateway
 from core.media import PreparedImage
 from core.memory import MemoryStore, StoredMessage
 from core.persona import DEFAULT_CUE_POOL, InstanceManager
@@ -227,7 +227,7 @@ class TestReplyAntiRepeatAndRefinement(unittest.TestCase):
 
             store = MemoryStore(tmp_root / "budget.db")
             try:
-                llm = GeminiLLM(cfg, budget_store=store.token_budget)
+                llm = ModelGateway(cfg, budget_store=store.token_budget)
                 captured_configs: list[Any] = []
 
                 async def _fake_generate_content(*, model: str, contents: Any, config: Any) -> Any:

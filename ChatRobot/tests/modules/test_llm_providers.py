@@ -16,7 +16,7 @@ import httpx
 
 import tests  # noqa: F401
 from core.config import Settings
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.llm_context import build_chat_prompt
 from core.llm_providers import (
     ALL_PROVIDER_CAPABILITIES,
@@ -836,7 +836,7 @@ class TestGeminiLLMTimeoutAndBudgetRelease(unittest.IsolatedAsyncioTestCase):
             store = MemoryStore(root / "memory.db")
             try:
                 router = ProviderRouter(primary=_HangingProvider())
-                llm = GeminiLLM(settings, budget_store=store.token_budget, router=router)
+                llm = ModelGateway(settings, budget_store=store.token_budget, router=router)
                 # 验证默认 60s / 90s 超时策略
                 self.assertAlmostEqual(
                     llm._resolve_request_timeout(
@@ -984,7 +984,7 @@ class TestGeminiLLMTimeoutAndBudgetRelease(unittest.IsolatedAsyncioTestCase):
                     failure_threshold=2,
                     cooldown_seconds=60.0,
                 )
-                llm_failover = GeminiLLM(
+                llm_failover = ModelGateway(
                     settings,
                     budget_store=store.token_budget,
                     router=failover_router,
@@ -1028,7 +1028,7 @@ class TestGeminiLLMTimeoutAndBudgetRelease(unittest.IsolatedAsyncioTestCase):
                         failure_threshold=1,
                         cooldown_seconds=60.0,
                     )
-                    llm_solo = GeminiLLM(
+                    llm_solo = ModelGateway(
                         settings,
                         budget_store=store_fail.token_budget,
                         router=solo_router,
@@ -1106,7 +1106,7 @@ class TestGeminiLLMOpenAICompatFacade(unittest.IsolatedAsyncioTestCase):
             settings = Settings(env_path=env, logs_dir=root / "logs")
             store = MemoryStore(root / "memory.db")
             try:
-                llm = GeminiLLM(settings, budget_store=store.token_budget)
+                llm = ModelGateway(settings, budget_store=store.token_budget)
                 provider = llm.provider
                 self.assertIsInstance(provider, OpenAICompatProvider)
                 cast(OpenAICompatProvider, provider)._transport = httpx.MockTransport(handler)
@@ -1173,7 +1173,7 @@ class TestPromptV075ExtensionsAndRawSearch(unittest.IsolatedAsyncioTestCase):
             settings = Settings(env_path=env, logs_dir=root / "logs")
             store = MemoryStore(root / "memory.db")
             try:
-                llm = GeminiLLM(
+                llm = ModelGateway(
                     settings,
                     budget_store=store.token_budget,
                     router=ProviderRouter(primary=_CapturingProvider()),
@@ -1533,7 +1533,7 @@ class TestPromptV075ExtensionsAndRawSearch(unittest.IsolatedAsyncioTestCase):
             store = MemoryStore(root / "memory.db")
             try:
                 # 1) raw_context_mode=True 返回客观事实摘要，不注入人设 system_instruction
-                llm_ok = GeminiLLM(
+                llm_ok = ModelGateway(
                     settings,
                     budget_store=store.token_budget,
                     router=ProviderRouter(primary=_SearchStubProvider()),
@@ -1554,7 +1554,7 @@ class TestPromptV075ExtensionsAndRawSearch(unittest.IsolatedAsyncioTestCase):
                 # 2) raw_context_mode=True 超时时静默返回空串且释放 TokenBudget 预占
                 store_timeout = MemoryStore(root / "memory_timeout.db")
                 try:
-                    llm_slow = GeminiLLM(
+                    llm_slow = ModelGateway(
                         settings,
                         budget_store=store_timeout.token_budget,
                         router=ProviderRouter(primary=_SearchStubProvider(delay_sec=2.0)),

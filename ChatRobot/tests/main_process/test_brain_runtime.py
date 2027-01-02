@@ -30,7 +30,7 @@ from core.cognition import (
 )
 from core.config import Settings
 from core.context_attention import AttentionKeywordRule
-from core.llm import ChatReplyResult, GeminiLLM
+from core.llm import ChatReplyResult, ModelGateway
 from core.llm_providers.openai_compat import OpenAICompatProvider
 from core.memory import MemoryStore
 from core.pacing import BotPeerBreaker
@@ -860,7 +860,7 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
 
             store = MemoryStore(tmp / "budget.db")
             try:
-                llm = GeminiLLM(cfg, budget_store=store.token_budget)
+                llm = ModelGateway(cfg, budget_store=store.token_budget)
                 recorded_configs: list[tuple[str, Any]] = []
 
                 class _FakePart:

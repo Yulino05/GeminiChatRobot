@@ -13,7 +13,7 @@ from typing import Any
 
 import tests  # noqa: F401
 from core.config import Settings
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.llm_providers import (
     EmbeddingResponse,
     LLMRequest,
@@ -122,7 +122,7 @@ class TestTokenLedger(unittest.TestCase):
                             candidates_token_count=9,
                         )
                     )
-                    llm = GeminiLLM(
+                    llm = ModelGateway(
                         settings,
                         token_ledger=ledger,
                         budget_store=store.token_budget,
@@ -134,7 +134,7 @@ class TestTokenLedger(unittest.TestCase):
                         config=None,
                         task_type="chat",
                     )
-                    failed = GeminiLLM(
+                    failed = ModelGateway(
                         settings,
                         token_ledger=ledger,
                         budget_store=store.token_budget,
@@ -324,7 +324,7 @@ class TestTokenLedger(unittest.TestCase):
                         ],
                     )
                     router = ProviderRouter(primary=primary, fallback=fallback, failure_threshold=5)
-                    llm = GeminiLLM(
+                    llm = ModelGateway(
                         settings,
                         token_ledger=ledger,
                         budget_store=store.token_budget,

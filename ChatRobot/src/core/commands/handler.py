@@ -30,7 +30,7 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.memory import MemoryApprovalService, MemoryStore
 from core.owner_memory import OwnerMemoryService
 from core.pacing import DynamicInterjectionTracker, MessageDebouncer, extract_command_text
@@ -71,7 +71,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
         *,
         cfg: Settings,
         memory: MemoryStore,
-        llm: GeminiLLM,
+        llm: ModelGateway,
         skills: SkillRegistry,
         stickers: StickerManager,
         catchphrases: CatchphraseManager,

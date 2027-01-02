@@ -10,7 +10,7 @@ from typing import Any, cast
 
 import tests  # noqa: F401
 from core.config import Settings
-from core.llm import GeminiLLM, ToolCallRequest
+from core.llm import ModelGateway, ToolCallRequest
 from core.llm_context import build_chat_prompt
 from core.llm_providers import ProviderCapability, ToolDefinition
 from core.memory import MemoryStore
@@ -71,7 +71,7 @@ class _FakeClient:
 
 
 class TestLLMToolRounds(unittest.TestCase):
-    def _llm(self, models: _FakeModels) -> GeminiLLM:
+    def _llm(self, models: _FakeModels) -> ModelGateway:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -80,7 +80,7 @@ class TestLLMToolRounds(unittest.TestCase):
         settings = Settings(env_path=env_path)
         store = MemoryStore(root / "budget.db")
         self.addCleanup(store.close)
-        llm = GeminiLLM(settings, budget_store=store.token_budget)
+        llm = ModelGateway(settings, budget_store=store.token_budget)
         cast(Any, llm)._get_client = lambda: _FakeClient(models)
         return llm
 

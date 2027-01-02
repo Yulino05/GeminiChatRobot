@@ -44,7 +44,7 @@ from core.identifiers import ExternalMessageId, SessionId
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
 from core.learning_scheduler import LearningScheduler
 from core.listening_window import GroupListeningWindowManager
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.memory import MemoryApprovalService, MemoryStore, PrivacyMembrane
 from core.owner_memory import OwnerMemoryService
 from core.pacing import (
@@ -88,7 +88,7 @@ class SkillWiringDeps:
     """装配默认 `SkillRegistry` 所需的只读核心依赖集合。"""
 
     cfg: Settings
-    llm: GeminiLLM
+    llm: ModelGateway
     memory: MemoryStore
     stickers: StickerManager
     video_source_client: VideoSourceClient | None = None
@@ -142,7 +142,7 @@ class BrainComponents:
     memory: MemoryStore
     runtime_ctx: RuntimeContext
     privacy_membrane: PrivacyMembrane
-    llm: GeminiLLM
+    llm: ModelGateway
     dialogue_renderer: DialogueCueRenderer
     fixed_system_prefix: str
     state_engine: StateEngine
@@ -189,7 +189,7 @@ class BrainComponents:
 def build_default_skill_registry(
     *,
     cfg: Settings,
-    llm: GeminiLLM,
+    llm: ModelGateway,
     memory: MemoryStore,
     stickers: StickerManager,
     video_source_client: VideoSourceClient | None = None,
@@ -299,7 +299,7 @@ def _seal_and_build_base_engines(cfg: Settings) -> dict[str, Any]:
         scheduler_state_repo=memory.scheduler_state,
     )
     runtime_ctx.restore_from_store()
-    llm = GeminiLLM(cfg, budget_store=memory.token_budget)
+    llm = ModelGateway(cfg, budget_store=memory.token_budget)
     dialogue_renderer = DialogueCueRenderer(cfg.dialogue_cue_template_path)
     fixed_system_prefix = (
         cfg.system_prompt
@@ -383,7 +383,7 @@ def _build_registries_and_persona_services(
     skill_registry_factory: SkillRegistryFactory | None,
 ) -> dict[str, Any]:
     memory: MemoryStore = base["memory"]
-    llm: GeminiLLM = base["llm"]
+    llm: ModelGateway = base["llm"]
     state_engine: StateEngine = base["state_engine"]
     sealed: SealedSnapshot = base["sealed_snapshot"]
     local_perception: LocalPerceptionManager = base["local_perception"]
@@ -510,7 +510,7 @@ def build_brain_components(
     )
     runtime_ctx: RuntimeContext = base["runtime_ctx"]
     memory: MemoryStore = base["memory"]
-    llm: GeminiLLM = base["llm"]
+    llm: ModelGateway = base["llm"]
     state_engine: StateEngine = base["state_engine"]
     expression_planner = ExpressionPlanner()
     reply_pipeline = ReplyPipeline(

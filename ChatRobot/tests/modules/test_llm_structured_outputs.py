@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import tests  # noqa: F401
 from core.config import Settings
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.llm_error_reporter import LLMErrorReporter
 from core.llm_providers import (
     EmbeddingResponse,
@@ -75,7 +75,7 @@ def _message(session_id: str, message_id: int = 1) -> StoredMessage:
 class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
     def _llm(
         self, tmp: Path, response: _FakeResponse
-    ) -> tuple[GeminiLLM, _FakeModels, MemoryStore]:
+    ) -> tuple[ModelGateway, _FakeModels, MemoryStore]:
         env = tmp / ".env"
         env.write_text(
             "GEMINI_API_KEY=test-key\nGEMINI_MODEL=main-model\nGEMINI_BG_MODEL=bg-model\n",
@@ -85,7 +85,7 @@ class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
         store = MemoryStore(tmp / "budget.db")
         models = _FakeModels(response)
         reporter = LLMErrorReporter(logs_dir=tmp / "logs", get_api_key=lambda: "test-key")
-        llm = GeminiLLM(settings, error_reporter=reporter, budget_store=store.token_budget)
+        llm = ModelGateway(settings, error_reporter=reporter, budget_store=store.token_budget)
         llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
         return llm, models, store
 
@@ -173,7 +173,7 @@ class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
                 owner = OwnerMemoryService(
                     cfg=cfg,
                     memory=store,
-                    llm=cast(GeminiLLM, failing),
+                    llm=cast(ModelGateway, failing),
                     spawn_task=discard_task,
                 )
                 owner_sid = "qq:dm:10001"
@@ -192,7 +192,7 @@ class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
                 profile = ProfileGrowthService(
                     cfg=cfg,
                     memory=store,
-                    llm=cast(GeminiLLM, failing),
+                    llm=cast(ModelGateway, failing),
                     spawn_task=discard_task,
                 )
                 profile_sid = "qq:group:1"
@@ -311,7 +311,7 @@ class TestLLMStructuredOutputs(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 router = ProviderRouter(primary=primary, fallback=fallback, failure_threshold=5)
-                llm = GeminiLLM(settings, budget_store=store.token_budget, router=router)
+                llm = ModelGateway(settings, budget_store=store.token_budget, router=router)
                 schema = {
                     "type": "OBJECT",
                     "properties": {"ok": {"type": "BOOLEAN"}},

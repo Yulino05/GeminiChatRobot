@@ -1,7 +1,7 @@
 """活体记忆与前瞻小纸条纯规则生产与核销计算引擎（0 DB、0 LLM、显式时钟注入）。
 
 职责与边界：
-- 仅提供纯确定性规则计算，严禁导入 `sqlite3`、数据库仓储、`BotBrain`、`GeminiLLM`、
+- 仅提供纯确定性规则计算，严禁导入 `sqlite3`、数据库仓储、`BotBrain`、`ModelGateway`、
   `adapters`、`integrations`、`tools` 或隐式时钟；
 - 定义与 §2.3 对齐的来源枚举 `CandidateSourceKind`、置信度上限 `SOURCE_CONFIDENCE_CAPS`
   及冲突枚举 `CandidateConflictStatus`；

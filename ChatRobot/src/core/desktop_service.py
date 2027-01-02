@@ -26,7 +26,7 @@ from core.identifiers import (
     UserId,
     make_dm_session_id_for_user,
 )
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.llm_providers.protocol import ProviderCapability
 from core.llm_providers.router import CircuitState
 from core.memory import MemoryStore
@@ -60,7 +60,7 @@ class DesktopBridgeService:
         memory: MemoryStore,
         state_engine: StateEngine,
         runtime_ctx: RuntimeContext,
-        llm: GeminiLLM,
+        llm: ModelGateway,
         foods: FoodLexiconManager,
         auto_web_search: AutoWebSearchCoordinator,
         instance_dir: Path,

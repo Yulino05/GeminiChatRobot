@@ -17,7 +17,7 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.memory import MemoryStore
 from platform_constants import BILI_PLATFORM_NAME
 
@@ -59,7 +59,7 @@ class ProfileGrowthService:
         *,
         cfg: Settings,
         memory: MemoryStore,
-        llm: GeminiLLM,
+        llm: ModelGateway,
         spawn_task: Callable[[Awaitable[Any]], Any],
     ) -> None:
         self.cfg = cfg

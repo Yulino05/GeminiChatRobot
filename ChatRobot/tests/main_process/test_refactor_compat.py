@@ -26,7 +26,7 @@ from core.commands import (
 from core.config import Settings
 from core.identifiers import ExternalMessageId, ExternalMessageIdInput
 from core.learning_scheduler import LearningScheduler
-from core.llm import ChatReplyResult, GeminiLLM
+from core.llm import ChatReplyResult, GeminiLLM, ModelGateway
 from core.llm_context import format_history, format_profiles, format_relations
 from core.persona import DEFAULT_CUE_POOL as PERSONA_DEFAULT_CUE_POOL
 from core.persona import DialogueCueRenderer as PersonaDialogueCueRenderer
@@ -144,6 +144,7 @@ class TestRefactorCompatibilityAndPipeline(unittest.TestCase):
         self.assertTrue(SATIETY_STUFFED_CUES)
 
     def test_phase3_pure_helper_exports_remain_compatible(self) -> None:
+        self.assertIs(GeminiLLM, ModelGateway)
         self.assertIs(PersonaPhysicalSignal, StateMathPhysicalSignal)
         self.assertEqual(GeminiLLM._format_history([]), format_history([]))
         self.assertEqual(GeminiLLM._format_profiles([]), format_profiles([]))

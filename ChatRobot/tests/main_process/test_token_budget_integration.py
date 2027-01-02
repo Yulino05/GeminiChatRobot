@@ -1,4 +1,4 @@
-"""TokenBudget 与 GeminiLLM 真实临时 SQLite 端到端集成测试。"""
+"""TokenBudget 与 ModelGateway 真实临时 SQLite 端到端集成测试。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import httpx
 
 import tests  # noqa: F401
 from core.config import Settings
-from core.llm import GeminiLLM, ToolCallRequest
+from core.llm import ModelGateway, ToolCallRequest
 from core.llm_error_reporter import LLMErrorReporter
 from core.llm_providers import OpenAICompatProvider
 from core.memory import MemoryStore, TokenBudgetClaimStatus
@@ -82,7 +82,7 @@ class TestTokenBudgetIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_reserve_before_call_priority_degradation_ledger_disabled_and_no_error_reporter(
         self,
     ) -> None:
-        """真实临时 SQLite + MemoryStore + GeminiLLM：验证小预算确定性降级、账本关闭仍生效且不惊动 LLMErrorReporter。"""
+        """真实临时 SQLite + MemoryStore + ModelGateway：验证小预算确定性降级、账本关闭仍生效且不惊动 LLMErrorReporter。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             logs_dir = root / "logs"
@@ -114,7 +114,7 @@ class TestTokenBudgetIntegration(unittest.IsolatedAsyncioTestCase):
                         ),
                     ]
                 )
-                llm = GeminiLLM(
+                llm = ModelGateway(
                     settings,
                     error_reporter=reporter,
                     budget_store=store.token_budget,
@@ -229,7 +229,7 @@ class TestTokenBudgetIntegration(unittest.IsolatedAsyncioTestCase):
                         ),
                     ]
                 )
-                llm = GeminiLLM(
+                llm = ModelGateway(
                     settings,
                     error_reporter=reporter,
                     budget_store=store.token_budget,
@@ -328,7 +328,7 @@ class TestTokenBudgetIntegration(unittest.IsolatedAsyncioTestCase):
             settings = Settings(env_path=env_path, logs_dir=root / "logs")
             store = MemoryStore(root / "memory.db")
             try:
-                llm = GeminiLLM(settings, budget_store=store.token_budget)
+                llm = ModelGateway(settings, budget_store=store.token_budget)
                 cast(OpenAICompatProvider, llm.provider)._transport = httpx.MockTransport(handler)
 
                 r1 = await llm.chat_reply_with_tools(
@@ -377,7 +377,7 @@ class TestTokenBudgetIntegration(unittest.IsolatedAsyncioTestCase):
 
             # 1) 未注入 budget_store / token_budget -> 默认 fail-closed，绝不调用 Provider
             models_no_store = _ScriptedModels([_native_response("不应被调用")])
-            llm_no_store = GeminiLLM(settings, error_reporter=reporter)
+            llm_no_store = ModelGateway(settings, error_reporter=reporter)
             llm_no_store._get_client = lambda: _FakeClient(models_no_store)  # type: ignore[method-assign]
             res_no_store = await llm_no_store.chat_reply_with_tools(
                 recent_messages=[],
@@ -405,11 +405,11 @@ class TestTokenBudgetIntegration(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue(leaked.allowed)
 
-                # 新建 GeminiLLM(budget_store=...) 启动时自动归还遗留 claim
+                # 新建 ModelGateway(budget_store=...) 启动时自动归还遗留 claim
                 models = _ScriptedModels(
                     [_native_response("恢复后回复", prompt_tokens=60, output_tokens=40)]
                 )
-                llm = GeminiLLM(
+                llm = ModelGateway(
                     settings,
                     error_reporter=reporter,
                     budget_store=store.token_budget,
@@ -519,7 +519,7 @@ class TestTokenBudgetIntegration(unittest.IsolatedAsyncioTestCase):
                         _native_response("新年第一句", prompt_tokens=80, output_tokens=40),
                     ]
                 )
-                llm = GeminiLLM(settings, token_budget=budget)
+                llm = ModelGateway(settings, token_budget=budget)
                 llm._get_client = lambda: _FakeClient(models)  # type: ignore[method-assign]
 
                 r1 = await llm.chat_reply_with_tools(

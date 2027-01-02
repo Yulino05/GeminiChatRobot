@@ -17,7 +17,7 @@ import tests  # noqa: F401
 from adapters.qq import build_qq_adapter
 from core.brain import BotBrain
 from core.config import Settings
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.llm_error_reporter import (
     LLMErrorEvent,
     LLMErrorReporter,
@@ -477,7 +477,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                 await reporter.flush_pending_notifications()
                 self.assertEqual(len(notified), 0)
 
-                # 2) 主败备成经 GeminiLLM -> 正常返回备用回复，0 告警通知
+                # 2) 主败备成经 ModelGateway -> 正常返回备用回复，0 告警通知
                 failover_ok_router = ProviderRouter(
                     primary=_SwitchProvider(
                         "gemini",
@@ -496,7 +496,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                         reply="备用接管成功",
                     ),
                 )
-                llm_ok = GeminiLLM(
+                llm_ok = ModelGateway(
                     settings,
                     error_reporter=reporter,
                     budget_store=store.token_budget,
@@ -536,7 +536,7 @@ class TestLLMErrorReporter(unittest.IsolatedAsyncioTestCase):
                         ),
                     ),
                 )
-                llm_fail = GeminiLLM(
+                llm_fail = ModelGateway(
                     settings,
                     error_reporter=reporter,
                     budget_store=store.token_budget,

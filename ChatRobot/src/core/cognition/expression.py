@@ -4,7 +4,7 @@
 - 定义不可变 `CognitionSnapshot`（包装 `GlobalStateSnapshot` 与 `TimelineEvent` 为深层冻结视图）
   和不可变 `ExpressionPlan`（含多模态同源预留纯数据槽，不写任何假逻辑）；
 - 实现严格纯函数风格的 `ExpressionPlanner` / `plan_expression`：不持有 `BotBrain`、数据库、
-  仓储、`GeminiLLM` 或任何可变服务，同输入必得同输出；
+  仓储、`ModelGateway` 或任何可变服务，同输入必得同输出；
 - 按 `ReplyPipeline.flush_burst()` 原字节序拼装 `dynamic_tail_cue`（绝不触碰 `fixed_system_prefix`）；
 - 落实第一道公域硬门禁（规划与构造期）：除非 `is_owner_dm and not is_public_channel`，
   强制清空 `affect_cue` 与 `inner_thought_hint` 且绝不拼入 `dynamic_tail_cue`。

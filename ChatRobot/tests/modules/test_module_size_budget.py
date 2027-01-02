@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import tempfile
 import unittest
 from collections.abc import Sequence
@@ -32,7 +33,7 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/core/execution_guard.py": 876,
     "ChatRobot/src/core/knowledge/store.py": 921,
     "ChatRobot/src/core/learning_scheduler.py": 1111,
-    "ChatRobot/src/core/llm.py": 1722,
+    "ChatRobot/src/core/llm.py": 986,
     "ChatRobot/src/core/memory/memory_production.py": 1275,
     "ChatRobot/src/core/perception/ocr.py": 803,
     "ChatRobot/src/core/persona/affect_flavors.py": 2048,
@@ -70,7 +71,6 @@ LEGACY_PY_FUNCTION_LINE_BUDGETS: dict[tuple[str, str], int] = {
     ("core/knowledge/store.py", "sync_index"): 179,
     ("core/learning_scheduler.py", "run_bili_auto_browse_tick"): 183,
     ("core/learning_scheduler.py", "run_learning_tick"): 174,
-    ("core/llm.py", "chat_reply_with_tools"): 261,
     ("core/llm_context.py", "build_chat_prompt"): 332,
     ("core/memory/privacy_membrane.py", "assemble"): 168,
     ("core/memory/token_budget_store.py", "reserve"): 165,
@@ -174,6 +174,82 @@ def _legacy_living_memory_store_import_violations(source_root: Path) -> list[str
         for target in _import_targets(path, source_root):
             if _matches_module(target, "core.memory.living_memory_store"):
                 violations.append(f"{rel}: legacy import {target}")
+    return violations
+
+
+_LEGACY_GEMINI_LLM_RE = re.compile(r"\bGeminiLLM\b")
+
+
+def _is_allowed_gemini_llm_alias_stmt(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        target = stmt.targets[0]
+        if isinstance(target, ast.Name) and target.id == "GeminiLLM":
+            return isinstance(stmt.value, ast.Name) and stmt.value.id == "ModelGateway"
+        if (
+            isinstance(target, ast.Name)
+            and target.id == "__all__"
+            and isinstance(stmt.value, (ast.List, ast.Tuple))
+            and all(
+                isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                for elt in stmt.value.elts
+            )
+        ):
+            return True
+    if isinstance(stmt, ast.AnnAssign):
+        if isinstance(stmt.target, ast.Name) and stmt.target.id == "GeminiLLM":
+            return isinstance(stmt.value, ast.Name) and stmt.value.id == "ModelGateway"
+    return False
+
+
+def _iter_annotation_nodes(root: ast.AST) -> list[ast.AST]:
+    annotations: list[ast.AST] = []
+    for node in ast.walk(root):
+        if isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            annotations.append(node.annotation)
+        elif isinstance(node, ast.arg) and node.annotation is not None:
+            annotations.append(node.annotation)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
+            annotations.append(node.returns)
+    return annotations
+
+
+def _legacy_gemini_llm_reference_violations(source_root: Path) -> list[str]:
+    """Enforce that `src/` never references `GeminiLLM` except the compat alias in `core/llm.py`."""
+    violations: list[str] = []
+    llm_path = (source_root / "core" / "llm.py").resolve()
+    for path in sorted(source_root.rglob("*.py")):
+        rel = path.relative_to(source_root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        is_llm_module = path.resolve() == llm_path
+        roots: list[ast.AST] = (
+            [stmt for stmt in tree.body if not _is_allowed_gemini_llm_alias_stmt(stmt)]
+            if is_llm_module
+            else [tree]
+        )
+        for root in roots:
+            for node in ast.walk(root):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if "GeminiLLM" in alias.name.split(".") or alias.asname == "GeminiLLM":
+                            violations.append(f"{rel}: legacy import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name == "GeminiLLM" or alias.asname == "GeminiLLM":
+                            violations.append(f"{rel}: legacy import-from {alias.name}")
+                elif isinstance(node, ast.ClassDef) and node.name == "GeminiLLM":
+                    violations.append(f"{rel}: legacy class def GeminiLLM")
+                elif isinstance(node, ast.Name) and node.id == "GeminiLLM":
+                    violations.append(f"{rel}: legacy name GeminiLLM")
+                elif isinstance(node, ast.Attribute) and node.attr == "GeminiLLM":
+                    violations.append(f"{rel}: legacy attribute .GeminiLLM")
+            for ann in _iter_annotation_nodes(root):
+                for node in ast.walk(ann):
+                    if (
+                        isinstance(node, ast.Constant)
+                        and isinstance(node.value, str)
+                        and _LEGACY_GEMINI_LLM_RE.search(node.value)
+                    ):
+                        violations.append(f"{rel}: legacy string annotation {node.value!r}")
     return violations
 
 
@@ -342,6 +418,67 @@ class ModuleSizeBudgetTests(unittest.TestCase):
         violations = _turn_trace_write_only_violations(SRC_ROOT)
         self.assertEqual(
             violations, [], "TurnTrace write-only boundary violated:\n" + "\n".join(violations)
+        )
+
+    def test_src_never_references_legacy_gemini_llm_outside_alias(self) -> None:
+        violations = _legacy_gemini_llm_reference_violations(SRC_ROOT)
+        self.assertEqual(
+            violations, [], "Legacy GeminiLLM reference in src/:\n" + "\n".join(violations)
+        )
+
+    def test_gemini_llm_ast_guard_catches_all_reference_forms_and_allows_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "core").mkdir(parents=True)
+            (src / "core" / "__init__.py").write_text("", encoding="utf-8")
+            (src / "core" / "llm.py").write_text(
+                "class ModelGateway:\n    pass\n\n"
+                "GeminiLLM = ModelGateway\n"
+                '__all__ = ["ModelGateway", "GeminiLLM"]\n',
+                encoding="utf-8",
+            )
+            (src / "core" / "good.py").write_text(
+                "from core.llm import ModelGateway\n\ndef f(g: ModelGateway) -> None:\n    pass\n",
+                encoding="utf-8",
+            )
+            (src / "core" / "bad_from.py").write_text(
+                "from core.llm import GeminiLLM\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_rel.py").write_text(
+                "from .llm import GeminiLLM as Gateway\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_attr.py").write_text(
+                "import core.llm\ncls = core.llm.GeminiLLM\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_ann.py").write_text(
+                "def f(x: GeminiLLM) -> None:\n    pass\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_str_ann.py").write_text(
+                'def f(x: "GeminiLLM | None") -> None:\n    pass\n', encoding="utf-8"
+            )
+            violations = _legacy_gemini_llm_reference_violations(src)
+
+        self.assertEqual(
+            {v.split(":", 1)[0] for v in violations},
+            {
+                "core/bad_from.py",
+                "core/bad_rel.py",
+                "core/bad_attr.py",
+                "core/bad_ann.py",
+                "core/bad_str_ann.py",
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_bad_llm:
+            src_bad = Path(tmp_bad_llm) / "src"
+            (src_bad / "core").mkdir(parents=True)
+            (src_bad / "core" / "llm.py").write_text(
+                "class GeminiLLM:\n    pass\n", encoding="utf-8"
+            )
+            bad_llm_violations = _legacy_gemini_llm_reference_violations(src_bad)
+        self.assertEqual(
+            {v.split(":", 1)[0] for v in bad_llm_violations},
+            {"core/llm.py"},
         )
 
     def test_turn_trace_write_only_ast_guard_catches_pipeline_reads(self) -> None:

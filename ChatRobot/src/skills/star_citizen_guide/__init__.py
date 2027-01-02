@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from core.config import Settings
 from core.content_assets import StickerManager, extract_sticker_tag
 from core.knowledge import KnowledgeBase
-from core.llm import GeminiLLM
+from core.llm import ModelGateway
 from core.memory import MemoryStore
 from core.prompt_templates import PromptTemplateManager
 from skills.base import BaseSkill, SkillCommandContext, SkillPromptInjection
@@ -51,7 +51,7 @@ class StarCitizenGuideSkill(BaseSkill):
         self,
         *,
         cfg: Settings,
-        llm: GeminiLLM,
+        llm: ModelGateway,
         memory: MemoryStore,
         stickers: StickerManager,
         kb: KnowledgeBase | None = None,
