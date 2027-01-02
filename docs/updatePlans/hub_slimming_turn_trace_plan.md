@@ -2,14 +2,14 @@
 
 > **执行前必须通读仓库根目录 `AGENTS.md`。**
 > - **文档定位**：独立支线计划。排期、schema 归属与冻结决策以 [`docs/ROADMAP.md`](../ROADMAP.md) 为唯一真相源，本支线在其第六章登记。
-> - **前置基线**：`v0.8.0`，提交 `0324ef6`，`schema_version = 10`，离线单测 `897` 项。
+> - **前置基线**：`v0.8.0` 正式签收后 `main@c1fed4b`，`schema_version = 10`，离线单测 `897` 项（Python）+ `57` 项（Vitest）+ `34` 项（Cargo）。
 > - **`fixed_prefix_sha256` 基线**：`662f619605f5819a3dddfd790d00c54e3f1cabc97903779499058b6545a600aa`，取自 `group_normal`、`owner_dm_low_battery`、`public_bili` 三个场景。
-> - **施工方式（2027-01-02 维护者拍板为方案 A）**：
->   - v0.8.0 → v0.8.1 之间有 1–2 周实盘观察期，期间 `main` 冻结，只接受热修。
->   - 本支线在独立 `git worktree` 分支 `refactor/hub-slimming` 上施工。
+> - **施工方式（2027-01-02 维护者拍板为方案 A + Python/Desktop 双端一并瘦身）**：
+>   - v0.8.0 实盘观察期内 `main` 冻结，只接受热修。
+>   - 本支线在独立 `git worktree`（`.worktrees/hub-slimming`，分支 `refactor/hub-slimming`）上施工，主工作区保持干净、零干扰常驻实例。
 >   - 观察期通过后，先 rebase 吸收热修，全量门禁复验，再由维护者批准合并。
 >   - **版本号在合并时由维护者指定**；本计划书随版本归档，并产出单文件发布留证。
-> - **一句话定位**：把 `brain.py`、`reply_pipeline.py`、`config.py`、`living_memory_store.py`、`llm.py` 从“万能对象 + 大方法 + 旁路传数据”收敛为窄依赖、阶段插槽化的结构，并借每轮暂存对象 `TurnScratch` 顺带交付**只读、默认关闭、零内容**的单轮决策追踪（Turn Trace），在 Desktop 控制中心可视化。
+> - **一句话定位**：把 Python 核心侧（`brain.py`、`reply_pipeline.py`、`config.py`、`living_memory_store.py`、`llm.py`）与 `Desktop/` 双端（`panel_view.ts`、`pet_view.ts`、`lib.rs`、`window_win.rs`、`bridge_proxy.rs`）从“万能对象 + 大方法 + 旁路传数据”收敛为窄依赖、按职责拆分的插槽化结构，并借每轮暂存对象 `TurnScratch` 顺带交付**只读、默认关闭、零内容**的单轮决策追踪（Turn Trace），在 Desktop 控制中心可视化。
 
 ---
 
@@ -17,9 +17,9 @@
 
 ### 1.1 做什么
 
-1. **等价重构**（P0–P4、P7–P8）：对外行为、Prompt 字节、配置语义、持久化结构全部不变，只改模块边界和依赖方向。
-2. **单轮决策追踪**（P5–P6）：唯一新增的功能面，遵守第三节的全部契约。
-3. **防回潮守卫**：行数和函数长度棘轮（只降不升），外加管线不得反向依赖 `BotBrain` 的 AST 守卫。
+1. **等价重构**（P0–P4、P6A、P7–P8）：对外行为、Prompt 字节、配置语义、持久化结构、22 条 Tauri IPC 协议全部不变，只改模块边界和依赖方向。
+2. **单轮决策追踪**（P5、P6B）：唯一新增的功能面，遵守第三节的全部契约。
+3. **防回潮守卫**：Python 与 `Desktop/` 双端行数和函数长度棘轮（只降不升），外加管线不得反向依赖 `BotBrain` 的 AST 守卫。
 
 ### 1.2 绝不做什么（Out of Scope）
 
@@ -61,6 +61,24 @@ core/
   memory/living_memory/     # 子仓库；LivingMemoryRepository 保留为门面
   llm.py                    # ModelGateway（原 GeminiLLM）
   llm_tasks/                # 总结 / 画像 / 记忆抽取 / 识图 / 搜索等领域任务
+
+Desktop/
+  src/windows/panel/
+    panel_view.ts           # 面板壳与 Tab 路由（目标 ≤ 450 行）
+    ui_kit.ts               # 共享 DOM 原语与时间格式化
+    tabs/                   # interact / mood / memory / models / runtime / settings 独立 Tab 模块
+  src/windows/pet/
+    pet_view.ts             # 桌宠主挂载骨架（目标 ≤ 650 行）
+    bubble_view.ts          # 头顶打字机气泡控制器
+    hud_controls.ts         # 贴边 3 键悬浮控制胶囊与浮标
+    pomo_pill.ts            # 桌宠脚底番茄钟倒计时胶囊
+  src-tauri/src/
+    lib.rs                  # 模块声明与 Tauri run() 入口（目标 ≤ 400 行）
+    state.rs                # AppState 与热键/WebView 自愈
+    assets.rs               # 资产包加载与 fallback_static manifest
+    commands.rs             # 冻结 22 条（P6B 扩至 23 条）Tauri IPC 命令路由
+    window_win/             # mod / geometry / drag / stroll / win32
+    bridge_proxy/           # mod / discovery / redaction / ws / client
 ```
 
 `core/reply_pipeline.py` 和 `core/memory/living_memory_store.py` 保留为**重导出兼容壳**，同时加守卫：`src/` 里新写的代码不得再从这两个旧路径导入。
@@ -140,13 +158,12 @@ core/
 
 ### P0　基线与防回潮护栏（零 `src/` 改动）
 
-- **前置依赖**：在 `main@0324ef6` 上建 worktree `../GeminiChatRobot-slim` 和分支 `refactor/hub-slimming`。
+- **前置依赖**：在 `main@c1fed4b` 上建 worktree `.worktrees/hub-slimming` 和分支 `refactor/hub-slimming`。
 - **`write_scopes`**：`ChatRobot/tests/modules/test_module_size_budget.py`（新建）、本计划书。
 - **核心动作**：
-  - 行数棘轮：`reply_pipeline.py`、`brain.py`、`config.py`、`living_memory_store.py`、`llm.py`、`affect_flavors.py`、`bilibili/adapter.py`、`content_assets.py`、`memory_production.py`、`learning_scheduler.py`、`persona/state.py`、`adapters/desktop/bridge_server.py`、`adapters/desktop/dto.py`、`Desktop/src/windows/panel/panel_view.ts`、`panel_controller.ts`，以当前实测行数为上限。
-  - `src/` 下新建的 `.py` 文件不超过 800 行；新写的函数不超过 150 行；现存超标函数列入豁免名单，名单只减不增。
-- **验收**：守卫通过；记录基线单测数和三场景前缀 sha。
-- **停顿审查点**：维护者确认棘轮数值和豁免名单。
+  - 行数棘轮：覆盖 `ChatRobot/src/` 全部超 800 行文件及 `Desktop/` 全部超 800 行 `.ts`/`.rs` 文件（含 `panel_view.ts`、`panel_controller.ts`、`pet_view.ts`、`sprite_renderer.ts`、`manifest.ts`、`lib.rs`、`window_win.rs`、`bridge_proxy.rs`），以当前实测行数为上限。
+  - `ChatRobot/src/` 与 `Desktop/src` / `Desktop/src-tauri/src` 下新建代码文件不超过 800 行；`ChatRobot/src/` 新写的函数不超过 150 行；现存超标文件与函数列入豁免名单，名单只减不增。
+- **验收**：双端基线守卫通过；记录基线单测数（897 py / 57 vitest / 34 cargo）和三场景前缀 sha。
 
 ### P1　`brain.py` 拆出 Desktop 服务与记忆审批服务（等价）
 
@@ -194,13 +211,22 @@ core/
   - 只写不读的 AST 守卫；前缀 sha 零漂移。
 - **停顿审查点**：维护者确认字段白名单，以及是否为主人私聊附带 deep memory 标题预览。
 
-### P6　单轮决策追踪：桥接与 Desktop 可视化（新增功能）
+### P6A　`Desktop/` 前端与 Rust 等价解耦瘦身（等价，先于 P6B）
 
-- **`write_scopes`**：`adapters/desktop/**`（端点和 WS 事件）、`Desktop/src-tauri/src/**`（IPC 命令）、`Desktop/src/**`（新建独立视图模块、IPC 封装、「运行」页挂载）、对应 Python / vitest / cargo 测试。
-- **核心动作**：按 3.3 节实现。
+- **`write_scopes`**：`Desktop/src/windows/panel/**`、`Desktop/src/windows/pet/**`、`Desktop/src-tauri/src/**`、对应测试与棘轮数值。
+- **核心动作**：
+  - TS 面板侧：`panel_view.ts` 拆出 `ui_kit.ts` 与 `tabs/{interact,mood,memory,models,runtime,settings}_tab.ts`；保持 `mountPanelWindow` 导出签名、DOM 结构与样式类名完全兼容。
+  - TS 桌宠侧：`pet_view.ts` 拆出 `bubble_view.ts`、`hud_controls.ts`、`pomo_pill.ts`，保留 `mountPetWindow` 契约与热区/打字机/番茄钟行为不变。
+  - Rust 原生壳：`lib.rs` 拆出 `state.rs`、`assets.rs`、`commands.rs`；`window_win.rs` 拆为 `window_win/{mod,geometry,drag,stroll,win32}.rs`；`bridge_proxy.rs` 拆为 `bridge_proxy/{mod,discovery,redaction,ws,client}.rs`；全部对外 `pub` 符号经 `mod.rs` / `lib.rs` 保持兼容，22 条 IPC 命令名与返回结构零变更。
+- **验收**：`npm.cmd --prefix Desktop run check`（`tsc` + Vitest 57/57 + `vite build`）、`cargo test --offline`（34/34）、Python `test_architecture_contracts.py` 与收紧后的 `test_module_size_budget.py` 全绿。
+
+### P6B　单轮决策追踪：桥接与 Desktop 可视化（新增功能）
+
+- **`write_scopes`**：`adapters/desktop/**`（端点和 WS 事件）、`Desktop/src-tauri/src/**`（IPC 命令）、`Desktop/src/**`（新建独立 `trace_panel.ts` 视图模块、IPC 封装、挂载到 `tabs/runtime_tab.ts`）、对应 Python / vitest / cargo 测试。
+- **核心动作**：按 3.3 节实现，直接复用 P6A 拆好的 `commands.rs`、`bridge_proxy/` 与 `tabs/runtime_tab.ts`。
 - **验收**：
   - Python：端点鉴权（缺少或错误的 Bearer 拒绝、query 里带 Token 拒绝）、关闭时的响应、WS 摘要字段白名单、单帧上限。
-  - Desktop：`npm.cmd --prefix Desktop run check`、`cargo test --offline` 全绿；`panel_view.ts` 行数不增长。
+  - Desktop：`npm.cmd --prefix Desktop run check`、`cargo test --offline` 全绿；`panel_view.ts` 与所有模块均不突破棘轮上限。
   - 真机（在 worktree 产物上做，不影响观察期主干）：开启追踪后，私聊和群聊各一轮都能在「运行」页看到对应条目。
 
 ### P7　`living_memory_store.py` 子仓库拆分（等价）
