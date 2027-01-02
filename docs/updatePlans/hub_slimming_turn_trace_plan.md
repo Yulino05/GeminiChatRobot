@@ -9,7 +9,7 @@
 >   - 本支线在独立 `git worktree`（`.worktrees/hub-slimming`，分支 `refactor/hub-slimming`）上施工，主工作区保持干净、零干扰常驻实例。
 >   - 观察期通过后，先 rebase 吸收热修，全量门禁复验，再由维护者批准合并。
 >   - **版本号在合并时由维护者指定**；本计划书随版本归档，并产出单文件发布留证。
-> - **一句话定位**：把 Python 核心侧（`brain.py`、`reply_pipeline.py`、`config.py`、`living_memory_store.py`、`llm.py`）与 `Desktop/` 双端（`panel_view.ts`、`pet_view.ts`、`lib.rs`、`window_win.rs`、`bridge_proxy.rs`）从“万能对象 + 大方法 + 旁路传数据”收敛为窄依赖、按职责拆分的插槽化结构，并借每轮暂存对象 `TurnScratch` 顺带交付**只读、默认关闭、零内容**的单轮决策追踪（Turn Trace），在 Desktop 控制中心可视化。
+> - **一句话定位**：把 Python 核心侧（`brain.py`、`reply_pipeline.py`、`config.py`、`living_memory_store.py`、`llm.py`、`content_assets.py`、`learning_scheduler.py`）、桌面桥接（`adapters/desktop/bridge_server.py`）与 `Desktop/` 双端（`panel_view.ts`、`panel_controller.ts`、`pet_view.ts`、`lib.rs`、`window_win.rs`、`bridge_proxy.rs`）从“万能对象 + 大方法 + 旁路传数据”收敛为窄依赖、按职责拆分的插槽化结构，并借每轮暂存对象 `TurnScratch` 顺带交付**只读、默认关闭、零内容**的单轮决策追踪（Turn Trace），在 Desktop 控制中心可视化。
 
 ---
 
@@ -17,9 +17,9 @@
 
 ### 1.1 做什么
 
-1. **等价重构**（P0–P4、P6A、P7–P8）：对外行为、Prompt 字节、配置语义、持久化结构、22 条 Tauri IPC 协议全部不变，只改模块边界和依赖方向。
+1. **等价重构**（P0–P4、P6A、P7、P8、P8B，以及 P6B 中的 `ws_hub.py` 轻拆）：对外行为、Prompt 字节、配置语义、持久化结构、22 条 Tauri IPC 协议全部不变，只改模块边界和依赖方向。
 2. **单轮决策追踪**（P5、P6B）：唯一新增的功能面，遵守第三节的全部契约。
-3. **防回潮守卫**：Python 与 `Desktop/` 双端行数和函数长度棘轮（只降不升），外加管线不得反向依赖 `BotBrain` 的 AST 守卫。
+3. **防回潮守卫与拆分边界原则**：Python 与 `Desktop/` 双端行数和函数长度棘轮（只降不升），外加管线不得反向依赖 `BotBrain` 的 AST 守卫。拆分严格按“面向后续演进与 Agent 读改效率”执行：**多正交业务拼盘且后续高频改动的大文件拆开**；**单域强内聚高频状态机/渲染循环/纯规则表（如 `sprite_renderer.ts`、`state.py`、`memory_production.py`）及观察期/别支线模块（`affect_flavors.py`、`adapters/bilibili/adapter.py`）不强行切碎，统一锁棘轮防回潮**。
 
 ### 1.2 绝不做什么（Out of Scope）
 
@@ -61,10 +61,19 @@ core/
   memory/living_memory/     # 子仓库；LivingMemoryRepository 保留为门面
   llm.py                    # ModelGateway（原 GeminiLLM）
   llm_tasks/                # 总结 / 画像 / 记忆抽取 / 识图 / 搜索等领域任务
+  assets/                   # lore / stickers / catchphrases / memes / foods 独立资产管理器（content_assets.py 留重导出兼容壳）
+  scheduler/                # 后台任务执行器（视频学习 / B 站浏览 / 感知维护 / 周期反思等），learning_scheduler.py 仅留节拍编排与 Readiness Gate
+
+adapters/desktop/
+  bridge_server.py          # HTTP 路由分发与发现文件生命周期（目标 ≤ 700 行）
+  ws_hub.py                 # RFC 6455 WS 协议帧、单调序号广播、64 队列背压与 64 KiB 降级
 
 Desktop/
   src/windows/panel/
     panel_view.ts           # 面板壳与 Tab 路由（目标 ≤ 450 行）
+    panel_controller.ts     # PanelController 薄门面与生命周期（目标 ≤ 450 行，对外签名不变）
+    panel_types.ts          # PanelState / PanelBanner 等类型与纯工具函数
+    actions/                # memory / supervisor / prefs 独立域动作模块
     ui_kit.ts               # 共享 DOM 原语与时间格式化
     tabs/                   # interact / mood / memory / models / runtime / settings 独立 Tab 模块
   src/windows/pet/
@@ -81,7 +90,7 @@ Desktop/
     bridge_proxy/           # mod / discovery / redaction / ws / client
 ```
 
-`core/reply_pipeline.py` 和 `core/memory/living_memory_store.py` 保留为**重导出兼容壳**，同时加守卫：`src/` 里新写的代码不得再从这两个旧路径导入。
+`core/reply_pipeline.py`、`core/memory/living_memory_store.py` 和 `core/content_assets.py` 保留为**重导出兼容壳**，同时加守卫：`src/` 里新写的代码不得再从这些旧路径导入。
 
 ### 2.2 必须保持兼容的测试接缝
 
@@ -215,15 +224,17 @@ Desktop/
 
 - **`write_scopes`**：`Desktop/src/windows/panel/**`、`Desktop/src/windows/pet/**`、`Desktop/src-tauri/src/**`、对应测试与棘轮数值。
 - **核心动作**：
-  - TS 面板侧：`panel_view.ts` 拆出 `ui_kit.ts` 与 `tabs/{interact,mood,memory,models,runtime,settings}_tab.ts`；保持 `mountPanelWindow` 导出签名、DOM 结构与样式类名完全兼容。
+  - TS 面板侧：`panel_view.ts` 拆出 `ui_kit.ts` 与 `tabs/{interact,mood,memory,models,runtime,settings}_tab.ts`；`panel_controller.ts` 拆出 `panel_types.ts` 与 `actions/{memory,supervisor,prefs}_actions.ts`；保持 `mountPanelWindow`、`PanelController` 导出签名、DOM 结构与样式类名完全兼容。
   - TS 桌宠侧：`pet_view.ts` 拆出 `bubble_view.ts`、`hud_controls.ts`、`pomo_pill.ts`，保留 `mountPetWindow` 契约与热区/打字机/番茄钟行为不变。
   - Rust 原生壳：`lib.rs` 拆出 `state.rs`、`assets.rs`、`commands.rs`；`window_win.rs` 拆为 `window_win/{mod,geometry,drag,stroll,win32}.rs`；`bridge_proxy.rs` 拆为 `bridge_proxy/{mod,discovery,redaction,ws,client}.rs`；全部对外 `pub` 符号经 `mod.rs` / `lib.rs` 保持兼容，22 条 IPC 命令名与返回结构零变更。
 - **验收**：`npm.cmd --prefix Desktop run check`（`tsc` + Vitest 57/57 + `vite build`）、`cargo test --offline`（34/34）、Python `test_architecture_contracts.py` 与收紧后的 `test_module_size_budget.py` 全绿。
 
-### P6B　单轮决策追踪：桥接与 Desktop 可视化（新增功能）
+### P6B　单轮决策追踪：桥接与 Desktop 可视化（新增功能 + `ws_hub.py` 轻拆）
 
-- **`write_scopes`**：`adapters/desktop/**`（端点和 WS 事件）、`Desktop/src-tauri/src/**`（IPC 命令）、`Desktop/src/**`（新建独立 `trace_panel.ts` 视图模块、IPC 封装、挂载到 `tabs/runtime_tab.ts`）、对应 Python / vitest / cargo 测试。
-- **核心动作**：按 3.3 节实现，直接复用 P6A 拆好的 `commands.rs`、`bridge_proxy/` 与 `tabs/runtime_tab.ts`。
+- **`write_scopes`**：`adapters/desktop/**`（端点、WS 事件及顺手从 `bridge_server.py` 抽出的 `ws_hub.py`）、`Desktop/src-tauri/src/**`（IPC 命令）、`Desktop/src/**`（新建独立 `trace_panel.ts` 视图模块、IPC 封装、挂载到 `tabs/runtime_tab.ts` 与 `panel_controller.ts` 动作模块）、对应 Python / vitest / cargo 测试。
+- **核心动作**：
+  - 顺手将 `adapters/desktop/bridge_server.py` 中的 RFC 6455 WS 帧编解码、单调序号广播、64 队列背压与 `64 KiB` 单帧降级抽为 `adapters/desktop/ws_hub.py`，使 `bridge_server.py` 聚焦 HTTP 路由与发现文件生命周期（目标 ≤ 700 行）。
+  - 按 3.3 节实现追踪端点与 WS 事件，直接复用 P6A 拆好的 `commands.rs`、`bridge_proxy/`、`tabs/runtime_tab.ts` 与 `panel_controller` 动作结构。
 - **验收**：
   - Python：端点鉴权（缺少或错误的 Bearer 拒绝、query 里带 Token 拒绝）、关闭时的响应、WS 摘要字段白名单、单帧上限。
   - Desktop：`npm.cmd --prefix Desktop run check`、`cargo test --offline` 全绿；`panel_view.ts` 与所有模块均不突破棘轮上限。
@@ -243,6 +254,14 @@ Desktop/
   - `chat_reply_with_tools` 拆成请求组装、工具循环、结果解析三段。
   - 类名改为 `ModelGateway`，保留 `GeminiLLM` 别名。
 - **验收**：Provider 路由、故障转移、预算 claim、结构化输出失败零脏写等测试全绿；守卫确认 `src/` 里没有 `GeminiLLM` 引用；`llm.py` ≤ 1000 行。
+
+### P8B　`content_assets.py` 与 `learning_scheduler.py` 按域拆分（等价）
+
+- **`write_scopes`**：`core/content_assets.py`（改成重导出兼容壳）、`core/assets/**`、`core/learning_scheduler.py`、`core/scheduler/**`、对应导入迁移与测试、棘轮数值。
+- **核心动作**：
+  - `content_assets.py` 拆分为 `core/assets/{lore,stickers,catchphrases,memes,foods}.py`，原模块保留重导出兼容壳，并在守卫中禁止 `src/` 新代码从 `core.content_assets` 导入。
+  - `learning_scheduler.py` 将视频学习、B 站自主浏览、本地感知维护、周期反思/巩固等后台任务执行器拆入 `core/scheduler/`，`LearningScheduler` 保留节拍编排、2 态 Readiness Gate、跨重启恢复与既有公开/测试方法签名（目标 ≤ 600 行）。
+- **验收**：表情包/OCR 侧车缓存、Lore/Meme/Food 词库、休眠唤醒与 2 态 Readiness Gate、B 站自主浏览与 `verify_offline.py` 全绿；三场景前缀 sha 零漂移；棘轮同步收紧。
 
 ### P9　合并前收口
 
