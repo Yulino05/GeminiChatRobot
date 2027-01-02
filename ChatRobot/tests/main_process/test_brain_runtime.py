@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 
@@ -1065,9 +1066,14 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
                     is_public_channel=False,
                 )
 
-            h.brain._reply_pipeline._plan_expression = _forged_plan
-
-            with self.assertLogs("jiqimao.brain", level="WARNING") as log_cm:
+            with (
+                patch.object(
+                    h.brain._reply_pipeline,
+                    "_plan_expression",
+                    side_effect=_forged_plan,
+                ),
+                self.assertLogs("jiqimao.brain", level="WARNING") as log_cm,
+            ):
                 await h.brain.handle_incoming(
                     IncomingMessage(
                         platform="bilibili",

@@ -195,16 +195,19 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             )
         brain_path = SRC_ROOT / "core" / "brain.py"
         brain_tree = ast.parse(brain_path.read_text(encoding="utf-8"), filename=str(brain_path))
+        found_brain_init = False
         for node in ast.walk(brain_tree):
             if isinstance(node, ast.ClassDef) and node.name == "BotBrain":
                 for item in node.body:
                     if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        found_brain_init = True
                         span = (item.end_lineno or item.lineno) - item.lineno + 1
                         if span > BRAIN_INIT_MAX_LINES:
                             violations.append(
                                 f"core/brain.py:BotBrain.__init__: {span} lines > budget "
                                 f"{BRAIN_INIT_MAX_LINES}"
                             )
+        self.assertTrue(found_brain_init, "BotBrain.__init__ not found in core/brain.py")
         self.assertEqual(violations, [], "Structural budget exceeded:\n" + "\n".join(violations))
 
     def test_desktop_source_file_line_budgets(self) -> None:
