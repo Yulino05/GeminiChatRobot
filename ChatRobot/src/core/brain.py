@@ -30,7 +30,6 @@ from core.changelog_tool import ChangelogManager
 from core.cognition import ExpressionPlanner
 from core.commands import CommandHandler
 from core.config import Settings
-from core.config_values import validate_desktop_bridge_host
 from core.content_assets import (
     CatchphraseManager,
     FoodLexiconManager,
@@ -41,10 +40,9 @@ from core.content_assets import (
     extract_sticker_tag,
 )
 from core.context_attention import AttentionKeywordManager, ContextAttentionEngine
-from core.doctor import DoctorCheckResult, DoctorMode, DoctorReport, DoctorStatus
+from core.desktop_service import DesktopBridgeService
 from core.execution_guard import ExecutionGuard
 from core.identifiers import (
-    DESKTOP_OWNER_SESSION_ID,
     DESKTOP_OWNER_USER_ID,
     DESKTOP_PLATFORM,
     ExternalMessageId,
@@ -54,7 +52,6 @@ from core.identifiers import (
     extract_platform,
     extract_raw_id,
     is_owner_dm,
-    make_dm_session_id_for_user,
     normalize_user_id,
 )
 from core.knowledge import KnowledgeBase, KnowledgeMaintainer
@@ -62,17 +59,8 @@ from core.learning_scheduler import LearningScheduler
 from core.listening_window import GroupListeningWindowManager
 from core.llm import MAX_TOOL_ROUNDS, ChatReplyResult, GeminiLLM
 from core.llm_error_reporter import LLMErrorEvent
-from core.llm_providers.protocol import ProviderCapability
-from core.llm_providers.router import CircuitState
 from core.media import download_and_prepare_images
-from core.memory import MemoryStore, PrivacyMembrane
-from core.memory.living_memory_store import (
-    MAX_NEEDS_APPROVAL_CANDIDATES,
-    CandidateConflictStatus,
-    CandidateSourceKind,
-)
-from core.memory.migrations import LATEST_SCHEMA_VERSION, MINIMUM_SUPPORTED_SCHEMA_VERSION
-from core.memory.runtime_state_store import make_risk_global_session_id
+from core.memory import MemoryApprovalService, MemoryStore, PrivacyMembrane
 from core.owner_memory import OwnerMemoryService
 from core.pacing import (
     BotPeerBreaker,
@@ -80,7 +68,6 @@ from core.pacing import (
     GroupCooldown,
     MessageDebouncer,
 )
-from core.path_policy import inspect_path_readonly
 from core.perception import LocalPerceptionManager, format_ocr_background_caption
 from core.persona import (
     DialogueCueRenderer,
@@ -94,7 +81,6 @@ from core.persona import (
 )
 from core.persona.affect_flavors import (
     AffectStimulus,
-    advance_flavors,
     apply_affect_stimuli,
 )
 from core.profile_growth import ProfileGrowthService
@@ -129,9 +115,6 @@ logger = logging.getLogger("jiqimao.brain")
 _MAX_BURST_ITEMS: int = 5
 _HTTP_TIMEOUT_SECONDS: float = 15.0
 _AUTO_CAPTION_MAX_IMAGES: int = 2
-_MAX_SQLITE_INT64: int = (1 << 63) - 1
-_DESKTOP_TOUCH_ZONES: frozenset[str] = frozenset({"head", "cheek", "body"})
-_DESKTOP_TOUCH_GESTURES: frozenset[str] = frozenset({"tap", "double_tap", "stroke"})
 
 
 class InstanceNotReadyError(RuntimeError):
@@ -351,24 +334,37 @@ class BotBrain:
         self._wake_probe_stop_event: asyncio.Event | None = None
         self._wake_probe_task: asyncio.Task[Any] | None = None
         self._lifecycle_bootstrapped: bool = False
-        self._last_desktop_touch_ts: int = 0
-
         self.llm.error_reporter.set_notify_callback(self._notify_owners_on_llm_error)
+        self._init_services()
 
+    def _init_services(self) -> None:
+        self.memory_approval_service = MemoryApprovalService(self.memory)
+        self.desktop_service = DesktopBridgeService(
+            cfg=self.cfg,
+            memory=self.memory,
+            state_engine=self.state_engine,
+            runtime_ctx=self.runtime_ctx,
+            llm=self.llm,
+            foods=self.foods,
+            auto_web_search=self.auto_web_search,
+            instance_dir=self.instance_dir,
+            feed_bot_callback=self._feed_bot_callback,
+            approval_service=self.memory_approval_service,
+        )
         self.growth = ProfileGrowthService(
-            cfg=cfg,
+            cfg=self.cfg,
             memory=self.memory,
             llm=self.llm,
             spawn_task=self._spawn_task,
         )
         self.owner_memory = OwnerMemoryService(
-            cfg=cfg,
+            cfg=self.cfg,
             memory=self.memory,
             llm=self.llm,
             spawn_task=self._spawn_task,
         )
         self.commands = CommandHandler(
-            cfg=cfg,
+            cfg=self.cfg,
             memory=self.memory,
             llm=self.llm,
             skills=self.skills,
@@ -399,6 +395,7 @@ class BotBrain:
             listening_window=self.listening_window,
             auto_web_search=self.auto_web_search,
             get_offline_gap_detected=lambda: self.runtime_ctx.lifecycle.offline_gap_detected,
+            approval_service=self.memory_approval_service,
         )
 
     def _make_bg_structured_caller(
@@ -430,79 +427,6 @@ class BotBrain:
 
     def _build_self_knowledge_context(self, *, include_diary: bool = False) -> str:
         return self._trigger_policy.build_self_knowledge_context(include_diary=include_diary)
-
-    # === RuntimeContext 兼容薄代理属性（仅覆盖既有外部单测零回归） ===
-    @property
-    def _adapters(self) -> dict[str, ChannelAdapter]:
-        return self.runtime_ctx.adapters
-
-    @property
-    def _muted_sessions(self) -> set[SessionId]:
-        return self.runtime_ctx.muted_sessions
-
-    @property
-    def _interest_pending_msgs(self) -> dict[SessionId, int]:
-        return self.runtime_ctx.interest_pending_msgs
-
-    @property
-    def _knowledge_pending_msgs(self) -> dict[SessionId, int]:
-        return self.runtime_ctx.knowledge_pending_msgs
-
-    @property
-    def _learning_loop_task(self) -> asyncio.Task[Any] | None:
-        return self.runtime_ctx.learning_loop_task
-
-    @_learning_loop_task.setter
-    def _learning_loop_task(self, value: asyncio.Task[Any] | None) -> None:
-        self.runtime_ctx.learning_loop_task = value
-
-    @property
-    def _last_bili_browse_ts(self) -> int:
-        return self.runtime_ctx.bili_browse.last_browse_ts
-
-    @_last_bili_browse_ts.setter
-    def _last_bili_browse_ts(self, value: int) -> None:
-        self.runtime_ctx.bili_browse.last_browse_ts = max(0, int(value))
-
-    @property
-    def _next_bili_browse_interval_sec(self) -> float:
-        return self.runtime_ctx.bili_browse.next_interval_sec
-
-    @_next_bili_browse_interval_sec.setter
-    def _next_bili_browse_interval_sec(self, value: float) -> None:
-        self.runtime_ctx.bili_browse.next_interval_sec = max(0.0, float(value))
-
-    @property
-    def _bili_browse_failure_until_ts(self) -> int:
-        return self.runtime_ctx.bili_browse.failure_until_ts
-
-    @_bili_browse_failure_until_ts.setter
-    def _bili_browse_failure_until_ts(self, value: int) -> None:
-        self.runtime_ctx.bili_browse.failure_until_ts = max(0, int(value))
-
-    @property
-    def _last_proactive_loop_ts(self) -> float:
-        return self.runtime_ctx.last_proactive_loop_ts
-
-    @_last_proactive_loop_ts.setter
-    def _last_proactive_loop_ts(self, value: float) -> None:
-        self.runtime_ctx.last_proactive_loop_ts = float(value)
-
-    @property
-    def _reply_count(self) -> int:
-        return self.runtime_ctx.reply_count
-
-    @_reply_count.setter
-    def _reply_count(self, value: int) -> None:
-        self.runtime_ctx.reply_count = max(0, int(value))
-
-    @property
-    def _cache_hit_count(self) -> int:
-        return self.runtime_ctx.cache_hit_count
-
-    @_cache_hit_count.setter
-    def _cache_hit_count(self, value: int) -> None:
-        self.runtime_ctx.cache_hit_count = max(0, int(value))
 
     def register_adapter(self, adapter: ChannelAdapter) -> None:
         """注册平台外设实例（供后台异常告警等主动私聊通知路由使用）。"""
@@ -958,468 +882,28 @@ class BotBrain:
             )
         return self._trigger_policy.build_owner_memory_context(**kwargs)
 
-    # === DesktopBridgePorts 薄委托实现（零 HTTP/WS/UI 逻辑，零 adapters/tools 导入） ===
+    # === DesktopBridgePorts 薄委托实现（全部业务逻辑已迁至 DesktopBridgeService / MemoryApprovalService） ===
     @property
     def canonical_owner_user_id(self) -> UserId:
-        return self.cfg.canonical_owner_user_id
-
-    def _count_needs_approval_readonly(self, *, now_ts: int) -> int:
-        living = getattr(self.memory, "living", None)
-        if living is None:
-            return 0
-        count_fn = getattr(living, "count_needs_approval_candidates", None)
-        if callable(count_fn):
-            return max(0, int(count_fn(now_ts=now_ts)))
-        return 0
-
-    def _count_pending_candidates_readonly(self, *, now_ts: int) -> int:
-        living = getattr(self.memory, "living", None)
-        if living is None:
-            return 0
-        count_fn = getattr(living, "count_pending_candidates", None)
-        if callable(count_fn):
-            return max(0, int(count_fn(now_ts=now_ts)))
-        return 0
+        return self.desktop_service.canonical_owner_user_id
 
     def get_desktop_state_payload(self) -> Mapping[str, Any]:
-        now_ts = int(time.time())
-        st = self.state_engine.advance_time(now_ts, persist=False, update_last_active=False)
-        lifecycle = self.runtime_ctx.lifecycle
-        affect_summary = self.state_engine.get_affect_readonly_summary(
-            now_ts=now_ts,
-            enabled=bool(self.cfg.enable_affect_flavors),
-            offline_gap_detected=bool(lifecycle.offline_gap_detected),
-        )
-        wake_hint = lifecycle.peek_wake_hint()
-        episode = lifecycle.last_sleep_episode
-        wake_state = {
-            "local_ready": bool(lifecycle.local_ready),
-            "wake_generation": int(lifecycle.wake_generation),
-            "offline_gap_detected": bool(lifecycle.offline_gap_detected),
-            "is_awake_recently": bool(wake_hint),
-            "wake_hint": wake_hint,
-            "last_sleep_cause": episode.cause.value if episode is not None else "",
-            "last_sleep_duration_sec": int(episode.duration_sec) if episode is not None else 0,
-        }
-        intensity_by_id: dict[str, float] = {}
-        if affect_summary.enabled and affect_summary.active_items:
-            advanced_affect = advance_flavors(
-                self.state_engine.get_affect_flavors(),
-                now_ts,
-                offline_gap_detected=bool(lifecycle.offline_gap_detected),
-            )
-            for af in advanced_affect.active:
-                intensity_by_id[str(af.flavor_id)] = round(
-                    max(0.0, min(1.0, float(af.intensity))), 3
-                )
-        active_items_out = [
-            {
-                **dict(item),
-                "intensity": intensity_by_id.get(str(item.get("flavor_id", "")), 0.0),
-            }
-            for item in affect_summary.active_items
-        ]
-        pending_count = self._count_needs_approval_readonly(now_ts=now_ts)
-        return {
-            "activity_mode": st.activity_mode,
-            "levels": {
-                "energy": round(float(st.energy), 2),
-                "satiety": round(float(st.satiety), 2),
-                "mood": round(float(st.mood), 2),
-                "mood_fast": round(float(st.mood_fast), 2),
-                "mood_slow": round(float(st.mood_slow), 2),
-                "social_battery": round(float(st.social_battery), 2),
-            },
-            "affect": {
-                "enabled": affect_summary.enabled,
-                "has_active": affect_summary.has_active,
-                "dominant_polarity": affect_summary.dominant_polarity,
-                "is_moderate_negative": affect_summary.is_moderate_negative,
-                "active_items": active_items_out,
-                "last_turn_closed_cleanly": affect_summary.last_turn_closed_cleanly,
-                "offline_gap_detected": affect_summary.offline_gap_detected,
-            },
-            "wake_state": wake_state,
-            "pending_approval_count": pending_count,
-            "updated_at": now_ts,
-        }
+        return self.desktop_service.get_desktop_state_payload()
 
     def get_desktop_dashboard_payload(self) -> Mapping[str, Any]:
-        now_ts = int(time.time())
-        st = self.state_engine.advance_time(now_ts, persist=False, update_last_active=False)
-        lifecycle = self.runtime_ctx.lifecycle
-        affect_summary = self.state_engine.get_affect_readonly_summary(
-            now_ts=now_ts,
-            enabled=bool(self.cfg.enable_affect_flavors),
-            offline_gap_detected=bool(lifecycle.offline_gap_detected),
-        )
-
-        notes_out: list[dict[str, Any]] = []
-        living = getattr(self.memory, "living", None)
-        if living is not None:
-            session_ids: list[SessionId] = [DESKTOP_OWNER_SESSION_ID]
-            canonical = self.canonical_owner_user_id
-            if canonical and canonical != DESKTOP_OWNER_USER_ID:
-                canonical_dm = make_dm_session_id_for_user(canonical)
-                if canonical_dm not in session_ids:
-                    session_ids.append(canonical_dm)
-            seen_note_ids: set[int] = set()
-            for sid in session_ids:
-                for note in living.get_active_prospective_notes(sid, now_ts=now_ts):
-                    if note.id in seen_note_ids:
-                        continue
-                    seen_note_ids.add(note.id)
-                    notes_out.append(
-                        {
-                            "id": int(note.id),
-                            "content": str(note.content or "")[:80],
-                            "topic_hint": str(note.topic_hint or "")[:48],
-                            "expires_at": note.expires_at,
-                        }
-                    )
-                    if len(notes_out) >= 5:
-                        break
-                if len(notes_out) >= 5:
-                    break
-
-        public_risk = self.memory.runtime_state.get_state(
-            make_risk_global_session_id(BILI_PLATFORM_NAME)
-        )
-        if public_risk is not None:
-            breaker_until = int(getattr(public_risk, "breaker_open_until_ts", 0) or 0)
-            cooldown_until = int(getattr(public_risk, "cooldown_until_ts", 0) or 0)
-            risk_payload: dict[str, Any] = {
-                "status": (
-                    "breaker_open"
-                    if breaker_until > now_ts
-                    else ("cooldown" if cooldown_until > now_ts else "normal")
-                ),
-                "breaker_remaining_sec": max(0, breaker_until - now_ts),
-                "cooldown_remaining_sec": max(0, cooldown_until - now_ts),
-                "consecutive_failures": int(getattr(public_risk, "consecutive_failures", 0) or 0),
-                "daily_quota_used": int(getattr(public_risk, "daily_quota_used", 0) or 0),
-                "last_trip_reason": str(getattr(public_risk, "last_trip_reason", "") or ""),
-            }
-        else:
-            risk_payload = {
-                "status": "normal",
-                "breaker_remaining_sec": 0,
-                "cooldown_remaining_sec": 0,
-                "consecutive_failures": 0,
-                "daily_quota_used": 0,
-                "last_trip_reason": "",
-            }
-
-        aws_summary = self.auto_web_search.get_status_summary()
-        return {
-            "mood_baseline": {
-                "activity_mode": st.activity_mode,
-                "mood": round(float(st.mood), 2),
-                "mood_slow": round(float(st.mood_slow), 2),
-                "mood_fast": round(float(st.mood_fast), 2),
-                "energy": round(float(st.energy), 2),
-                "social_battery": round(float(st.social_battery), 2),
-                "satiety": round(float(st.satiety), 2),
-                "satiety_label": self.state_engine.get_satiety_label(st.satiety),
-                "last_food": st.last_food,
-                "last_fed_at": int(st.last_fed_at),
-                "owner_signal_note": st.owner_signal_note or "",
-            },
-            "affect_flavors": {
-                "enabled": affect_summary.enabled,
-                "has_active": affect_summary.has_active,
-                "dominant_polarity": affect_summary.dominant_polarity,
-                "is_moderate_negative": affect_summary.is_moderate_negative,
-                "last_turn_closed_cleanly": affect_summary.last_turn_closed_cleanly,
-                "offline_gap_detected": affect_summary.offline_gap_detected,
-                "active_items": [dict(item) for item in affect_summary.active_items],
-            },
-            "prospective_notes": notes_out,
-            "memory_approval": {
-                "needs_approval_count": self._count_needs_approval_readonly(now_ts=now_ts),
-                "pending_candidates_count": self._count_pending_candidates_readonly(now_ts=now_ts),
-            },
-            "governance": {
-                "public_risk": risk_payload,
-                "token_budget": dict(self.get_desktop_token_budget_payload()),
-                "adaptive_thinking_enabled": bool(self.cfg.enable_adaptive_thinking),
-                "base_thinking_level": str(self.cfg.gemini_thinking_level or "low"),
-                "auto_web_search": {
-                    "enabled": bool(aws_summary.get("enabled", False)),
-                    "supported": bool(aws_summary.get("supported", False)),
-                },
-            },
-            "updated_at": now_ts,
-        }
+        return self.desktop_service.get_desktop_dashboard_payload()
 
     def get_desktop_token_budget_payload(self) -> Mapping[str, Any]:
-        daily_usage = self.llm.token_budget.get_daily_usage()
-        used = int(daily_usage.used_tokens) if daily_usage is not None else 0
-        reserved = int(daily_usage.reserved_tokens) if daily_usage is not None else 0
-        daily_limit = int(self.cfg.token_budget_daily_limit or 0)
-        owner_reserve = int(self.cfg.token_budget_owner_reserve or 0)
-        remaining = max(0, daily_limit - used - reserved) if daily_limit > 0 else 0
-        utilization = round((used + reserved) / daily_limit, 4) if daily_limit > 0 else 0.0
-        return {
-            "enabled": bool(self.cfg.token_budget_config_valid and daily_limit > 0),
-            "used_tokens": used,
-            "reserved_tokens": reserved,
-            "daily_limit": daily_limit,
-            "owner_reserve": owner_reserve,
-            "remaining_tokens": remaining,
-            "utilization_ratio": utilization,
-        }
+        return self.desktop_service.get_desktop_token_budget_payload()
 
     def get_desktop_provider_health_payload(self) -> Mapping[str, Any]:
-        router = self.llm.router
-        primary_name = router.primary_name
-        fallback_name = router.fallback_name or ""
-        providers = [primary_name] + ([fallback_name] if fallback_name else [])
-        circuits: list[dict[str, Any]] = []
-        any_open = False
-        for pname in providers:
-            for cap in ProviderCapability:
-                snap = router.get_circuit_state(pname, cap)
-                if snap.state is CircuitState.OPEN:
-                    any_open = True
-                circuits.append(
-                    {
-                        "provider": snap.provider,
-                        "capability": snap.capability,
-                        "state": snap.state.value,
-                        "consecutive_failures": int(snap.consecutive_failures),
-                        "probe_in_flight": bool(snap.probe_in_flight),
-                    }
-                )
-        last_event = self.llm.error_reporter.last_event
-        return {
-            "primary_provider": primary_name,
-            "fallback_provider": fallback_name,
-            "active_provider": primary_name,
-            "healthy": not any_open,
-            "any_circuit_open": any_open,
-            "circuits": circuits,
-            "total_llm_errors": int(self.llm.error_reporter.total_errors),
-            "last_error_category": (last_event.category if last_event is not None else ""),
-        }
+        return self.desktop_service.get_desktop_provider_health_payload()
 
     def get_desktop_micro_state_inputs(self) -> Mapping[str, Any]:
-        now_ts = int(time.time())
-        st = self.state_engine.advance_time(now_ts, persist=False, update_last_active=False)
-        lifecycle = self.runtime_ctx.lifecycle
-        affect_summary = self.state_engine.get_affect_readonly_summary(
-            now_ts=now_ts,
-            enabled=bool(self.cfg.enable_affect_flavors),
-            offline_gap_detected=bool(lifecycle.offline_gap_detected),
-        )
-        first_item = affect_summary.active_items[0] if affect_summary.active_items else None
-        return {
-            "activity_mode": st.activity_mode,
-            "energy": round(float(st.energy), 2),
-            "satiety": round(float(st.satiety), 2),
-            "affect_flavor_id": (str(first_item.get("flavor_id", "")) if first_item else ""),
-            "affect_stage": (str(first_item.get("stage", "")) if first_item else ""),
-            "is_awake_recently": bool(lifecycle.peek_wake_hint()),
-            "pending_approval_count": self._count_needs_approval_readonly(now_ts=now_ts),
-            "background_activity": "none",
-            "expression_avatar_motion": "",
-        }
+        return self.desktop_service.get_desktop_micro_state_inputs()
 
     def get_desktop_doctor_summary(self) -> Mapping[str, Any]:
-        """仅依赖 `core/` 执行 100% 只读零写盘诊断摘要（严禁导入 `tools/`）。"""
-        now_ts = int(time.time())
-        checks: list[DoctorCheckResult] = []
-
-        # 1. config
-        if not self.cfg.token_budget_config_valid:
-            checks.append(
-                DoctorCheckResult(
-                    name="config",
-                    status=DoctorStatus.FAIL,
-                    error_category="token_budget_invalid",
-                    advice="ensure TOKEN_BUDGET_DAILY_LIMIT >= TOKEN_BUDGET_OWNER_RESERVE",
-                )
-            )
-        elif self.cfg.llm_provider == "openai_compat" and (
-            not self.cfg.openai_compat_base_url or not self.cfg.openai_compat_api_key
-        ):
-            checks.append(
-                DoctorCheckResult(
-                    name="config",
-                    status=DoctorStatus.WARN,
-                    error_category="openai_compat_incomplete",
-                    advice="configure OPENAI_COMPAT_BASE_URL and OPENAI_COMPAT_API_KEY",
-                )
-            )
-        elif self.cfg.llm_provider != "openai_compat" and (
-            not self.cfg.gemini_api_key or self.cfg.gemini_api_key == "your_gemini_api_key_here"
-        ):
-            checks.append(
-                DoctorCheckResult(
-                    name="config",
-                    status=DoctorStatus.WARN,
-                    error_category="llm_api_key_missing",
-                    advice="configure active LLM provider API key",
-                )
-            )
-        else:
-            checks.append(DoctorCheckResult(name="config", status=DoctorStatus.PASS))
-
-        # 2. paths (readonly stat only, zero disk writes)
-        dir_snaps = (
-            inspect_path_readonly(self.cfg.runtime_dir),
-            inspect_path_readonly(self.cfg.logs_dir),
-            inspect_path_readonly(self.instance_dir),
-        )
-        if any(s.exists and not s.is_dir for s in dir_snaps):
-            checks.append(
-                DoctorCheckResult(
-                    name="paths",
-                    status=DoctorStatus.FAIL,
-                    error_category="path_not_directory",
-                    advice="ensure runtime, logs, and instance paths are directories",
-                )
-            )
-        elif any(s.exists and (not s.readable or not s.writable) for s in dir_snaps):
-            checks.append(
-                DoctorCheckResult(
-                    name="paths",
-                    status=DoctorStatus.FAIL,
-                    error_category="path_not_writable",
-                    advice="verify read and write permissions on runtime and instance directories",
-                )
-            )
-        else:
-            checks.append(DoctorCheckResult(name="paths", status=DoctorStatus.PASS))
-
-        # 3. sqlite_schema (readonly SELECT on existing db)
-        try:
-            with self.memory.db.lock:
-                ver_row = self.memory.db.conn.execute(
-                    "SELECT MAX(version) FROM schema_version"
-                ).fetchone()
-                cols = {
-                    str(r[1])
-                    for r in self.memory.db.conn.execute(
-                        "PRAGMA table_info(global_state)"
-                    ).fetchall()
-                }
-            current_ver = int(ver_row[0]) if ver_row and ver_row[0] is not None else 0
-            if (
-                current_ver < MINIMUM_SUPPORTED_SCHEMA_VERSION
-                or current_ver > LATEST_SCHEMA_VERSION
-            ):
-                checks.append(
-                    DoctorCheckResult(
-                        name="sqlite_schema",
-                        status=DoctorStatus.FAIL,
-                        error_category="schema_version_unsupported",
-                        advice="verify database schema version compatibility",
-                    )
-                )
-            elif "affect_flavors_json" not in cols:
-                checks.append(
-                    DoctorCheckResult(
-                        name="sqlite_schema",
-                        status=DoctorStatus.FAIL,
-                        error_category="schema_columns_incomplete",
-                        advice="missing affect_flavors_json column in global_state",
-                    )
-                )
-            else:
-                checks.append(DoctorCheckResult(name="sqlite_schema", status=DoctorStatus.PASS))
-        except Exception:
-            checks.append(
-                DoctorCheckResult(
-                    name="sqlite_schema",
-                    status=DoctorStatus.FAIL,
-                    error_category="sqlite_inspect_failed",
-                    advice="inspect local SQLite database integrity",
-                )
-            )
-
-        # 4. token_budget
-        budget = self.get_desktop_token_budget_payload()
-        if not self.cfg.token_budget_config_valid:
-            checks.append(
-                DoctorCheckResult(
-                    name="token_budget",
-                    status=DoctorStatus.FAIL,
-                    error_category="token_budget_invalid",
-                    advice="fix TOKEN_BUDGET_DAILY_LIMIT and TOKEN_BUDGET_OWNER_RESERVE",
-                )
-            )
-        elif budget.get("daily_limit", 0) > 0 and budget.get("remaining_tokens", 0) <= 0:
-            checks.append(
-                DoctorCheckResult(
-                    name="token_budget",
-                    status=DoctorStatus.WARN,
-                    error_category="token_budget_exhausted",
-                    advice="daily local token budget reached limit",
-                )
-            )
-        else:
-            checks.append(DoctorCheckResult(name="token_budget", status=DoctorStatus.PASS))
-
-        # 5. provider_health
-        prov = self.get_desktop_provider_health_payload()
-        if prov.get("any_circuit_open"):
-            checks.append(
-                DoctorCheckResult(
-                    name="provider_health",
-                    status=DoctorStatus.WARN,
-                    error_category="provider_circuit_open",
-                    advice="one or more provider capability circuits are open",
-                )
-            )
-        else:
-            checks.append(DoctorCheckResult(name="provider_health", status=DoctorStatus.PASS))
-
-        # 6. local_perception
-        if not self.cfg.enable_local_perception:
-            checks.append(DoctorCheckResult(name="local_perception", status=DoctorStatus.SKIPPED))
-        else:
-            checks.append(DoctorCheckResult(name="local_perception", status=DoctorStatus.PASS))
-
-        # 7. risk_state
-        public_risk = self.memory.runtime_state.get_state(
-            make_risk_global_session_id(BILI_PLATFORM_NAME)
-        )
-        breaker_until = (
-            int(getattr(public_risk, "breaker_open_until_ts", 0) or 0)
-            if public_risk is not None
-            else 0
-        )
-        if breaker_until > now_ts:
-            checks.append(
-                DoctorCheckResult(
-                    name="risk_state",
-                    status=DoctorStatus.WARN,
-                    error_category="public_risk_breaker_open",
-                    advice="public channel risk circuit breaker is active",
-                )
-            )
-        else:
-            checks.append(DoctorCheckResult(name="risk_state", status=DoctorStatus.PASS))
-
-        # 8. desktop_bridge
-        try:
-            validate_desktop_bridge_host(self.cfg.desktop_bridge_host)
-            checks.append(DoctorCheckResult(name="desktop_bridge", status=DoctorStatus.PASS))
-        except ValueError:
-            checks.append(
-                DoctorCheckResult(
-                    name="desktop_bridge",
-                    status=DoctorStatus.FAIL,
-                    error_category="desktop_bridge_non_loopback",
-                    advice="bind desktop bridge exclusively to 127.0.0.1 or localhost",
-                )
-            )
-
-        report = DoctorReport(mode=DoctorMode.OFFLINE, checks=tuple(checks))
-        payload = report.to_dict()
-        payload["checked_at"] = now_ts
-        return payload
+        return self.desktop_service.get_desktop_doctor_summary()
 
     def feed_pet(
         self,
@@ -1427,12 +911,7 @@ class BotBrain:
         *,
         feeder_user_id: UserId | None = None,
     ) -> Mapping[str, Any]:
-        del feeder_user_id
-        chosen = (food_name or "").strip()
-        if not chosen:
-            entries = self.foods.load_entries()
-            chosen = entries[0].name if entries else "小鱼干"
-        return self._feed_bot_callback(chosen, DESKTOP_OWNER_SESSION_ID)
+        return self.desktop_service.feed_pet(food_name, feeder_user_id=feeder_user_id)
 
     def record_desktop_touch(
         self,
@@ -1441,129 +920,10 @@ class BotBrain:
         gesture: str,
         now_ts: int | None = None,
     ) -> Mapping[str, Any]:
-        norm_zone = str(zone or "").strip().lower()
-        norm_gesture = str(gesture or "").strip().lower()
-        if norm_zone not in _DESKTOP_TOUCH_ZONES:
-            raise ValueError(f"非法的 touch zone: {zone!r}")
-        if norm_gesture not in _DESKTOP_TOUCH_GESTURES:
-            raise ValueError(f"非法的 touch gesture: {gesture!r}")
-
-        ts = int(now_ts) if now_ts is not None else int(time.time())
-        cooldown = max(1, int(self.cfg.desktop_touch_cooldown_seconds))
-        st = self.state_engine.advance_time(ts, persist=False, update_last_active=False)
-        if st.activity_mode == "休眠":
-            return {
-                "accepted": False,
-                "reason": "sleeping",
-                "zone": norm_zone,
-                "gesture": norm_gesture,
-                "cooldown_seconds": cooldown,
-                "cooldown_remaining_seconds": 0,
-                "affect_updated": False,
-                "pose_hint": "act_nap",
-            }
-        if self._last_desktop_touch_ts > 0 and (ts - self._last_desktop_touch_ts) < cooldown:
-            remaining = cooldown - (ts - self._last_desktop_touch_ts)
-            return {
-                "accepted": False,
-                "reason": "cooldown",
-                "zone": norm_zone,
-                "gesture": norm_gesture,
-                "cooldown_seconds": cooldown,
-                "cooldown_remaining_seconds": remaining,
-                "affect_updated": False,
-                "pose_hint": "idle",
-            }
-
-        self._last_desktop_touch_ts = ts
-        affect_updated = False
-        pose_hint = "click_wave"
-        if norm_zone == "head" and norm_gesture == "stroke":
-            flavor_id, delta, pose_hint = "warm_cozy", 0.22, "play_pet_cat"
-        elif norm_zone == "cheek":
-            flavor_id, delta, pose_hint = "flustered", 0.18, "click_shy"
-        elif norm_gesture == "double_tap":
-            flavor_id, delta, pose_hint = "joy_smug", 0.18, "click_tickle"
-        elif norm_zone == "body":
-            flavor_id, delta, pose_hint = "warm_cozy", 0.16, "click_tickle"
-        else:
-            flavor_id, delta, pose_hint = "warm_cozy", 0.16, "click_wave"
-
-        if self.cfg.enable_affect_flavors:
-            try:
-                current_affect = self.state_engine.get_affect_flavors()
-                next_affect = apply_affect_stimuli(
-                    current_affect,
-                    (
-                        AffectStimulus(
-                            flavor_id=flavor_id,
-                            delta=delta,
-                            target_scope="owner",
-                            confidence=1.0,
-                            source="desktop_touch",
-                            is_soothing=True,
-                        ),
-                    ),
-                    now_ts=ts,
-                    offline_gap_detected=self.runtime_ctx.lifecycle.offline_gap_detected,
-                    habituation_window_seconds=self.cfg.affect_flavors_habituation_window_seconds,
-                    low_confidence_threshold=self.cfg.affect_flavors_low_confidence_threshold,
-                    is_owner_turn=True,
-                )
-                affect_updated = self.state_engine.save_affect_flavors(next_affect)
-            except Exception as exc:
-                logger.debug("桌宠物理抚摸更新情绪味道失败（已静默降级）: %s", exc)
-
-        return {
-            "accepted": True,
-            "reason": "",
-            "zone": norm_zone,
-            "gesture": norm_gesture,
-            "cooldown_seconds": cooldown,
-            "cooldown_remaining_seconds": 0,
-            "affect_updated": affect_updated,
-            "pose_hint": pose_hint,
-        }
+        return self.desktop_service.record_desktop_touch(zone=zone, gesture=gesture, now_ts=now_ts)
 
     def list_pending_memory_candidates(self, *, limit: int = 20) -> Sequence[Mapping[str, Any]]:
-        clamped_limit = max(1, min(int(limit), MAX_NEEDS_APPROVAL_CANDIDATES))
-        ts = int(time.time())
-        living = self.memory.living
-        candidates = living.list_needs_approval_candidates(
-            limit=clamped_limit,
-            now_ts=ts,
-            lazy_expire=False,
-        )
-        if not candidates:
-            return ()
-        meta_map = living.get_candidate_meta_map([c.id for c in candidates])
-        items: list[dict[str, Any]] = []
-        for cand in candidates:
-            meta = meta_map.get(cand.id)
-            source_kind = (
-                meta.source_kind.value if meta is not None else CandidateSourceKind.INFERRED.value
-            )
-            conflict_status = (
-                meta.conflict_status.value
-                if meta is not None
-                else CandidateConflictStatus.NONE.value
-            )
-            conflict_targets = list(meta.conflict_target_ids) if meta is not None else []
-            items.append(
-                {
-                    "candidate_id": int(cand.id),
-                    "category": str(cand.category or "general"),
-                    "summary": str(cand.content or ""),
-                    "source_kind": source_kind,
-                    "confidence": float(cand.confidence),
-                    "conflict_status": conflict_status,
-                    "conflict_target_ids": conflict_targets,
-                    "evidence_count": int(cand.evidence_count),
-                    "created_at": int(cand.created_at),
-                    "expires_at": cand.expires_at,
-                }
-            )
-        return tuple(items)
+        return self.desktop_service.list_pending_memory_candidates(limit=limit)
 
     def approve_memory_candidate(
         self,
@@ -1571,99 +931,9 @@ class BotBrain:
         *,
         operator_user_id: UserId | None = None,
     ) -> Mapping[str, Any]:
-        del operator_user_id
-        if (
-            isinstance(candidate_id, bool)
-            or not isinstance(candidate_id, int)
-            or candidate_id <= 0
-            or candidate_id > _MAX_SQLITE_INT64
-        ):
-            return {
-                "ok": False,
-                "action": "approve",
-                "candidate_id": 0,
-                "result": "invalid_id",
-                "deep_memory_id": None,
-            }
-
-        ts = int(time.time())
-        living = self.memory.living
-        candidate = living.get_candidate(candidate_id)
-        if candidate is None:
-            logger.info(
-                "desktop_memory_approval action=approve candidate_id=%d result=not_found",
-                candidate_id,
-            )
-            return {
-                "ok": False,
-                "action": "approve",
-                "candidate_id": candidate_id,
-                "result": "not_found",
-                "deep_memory_id": None,
-            }
-
-        prev_status = candidate.status
-        if prev_status != "needs_approval":
-            status_map = {
-                "promoted": "already_promoted",
-                "rejected": "already_rejected",
-                "expired": "already_expired",
-                "pending": "not_ready_pending",
-            }
-            result_code = status_map.get(prev_status, "not_eligible")
-            logger.info(
-                "desktop_memory_approval action=approve candidate_id=%d prev=%s result=%s",
-                candidate_id,
-                prev_status,
-                result_code,
-            )
-            return {
-                "ok": False,
-                "action": "approve",
-                "candidate_id": candidate_id,
-                "result": result_code,
-                "deep_memory_id": None,
-            }
-
-        deep_id = living.promote_candidate_to_deep_memory(candidate_id, now_ts=ts)
-        if deep_id is not None:
-            logger.info(
-                "desktop_memory_approval action=approve candidate_id=%d result=approved deep_id=%d",
-                candidate_id,
-                deep_id,
-            )
-            return {
-                "ok": True,
-                "action": "approve",
-                "candidate_id": candidate_id,
-                "result": "approved",
-                "deep_memory_id": int(deep_id),
-            }
-
-        refreshed = living.get_candidate(candidate_id)
-        refreshed_status = refreshed.status if refreshed is not None else "none"
-        result_code = (
-            "expired"
-            if refreshed_status == "expired"
-            else (
-                "rejected_ineligible"
-                if refreshed_status == "rejected"
-                else ("already_promoted" if refreshed_status == "promoted" else "not_eligible")
-            )
+        return self.desktop_service.approve_memory_candidate(
+            candidate_id, operator_user_id=operator_user_id
         )
-        logger.info(
-            "desktop_memory_approval action=approve candidate_id=%d prev=%s result=%s",
-            candidate_id,
-            prev_status,
-            result_code,
-        )
-        return {
-            "ok": False,
-            "action": "approve",
-            "candidate_id": candidate_id,
-            "result": result_code,
-            "deep_memory_id": None,
-        }
 
     def reject_memory_candidate(
         self,
@@ -1671,99 +941,9 @@ class BotBrain:
         *,
         operator_user_id: UserId | None = None,
     ) -> Mapping[str, Any]:
-        del operator_user_id
-        if (
-            isinstance(candidate_id, bool)
-            or not isinstance(candidate_id, int)
-            or candidate_id <= 0
-            or candidate_id > _MAX_SQLITE_INT64
-        ):
-            return {
-                "ok": False,
-                "action": "reject",
-                "candidate_id": 0,
-                "result": "invalid_id",
-                "tombstone_written": False,
-            }
-
-        living = self.memory.living
-        # 在共享 SQLite 可重入锁内原子校验状态、过期与拒绝落墓碑，消除过期候选被误落墓碑的 TOCTOU 窗口
-        with self.memory.db.lock:
-            ts = int(time.time())
-            candidate = living.get_candidate(candidate_id)
-            if candidate is None:
-                logger.info(
-                    "desktop_memory_approval action=reject candidate_id=%d result=not_found",
-                    candidate_id,
-                )
-                return {
-                    "ok": False,
-                    "action": "reject",
-                    "candidate_id": candidate_id,
-                    "result": "not_found",
-                    "tombstone_written": False,
-                }
-
-            prev_status = candidate.status
-            if prev_status != "needs_approval":
-                status_map = {
-                    "rejected": "already_rejected",
-                    "promoted": "already_promoted",
-                    "expired": "already_expired",
-                    "pending": "not_ready_pending",
-                }
-                result_code = status_map.get(prev_status, "not_eligible")
-                logger.info(
-                    "desktop_memory_approval action=reject candidate_id=%d prev=%s result=%s",
-                    candidate_id,
-                    prev_status,
-                    result_code,
-                )
-                return {
-                    "ok": False,
-                    "action": "reject",
-                    "candidate_id": candidate_id,
-                    "result": result_code,
-                    "tombstone_written": False,
-                }
-
-            if candidate.expires_at is not None and candidate.expires_at <= ts:
-                living.update_candidate_status(candidate_id, "expired", now_ts=ts)
-                logger.info(
-                    "desktop_memory_approval action=reject candidate_id=%d prev=%s result=expired",
-                    candidate_id,
-                    prev_status,
-                )
-                return {
-                    "ok": False,
-                    "action": "reject",
-                    "candidate_id": candidate_id,
-                    "result": "expired",
-                    "tombstone_written": False,
-                }
-
-            outcome = living.reject_candidate(
-                candidate_id,
-                write_tombstone=True,
-                deleted_by="desktop_owner",
-                reason="owner_rejected",
-                now_ts=ts,
-            )
-
-        ok = outcome == "rejected"
-        logger.info(
-            "desktop_memory_approval action=reject candidate_id=%d prev=%s result=%s",
-            candidate_id,
-            prev_status,
-            outcome,
+        return self.desktop_service.reject_memory_candidate(
+            candidate_id, operator_user_id=operator_user_id
         )
-        return {
-            "ok": ok,
-            "action": "reject",
-            "candidate_id": candidate_id,
-            "result": outcome,
-            "tombstone_written": ok,
-        }
 
     async def _try_execute_tool_calls(
         self,

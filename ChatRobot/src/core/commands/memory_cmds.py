@@ -586,8 +586,7 @@ class MemoryCommandsMixin:
 
     async def _handle_memory_approval_list(self, ctx: CommandContext, pfx: str) -> None:
         ts = int(time.time())
-        living = self.memory.living
-        candidates = living.list_needs_approval_candidates(
+        candidates, meta_map = self._approval_service.list_pending_with_meta(
             limit=MAX_NEEDS_APPROVAL_CANDIDATES,
             now_ts=ts,
             lazy_expire=True,
@@ -596,7 +595,6 @@ class MemoryCommandsMixin:
             await self._reply(ctx, "当前没有待审的活体记忆候选哦~")
             return
 
-        meta_map = living.get_candidate_meta_map([c.id for c in candidates])
         lines = [f"【待审活体记忆候选（共 {len(candidates)}/{MAX_NEEDS_APPROVAL_CANDIDATES} 条）】"]
         for c in candidates:
             meta = meta_map.get(c.id)
@@ -633,113 +631,35 @@ class MemoryCommandsMixin:
             )
             return
 
-        ts = int(time.time())
-        living = self.memory.living
-        candidate = living.get_candidate(cid)
-        if candidate is None:
-            self._log_memory_approval_audit(
-                action="approve",
-                candidate_id=cid,
-                result="not_found",
-                prev_status="none",
-                deep_id=None,
-            )
-            await self._reply(ctx, f"未找到编号为 #{cid} 的记忆候选哦~")
-            return
-
-        prev_status = candidate.status
-        if prev_status == "promoted":
-            self._log_memory_approval_audit(
-                action="approve",
-                candidate_id=cid,
-                result="already_promoted",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 已经通过并晋升为深层记忆啦，无需重复操作~")
-            return
-
-        if prev_status == "rejected":
-            self._log_memory_approval_audit(
-                action="approve",
-                candidate_id=cid,
-                result="already_rejected",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 此前已被拒绝，无法再通过哦~")
-            return
-
-        if prev_status == "expired":
-            self._log_memory_approval_audit(
-                action="approve",
-                candidate_id=cid,
-                result="already_expired",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 已过期，无法再通过哦~")
-            return
-
-        if prev_status == "pending":
-            self._log_memory_approval_audit(
-                action="approve",
-                candidate_id=cid,
-                result="not_ready_pending",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(
-                ctx,
-                f"候选 #{cid} 尚未进入待审队列（当前状态：pending），仅可审批待审候选哦~",
-            )
-            return
-
-        if prev_status != "needs_approval":
-            self._log_memory_approval_audit(
-                action="approve",
-                candidate_id=cid,
-                result="not_eligible",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 当前状态不可审批，未执行变更~")
-            return
-
-        deep_id = living.promote_candidate_to_deep_memory(cid, now_ts=ts)
-        if deep_id is not None:
-            self._log_memory_approval_audit(
-                action="approve",
-                candidate_id=cid,
-                result="approved",
-                prev_status=prev_status,
-                deep_id=deep_id,
-            )
-            await self._reply(ctx, f"已通过候选 #{cid}，并晋升为深层记忆 #{deep_id} 啦主人喵~")
-            return
-
-        refreshed = living.get_candidate(cid)
-        refreshed_status = refreshed.status if refreshed is not None else "none"
-        if refreshed_status == "expired":
-            result = "expired"
-            msg = f"候选 #{cid} 已到期失效，已自动移出待审队列~"
-        elif refreshed_status == "rejected":
-            result = "rejected_ineligible"
-            msg = f"候选 #{cid} 命中墓碑或不符合私域审批条件，已自动拒绝并移出待审队列~"
-        elif refreshed_status == "promoted":
-            result = "already_promoted"
-            msg = f"候选 #{cid} 已经通过并晋升为深层记忆啦，无需重复操作~"
-        else:
-            result = "not_eligible"
-            msg = f"候选 #{cid} 当前不满足审批通过条件，未写入深层记忆~"
+        outcome = self._approval_service.approve(cid, now_ts=int(time.time()))
         self._log_memory_approval_audit(
             action="approve",
             candidate_id=cid,
-            result=result,
-            prev_status=prev_status,
-            deep_id=None,
+            result=outcome.result,
+            prev_status=outcome.prev_status,
+            deep_id=outcome.deep_memory_id,
         )
-        await self._reply(ctx, msg)
+        if outcome.ok and outcome.deep_memory_id is not None:
+            await self._reply(
+                ctx, f"已通过候选 #{cid}，并晋升为深层记忆 #{outcome.deep_memory_id} 啦主人喵~"
+            )
+            return
+
+        messages = {
+            "not_found": f"未找到编号为 #{cid} 的记忆候选哦~",
+            "already_promoted": f"候选 #{cid} 已经通过并晋升为深层记忆啦，无需重复操作~",
+            "already_rejected": f"候选 #{cid} 此前已被拒绝，无法再通过哦~",
+            "already_expired": f"候选 #{cid} 已过期，无法再通过哦~",
+            "not_ready_pending": f"候选 #{cid} 尚未进入待审队列（当前状态：pending），仅可审批待审候选哦~",
+            "expired": f"候选 #{cid} 已到期失效，已自动移出待审队列~",
+            "rejected_ineligible": f"候选 #{cid} 命中墓碑或不符合私域审批条件，已自动拒绝并移出待审队列~",
+        }
+        default_msg = (
+            f"候选 #{cid} 当前状态不可审批，未执行变更~"
+            if outcome.prev_status != "needs_approval"
+            else f"候选 #{cid} 当前不满足审批通过条件，未写入深层记忆~"
+        )
+        await self._reply(ctx, messages.get(outcome.result, default_msg))
 
     async def _handle_memory_approval_reject(
         self, ctx: CommandContext, raw_id: str, pfx: str
@@ -759,126 +679,28 @@ class MemoryCommandsMixin:
             )
             return
 
-        ts = int(time.time())
-        living = self.memory.living
-        candidate = living.get_candidate(cid)
-        if candidate is None:
-            self._log_memory_approval_audit(
-                action="reject",
-                candidate_id=cid,
-                result="not_found",
-                prev_status="none",
-                deep_id=None,
-            )
-            await self._reply(ctx, f"未找到编号为 #{cid} 的记忆候选哦~")
-            return
-
-        prev_status = candidate.status
-        if prev_status == "rejected":
-            self._log_memory_approval_audit(
-                action="reject",
-                candidate_id=cid,
-                result="already_rejected",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 此前已被拒绝，无需重复操作~")
-            return
-
-        if prev_status == "promoted":
-            self._log_memory_approval_audit(
-                action="reject",
-                candidate_id=cid,
-                result="already_promoted",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 已晋升为深层记忆，无法再通过审批队列拒绝哦~")
-            return
-
-        if prev_status == "expired":
-            self._log_memory_approval_audit(
-                action="reject",
-                candidate_id=cid,
-                result="already_expired",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 已过期，无需再拒绝哦~")
-            return
-
-        if prev_status == "pending":
-            self._log_memory_approval_audit(
-                action="reject",
-                candidate_id=cid,
-                result="not_ready_pending",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(
-                ctx,
-                f"候选 #{cid} 尚未进入待审队列（当前状态：pending），仅可操作待审候选哦~",
-            )
-            return
-
-        if prev_status != "needs_approval":
-            self._log_memory_approval_audit(
-                action="reject",
-                candidate_id=cid,
-                result="not_eligible",
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, f"候选 #{cid} 当前状态不可拒绝，未执行变更~")
-            return
-
-        if candidate.expires_at is not None and candidate.expires_at <= ts:
-            living.list_needs_approval_candidates(limit=1, now_ts=ts, lazy_expire=True)
-            refreshed = living.get_candidate(cid)
-            refreshed_status = refreshed.status if refreshed is not None else "none"
-            if refreshed_status == "expired":
-                result = "expired"
-                msg = f"候选 #{cid} 已到期失效，已自动移出待审队列~"
-            elif refreshed_status == "rejected":
-                result = "already_rejected"
-                msg = f"候选 #{cid} 此前已被拒绝，无需重复操作~"
-            elif refreshed_status == "promoted":
-                result = "already_promoted"
-                msg = f"候选 #{cid} 已晋升为深层记忆，无法再通过审批队列拒绝哦~"
-            else:
-                result = "not_eligible"
-                msg = f"候选 #{cid} 当前状态不可拒绝，未执行变更~"
-            self._log_memory_approval_audit(
-                action="reject",
-                candidate_id=cid,
-                result=result,
-                prev_status=prev_status,
-                deep_id=None,
-            )
-            await self._reply(ctx, msg)
-            return
-
-        outcome = living.reject_candidate(
+        outcome = self._approval_service.reject(
             cid,
-            write_tombstone=True,
             deleted_by="owner_command",
-            reason="owner_rejected",
-            now_ts=ts,
+            now_ts=int(time.time()),
         )
         self._log_memory_approval_audit(
             action="reject",
             candidate_id=cid,
-            result=outcome,
-            prev_status=prev_status,
+            result=outcome.result,
+            prev_status=outcome.prev_status,
             deep_id=None,
         )
-        if outcome == "rejected":
-            await self._reply(ctx, f"已拒绝候选 #{cid} 并写入防复活墓碑，相同内容不会再次入队~")
-        elif outcome == "already_rejected":
-            await self._reply(ctx, f"候选 #{cid} 此前已被拒绝，无需重复操作~")
-        elif outcome == "already_promoted":
-            await self._reply(ctx, f"候选 #{cid} 已晋升为深层记忆，无法再通过审批队列拒绝哦~")
-        elif outcome == "already_expired":
-            await self._reply(ctx, f"候选 #{cid} 已过期，无需再拒绝哦~")
-        else:
-            await self._reply(ctx, f"未找到编号为 #{cid} 的记忆候选哦~")
+        messages = {
+            "rejected": f"已拒绝候选 #{cid} 并写入防复活墓碑，相同内容不会再次入队~",
+            "not_found": f"未找到编号为 #{cid} 的记忆候选哦~",
+            "already_rejected": f"候选 #{cid} 此前已被拒绝，无需重复操作~",
+            "already_promoted": f"候选 #{cid} 已晋升为深层记忆，无法再通过审批队列拒绝哦~",
+            "already_expired": f"候选 #{cid} 已过期，无需再拒绝哦~",
+            "not_ready_pending": f"候选 #{cid} 尚未进入待审队列（当前状态：pending），仅可操作待审候选哦~",
+            "expired": f"候选 #{cid} 已到期失效，已自动移出待审队列~",
+        }
+        await self._reply(
+            ctx,
+            messages.get(outcome.result, f"候选 #{cid} 当前状态不可拒绝，未执行变更~"),
+        )

@@ -540,7 +540,7 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
             register_default_adapter=False,
         ) as h:
             await h.brain.start_background_services()
-            learning_loop_task = h.brain._learning_loop_task
+            learning_loop_task = h.brain.runtime_ctx.learning_loop_task
             self.assertIsNotNone(learning_loop_task)
             assert learning_loop_task is not None
             self.assertFalse(learning_loop_task.done())
@@ -642,8 +642,8 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(notes[0].source_trust, "medium")
             self.assertGreaterEqual(len(h.brain.knowledge_maintainer.list_snapshots()), 1)
 
-            h.brain._interest_pending_msgs["qq:group:100001"] = 5
-            h.brain._knowledge_pending_msgs["qq:group:100001"] = 5
+            h.brain.runtime_ctx.interest_pending_msgs["qq:group:100001"] = 5
+            h.brain.runtime_ctx.knowledge_pending_msgs["qq:group:100001"] = 5
 
             async def _fail_structured(**kwargs: Any) -> Any:
                 del kwargs
@@ -651,12 +651,13 @@ class TestBrainRuntime(unittest.IsolatedAsyncioTestCase):
 
             h.brain.llm.generate_structured_json = _fail_structured
             await h.brain.run_learning_tick(now_ts=run_ts + 600)
-            self.assertEqual(h.brain._interest_pending_msgs["qq:group:100001"], 5)
-            self.assertEqual(h.brain._knowledge_pending_msgs["qq:group:100001"], 5)
+            self.assertEqual(h.brain.runtime_ctx.interest_pending_msgs["qq:group:100001"], 5)
+            self.assertEqual(h.brain.runtime_ctx.knowledge_pending_msgs["qq:group:100001"], 5)
 
             await h.brain.shutdown()
             self.assertTrue(
-                h.brain._learning_loop_task is None or h.brain._learning_loop_task.done()
+                h.brain.runtime_ctx.learning_loop_task is None
+                or h.brain.runtime_ctx.learning_loop_task.done()
             )
 
     async def test_catnip_command_requires_admin_and_restores_energy_and_rest_window(self) -> None:

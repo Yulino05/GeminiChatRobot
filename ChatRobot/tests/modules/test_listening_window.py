@@ -265,8 +265,12 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                         self.assertEqual(brain.memory.count_session_messages("qq:group:100001"), 0)
                         self.assertEqual(len(caption_calls), 0)
                         self.assertEqual(len(action_dispatch_calls), 0)
-                        self.assertEqual(brain._interest_pending_msgs.get("qq:group:100001", 0), 0)
-                        self.assertEqual(brain._knowledge_pending_msgs.get("qq:group:100001", 0), 0)
+                        self.assertEqual(
+                            brain.runtime_ctx.interest_pending_msgs.get("qq:group:100001", 0), 0
+                        )
+                        self.assertEqual(
+                            brain.runtime_ctx.knowledge_pending_msgs.get("qq:group:100001", 0), 0
+                        )
 
                         # 直呼穿透唤醒 -> 仅回填 3 条纯文本微缓存（保留原 created_at 顺序，不触发识图/学习计数）
                         await brain.handle_incoming(
@@ -302,8 +306,12 @@ class TestBrainWindowedListeningIntegration(unittest.TestCase):
                         for backfilled in user_msgs[:3]:
                             self.assertEqual(backfilled.image_urls, [])
                         self.assertEqual(len(caption_calls), 0)
-                        self.assertEqual(brain._interest_pending_msgs.get("qq:group:100001", 0), 1)
-                        self.assertEqual(brain._knowledge_pending_msgs.get("qq:group:100001", 0), 1)
+                        self.assertEqual(
+                            brain.runtime_ctx.interest_pending_msgs.get("qq:group:100001", 0), 1
+                        )
+                        self.assertEqual(
+                            brain.runtime_ctx.knowledge_pending_msgs.get("qq:group:100001", 0), 1
+                        )
                         self.assertEqual(
                             brain.listening_window.get_mode("qq:group:100001"),
                             ListenMode.ACTIVE_DIRECT,

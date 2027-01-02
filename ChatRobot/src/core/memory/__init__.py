@@ -1,5 +1,6 @@
 """模块化 SQLite 记忆层包：统一导出 MemoryStore 门面、各领域子仓库及数据模型。"""
 
+from core.memory.approval_service import ApprovalOutcome, MemoryApprovalService
 from core.memory.asset_store import AssetRepository
 from core.memory.database import BaseRepository, SQLiteDatabase
 from core.memory.identity_store import (
@@ -80,6 +81,7 @@ from core.memory.token_budget_store import (
 
 __all__ = [
     "ALLOWED_STATE_KEY_PREFIXES",
+    "ApprovalOutcome",
     "AssetRepository",
     "BaseRepository",
     "DailyTokenUsage",
@@ -101,6 +103,7 @@ __all__ = [
     "MAX_TASK_TYPE_CHARS",
     "MAX_TRIP_REASON_CHARS",
     "MIGRATION_STEPS",
+    "MemoryApprovalService",
     "MemoryCandidate",
     "MemoryStore",
     "MemoryTombstone",

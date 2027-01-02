@@ -254,8 +254,8 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                             video_reader=reader,
                             send_delay_range=(0.0, 0.0),
                         )
-                        # 0. 初始化即自动注册到 brain._adapters，无需等到收到首条 @ 通知
-                        self.assertIs(brain._adapters.get("bilibili"), adapter)
+                        # 0. 初始化即自动注册到 brain.runtime_ctx.adapters，无需等到收到首条 @ 通知
+                        self.assertIs(brain.runtime_ctx.adapters.get("bilibili"), adapter)
 
                         # 1. 首次轮询：仅 1 条合法白名单 @ 通知通过
                         count1 = await adapter.poll_once()
@@ -298,8 +298,8 @@ class TestBiliAdapterPhase2(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(stored_sids[0].startswith("bilibili:thread:bili-msg-"))
                         self.assertNotIn("987654", stored_sids[0])
                         self.assertNotIn("777001", stored_sids[0])
-                        self.assertEqual(brain._interest_pending_msgs, {})
-                        self.assertEqual(brain._knowledge_pending_msgs, {})
+                        self.assertEqual(brain.runtime_ctx.interest_pending_msgs, {})
+                        self.assertEqual(brain.runtime_ctx.knowledge_pending_msgs, {})
 
                         # 4. 模拟重启重建 Adapter：rpid=777001 已持久化去重，不会重复处理
                         adapter_restarted = BilibiliAdapter(

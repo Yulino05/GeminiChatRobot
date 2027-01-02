@@ -261,7 +261,7 @@ class TestDesktopBridgeIntegration(unittest.IsolatedAsyncioTestCase):
         brain, adapter, _ = _make_brain_and_adapter(self.root)
         self._track(brain, adapter)
         self.assertIsInstance(brain, DesktopBridgePorts)
-        self.assertIs(brain._adapters.get("desktop"), adapter)
+        self.assertIs(brain.runtime_ctx.adapters.get("desktop"), adapter)
 
         await adapter.start()
         disc_path = adapter.discovery_path

@@ -20,9 +20,8 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/adapters/bilibili/adapter.py": 2212,
     "ChatRobot/src/adapters/desktop/bridge_server.py": 1167,
     "ChatRobot/src/adapters/desktop/dto.py": 1083,
-    "ChatRobot/src/core/brain.py": 2007,
+    "ChatRobot/src/core/brain.py": 1190,
     "ChatRobot/src/core/cognition/expression.py": 809,
-    "ChatRobot/src/core/commands/memory_cmds.py": 884,
     "ChatRobot/src/core/config.py": 1852,
     "ChatRobot/src/core/content_assets.py": 1376,
     "ChatRobot/src/core/execution_guard.py": 876,
@@ -57,7 +56,6 @@ LEGACY_PY_FUNCTION_LINE_BUDGETS: dict[tuple[str, str], int] = {
     ("adapters/bilibili/adapter.py", "maybe_comment_on_browsed_video"): 177,
     ("adapters/bilibili/adapter.py", "poll_once"): 182,
     ("core/brain.py", "__init__"): 259,
-    ("core/brain.py", "get_desktop_doctor_summary"): 195,
     ("core/brain_dispatch.py", "dispatch_private_message"): 175,
     ("core/cognition/expression.py", "plan_expression"): 162,
     ("core/cognition/stages.py", "guard_expression_plan_for_execution"): 160,
@@ -147,6 +145,30 @@ class ModuleSizeBudgetTests(unittest.TestCase):
         self.assertEqual(
             violations, [], "Python function size budget exceeded:\n" + "\n".join(violations)
         )
+
+    def test_extracted_services_never_import_core_brain(self) -> None:
+        service_files = (
+            SRC_ROOT / "core" / "desktop_service.py",
+            SRC_ROOT / "core" / "memory" / "approval_service.py",
+        )
+        violations: list[str] = []
+        for path in service_files:
+            if not path.is_file():
+                continue
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "core.brain" or alias.name.startswith("core.brain."):
+                            violations.append(f"{path.name}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "core.brain" or mod.startswith("core.brain."):
+                        violations.append(f"{path.name}: from {mod} import ...")
+                elif isinstance(node, ast.Attribute) and node.attr == "_brain":
+                    violations.append(f"{path.name}: attribute ._brain")
+        self.assertEqual(violations, [], "Forbidden core.brain coupling:\n" + "\n".join(violations))
 
 
 if __name__ == "__main__":

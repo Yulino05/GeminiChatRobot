@@ -31,7 +31,7 @@ from core.identifiers import (
     normalize_user_id,
 )
 from core.llm import GeminiLLM
-from core.memory import MemoryStore
+from core.memory import MemoryApprovalService, MemoryStore
 from core.owner_memory import OwnerMemoryService
 from core.pacing import DynamicInterjectionTracker, MessageDebouncer, extract_command_text
 from core.profile_growth import ProfileGrowthService
@@ -97,6 +97,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
         listening_window: Any = None,
         auto_web_search: Any = None,
         get_offline_gap_detected: Callable[[], bool] | None = None,
+        approval_service: MemoryApprovalService | None = None,
     ) -> None:
         self.cfg = cfg
         self.memory = memory
@@ -114,6 +115,7 @@ class CommandHandler(MemoryCommandsMixin, AdminCommandsMixin, BilibiliCommandsMi
         self._listening_window = listening_window
         self._auto_web_search = auto_web_search
         self._get_offline_gap_detected = get_offline_gap_detected
+        self._approval_service = approval_service or MemoryApprovalService(memory)
         self.interjection = interjection
         self.debouncer = debouncer
         self.actions = actions

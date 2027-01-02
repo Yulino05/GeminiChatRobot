@@ -270,7 +270,7 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
                 async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
                     self._attach_watcher(cfg, brain, http_client)
                     cfg.enable_bili_auto_browse = True
-                    brain._last_bili_browse_ts = 1_700_000_000
+                    brain.runtime_ctx.bili_browse.last_browse_ts = 1_700_000_000
 
                     browse_calls = 0
 
@@ -287,8 +287,10 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
                         await brain.run_bili_auto_browse_tick(now_ts=failed_ts, force=True)
                     )
                     self.assertEqual(browse_calls, 1)
-                    self.assertEqual(brain._last_bili_browse_ts, 1_700_000_000)
-                    self.assertEqual(brain._bili_browse_failure_until_ts, failed_ts + 900)
+                    self.assertEqual(brain.runtime_ctx.bili_browse.last_browse_ts, 1_700_000_000)
+                    self.assertEqual(
+                        brain.runtime_ctx.bili_browse.failure_until_ts, failed_ts + 900
+                    )
                     self.assertIsNone(
                         await brain.run_bili_auto_browse_tick(now_ts=failed_ts + 600, force=True)
                     )
@@ -296,7 +298,7 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
 
                     cfg.enable_auto_learning_loop = False
                     await brain.start_background_services()
-                    learning_loop_task = brain._learning_loop_task
+                    learning_loop_task = brain.runtime_ctx.learning_loop_task
                     self.assertIsNotNone(learning_loop_task)
                     assert learning_loop_task is not None
                     self.assertFalse(learning_loop_task.done())
@@ -356,7 +358,7 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
                         cursor_before,
                     )
                     self.assertEqual(brain._learning_scheduler._bili_interest_cooldowns, {})
-                    self.assertEqual(brain._bili_browse_failure_until_ts, 0)
+                    self.assertEqual(brain.runtime_ctx.bili_browse.failure_until_ts, 0)
                     self.assertIn("前置预检", "\n".join(pre_logs.output))
 
                     # 2) 拉取期间并发耗尽导致后置返回 BUDGET_BLOCKED：回滚 cursor 与冷却、不打 WARN、不进失败退避
@@ -383,7 +385,7 @@ class TestBiliAutoBrowse(unittest.IsolatedAsyncioTestCase):
                         cursor_before,
                     )
                     self.assertEqual(brain._learning_scheduler._bili_interest_cooldowns, {})
-                    self.assertEqual(brain._bili_browse_failure_until_ts, 0)
+                    self.assertEqual(brain.runtime_ctx.bili_browse.failure_until_ts, 0)
                     self.assertFalse(any("WARNING" in line for line in post_logs.output))
                     self.assertIn("不进入失败退避", "\n".join(post_logs.output))
             finally:
