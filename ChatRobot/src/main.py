@@ -424,6 +424,7 @@ async def main(*, control_stdio: bool = False) -> None:
             config=settings.desktop_bridge_config,
             runtime_dir=settings.runtime_dir,
             bot_name=settings.bot_name,
+            turn_trace_recorder=brain.turn_trace_recorder,
         )
         adapters.append(desktop_adapter)
         logger.info(

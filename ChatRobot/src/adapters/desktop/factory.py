@@ -11,6 +11,7 @@ from core.config_values import (
     parse_desktop_bridge_port,
     validate_desktop_bridge_host,
 )
+from core.pipeline.turn_trace import TurnTraceRecorder
 from core.protocol import DesktopBridgePorts
 
 
@@ -25,6 +26,7 @@ def build_desktop_adapter(
     owner_nickname: str = "主人",
     boot_id: str | None = None,
     token: str | None = None,
+    turn_trace_recorder: TurnTraceRecorder | None = None,
 ) -> DesktopAdapter:
     """校验本机回环配置并通过单一工厂边界构造 `DesktopAdapter`。"""
     validate_desktop_bridge_host(config.host)
@@ -39,4 +41,5 @@ def build_desktop_adapter(
         owner_nickname=owner_nickname,
         boot_id=boot_id,
         token=token,
+        turn_trace_recorder=turn_trace_recorder,
     )

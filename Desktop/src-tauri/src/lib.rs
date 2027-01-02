@@ -286,6 +286,7 @@ pub fn run() {
             commands::bridge_approve_memory,
             commands::bridge_reject_memory,
             commands::bridge_get_doctor_summary,
+            commands::bridge_get_turn_traces,
             commands::supervisor_rpc,
             commands::window_set_click_through,
             commands::window_start_drag,

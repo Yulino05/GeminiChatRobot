@@ -4,6 +4,7 @@ import type {
   DesktopAffectView,
   DesktopEventEnvelope,
   DesktopStateSnapshot,
+  TurnTraceWsSummary,
 } from "../types";
 import { DESKTOP_VALID_BACKGROUND_GLINTS } from "../types";
 import type { DesktopIpcClient, UnlistenFn } from "./tauri_ipc";
@@ -52,6 +53,7 @@ type StateListener = (state: SyncStoreState) => void;
 type BubbleListener = (bubble: BubbleMessage) => void;
 type ChatReplyListener = (reply: ChatReplyPayload) => void;
 type ResyncListener = (reason: SyncResyncReason) => void;
+type TurnTracedListener = (summary: TurnTraceWsSummary) => void;
 
 const VALID_GLINT_SET = new Set<string>(DESKTOP_VALID_BACKGROUND_GLINTS);
 
@@ -99,6 +101,7 @@ export class DesktopSyncStore {
   private readonly bubbleListeners = new Set<BubbleListener>();
   private readonly chatReplyListeners = new Set<ChatReplyListener>();
   private readonly resyncListeners = new Set<ResyncListener>();
+  private readonly turnTracedListeners = new Set<TurnTracedListener>();
 
   constructor(
     ipc: Pick<
@@ -148,6 +151,13 @@ export class DesktopSyncStore {
     this.resyncListeners.add(listener);
     return () => {
       this.resyncListeners.delete(listener);
+    };
+  }
+
+  onTurnTraced(listener: TurnTracedListener): UnlistenFn {
+    this.turnTracedListeners.add(listener);
+    return () => {
+      this.turnTracedListeners.delete(listener);
     };
   }
 
@@ -504,6 +514,39 @@ export class DesktopSyncStore {
         this.notifyState();
         for (const listener of [...this.chatReplyListeners]) {
           listener(reply);
+        }
+        return "applied";
+      }
+
+      case "turn_traced": {
+        this.snapshot = {
+          ...this.snapshot,
+          event_seq: envelope.event_seq,
+          updated_at: envelope.ts || this.snapshot.updated_at,
+        };
+        this.notifyState();
+        const traceId =
+          typeof payload.trace_id === "string" ? payload.trace_id : "";
+        if (traceId) {
+          const summary: TurnTraceWsSummary = {
+            trace_id: traceId,
+            session_kind:
+              typeof payload.session_kind === "string"
+                ? payload.session_kind
+                : "group",
+            send_outcome:
+              typeof payload.send_outcome === "string"
+                ? payload.send_outcome
+                : "SKIPPED",
+            total_ms:
+              typeof payload.total_ms === "number" &&
+              Number.isFinite(payload.total_ms)
+                ? payload.total_ms
+                : 0,
+          };
+          for (const listener of [...this.turnTracedListeners]) {
+            listener(summary);
+          }
         }
         return "applied";
       }

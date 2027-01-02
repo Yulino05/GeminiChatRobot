@@ -44,6 +44,10 @@ import {
   saveLocalPrefsAction,
   toggleEdgeDockAction,
 } from "./actions/prefs_actions";
+import {
+  refreshTurnTracesAction,
+  toggleSelectedTraceAction,
+} from "./actions/trace_actions";
 
 export {
   normalizePanelTab,
@@ -68,6 +72,7 @@ export class PanelController {
   private opGen = 0;
 
   private unsubSync: UnlistenFn | null = null;
+  private unsubTurnTraced: UnlistenFn | null = null;
   private unlistenPrefs: UnlistenFn | null = null;
   private unlistenPower: UnlistenFn | null = null;
   private logPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -220,6 +225,18 @@ export class PanelController {
       }
     });
 
+    this.unsubTurnTraced = this.syncStore.onTurnTraced(() => {
+      if (this.isDisposed() || gen !== this.opGen) {
+        return;
+      }
+      if (
+        (this.state.activeTab === "config" || this.state.activeTab === "logs") &&
+        !this.state.turnTracesLoading
+      ) {
+        void this.refreshTurnTraces();
+      }
+    });
+
     const prefsUnsub = await this.ipc.onPrefsChanged((nextPrefs) => {
       if (this.isDisposed() || gen !== this.opGen) {
         return;
@@ -272,6 +289,8 @@ export class PanelController {
     this.stopLogPollingTimer();
     this.unsubSync?.();
     this.unsubSync = null;
+    this.unsubTurnTraced?.();
+    this.unsubTurnTraced = null;
     this.unlistenPrefs?.();
     this.unlistenPrefs = null;
     this.unlistenPower?.();
@@ -307,9 +326,14 @@ export class PanelController {
         this.refreshConfigAndStatus(),
         this.refreshLogs(),
         this.refreshDoctor(),
+        this.refreshTurnTraces(),
       ]);
     } else if (tab === "logs") {
-      await Promise.all([this.refreshLogs(), this.refreshDoctor()]);
+      await Promise.all([
+        this.refreshLogs(),
+        this.refreshDoctor(),
+        this.refreshTurnTraces(),
+      ]);
     } else if (tab === "settings") {
       await this.refreshAvailablePacks(this.state.prefs.pack_id);
     }
@@ -389,6 +413,10 @@ export class PanelController {
   }
 
   refreshDoctor(): Promise<void> { return refreshDoctorAction(this.actionCtx); }
+
+  // Read-only Turn Trace
+  refreshTurnTraces(limit = 50): Promise<void> { return refreshTurnTracesAction(this.actionCtx, limit); }
+  toggleSelectedTrace(traceId: string): void { toggleSelectedTraceAction(this.actionCtx, traceId); }
 
   // Desktop Local Settings
   refreshAvailablePacks(packId?: string): Promise<void> { return refreshAvailablePacksAction(this.actionCtx, packId); }

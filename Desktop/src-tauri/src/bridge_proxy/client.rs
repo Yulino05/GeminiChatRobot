@@ -249,6 +249,17 @@ impl BridgeProxy {
         .await
     }
 
+    pub async fn get_turn_traces(&self, limit: u32) -> Result<Value, String> {
+        let safe_limit = limit.clamp(1, 200);
+        self.bridge_request(
+            reqwest::Method::GET,
+            &format!("/api/v1/trace/recent?limit={safe_limit}"),
+            None,
+            Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+        )
+        .await
+    }
+
     /// Calls `POST /rpc` on `ChatRobot/runtime/supervisor_ipc.json` matching `muai_ipc_client.py`.
     pub async fn supervisor_rpc(&self, method: &str, params: Value) -> SupervisorRpcResponse {
         let normalized_method = method.trim();
@@ -558,6 +569,21 @@ mod tests {
                             "pending_approval_count": 0,
                             "updated_at": 1798790400
                         })
+                    } else if path.starts_with("/api/v1/trace/recent") {
+                        json!({
+                            "enabled": true,
+                            "items": [
+                                {
+                                    "trace_id": "abc123def456",
+                                    "boot_id": "boot-mock-1",
+                                    "seq": 1,
+                                    "session_kind": "owner_private",
+                                    "send_outcome": "SENT",
+                                    "total_ms": 42.5
+                                }
+                            ],
+                            "requested_path": path
+                        })
                     } else if path == "/rpc" {
                         json!({
                             "ok": true,
@@ -612,6 +638,25 @@ mod tests {
 
         let health = proxy.get_health().await.expect("health ok");
         assert_eq!(health.get("ok").and_then(Value::as_bool), Some(true));
+
+        let traces = proxy.get_turn_traces(999).await.expect("traces ok");
+        assert_eq!(traces.get("enabled").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            traces.get("requested_path").and_then(Value::as_str),
+            Some("/api/v1/trace/recent?limit=200")
+        );
+        assert_eq!(
+            traces
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(1)
+        );
+        let traces_min = proxy.get_turn_traces(0).await.expect("traces min ok");
+        assert_eq!(
+            traces_min.get("requested_path").and_then(Value::as_str),
+            Some("/api/v1/trace/recent?limit=1")
+        );
 
         let sup_res = proxy.supervisor_rpc("status", json!({})).await;
         assert!(sup_res.ok);

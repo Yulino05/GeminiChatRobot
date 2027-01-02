@@ -17,13 +17,13 @@ DEFAULT_MAX_FILE_LINES = 800
 DEFAULT_MAX_PY_FUNCTION_LINES = 150
 COGNITION_COLLECTOR_MAX_FILE_LINES = 300
 PIPELINE_ORCHESTRATOR_MAX_FILE_LINES = 700
+BRIDGE_SERVER_MAX_FILE_LINES = 700
 BRAIN_INIT_MAX_LINES = 80
 
 # Existing files exceeding DEFAULT_MAX_FILE_LINES at baseline (v0.8.0 / c1fed4b).
 # Ratchet invariant: budgets may only decrease as modules are slimmed, never increase.
 LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/adapters/bilibili/adapter.py": 2212,
-    "ChatRobot/src/adapters/desktop/bridge_server.py": 1167,
     "ChatRobot/src/adapters/desktop/dto.py": 1083,
     "ChatRobot/src/core/brain.py": 874,
     "ChatRobot/src/core/cognition/expression.py": 809,
@@ -171,6 +171,11 @@ _TURN_TRACE_READ_ALLOWED_FILES: frozenset[str] = frozenset(
         "core/pipeline/turn_trace.py",
     }
 )
+_TURN_TRACE_LISTENER_ALLOWED_FILES: frozenset[str] = frozenset(
+    {
+        "core/pipeline/turn_trace.py",
+    }
+)
 _TURN_TRACE_PORT_ALLOWED_PREFIXES: tuple[str, ...] = (
     "core/desktop_service.py",
     "core/brain.py",
@@ -180,7 +185,7 @@ _TURN_TRACE_PORT_ALLOWED_PREFIXES: tuple[str, ...] = (
 
 
 def _turn_trace_write_only_violations(source_root: Path) -> list[str]:
-    """Enforce that only `desktop_service.py` reads `TurnTraceRecorder` across `src/`."""
+    """Enforce TurnTrace write-only boundary across `src/` (reads & summary listeners)."""
     violations: list[str] = []
     for path in sorted(source_root.rglob("*.py")):
         rel = path.relative_to(source_root).as_posix()
@@ -193,11 +198,19 @@ def _turn_trace_write_only_violations(source_root: Path) -> list[str]:
                     rel in _TURN_TRACE_PORT_ALLOWED_PREFIXES or rel.startswith("adapters/desktop/")
                 ):
                     violations.append(f"{rel}: forbidden port read .{node.attr}")
+                elif node.attr == "add_summary_listener" and not (
+                    rel in _TURN_TRACE_LISTENER_ALLOWED_FILES or rel.startswith("adapters/desktop/")
+                ):
+                    violations.append(f"{rel}: forbidden summary listener .{node.attr}")
                 elif node.attr == "_ring" and rel != "core/pipeline/turn_trace.py":
                     violations.append(f"{rel}: forbidden ring buffer access ._ring")
-            elif isinstance(node, ast.Name) and node.id == "get_recent_traces":
-                if rel not in _TURN_TRACE_READ_ALLOWED_FILES:
+            elif isinstance(node, ast.Name):
+                if node.id == "get_recent_traces" and rel not in _TURN_TRACE_READ_ALLOWED_FILES:
                     violations.append(f"{rel}: forbidden read symbol {node.id}")
+                elif node.id == "add_summary_listener" and not (
+                    rel in _TURN_TRACE_LISTENER_ALLOWED_FILES or rel.startswith("adapters/desktop/")
+                ):
+                    violations.append(f"{rel}: forbidden listener symbol {node.id}")
     return violations
 
 
@@ -230,6 +243,13 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             violations.append(
                 f"core/pipeline/orchestrator.py: {orchestrator_lines} lines > budget "
                 f"{PIPELINE_ORCHESTRATOR_MAX_FILE_LINES}"
+            )
+        bridge_server_path = SRC_ROOT / "adapters" / "desktop" / "bridge_server.py"
+        bridge_server_lines = _line_count(bridge_server_path)
+        if bridge_server_lines > BRIDGE_SERVER_MAX_FILE_LINES:
+            violations.append(
+                f"adapters/desktop/bridge_server.py: {bridge_server_lines} lines > budget "
+                f"{BRIDGE_SERVER_MAX_FILE_LINES}"
             )
         brain_path = SRC_ROOT / "core" / "brain.py"
         brain_tree = ast.parse(brain_path.read_text(encoding="utf-8"), filename=str(brain_path))
@@ -314,8 +334,12 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             src = Path(tmp) / "src"
             (src / "core" / "pipeline").mkdir(parents=True)
             (src / "core" / "cognition").mkdir(parents=True)
+            (src / "adapters" / "desktop").mkdir(parents=True)
             (src / "core" / "desktop_service.py").write_text(
                 "def ok(r):\n    return r.get_recent_traces(10)\n", encoding="utf-8"
+            )
+            (src / "adapters" / "desktop" / "adapter.py").write_text(
+                "def ok(r, cb):\n    r.add_summary_listener(cb)\n", encoding="utf-8"
             )
             (src / "core" / "pipeline" / "bad_read.py").write_text(
                 "def bad(r):\n    return r.get_recent_traces(5)\n", encoding="utf-8"
@@ -326,6 +350,9 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             (src / "core" / "pipeline" / "bad_ring.py").write_text(
                 "def bad(r):\n    return list(r._ring)\n", encoding="utf-8"
             )
+            (src / "core" / "pipeline" / "bad_listener.py").write_text(
+                "def bad(r, cb):\n    r.add_summary_listener(cb)\n", encoding="utf-8"
+            )
             violations = _turn_trace_write_only_violations(src)
         self.assertEqual(
             {v.split(":", 1)[0] for v in violations},
@@ -333,6 +360,7 @@ class ModuleSizeBudgetTests(unittest.TestCase):
                 "core/pipeline/bad_read.py",
                 "core/cognition/bad_port.py",
                 "core/pipeline/bad_ring.py",
+                "core/pipeline/bad_listener.py",
             },
         )
 

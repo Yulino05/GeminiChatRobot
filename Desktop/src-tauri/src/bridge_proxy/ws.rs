@@ -478,8 +478,21 @@ mod tests {
             json!({"boot_id": "boot-A", "event_seq": 11, "type": "chat_bubble", "payload": {}});
         assert_eq!(tracker.evaluate_event(&next), ResyncDecision::AcceptEvent);
 
+        let traced = json!({
+            "boot_id": "boot-A",
+            "event_seq": 12,
+            "type": "turn_traced",
+            "payload": {
+                "trace_id": "tr001",
+                "session_kind": "owner_private",
+                "send_outcome": "SENT",
+                "total_ms": 38.2
+            }
+        });
+        assert_eq!(tracker.evaluate_event(&traced), ResyncDecision::AcceptEvent);
+
         let gap =
-            json!({"boot_id": "boot-A", "event_seq": 14, "type": "chat_bubble", "payload": {}});
+            json!({"boot_id": "boot-A", "event_seq": 15, "type": "chat_bubble", "payload": {}});
         assert_eq!(
             tracker.evaluate_event(&gap),
             ResyncDecision::ResyncRequired {
@@ -490,7 +503,7 @@ mod tests {
         assert!(tracker.needs_resync());
 
         let stale_while_pending =
-            json!({"boot_id": "boot-A", "event_seq": 14, "type": "chat_bubble", "payload": {}});
+            json!({"boot_id": "boot-A", "event_seq": 15, "type": "chat_bubble", "payload": {}});
         assert_eq!(
             tracker.evaluate_event(&stale_while_pending),
             ResyncDecision::IgnoreStale
@@ -498,19 +511,19 @@ mod tests {
         assert!(tracker.needs_resync());
 
         let older_while_pending =
-            json!({"boot_id": "boot-A", "event_seq": 12, "type": "chat_bubble", "payload": {}});
+            json!({"boot_id": "boot-A", "event_seq": 13, "type": "chat_bubble", "payload": {}});
         assert_eq!(
             tracker.evaluate_event(&older_while_pending),
             ResyncDecision::IgnoreStale
         );
         assert!(tracker.needs_resync());
 
-        tracker.apply_snapshot("boot-A", 13);
-        assert_eq!(tracker.last_event_seq(), Some(14));
+        tracker.apply_snapshot("boot-A", 14);
+        assert_eq!(tracker.last_event_seq(), Some(15));
         assert!(tracker.needs_resync());
 
         let after_failed =
-            json!({"boot_id": "boot-A", "event_seq": 15, "type": "chat_bubble", "payload": {}});
+            json!({"boot_id": "boot-A", "event_seq": 16, "type": "chat_bubble", "payload": {}});
         assert_eq!(
             tracker.evaluate_event(&after_failed),
             ResyncDecision::ResyncRequired {
@@ -518,13 +531,13 @@ mod tests {
                 forward_event: true,
             }
         );
-        tracker.apply_snapshot("boot-A", 15);
-        assert_eq!(tracker.last_event_seq(), Some(15));
+        tracker.apply_snapshot("boot-A", 16);
+        assert_eq!(tracker.last_event_seq(), Some(16));
         assert!(!tracker.needs_resync());
 
         let inv = json!({
             "boot_id": "boot-A",
-            "event_seq": 16,
+            "event_seq": 17,
             "type": "state_updated",
             "payload": {"invalidated": true}
         });
@@ -535,7 +548,7 @@ mod tests {
                 forward_event: false,
             }
         );
-        tracker.apply_snapshot("boot-A", 16);
+        tracker.apply_snapshot("boot-A", 17);
 
         let reboot =
             json!({"boot_id": "boot-B", "event_seq": 1, "type": "chat_bubble", "payload": {}});

@@ -10,6 +10,7 @@ import {
   renderConfigField,
   type PanelTabRenderContext,
 } from "../ui_kit";
+import { renderTurnTraceSection } from "./trace_panel";
 
 function renderDoctorCheckCard(check: DesktopDoctorCheckView): HTMLDivElement {
   const card = createEl("div", "doctor-check-card");
@@ -460,4 +461,7 @@ export function renderRuntimeLogsSection(
   }
 
   ctx.main.append(docCard);
+
+  // Read-only Turn Trace Sub-section
+  renderTurnTraceSection(state, ctx);
 }

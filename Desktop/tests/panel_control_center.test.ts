@@ -25,6 +25,8 @@ import {
   type DesktopMemoryDecisionResponse,
   type DesktopPrefs,
   type SupervisorRpcResponse,
+  type TurnTraceItem,
+  type TurnTraceRecentResponse,
 } from "../src/types";
 import {
   PanelController,
@@ -191,6 +193,7 @@ interface MockHarnessOptions {
   approveHandler?: (candidateId: number) => Promise<DesktopMemoryDecisionResponse>;
   rejectHandler?: (candidateId: number) => Promise<DesktopMemoryDecisionResponse>;
   doctorHandler?: () => Promise<DesktopDoctorSummary>;
+  turnTracesHandler?: (limit: number) => Promise<TurnTraceRecentResponse>;
   supervisorHandler?: (
     method: string,
     params: Record<string, unknown>,
@@ -292,6 +295,16 @@ function createPanelHarness(options: MockHarnessOptions = {}) {
             exit_code: 0,
           } satisfies DesktopDoctorSummary;
         }
+        case "bridge_get_turn_traces": {
+          const limit = Number(args?.limit ?? 50);
+          if (options.turnTracesHandler) {
+            return options.turnTracesHandler(limit);
+          }
+          return {
+            enabled: false,
+            items: [],
+          } satisfies TurnTraceRecentResponse;
+        }
         case "supervisor_rpc": {
           const method = String(args?.method ?? "");
           const params = (args?.params ?? {}) as Record<string, unknown>;
@@ -361,6 +374,14 @@ function createPanelHarness(options: MockHarnessOptions = {}) {
     invokeCalls,
     setMemories(next: DesktopMemoryCandidateView[]) {
       memories = [...next];
+    },
+    emitEvent(event: string, payload: unknown) {
+      const set = listeners.get(event);
+      if (set) {
+        for (const fn of [...set]) {
+          fn(payload);
+        }
+      }
     },
   };
 }
@@ -1277,6 +1298,222 @@ describe("PanelController & mountPanelWindow lifecycle, polling & abort safety",
       expect(configText).toContain("NAPCAT_WS_URL");
       expect(configText).not.toContain("LLM_PROVIDER");
       expect(configText).not.toContain("GEMINI_API_KEY");
+
+      handle.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = originalDoc;
+      (globalThis as unknown as { window: unknown }).window = originalWin;
+    }
+  });
+
+  it("renders read-only Turn Trace section in runtime tab with expand/collapse and live turn_traced WS refresh", async () => {
+    const sampleTrace: TurnTraceItem = {
+      trace_id: "tr_p6b_001",
+      boot_id: "offline-preview-boot",
+      seq: 7,
+      started_at: 1798790400,
+      session_kind: "owner_private",
+      platform: "qq",
+      scope_ref: "a1b2c3d4e5f60708",
+      is_direct: true,
+      is_followup: false,
+      burst_count: 1,
+      has_images: false,
+      trigger_kind: "owner_dm",
+      perceive_ms: 2.1,
+      cognition_ms: 14.5,
+      plan_ms: 3.2,
+      model_ms: 210.0,
+      delivery_ms: 8.4,
+      total_ms: 238.2,
+      sources: {
+        deep_memories: { injected: true, count: 2, chars: 120, ids: [11, 22] },
+        lore: { injected: true, count: 1, chars: 64 },
+      },
+      dedup_removed: 1,
+      skill_name: "",
+      web_search_reason: "no_search_intent",
+      top_affects: [{ label: "偷乐", intensity: 0.65 }],
+      affect_cue_id: "cue_joy_1",
+      activity_mode: "活跃",
+      mood_fast: 12.5,
+      mood_slow: 68.0,
+      energy: 88.0,
+      thinking_level: "low",
+      max_bubbles: 2,
+      length_budget: "private_natural",
+      allow_pass: false,
+      dynamic_tail_chars: 410,
+      within_cap: true,
+      fixed_prefix_sha12: "662f619605f5",
+      provider_slot: "primary",
+      route_name: "gemini",
+      fallback_used: false,
+      tokens_in: 350,
+      tokens_out: 48,
+      tool_calls: [{ tool: "feed_bot", decision: "allowed" }],
+      structured_failure: "",
+      send_outcome: "SENT",
+      bubbles: 1,
+      sticker_sent: false,
+      is_public_channel: false,
+      privacy_check_ok: true,
+      gate2_stripped: 0,
+    };
+
+    interface ClickableNode {
+      tag: string;
+      className: string;
+      textContent: string;
+      value: string;
+      type: string;
+      checked: boolean;
+      disabled: boolean;
+      style: Record<string, string>;
+      dataset: Record<string, string>;
+      children: ClickableNode[];
+      listeners: Map<string, Array<(ev: unknown) => void>>;
+      classList: { toggle: ReturnType<typeof vi.fn> };
+      setAttribute: ReturnType<typeof vi.fn>;
+      append: (...items: unknown[]) => void;
+      replaceChildren: (...items: unknown[]) => void;
+      addEventListener: (name: string, fn: (ev: unknown) => void) => void;
+      removeEventListener: ReturnType<typeof vi.fn>;
+    }
+    const makeNode = (tag = "div"): ClickableNode => {
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      const node: ClickableNode = {
+        tag,
+        className: "",
+        textContent: "",
+        value: "",
+        type: "",
+        checked: false,
+        disabled: false,
+        style: {},
+        dataset: {},
+        children: [],
+        listeners,
+        classList: { toggle: vi.fn() },
+        setAttribute: vi.fn(),
+        append: (...items: unknown[]) => {
+          for (const item of items) {
+            if (item && typeof item === "object") {
+              node.children.push(item as ClickableNode);
+            }
+          }
+        },
+        replaceChildren: (...items: unknown[]) => {
+          node.children = [];
+          for (const item of items) {
+            if (item && typeof item === "object") {
+              node.children.push(item as ClickableNode);
+            }
+          }
+        },
+        addEventListener: (name, fn) => {
+          const arr = listeners.get(name) ?? [];
+          arr.push(fn);
+          listeners.set(name, arr);
+        },
+        removeEventListener: vi.fn(),
+      };
+      return node;
+    };
+
+    const originalDoc = globalThis.document;
+    const originalWin = globalThis.window;
+    let traceCalls = 0;
+    let tracesList: TurnTraceItem[] = [sampleTrace];
+    try {
+      (globalThis as unknown as { document: unknown }).document = {
+        documentElement: { setAttribute: vi.fn(), removeAttribute: vi.fn() },
+        createElement: (tag: string) => makeNode(tag),
+      };
+      (globalThis as unknown as { window: unknown }).window = {
+        location: { search: "?window=panel&tab=config" },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+
+      const harness = createPanelHarness({
+        turnTracesHandler: async () => {
+          traceCalls += 1;
+          return { enabled: true, items: [...tracesList] };
+        },
+      });
+
+      const rootStub = makeNode("root");
+      const handle = await mountPanelWindow(
+        rootStub as unknown as HTMLElement,
+        harness.ipc,
+        { initialTab: "config" },
+      );
+
+      const collectText = (node: ClickableNode): string =>
+        [node.textContent, ...node.children.map(collectText)].join(" ");
+      const findByClass = (
+        node: ClickableNode,
+        cls: string,
+      ): ClickableNode | null => {
+        if (node.className.split(/\s+/).includes(cls)) return node;
+        for (const ch of node.children) {
+          const found = findByClass(ch, cls);
+          if (found) return found;
+        }
+        return null;
+      };
+
+      const initialText = collectText(rootStub);
+      expect(initialText).toContain("单轮决策追踪");
+      expect(initialText).toContain("#7");
+      expect(initialText).toContain("主人私聊");
+      expect(initialText).toContain("SENT");
+      // Detail is collapsed by default
+      expect(initialText).not.toContain("662f619605f5");
+
+      // Click row to expand read-only detail
+      const rowBtn = findByClass(rootStub, "trace-row-btn");
+      expect(rowBtn).not.toBeNull();
+      for (const fn of rowBtn!.listeners.get("click") ?? []) {
+        fn({});
+      }
+      const expandedText = collectText(rootStub);
+      expect(expandedText).toContain("662f619605f5");
+      expect(expandedText).toContain("a1b2c3d4e5f60708");
+      expect(expandedText).toContain("feed_bot:allowed");
+      expect(expandedText).toContain("ID [11, 22]");
+
+      // Click again to collapse
+      const rowBtn2 = findByClass(rootStub, "trace-row-btn");
+      for (const fn of rowBtn2!.listeners.get("click") ?? []) {
+        fn({});
+      }
+      expect(collectText(rootStub)).not.toContain("662f619605f5");
+
+      // Incoming turn_traced WS event triggers refresh while on runtime tab
+      const callsBeforeWs = traceCalls;
+      tracesList = [
+        { ...sampleTrace, trace_id: "tr_p6b_002", seq: 8, send_outcome: "PASS" },
+        sampleTrace,
+      ];
+      harness.emitEvent("desktop://bridge-event", {
+        protocol_version: 1,
+        boot_id: "offline-preview-boot",
+        event_seq: 1,
+        type: "turn_traced",
+        ts: 1798790450,
+        payload: {
+          trace_id: "tr_p6b_002",
+          session_kind: "group",
+          send_outcome: "PASS",
+          total_ms: 19.5,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(traceCalls).toBeGreaterThan(callsBeforeWs);
+      expect(collectText(rootStub)).toContain("#8");
+      expect(collectText(rootStub)).toContain("PASS");
 
       handle.dispose();
     } finally {

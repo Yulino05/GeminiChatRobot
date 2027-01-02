@@ -44,6 +44,10 @@ from core.identifiers import (
     ExternalMessageIdInput,
     UserId,
 )
+from core.pipeline.turn_trace import (
+    TURN_TRACE_WS_SUMMARY_KEYS,
+    TurnTraceRecorder,
+)
 from core.protocol import (
     AdapterCapabilities,
     DesktopBridgePorts,
@@ -104,6 +108,7 @@ class DesktopAdapter(PlatformAdapter):
         owner_nickname: str = "主人",
         boot_id: str | None = None,
         token: str | None = None,
+        turn_trace_recorder: TurnTraceRecorder | None = None,
     ) -> None:
         self._host: DesktopBridgePorts = host
         self._config: DesktopBridgeConfig = config
@@ -125,6 +130,15 @@ class DesktopAdapter(PlatformAdapter):
         self._last_affect_signature: tuple[tuple[str, str, str], ...] | None = None
         self._stop_event: asyncio.Event = asyncio.Event()
         self._closed: bool = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        resolved_recorder = turn_trace_recorder
+        if resolved_recorder is None:
+            candidate = getattr(host, "turn_trace_recorder", None)
+            if isinstance(candidate, TurnTraceRecorder):
+                resolved_recorder = candidate
+        self._turn_trace_recorder: TurnTraceRecorder | None = resolved_recorder
+        self._trace_summary_callback = self._on_turn_trace_summary
+        self._trace_listener_registered: bool = False
 
         handlers = DesktopBridgeHandlers(
             get_state_snapshot=self._build_state_snapshot,
@@ -135,6 +149,7 @@ class DesktopAdapter(PlatformAdapter):
             handle_approve_memory=self._handle_approve_memory,
             handle_reject_memory=self._handle_reject_memory,
             handle_doctor_summary=self._handle_doctor_summary,
+            handle_get_turn_traces=self._handle_get_turn_traces,
         )
         self._server = DesktopBridgeServer(
             host=config.host,
@@ -145,6 +160,9 @@ class DesktopAdapter(PlatformAdapter):
             boot_id=boot_id,
             token=token,
         )
+        if self._turn_trace_recorder is not None:
+            self._turn_trace_recorder.add_summary_listener(self._trace_summary_callback)
+            self._trace_listener_registered = True
         # 硬红线：新适配器必须在 __init__ 末尾立即向核心宿主注册自身
         self._host.register_adapter(self)
 
@@ -180,6 +198,7 @@ class DesktopAdapter(PlatformAdapter):
         """启动本机回环桥接服务端（幂等）。"""
         if self._closed:
             return
+        self._loop = asyncio.get_running_loop()
         await self._server.start()
 
     async def run_forever(self) -> None:
@@ -195,8 +214,33 @@ class DesktopAdapter(PlatformAdapter):
         if self._closed:
             return
         self._closed = True
+        if self._trace_listener_registered and self._turn_trace_recorder is not None:
+            self._turn_trace_recorder.remove_summary_listener(self._trace_summary_callback)
+            self._trace_listener_registered = False
         self._stop_event.set()
         await self._server.close()
+
+    def _on_turn_trace_summary(self, summary: Mapping[str, Any]) -> None:
+        """接收 4 字段白名单摘要回调并推送 `turn_traced` WS 事件（失败静默）。"""
+        if self._closed or not self._server.is_running:
+            return
+        try:
+            filtered = {k: summary[k] for k in TURN_TRACE_WS_SUMMARY_KEYS if k in summary}
+            if not filtered:
+                return
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is not None and (self._loop is None or running_loop is self._loop):
+                self._safe_broadcast_event("turn_traced", filtered)
+            elif self._loop is not None and not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(self._safe_broadcast_event, "turn_traced", filtered)
+        except Exception as exc:
+            logger.debug(
+                "桌面 WS 推送 turn_traced 摘要失败（已静默忽略）: %s",
+                sanitize_desktop_text(str(exc), max_chars=160),
+            )
 
     # === ChannelAdapter 标准出站接口 ===
     def _safe_broadcast_event(
@@ -581,3 +625,16 @@ class DesktopAdapter(PlatformAdapter):
         self._doctor_cache = summary
         self._doctor_cache_mono = now_mono
         return summary
+
+    async def _handle_get_turn_traces(self, limit: int) -> Mapping[str, Any]:
+        recorder = self._turn_trace_recorder
+        if recorder is not None:
+            if not recorder.enabled:
+                return {"enabled": False, "items": []}
+            items = list(self._host.get_desktop_turn_traces(limit=limit))
+            return {"enabled": True, "items": items}
+        items = list(self._host.get_desktop_turn_traces(limit=limit))
+        enabled = bool(getattr(self._host, "turn_trace_enabled", bool(items)))
+        if not enabled:
+            return {"enabled": False, "items": []}
+        return {"enabled": True, "items": items}

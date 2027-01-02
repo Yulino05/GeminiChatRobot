@@ -1381,6 +1381,134 @@
   gap: 5px;
 }
 
+/* ==================== Turn Trace (Read-Only) ==================== */
+
+.trace-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trace-item {
+  border-radius: 12px;
+  background: var(--panel-card-subtle);
+  border: 1px solid var(--starlight-border);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.trace-item.is-expanded {
+  border-color: var(--starlight-accent);
+}
+
+.trace-row-btn {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  text-align: left;
+}
+
+.trace-row-btn:hover {
+  background: var(--starlight-surface-hover);
+}
+
+.trace-row-left,
+.trace-row-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.trace-seq {
+  font-size: 12px;
+  font-weight: 700;
+  font-family: Consolas, "Cascadia Mono", monospace;
+}
+
+.trace-time,
+.trace-metric {
+  font-size: 11.5px;
+  color: var(--starlight-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.trace-chevron {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--starlight-accent);
+}
+
+.trace-detail {
+  border-top: 1px solid var(--starlight-border);
+  padding: 12px;
+  background: var(--panel-card-bg);
+}
+
+.trace-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.trace-detail-block {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--panel-card-subtle);
+  border: 1px solid var(--starlight-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trace-detail-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.trace-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.trace-source-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.trace-source-name {
+  font-weight: 600;
+  min-width: 72px;
+}
+
+.trace-source-stat {
+  color: var(--starlight-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 /* ==================== Tab 5: Settings ==================== */
 
 .settings-row {
@@ -1433,7 +1561,8 @@
   .panel-grid-2,
   .panel-grid-3,
   .config-form-grid,
-  .doctor-check-list {
+  .doctor-check-list,
+  .trace-detail-grid {
     grid-template-columns: 1fr;
   }
 }

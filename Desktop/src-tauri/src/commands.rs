@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
 
 // ============================================================================
-// Frozen Tauri v2 IPC Commands (22 commands, snake_case arguments)
+// Frozen Tauri v2 IPC Commands (23 commands, snake_case arguments)
 // ============================================================================
 
 #[tauri::command(rename_all = "snake_case")]
@@ -83,6 +83,14 @@ pub async fn bridge_reject_memory(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn bridge_get_doctor_summary(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     state.proxy.get_doctor_summary().await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bridge_get_turn_traces(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<u32>,
+) -> Result<Value, String> {
+    state.proxy.get_turn_traces(limit.unwrap_or(50)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

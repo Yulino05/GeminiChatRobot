@@ -153,6 +153,7 @@ export type DesktopEventType =
   | "affect_changed"
   | "pending_memory_changed"
   | "background_activity"
+  | "turn_traced"
   | "shutdown";
 
 export interface DesktopEventEnvelope<
@@ -262,6 +263,103 @@ export interface DesktopDoctorSummary {
   checks: DesktopDoctorCheckView[];
   checked_at: number;
   exit_code: 0 | 1;
+}
+
+export type TurnTraceSessionKind =
+  | "owner_private"
+  | "private"
+  | "group"
+  | "public_feed"
+  | "public_thread"
+  | "desktop"
+  | string;
+
+export type TurnTraceSendOutcome =
+  | "SENT"
+  | "FAILED"
+  | "UNCONFIRMED"
+  | "PASS"
+  | "SKIPPED"
+  | string;
+
+export interface TurnTraceSourceEntry {
+  injected: boolean;
+  count: number;
+  chars: number;
+  ids?: number[];
+}
+
+export interface TurnTraceAffectEntry {
+  label: string;
+  intensity: number;
+}
+
+export interface TurnTraceToolCallEntry {
+  tool: string;
+  decision: string;
+}
+
+export interface TurnTraceItem {
+  trace_id: string;
+  boot_id: string;
+  seq: number;
+  started_at: number;
+  session_kind: TurnTraceSessionKind;
+  platform: string;
+  scope_ref: string;
+  is_direct: boolean;
+  is_followup: boolean;
+  burst_count: number;
+  has_images: boolean;
+  trigger_kind: string;
+  perceive_ms: number;
+  cognition_ms: number;
+  plan_ms: number;
+  model_ms: number;
+  delivery_ms: number;
+  total_ms: number;
+  sources: Record<string, TurnTraceSourceEntry>;
+  dedup_removed: number;
+  skill_name: string;
+  web_search_reason: string;
+  top_affects: TurnTraceAffectEntry[];
+  affect_cue_id: string;
+  activity_mode: string;
+  mood_fast: number;
+  mood_slow: number;
+  energy: number;
+  thinking_level: string;
+  max_bubbles: number;
+  length_budget: string;
+  allow_pass: boolean;
+  dynamic_tail_chars: number;
+  within_cap: boolean;
+  fixed_prefix_sha12: string;
+  provider_slot: string;
+  route_name: string;
+  fallback_used: boolean;
+  tokens_in: number;
+  tokens_out: number;
+  tool_calls: TurnTraceToolCallEntry[];
+  structured_failure: string;
+  send_outcome: TurnTraceSendOutcome;
+  bubbles: number;
+  sticker_sent: boolean;
+  is_public_channel: boolean;
+  privacy_check_ok: boolean;
+  gate2_stripped: number;
+}
+
+export interface TurnTraceRecentResponse {
+  enabled: boolean;
+  items: TurnTraceItem[];
+}
+
+export interface TurnTraceWsSummary {
+  trace_id: string;
+  session_kind: TurnTraceSessionKind;
+  send_outcome: TurnTraceSendOutcome;
+  total_ms: number;
 }
 
 export interface BridgeConnectionState {

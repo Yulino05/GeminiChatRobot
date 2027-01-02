@@ -115,6 +115,36 @@ describe("DesktopSyncStore event ordering and resync", () => {
     expect(store.getState().snapshot?.background_glint).toBe("approval");
     expect(bridgeGetState).toHaveBeenCalledTimes(1);
 
+    // Contiguous seq 13 turn_traced notifies onTurnTraced listeners without resync
+    const traced: Array<{ trace_id: string; send_outcome: string; total_ms: number }> = [];
+    const unsubTraced = store.onTurnTraced((s) => traced.push(s));
+    expect(
+      store.handleBridgeEvent({
+        protocol_version: 1,
+        boot_id: "boot-1",
+        event_seq: 13,
+        type: "turn_traced",
+        ts: 103,
+        payload: {
+          trace_id: "tr_abc123",
+          session_kind: "owner_private",
+          send_outcome: "SENT",
+          total_ms: 85.4,
+        },
+      }),
+    ).toBe("applied");
+    expect(store.getState().lastEventSeq).toBe(13);
+    expect(traced).toEqual([
+      {
+        trace_id: "tr_abc123",
+        session_kind: "owner_private",
+        send_outcome: "SENT",
+        total_ms: 85.4,
+      },
+    ]);
+    expect(bridgeGetState).toHaveBeenCalledTimes(1);
+    unsubTraced();
+
     store.stop();
   });
 

@@ -24,6 +24,7 @@ import {
   type PopoverOpenPayload,
   type PowerGuardState,
   type SupervisorRpcResponse,
+  type TurnTraceRecentResponse,
 } from "../types";
 
 export const TAURI_COMMANDS = {
@@ -36,6 +37,7 @@ export const TAURI_COMMANDS = {
   BRIDGE_APPROVE_MEMORY: "bridge_approve_memory",
   BRIDGE_REJECT_MEMORY: "bridge_reject_memory",
   BRIDGE_GET_DOCTOR_SUMMARY: "bridge_get_doctor_summary",
+  BRIDGE_GET_TURN_TRACES: "bridge_get_turn_traces",
   SUPERVISOR_RPC: "supervisor_rpc",
   WINDOW_SET_CLICK_THROUGH: "window_set_click_through",
   WINDOW_START_DRAG: "window_start_drag",
@@ -305,6 +307,13 @@ export class OfflineMockTransport implements IpcTransport {
         };
         return res as unknown as T;
       }
+      case TAURI_COMMANDS.BRIDGE_GET_TURN_TRACES: {
+        const res: TurnTraceRecentResponse = {
+          enabled: false,
+          items: [],
+        };
+        return res as unknown as T;
+      }
       case TAURI_COMMANDS.SUPERVISOR_RPC: {
         const res: SupervisorRpcResponse = {
           ok: false,
@@ -475,6 +484,14 @@ export class DesktopIpcClient {
   bridgeGetDoctorSummary(): Promise<DesktopDoctorSummary> {
     return this.transport.invoke<DesktopDoctorSummary>(
       TAURI_COMMANDS.BRIDGE_GET_DOCTOR_SUMMARY,
+    );
+  }
+
+  bridgeGetTurnTraces(limit = 50): Promise<TurnTraceRecentResponse> {
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+    return this.transport.invoke<TurnTraceRecentResponse>(
+      TAURI_COMMANDS.BRIDGE_GET_TURN_TRACES,
+      { limit: safeLimit },
     );
   }
 

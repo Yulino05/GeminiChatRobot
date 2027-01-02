@@ -68,6 +68,7 @@ from core.memory.living_memory_store import (
     CandidateSourceKind,
     make_candidate_meta,
 )
+from core.pipeline.turn_trace import TURN_TRACE_WS_SUMMARY_KEYS
 from core.protocol import DesktopBridgePorts, SendStatus
 from tests.support import (
     FIXTURE_INSTANCE_ID,
@@ -975,21 +976,21 @@ class TestDesktopBridgeIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIn(snap_zero["micro_state"]["energy_band"], {"low", "sleeping"})
 
             # 进一步直接验证 active 模式 + energy=0.0 不会因 falsy `or 80.0` 退化成 high/idle
-            orig_micro = brain.get_desktop_micro_state_inputs
-            brain.get_desktop_micro_state_inputs = lambda: {  # type: ignore[method-assign]
-                "activity_mode": "活跃",
-                "energy": 0.0,
-                "satiety": 0.0,
-                "pending_approval_count": 0,
-            }
-            try:
+            with patch.object(
+                brain,
+                "get_desktop_micro_state_inputs",
+                return_value={
+                    "activity_mode": "活跃",
+                    "energy": 0.0,
+                    "satiety": 0.0,
+                    "pending_approval_count": 0,
+                },
+            ):
                 r_zero_active = await client.get("/api/v1/state", headers=headers)
                 self.assertEqual(r_zero_active.status_code, 200)
                 micro_zero = r_zero_active.json()["micro_state"]
                 self.assertEqual(micro_zero["energy_band"], "low")
                 self.assertEqual(micro_zero["pose_hint"], "act_yawn")
-            finally:
-                brain.get_desktop_micro_state_inputs = orig_micro  # type: ignore[method-assign]
 
             # 4. 休眠态下 POST /api/v1/events/touch 必须返回 sleeping，不改情绪且不消耗冷却
             st_sleep = brain.state_engine.get_state()
@@ -1179,6 +1180,140 @@ class TestDesktopBridgeIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state_ev["event_seq"], affect_ev["event_seq"] + 1)
             self.assertEqual(state_ev["payload"]["event_seq"], state_ev["event_seq"])
             self.assertEqual(state_ev["payload"]["boot_id"], state_ev["boot_id"])
+
+    async def test_turn_trace_recent_endpoint_auth_disabled_enabled_and_ws_summary(self) -> None:
+        """P6B: GET /api/v1/trace/recent 鉴权、关闭态、开启态、WS 4字段摘要与 64KiB 上限守卫。"""
+        brain, adapter, _ = _make_brain_and_adapter(
+            self.root,
+            reply_text="SENTINEL_REPLY_SECRET_TEXT_4433",
+        )
+        self._track(brain, adapter)
+        await adapter.start()
+
+        base = f"http://127.0.0.1:{adapter.bound_port}"
+        headers = {"Authorization": f"Bearer {adapter.auth_token}"}
+        ws_url = f"ws://127.0.0.1:{adapter.bound_port}/api/v1/events"
+
+        async with httpx.AsyncClient(base_url=base, timeout=10.0, trust_env=False) as client:
+            # 1. 鉴权红线：无 Bearer / 错误 Bearer / URL query ?token=... 均强拒 401
+            self.assertEqual((await client.get("/api/v1/trace/recent")).status_code, 401)
+            self.assertEqual(
+                (
+                    await client.get(
+                        "/api/v1/trace/recent",
+                        headers={"Authorization": "Bearer wrong-token"},
+                    )
+                ).status_code,
+                401,
+            )
+            r_query_tok = await client.get(
+                f"/api/v1/trace/recent?token={adapter.auth_token}&limit=10",
+                headers=headers,
+            )
+            self.assertEqual(r_query_tok.status_code, 401)
+            self.assertEqual(r_query_tok.json()["error"], "query_token_forbidden")
+
+            # 非法 method 与非法 limit 均被拒绝
+            self.assertEqual(
+                (await client.post("/api/v1/trace/recent", headers=headers)).status_code, 405
+            )
+            for bad_lim in ("0", "-1", "abc", "201", "9" * 5000):
+                r_bad = await client.get(f"/api/v1/trace/recent?limit={bad_lim}", headers=headers)
+                self.assertEqual(r_bad.status_code, 400)
+                self.assertEqual(r_bad.json()["error"], "invalid_limit")
+
+            # 2. 默认关闭态返回 {"enabled": false, "items": []}
+            r_off = await client.get("/api/v1/trace/recent?limit=10", headers=headers)
+            self.assertEqual(r_off.status_code, 200)
+            self.assertEqual(r_off.json(), {"enabled": False, "items": []})
+
+            # 3. 热开启追踪：发一轮桌面私聊，校验 WS turn_traced 4 字段白名单 + HTTP 零正文返回
+            brain.turn_trace_recorder.update_config(enabled=True, max_items=20)
+            r_empty = await client.get("/api/v1/trace/recent?limit=10", headers=headers)
+            self.assertEqual(r_empty.status_code, 200)
+            self.assertEqual(r_empty.json(), {"enabled": True, "items": []})
+
+            async with ws_connect(ws_url, additional_headers=headers, proxy=None) as ws:
+                r_chat = await client.post(
+                    "/api/v1/chat/send",
+                    json={"text": "SENTINEL_USER_PROMPT_8899"},
+                    headers=headers,
+                )
+                self.assertEqual(r_chat.status_code, 200)
+                self.assertTrue(r_chat.json()["ok"])
+
+                ws_events: list[dict[str, Any]] = []
+                while True:
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=0.6)
+                    except TimeoutError:
+                        break
+                    ws_events.append(json.loads(raw))
+
+                traced_events = [ev for ev in ws_events if ev.get("type") == "turn_traced"]
+                self.assertEqual(len(traced_events), 1)
+                summary_payload = traced_events[0]["payload"]
+                self.assertEqual(set(summary_payload.keys()), TURN_TRACE_WS_SUMMARY_KEYS)
+                self.assertEqual(summary_payload["session_kind"], "desktop")
+                self.assertEqual(summary_payload["send_outcome"], "SENT")
+                self.assertIsInstance(summary_payload["total_ms"], (int, float))
+
+                # 4. ws_hub 强制过滤 turn_traced 任何白名单外字段，且单帧超 64 KiB 自动降级
+                adapter.bridge_server.broadcast_event(
+                    "turn_traced",
+                    {
+                        "trace_id": "t_extra_1",
+                        "session_kind": "group",
+                        "send_outcome": "PASS",
+                        "total_ms": 12.5,
+                        "leaked_secret": "SHOULD_BE_STRIPPED",
+                        "user_text": "SHOULD_BE_STRIPPED",
+                    },
+                )
+                raw_filtered = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                ev_filtered = json.loads(raw_filtered)
+                self.assertEqual(ev_filtered["type"], "turn_traced")
+                self.assertEqual(set(ev_filtered["payload"].keys()), TURN_TRACE_WS_SUMMARY_KEYS)
+                self.assertNotIn("SHOULD_BE_STRIPPED", raw_filtered)
+
+                # 超 64 KiB 的帧经 ws_hub 自动降级为轻量失效事件
+                adapter.bridge_server.broadcast_event(
+                    "state_updated",
+                    {"blobs": ["x" * 1800 for _ in range(45)]},
+                )
+                raw_oversize = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                raw_oversize_bytes = (
+                    raw_oversize.encode("utf-8") if isinstance(raw_oversize, str) else raw_oversize
+                )
+                self.assertLessEqual(len(raw_oversize_bytes), DESKTOP_MAX_WS_PAYLOAD_BYTES)
+                ev_oversize = json.loads(raw_oversize)
+                self.assertEqual(ev_oversize["type"], "state_updated")
+                self.assertTrue(ev_oversize["payload"]["invalidated"])
+                self.assertEqual(ev_oversize["payload"]["reason"], "payload_too_large")
+
+            # 5. GET /api/v1/trace/recent 返回完整结构化追踪且零正文/零密钥/零路径泄漏
+            r_on = await client.get("/api/v1/trace/recent?limit=5", headers=headers)
+            self.assertEqual(r_on.status_code, 200)
+            body = r_on.json()
+            self.assertTrue(body["enabled"])
+            self.assertEqual(len(body["items"]), 1)
+            item = body["items"][0]
+            self.assertEqual(item["trace_id"], summary_payload["trace_id"])
+            self.assertEqual(item["session_kind"], "desktop")
+            self.assertEqual(item["send_outcome"], "SENT")
+            serialized = json.dumps(body, ensure_ascii=False)
+            for forbidden in (
+                "SENTINEL_USER_PROMPT_8899",
+                "SENTINEL_REPLY_SECRET_TEXT_4433",
+                _FAKE_GEMINI_SECRET,
+                adapter.auth_token,
+                str(self.root),
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+        # 关闭适配器后自动解绑摘要监听器
+        await adapter.close()
+        self.assertEqual(brain.turn_trace_recorder._listeners, [])
 
 
 if __name__ == "__main__":

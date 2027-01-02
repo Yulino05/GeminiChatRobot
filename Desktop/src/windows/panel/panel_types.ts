@@ -20,6 +20,7 @@ import {
   type DesktopPrefs,
   type PanelTab,
   type PowerGuardState,
+  type TurnTraceItem,
 } from "../../types";
 
 export type PanelBannerTone = "info" | "success" | "warn" | "error";
@@ -66,6 +67,12 @@ export interface PanelState {
   doctorSummary: DesktopDoctorSummary | null;
   doctorLoading: boolean;
   doctorError: string | null;
+
+  turnTracesEnabled: boolean;
+  turnTraces: TurnTraceItem[];
+  turnTracesLoading: boolean;
+  turnTracesError: string | null;
+  selectedTraceId: string | null;
 
   settingsSaving: boolean;
   settingsBanner: PanelBanner | null;
@@ -273,6 +280,12 @@ export function createInitialPanelState(
     doctorLoading: false,
     doctorError: null,
 
+    turnTracesEnabled: false,
+    turnTraces: [],
+    turnTracesLoading: false,
+    turnTracesError: null,
+    selectedTraceId: null,
+
     settingsSaving: false,
     settingsBanner: null,
   };
@@ -348,6 +361,11 @@ export function computeTabRenderKey(state: PanelState): string {
         state.doctorSummary,
         state.doctorLoading,
         state.doctorError,
+        state.turnTracesEnabled,
+        state.turnTraces,
+        state.turnTracesLoading,
+        state.turnTracesError,
+        state.selectedTraceId,
       ]);
     case "logs":
       return JSON.stringify([
@@ -360,6 +378,11 @@ export function computeTabRenderKey(state: PanelState): string {
         state.doctorSummary,
         state.doctorLoading,
         state.doctorError,
+        state.turnTracesEnabled,
+        state.turnTraces,
+        state.turnTracesLoading,
+        state.turnTracesError,
+        state.selectedTraceId,
       ]);
     case "settings":
       return JSON.stringify([
