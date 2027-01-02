@@ -28,6 +28,7 @@ import json
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -192,6 +193,8 @@ def _make_brain_and_adapter(
         touch_cooldown_seconds=touch_cooldown_seconds,
     )
     brain = BotBrain(cfg)
+    # 消除测试对宿主机本地挂钟休眠时段 [1, 8) 的时间依赖，确保跨时区 24 小时稳定可复现
+    brain.state_engine.knobs = replace(brain.state_engine.knobs, sleep_hours=(0, 0))
     stub = _RecordingStubProvider(reply_text=reply_text)
     brain.llm.router = ProviderRouter(primary=stub)
     adapter = build_desktop_adapter(
