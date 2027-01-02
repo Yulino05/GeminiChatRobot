@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.identifiers import ExternalMessageId, SessionId, UserId
 from core.media import PreparedImage
-from core.memory.living_memory_store import DeepMemory, ProspectiveNote, RelationState
+from core.memory.living_memory import DeepMemory, ProspectiveNote, RelationState
 from core.memory.models import StoredMessage, TimelineEvent, UserProfile, UserRelation
 from core.memory.privacy_membrane import ScopedMemoryContext
 from core.persona.state_math import DEFAULT_SATIETY

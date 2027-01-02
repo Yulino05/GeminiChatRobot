@@ -10,7 +10,7 @@ from core.memory.identity_store import (
     IdentityLinkRepository,
 )
 from core.memory.interest_store import InterestRepository
-from core.memory.living_memory_store import (
+from core.memory.living_memory import (
     DeepMemory,
     LivingMemoryRepository,
     MemoryCandidate,

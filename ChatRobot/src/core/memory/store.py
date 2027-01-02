@@ -10,7 +10,7 @@ from core.memory.asset_store import AssetRepository
 from core.memory.database import SQLiteDatabase
 from core.memory.identity_store import IdentityLinkRepository
 from core.memory.interest_store import InterestRepository
-from core.memory.living_memory_store import LivingMemoryRepository
+from core.memory.living_memory import LivingMemoryRepository
 from core.memory.message_store import MessageRepository
 from core.memory.models import (
     OwnerMemory,

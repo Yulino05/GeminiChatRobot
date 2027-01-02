@@ -1,7 +1,7 @@
 """活体记忆候选审批唯一写入服务（Desktop 控制中心与 `/记忆` 指令共用）。
 
 职责与边界：
-- 仅依赖 `core.memory.store.MemoryStore` 与 `core.memory.living_memory_store`，
+- 仅依赖 `core.memory.store.MemoryStore` 与 `core.memory.living_memory`，
   严禁持有 `BotBrain` 或导入 `adapters/`、`integrations/`、`tools/`；
 - 作为 `needs_approval` 候选晋升 `deep_memories` 与拒绝写入 `memory_tombstones` 的
   唯一业务协调路径，确保桌面端与私聊指令状态码、过期语义、锁内原子性与墓碑防复活完全一致。
@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from core.memory.living_memory_store import (
+from core.memory.living_memory import (
     MAX_NEEDS_APPROVAL_CANDIDATES,
     CandidateConflictStatus,
     CandidateMeta,

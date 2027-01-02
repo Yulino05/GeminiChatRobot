@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.content_assets import extract_sticker_tag
 from core.identifiers import SessionKind, get_session_kind, make_dm_session_id_for_user
-from core.memory.living_memory_store import (
+from core.memory.living_memory import (
     MAX_NEEDS_APPROVAL_CANDIDATES,
     CandidateConflictStatus,
     CandidateSourceKind,

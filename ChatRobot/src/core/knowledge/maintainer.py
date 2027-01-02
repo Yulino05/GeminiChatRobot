@@ -25,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from core.memory.living_memory_store import compute_content_hash
+from core.memory.living_memory import compute_content_hash
 
 logger = logging.getLogger(__name__)
 

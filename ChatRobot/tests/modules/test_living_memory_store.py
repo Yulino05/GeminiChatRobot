@@ -1292,6 +1292,39 @@ class TestLivingMemoryStore(unittest.TestCase):
         finally:
             restored.close()
 
+    def test_p7_sub_repositories_share_tx_context_and_compat_shell_identity(self) -> None:
+        from core.memory import LATEST_SCHEMA_VERSION, get_schema_version
+        from core.memory import living_memory as lm_pkg
+        from core.memory import living_memory_store as lm_shell
+
+        self.assertIs(lm_shell.LivingMemoryRepository, lm_pkg.LivingMemoryRepository)
+        self.assertIs(lm_shell.CandidateRepo, lm_pkg.CandidateRepo)
+        self.assertIs(lm_shell.DeepMemoryRepo, lm_pkg.DeepMemoryRepo)
+        self.assertIs(lm_shell.ProspectiveNoteRepo, lm_pkg.ProspectiveNoteRepo)
+        self.assertIs(lm_shell.RelationRepo, lm_pkg.RelationRepo)
+        self.assertIs(lm_shell.TombstoneRepo, lm_pkg.TombstoneRepo)
+
+        self.assertIsInstance(self.living.candidates, lm_pkg.CandidateRepo)
+        self.assertIsInstance(self.living.deep_memories, lm_pkg.DeepMemoryRepo)
+        self.assertIsInstance(self.living.prospective_notes, lm_pkg.ProspectiveNoteRepo)
+        self.assertIsInstance(self.living.relations, lm_pkg.RelationRepo)
+        self.assertIsInstance(self.living.tombstones, lm_pkg.TombstoneRepo)
+
+        # Five sub-repositories share the exact same LivingMemoryTxContext and SQLiteDatabase
+        tx = self.living._tx
+        for sub in (
+            self.living.candidates,
+            self.living.deep_memories,
+            self.living.prospective_notes,
+            self.living.relations,
+            self.living.tombstones,
+        ):
+            self.assertIs(sub._tx, tx)
+            self.assertIs(sub._tx.db, self.store.db)
+
+        self.assertEqual(LATEST_SCHEMA_VERSION, 10)
+        self.assertEqual(get_schema_version(self.store.db.conn), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

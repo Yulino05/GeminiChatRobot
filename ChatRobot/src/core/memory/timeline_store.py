@@ -7,7 +7,7 @@ import time
 from collections.abc import Sequence
 
 from core.memory.database import BaseRepository
-from core.memory.living_memory_store import compute_content_hash
+from core.memory.living_memory import compute_content_hash
 from core.memory.models import (
     MAX_TIMELINE_SUMMARY_CHARS,
     MAX_TIMELINE_TAG_CHARS,

@@ -20,7 +20,7 @@ from core.identifiers import (
     normalize_external_message_id,
 )
 from core.listening_window import BufferedTextItem
-from core.memory.living_memory_store import compute_content_hash
+from core.memory.living_memory import compute_content_hash
 from core.memory.timeline_store import TimelineRepository
 from core.pacing import should_trigger_reply
 from core.persona import PhysicalSignal

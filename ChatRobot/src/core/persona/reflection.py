@@ -27,7 +27,7 @@ from core.identifiers import (
     normalize_session_id,
 )
 from core.memory.interest_store import InterestRepository
-from core.memory.living_memory_store import (
+from core.memory.living_memory import (
     CANDIDATE_SOURCE_CONFIDENCE_CAPS,
     CandidateConflictStatus,
     CandidateMeta,

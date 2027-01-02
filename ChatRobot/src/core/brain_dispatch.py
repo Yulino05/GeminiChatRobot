@@ -19,7 +19,7 @@ from core.identifiers import (
     is_owner_dm,
     normalize_external_message_id,
 )
-from core.memory.living_memory_store import (
+from core.memory.living_memory import (
     CandidateConflictStatus,
     CandidateMeta,
     is_writable_private_session,

@@ -19,14 +19,14 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from core.memory.living_memory_store import (
+from core.memory.living_memory import (
     CandidateSourceKind,
     compute_content_hash,
     is_writable_private_session,
 )
 
 if TYPE_CHECKING:
-    from core.memory.living_memory_store import (
+    from core.memory.living_memory import (
         DeepMemory,
         LivingMemoryRepository,
         MemoryCandidate,

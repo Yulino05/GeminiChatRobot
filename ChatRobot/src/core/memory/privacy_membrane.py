@@ -27,7 +27,7 @@ from core.identifiers import (
     normalize_session_id,
     normalize_user_id,
 )
-from core.memory.living_memory_store import (
+from core.memory.living_memory import (
     DeepMemory,
     ProspectiveNote,
     RelationState,

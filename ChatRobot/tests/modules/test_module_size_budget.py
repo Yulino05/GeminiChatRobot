@@ -33,7 +33,6 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/core/knowledge/store.py": 921,
     "ChatRobot/src/core/learning_scheduler.py": 1111,
     "ChatRobot/src/core/llm.py": 1722,
-    "ChatRobot/src/core/memory/living_memory_store.py": 2001,
     "ChatRobot/src/core/memory/memory_production.py": 1275,
     "ChatRobot/src/core/perception/ocr.py": 803,
     "ChatRobot/src/core/persona/affect_flavors.py": 2048,
@@ -161,6 +160,19 @@ def _legacy_reply_pipeline_import_violations(source_root: Path) -> list[str]:
         rel = path.relative_to(source_root).as_posix()
         for target in _import_targets(path, source_root):
             if _matches_module(target, "core.reply_pipeline"):
+                violations.append(f"{rel}: legacy import {target}")
+    return violations
+
+
+def _legacy_living_memory_store_import_violations(source_root: Path) -> list[str]:
+    violations: list[str] = []
+    shell_path = (source_root / "core" / "memory" / "living_memory_store.py").resolve()
+    for path in sorted(source_root.rglob("*.py")):
+        if path.resolve() == shell_path:
+            continue
+        rel = path.relative_to(source_root).as_posix()
+        for target in _import_targets(path, source_root):
+            if _matches_module(target, "core.memory.living_memory_store"):
                 violations.append(f"{rel}: legacy import {target}")
     return violations
 
@@ -319,8 +331,11 @@ class ModuleSizeBudgetTests(unittest.TestCase):
         wiring_file = SRC_ROOT / "core" / "wiring.py"
         violations = _forbidden_brain_coupling_violations([*pipeline_files, wiring_file], SRC_ROOT)
         violations.extend(_legacy_reply_pipeline_import_violations(SRC_ROOT))
+        violations.extend(_legacy_living_memory_store_import_violations(SRC_ROOT))
         self.assertEqual(
-            violations, [], "Pipeline/wiring boundary violated:\n" + "\n".join(violations)
+            violations,
+            [],
+            "Pipeline/wiring/compat-shell boundary violated:\n" + "\n".join(violations),
         )
 
     def test_turn_trace_recorder_is_write_only_outside_desktop_service(self) -> None:
@@ -390,6 +405,20 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             brain_violations = _forbidden_brain_coupling_violations(created, src)
             legacy_violations = _legacy_reply_pipeline_import_violations(src)
 
+            (src / "core" / "memory").mkdir(parents=True)
+            (src / "core" / "memory" / "__init__.py").write_text("", encoding="utf-8")
+            (src / "core" / "memory" / "living_memory_store.py").write_text(
+                "from core.memory.living_memory import LivingMemoryRepository\n", encoding="utf-8"
+            )
+            (src / "core" / "memory" / "bad_lm_rel.py").write_text(
+                "from . import living_memory_store\n", encoding="utf-8"
+            )
+            (src / "core" / "bad_lm_from.py").write_text(
+                "from core.memory.living_memory_store import LivingMemoryRepository\n",
+                encoding="utf-8",
+            )
+            lm_legacy_violations = _legacy_living_memory_store_import_violations(src)
+
         self.assertEqual(
             {v.split(":", 1)[0] for v in brain_violations},
             {
@@ -405,6 +434,13 @@ class ModuleSizeBudgetTests(unittest.TestCase):
                 "core/pipeline/bad_legacy_from.py",
                 "core/pipeline/bad_legacy_mod.py",
                 "core/pipeline/bad_legacy_rel.py",
+            },
+        )
+        self.assertEqual(
+            {v.split(":", 1)[0] for v in lm_legacy_violations},
+            {
+                "core/memory/bad_lm_rel.py",
+                "core/bad_lm_from.py",
             },
         )
 

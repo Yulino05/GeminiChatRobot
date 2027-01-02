@@ -29,7 +29,7 @@ from core.lifecycle_wake import (
 )
 from core.llm_context import apply_thinking_token_floor
 from core.memory import StoredMessage
-from core.memory.living_memory_store import is_writable_private_session
+from core.memory.living_memory import is_writable_private_session
 from core.persona import ProactiveDecision, is_in_sleep_hours
 from core.persona.affect_flavors import (
     HABITUATION_WINDOW_SECONDS_DEFAULT,

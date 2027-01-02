@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from core.identifiers import SessionId, UserId
 from core.memory.database import BaseRepository, SQLiteDatabase
-from core.memory.living_memory_store import LivingMemoryRepository, compute_content_hash
+from core.memory.living_memory import LivingMemoryRepository, compute_content_hash
 from core.memory.models import (
     MAX_OWNER_MEM_CATEGORY_CHARS,
     MAX_OWNER_MEM_CONTENT_CHARS,
