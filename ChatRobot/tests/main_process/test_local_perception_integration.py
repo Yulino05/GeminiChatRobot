@@ -746,10 +746,13 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch(
-                    "core.reply_pipeline.download_and_prepare_images",
+                    "core.pipeline.perceive.download_and_prepare_images",
                     return_value=[error_img],
                 ),
-                patch("core.reply_pipeline.deduplicate_context", side_effect=_spy_dedup),
+                patch(
+                    "core.pipeline.cognition.dedup.deduplicate_context",
+                    side_effect=_spy_dedup,
+                ),
                 patch.object(
                     brain.persona_lore,
                     "match_with_embeddings",
@@ -1235,7 +1238,7 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
                 ).fetchall()
             ]
             with patch(
-                "core.reply_pipeline.download_and_prepare_images",
+                "core.pipeline.perceive.download_and_prepare_images",
                 return_value=[img_b],
             ):
                 await pipeline.flush_burst(dm_sid, [pending])
@@ -1557,7 +1560,7 @@ class TestLocalPerceptionIntegration(unittest.IsolatedAsyncioTestCase):
             try:
                 with (
                     patch(
-                        "core.reply_pipeline.download_and_prepare_images",
+                        "core.pipeline.perceive.download_and_prepare_images",
                         return_value=[malicious_img],
                     ),
                     patch.object(pipeline, "select_context_history", side_effect=_spy_select),

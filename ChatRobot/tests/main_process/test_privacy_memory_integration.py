@@ -836,7 +836,7 @@ class TestPrivacyMemoryIntegration(unittest.TestCase):
                         await brain.shutdown()
 
                 with patch(
-                    "core.reply_pipeline.download_and_prepare_images",
+                    "core.pipeline.perceive.download_and_prepare_images",
                     side_effect=_no_download,
                 ):
                     asyncio.run(_run_scenario())

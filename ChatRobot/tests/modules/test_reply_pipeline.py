@@ -708,7 +708,7 @@ class TestReplyPipelineFourStageCognition(unittest.IsolatedAsyncioTestCase):
             brain.memory.db.conn.set_trace_callback(traced_sql.append)
             try:
                 with (
-                    patch("core.reply_pipeline.deduplicate_context") as mock_dedup,
+                    patch("core.pipeline.cognition.dedup.deduplicate_context") as mock_dedup,
                     patch.object(
                         brain.memory.living,
                         "record_deep_memory_recall",
@@ -1689,7 +1689,7 @@ class TestReplyPipelineLocalPerceptionWiring(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch(
-                "core.reply_pipeline.download_and_prepare_images",
+                "core.pipeline.perceive.download_and_prepare_images",
                 return_value=[static_img, animated_img],
             ):
                 frame = await pipeline._perceive_burst(dm_sid, [pending])
@@ -1896,7 +1896,7 @@ class TestReplyPipelineLocalPerceptionWiring(unittest.IsolatedAsyncioTestCase):
 
                 with (
                     patch(
-                        "core.reply_pipeline.download_and_prepare_images",
+                        "core.pipeline.perceive.download_and_prepare_images",
                         return_value=[malicious_img],
                     ),
                     patch.object(pipeline, "select_context_history", side_effect=_spy_select),

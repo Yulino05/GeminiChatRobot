@@ -9,39 +9,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import random
 import time
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from actions import (
-    ActionContext,
-    ActionRegistry,
-    FeedBotAction,
-)
-from core.auto_web_search import AutoWebSearchCoordinator
+from actions import ActionContext, ActionRegistry, FeedBotAction
 from core.brain_dispatch import dispatch_private_message
-from core.brain_runtime import BrainRuntime
-from core.changelog_tool import ChangelogManager
-from core.cognition import ExpressionPlanner
-from core.commands import CommandHandler
 from core.config import Settings
-from core.content_assets import (
-    CatchphraseManager,
-    FoodLexiconManager,
-    MemeManager,
-    PersonaLoreManager,
-    StickerManager,
-    StickerOcrCache,
-    extract_sticker_tag,
-)
-from core.context_attention import AttentionKeywordManager, ContextAttentionEngine
-from core.desktop_service import DesktopBridgeService
-from core.execution_guard import ExecutionGuard
 from core.identifiers import (
     DESKTOP_OWNER_USER_ID,
     DESKTOP_PLATFORM,
@@ -54,71 +29,42 @@ from core.identifiers import (
     is_owner_dm,
     normalize_user_id,
 )
-from core.knowledge import KnowledgeBase, KnowledgeMaintainer
-from core.learning_scheduler import LearningScheduler
-from core.listening_window import GroupListeningWindowManager
-from core.llm import MAX_TOOL_ROUNDS, ChatReplyResult, GeminiLLM
+from core.knowledge import KnowledgeBase
+from core.llm import ChatReplyResult
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import download_and_prepare_images
-from core.memory import MemoryApprovalService, MemoryStore, PrivacyMembrane
-from core.owner_memory import OwnerMemoryService
-from core.pacing import (
-    BotPeerBreaker,
-    DynamicInterjectionTracker,
-    GroupCooldown,
-    MessageDebouncer,
-)
-from core.perception import LocalPerceptionManager, format_ocr_background_caption
-from core.persona import (
-    DialogueCueRenderer,
-    InstanceManager,
-    InterestService,
-    LifecycleScheduler,
-    ProactiveDecision,
-    ReflectionService,
-    SealedSnapshot,
-    StateEngine,
-)
-from core.persona.affect_flavors import (
-    AffectStimulus,
-    apply_affect_stimuli,
-)
-from core.profile_growth import ProfileGrowthService
+from core.perception import format_ocr_background_caption
+from core.persona import ProactiveDecision
+from core.persona.affect_flavors import AffectStimulus, apply_affect_stimuli
+from core.pipeline import PendingMessageItem as _PendingMessageItem
+from core.pipeline.deps import PipelineDeps
+from core.pipeline.execute import execute_deferred_tool_calls
 from core.protocol import (
     ChannelAdapter,
     IncomingMessage,
     SendOutcome,
     SendStatus,
-    SessionScope,
-    derive_channel_profile,
 )
-from core.reply_pipeline import ReplyPipeline, _PendingMessageItem
-from core.runtime_context import RuntimeContext
-from core.simulation import GlobalAttentionTracker
-from core.telemetry import TelemetryWriter
-from core.trigger_policy import TriggerPolicy
 from core.wiring import (
     ActionRegistryFactory,
-    ActionWiringDeps,
+    BrainWiringCallbacks,
+    InstanceNotReadyError,
     SkillRegistryFactory,
-    SkillWiringDeps,
-    default_action_registry_factory,
-    default_skill_registry_factory,
+    build_brain_components,
 )
 from platform_constants import BILI_PLATFORM_NAME, DEFAULT_IM_PLATFORM
-from skills import SkillRegistry, StarCitizenGuideSkill, VideoWatcherSkill
+from skills import SkillRegistry, VideoWatcherSkill
 from skills.video_watcher.protocols import VideoSourceClient
 
 logger = logging.getLogger("jiqimao.brain")
 
 # === 运行时缓存与拟人交互常数 ===
-_MAX_BURST_ITEMS: int = 5
-_HTTP_TIMEOUT_SECONDS: float = 15.0
 _AUTO_CAPTION_MAX_IMAGES: int = 2
 
-
-class InstanceNotReadyError(RuntimeError):
-    """目标 MUAI 实例尚未封存或迁移，禁止静默退回旧库或空库。"""
+__all__ = [
+    "BotBrain",
+    "InstanceNotReadyError",
+]
 
 
 class BotBrain:
@@ -134,268 +80,90 @@ class BotBrain:
         action_registry_factory: ActionRegistryFactory | None = None,
         skill_registry_factory: SkillRegistryFactory | None = None,
     ) -> None:
-        if action_registry is not None and action_registry_factory is not None:
-            raise ValueError("action_registry 与 action_registry_factory 不能同时传入")
-        if skill_registry is not None and skill_registry_factory is not None:
-            raise ValueError("skill_registry 与 skill_registry_factory 不能同时传入")
         self.cfg = cfg
-        self.active_instance_id: str = cfg.resolve_active_instance_id()
-        self.instance_manager = InstanceManager(cfg.personas_dir, cfg.instances_dir)
-        snapshot_path = cfg.instances_dir / self.active_instance_id / "id_snapshot.md"
-        if not snapshot_path.is_file():
-            raise InstanceNotReadyError(
-                f"MUAI 实例 `{self.active_instance_id}` 尚未封存（缺少 {snapshot_path}）。\n"
-                "请先通过 InstanceManager.seal() 从 personas/ 封存实例后再启动。"
-            )
-        # 强制校验 SHA-256 指纹：篡改立即抛 SnapshotTamperedError
-        self.sealed_snapshot: SealedSnapshot = self.instance_manager.verify_snapshot(
-            self.active_instance_id
+        c = build_brain_components(
+            cfg,
+            callbacks=self._build_wiring_callbacks(),
+            video_source_client=video_source_client,
+            action_registry=action_registry,
+            skill_registry=skill_registry,
+            action_registry_factory=action_registry_factory,
+            skill_registry_factory=skill_registry_factory,
         )
-        self.instance_dir: Path = self.sealed_snapshot.instance_dir
-        self.memory = MemoryStore(self.instance_dir / "memory.db")
-        self.runtime_ctx = RuntimeContext(
-            runtime=BrainRuntime(),
-            scheduler_state_repo=self.memory.scheduler_state,
-        )
-        self.runtime_ctx.restore_from_store()
-        self.privacy_membrane = PrivacyMembrane(self.memory)
-        self.llm = GeminiLLM(cfg, budget_store=self.memory.token_budget)
-        self.dialogue_renderer = DialogueCueRenderer(cfg.dialogue_cue_template_path)
-        self.fixed_system_prefix: str = (
-            cfg.system_prompt
-            if cfg.prompt_profile == "slim"
-            else self.dialogue_renderer.render_fixed_prefix(self.sealed_snapshot.preset)
-        )
-        self.state_engine = StateEngine(
-            self.memory.db,
-            knobs=self.sealed_snapshot.preset.knobs,
-            cue_overrides=self.sealed_snapshot.preset.cue_overrides,
-            enable_satiety=cfg.enable_satiety,
-            satiety_decay_per_hour=cfg.satiety_decay_per_hour,
-        )
-        self.interest_service = InterestService(
-            self.memory.interests,
-            self.sealed_snapshot.preset,
-            cfg.interest_prompt_path,
-            llm_caller=self._make_bg_structured_caller("兴趣演化"),
-        )
-        self.reflection_service = ReflectionService(
-            state_engine=self.state_engine,
-            timeline=self.memory.timeline,
-            interests=self.memory.interests,
-            preset=self.sealed_snapshot.preset,
-            reflection_prompt_path=cfg.reflection_prompt_path,
-            drift_prompt_path=cfg.drift_check_prompt_path,
-            llm_caller=self._make_bg_structured_caller(
-                "夜间反思与漂移检查",
-                model_getter=lambda: self.cfg.reflection_model,
-            ),
-        )
-        self.lifecycle_scheduler = LifecycleScheduler(
-            state_engine=self.state_engine,
-            timeline=self.memory.timeline,
-            preset=self.sealed_snapshot.preset,
-            prompt_path=cfg.proactive_prompt_path,
-            llm_caller=self._make_bg_structured_caller("主动分享评估", thinking_level="low"),
-            enable_satiety=cfg.enable_satiety,
-            runtime_state_repo=self.memory.runtime_state,
-            scheduler_state_repo=self.memory.scheduler_state,
-        )
-        self.knowledge_maintainer = KnowledgeMaintainer(
-            self.instance_dir,
-            cfg.knowledge_prompt_path,
-            persona_name=self.sealed_snapshot.preset.display_name,
-        )
-        self.cooldown = GroupCooldown(
-            normal_seconds=cfg.group_cooldown_seconds,
-            at_seconds=cfg.at_cooldown_seconds,
-            per_group_seconds=cfg.group_cooldowns,
-        )
-        self.interjection = DynamicInterjectionTracker()
-        self.peer_breaker = BotPeerBreaker()
-        self.listening_window = GroupListeningWindowManager(
-            direct_window_seconds=cfg.direct_listen_window_seconds,
-            random_window_range=cfg.random_listen_window_range,
-            roll_cooldown_seconds=cfg.random_listen_roll_cooldown_seconds,
-            max_duty_cycle=cfg.listen_max_duty_cycle,
-            ring_buffer_size=cfg.dormant_ring_buffer_size,
-        )
-        self.attention = ContextAttentionEngine()
-        self.attention_keywords = AttentionKeywordManager(cfg.attention_keywords_path)
-        self.stickers = StickerManager(cfg.stickers_dir)
-        self.sticker_ocr_cache = StickerOcrCache(
-            cfg.runtime_dir / "cache" / "sticker_ocr_index.json"
-        )
-        self.local_perception = LocalPerceptionManager(cfg)
-        self.foods = FoodLexiconManager(cfg.foods_path)
-        self.persona_lore = PersonaLoreManager(cfg.persona_lore_path)
-        self.catchphrases = CatchphraseManager(cfg.catchphrases_path)
-        self.memes = MemeManager(cfg.memes_path)
-        self.changelog = ChangelogManager(cfg.changelog_path)
-        self.http_client = httpx.AsyncClient(
-            headers={"User-Agent": f"JiqimaoBot/{self.changelog.get_current_version()}"},
-            timeout=_HTTP_TIMEOUT_SECONDS,
-        )
-        self.telemetry_writer = TelemetryWriter(
-            cfg.runtime_dir / "telemetry",
-            enabled=cfg.enable_interaction_telemetry,
-            ttl_days=cfg.telemetry_ttl_days,
-        )
-
-        # 组合根注入或默认工厂装配领域技能与互动工具（仅经 core.wiring，不重复构造核心单实例）
-        if skill_registry is not None:
-            self.skills = skill_registry
-        else:
-            resolved_skill_factory = skill_registry_factory or default_skill_registry_factory
-            self.skills = resolved_skill_factory(
-                SkillWiringDeps(
-                    cfg=cfg,
-                    llm=self.llm,
-                    memory=self.memory,
-                    stickers=self.stickers,
-                    video_source_client=video_source_client,
-                    local_embed_fn=self.local_perception.embed_texts,
-                    local_embedding_signature=lambda: self.local_perception.embedding_signature,
-                )
-            )
-        sc_skill = self.skills.get_skill(StarCitizenGuideSkill.name)
-        self._sc_guide_skill: StarCitizenGuideSkill | None = (
-            sc_skill if isinstance(sc_skill, StarCitizenGuideSkill) else None
-        )
-        vw_skill = self.skills.get_skill(VideoWatcherSkill.name)
-        self._video_watcher_skill: VideoWatcherSkill | None = (
-            vw_skill if isinstance(vw_skill, VideoWatcherSkill) else None
-        )
-
-        if action_registry is not None:
-            self.actions = action_registry
-        else:
-            resolved_action_factory = action_registry_factory or default_action_registry_factory
-            self.actions = resolved_action_factory(
-                ActionWiringDeps(
-                    cfg=cfg,
-                    memory=self.memory,
-                    stickers=self.stickers,
-                    foods=self.foods,
-                    knowledge=(
-                        self._sc_guide_skill.kb if self._sc_guide_skill is not None else None
-                    ),
-                    knowledge_maintainer=self.knowledge_maintainer,
-                )
-            )
-
-        self.execution_guard = ExecutionGuard(
-            outbound_intents=self.memory.runtime_state,
-            max_calls_per_turn=cfg.tool_execution_max_calls_per_turn,
-            cooldown_seconds=cfg.tool_execution_cooldown_seconds,
-            allowed_groups=cfg.allowed_groups,
-            allowed_private_users=cfg.allowed_private_users,
-            is_muted=lambda sid: sid in self.runtime_ctx.muted_sessions,
-        )
-        self.auto_web_search = AutoWebSearchCoordinator(
-            self.llm,
-            enabled=cfg.enable_auto_web_search,
-            cooldown_seconds=cfg.auto_web_search_cooldown_seconds,
-            daily_limit_per_session=cfg.auto_web_search_daily_limit_per_session,
-            timeout_seconds=cfg.auto_web_search_timeout_seconds,
-        )
-
-        self.expression_planner = ExpressionPlanner()
-        self._reply_pipeline = ReplyPipeline(
-            self,
-            runtime_ctx=self.runtime_ctx,
-            expression_planner=self.expression_planner,
-        )
+        self.active_instance_id = c.active_instance_id
+        self.instance_manager = c.instance_manager
+        self.sealed_snapshot = c.sealed_snapshot
+        self.instance_dir = c.instance_dir
+        self.memory = c.memory
+        self.runtime_ctx = c.runtime_ctx
+        self.privacy_membrane = c.privacy_membrane
+        self.llm = c.llm
+        self.dialogue_renderer = c.dialogue_renderer
+        self.fixed_system_prefix = c.fixed_system_prefix
+        self.state_engine = c.state_engine
+        self.interest_service = c.interest_service
+        self.reflection_service = c.reflection_service
+        self.lifecycle_scheduler = c.lifecycle_scheduler
+        self.knowledge_maintainer = c.knowledge_maintainer
+        self.cooldown = c.cooldown
+        self.interjection = c.interjection
+        self.peer_breaker = c.peer_breaker
+        self.listening_window = c.listening_window
+        self.attention = c.attention
+        self.attention_keywords = c.attention_keywords
+        self.stickers = c.stickers
+        self.sticker_ocr_cache = c.sticker_ocr_cache
+        self.local_perception = c.local_perception
+        self.foods = c.foods
+        self.persona_lore = c.persona_lore
+        self.catchphrases = c.catchphrases
+        self.memes = c.memes
+        self.changelog = c.changelog
+        self.http_client = c.http_client
+        self.telemetry_writer = c.telemetry_writer
+        self.skills = c.skills
+        self._sc_guide_skill = c.sc_guide_skill
+        self._video_watcher_skill = c.video_watcher_skill
+        self.actions = c.actions
+        self.execution_guard = c.execution_guard
+        self.auto_web_search = c.auto_web_search
+        self.expression_planner = c.expression_planner
+        self._reply_pipeline = c.reply_pipeline
         self._active_flush_tasks_by_session: dict[SessionId, set[asyncio.Task[Any]]] = {}
-        self.debouncer: MessageDebouncer[_PendingMessageItem] = MessageDebouncer(
-            on_flush=self._on_debouncer_flush,
-            get_delay=lambda: self.cfg.message_debounce_seconds,
-            max_items=_MAX_BURST_ITEMS,
-        )
-
-        # 单一事实源运行时状态（由 RuntimeContext 集中持有，四大协作者显式经 runtime_ctx 读写）
-        self.global_attention = GlobalAttentionTracker()
+        self.debouncer = c.debouncer
+        self.global_attention = c.global_attention
         self._runtime = self.runtime_ctx.runtime
         self._bg_tasks = self._runtime.bg_tasks
         self._session_locks = self._runtime.session_locks
         self._bot_sent_msg_ids = self._runtime.bot_sent_msg_ids
         self._seen_event_msg_queue = self._runtime.seen_event_msg_queue
         self._seen_event_msg_set = self._runtime.seen_event_msg_set
-
-        # 装配三大平级协作器
-        self._learning_scheduler = LearningScheduler(
-            self,
-            runtime_ctx=self.runtime_ctx,
-            video_watcher_getter=lambda: self.video_watcher,
-            sleep_hours_getter=lambda: self.state_engine.knobs.sleep_hours,
-            bili_comment_callback=self._maybe_comment_on_bili_browse,
-        )
-        self._trigger_policy = TriggerPolicy(self, runtime_ctx=self.runtime_ctx)
+        self._learning_scheduler = c.learning_scheduler
+        self._trigger_policy = c.trigger_policy
         self._wake_probe_stop_event: asyncio.Event | None = None
         self._wake_probe_task: asyncio.Task[Any] | None = None
         self._lifecycle_bootstrapped: bool = False
-        self.llm.error_reporter.set_notify_callback(self._notify_owners_on_llm_error)
-        self._init_services()
+        self.memory_approval_service = c.memory_approval_service
+        self.desktop_service = c.desktop_service
+        self.growth = c.growth
+        self.owner_memory = c.owner_memory
+        self.commands = c.commands
 
-    def _init_services(self) -> None:
-        self.memory_approval_service = MemoryApprovalService(self.memory)
-        self.desktop_service = DesktopBridgeService(
-            cfg=self.cfg,
-            memory=self.memory,
-            state_engine=self.state_engine,
-            runtime_ctx=self.runtime_ctx,
-            llm=self.llm,
-            foods=self.foods,
-            auto_web_search=self.auto_web_search,
-            instance_dir=self.instance_dir,
+    def _build_wiring_callbacks(self) -> BrainWiringCallbacks:
+        return BrainWiringCallbacks(
+            host=self,
+            make_bg_structured_caller=self._make_bg_structured_caller,
             feed_bot_callback=self._feed_bot_callback,
-            approval_service=self.memory_approval_service,
-        )
-        self.growth = ProfileGrowthService(
-            cfg=self.cfg,
-            memory=self.memory,
-            llm=self.llm,
-            spawn_task=self._spawn_task,
-        )
-        self.owner_memory = OwnerMemoryService(
-            cfg=self.cfg,
-            memory=self.memory,
-            llm=self.llm,
-            spawn_task=self._spawn_task,
-        )
-        self.commands = CommandHandler(
-            cfg=self.cfg,
-            memory=self.memory,
-            llm=self.llm,
-            skills=self.skills,
-            stickers=self.stickers,
-            catchphrases=self.catchphrases,
-            memes=self.memes,
-            interjection=self.interjection,
-            debouncer=self.debouncer,
-            actions=self.actions,
-            growth=self.growth,
-            owner_memory=self.owner_memory,
-            changelog=self.changelog,
-            muted_sessions=self.runtime_ctx.muted_sessions,
-            send_text=self._noop_send_text,
-            get_runtime_stats=lambda: (
-                self.runtime_ctx.reply_count,
-                self.runtime_ctx.cache_hit_count,
-            ),
-            on_reply_increment=self._inc_reply_count,
-            state_engine=self.state_engine,
-            instance_id=self.active_instance_id,
-            foods=self.foods,
-            feed_bot=self._feed_bot_callback,
             on_config_reloaded=self._sync_reloaded_config,
-            get_adapter=self.runtime_ctx.adapters.get,
             trigger_bili_browse=lambda: self.run_bili_auto_browse_tick(force=True),
             notify_owners_text=self.notify_owners_text,
-            listening_window=self.listening_window,
-            auto_web_search=self.auto_web_search,
-            get_offline_gap_detected=lambda: self.runtime_ctx.lifecycle.offline_gap_detected,
-            approval_service=self.memory_approval_service,
+            notify_owners_on_llm_error=self._notify_owners_on_llm_error,
+            noop_send_text=self._noop_send_text,
+            on_reply_increment=self._inc_reply_count,
+            spawn_task=self._spawn_task,
+            maybe_comment_on_bili_browse=self._maybe_comment_on_bili_browse,
+            on_debouncer_flush=self._on_debouncer_flush,
+            video_watcher_getter=lambda: self.video_watcher,
         )
 
     def _make_bg_structured_caller(
@@ -416,17 +184,6 @@ class BotBrain:
             )
 
         return _call
-
-    @staticmethod
-    def _is_self_reflection_query(text: str) -> bool:
-        return TriggerPolicy.is_self_reflection_query(text)
-
-    @staticmethod
-    def _is_question_mode(text: str) -> bool:
-        return TriggerPolicy.is_question_mode(text)
-
-    def _build_self_knowledge_context(self, *, include_diary: bool = False) -> str:
-        return self._trigger_policy.build_self_knowledge_context(include_diary=include_diary)
 
     def register_adapter(self, adapter: ChannelAdapter) -> None:
         """注册平台外设实例（供后台异常告警等主动私聊通知路由使用）。"""
@@ -487,7 +244,7 @@ class BotBrain:
         """按 `(session_id, message_id)` 去重，防止协议端重复推送导致重复回复。"""
         return self._runtime.is_duplicate_event_message(session_id, message_id)
 
-    def _get_session_lock(self, session_id: SessionId) -> asyncio.Lock:
+    def get_session_lock(self, session_id: SessionId) -> asyncio.Lock:
         return self._runtime.get_session_lock(session_id)
 
     def _spawn_task(self, coro: Any) -> asyncio.Task[Any]:
@@ -533,7 +290,7 @@ class BotBrain:
         )
         return self._remember_bot_sent_id(msg_id)
 
-    async def _send_via_adapter_text_with_outcome(
+    async def send_via_adapter_text_with_outcome(
         self,
         adapter: ChannelAdapter,
         *,
@@ -565,7 +322,7 @@ class BotBrain:
             return SendOutcome(status=SendStatus.SENT, message_id=msg_id)
         return SendOutcome(status=SendStatus.FAILED, reason="send_text_returned_none")
 
-    async def _send_via_adapter_image_with_outcome(
+    async def send_via_adapter_image_with_outcome(
         self,
         adapter: ChannelAdapter,
         *,
@@ -596,12 +353,6 @@ class BotBrain:
         if msg_id is not None:
             return SendOutcome(status=SendStatus.SENT, message_id=msg_id)
         return SendOutcome(status=SendStatus.FAILED, reason="send_image_returned_none")
-
-    def _roll_available_stickers(self, session_id: SessionId) -> list[str]:
-        prob = self.cfg.sticker_reply_probability
-        if prob <= 0 or random.random() >= prob:
-            return []
-        return self.stickers.get_shuffled_candidates(session_id)
 
     async def _resolve_quoted_message(
         self,
@@ -704,10 +455,6 @@ class BotBrain:
 
     def _is_owner(self, user_id: UserId) -> bool:
         return normalize_user_id(user_id) in self.cfg.owner_users
-
-    def _is_admin(self, user_id: UserId) -> bool:
-        uid = normalize_user_id(user_id)
-        return uid in self.cfg.admin_users or uid in self.cfg.owner_users
 
     def _record_action_reply_sent(self, session_id: SessionId, is_direct: bool) -> None:
         self.cooldown.mark_replied(session_id)
@@ -843,7 +590,7 @@ class BotBrain:
             repeat_plus_one_probability=self.cfg.repeat_plus_one_probability,
             send_text=_send_text,
             send_image=_send_image,
-            get_session_lock=self._get_session_lock,
+            get_session_lock=self.get_session_lock,
             is_muted=lambda sid: sid in self.runtime_ctx.muted_sessions,
             can_reply=lambda sid, direct: self.cooldown.can_reply(sid, is_direct=direct),
             mark_cooldown=self.cooldown.mark_replied,
@@ -959,79 +706,19 @@ class BotBrain:
         started_at: float,
         turn_id: str = "",
     ) -> bool:
-        if not reply_result.tool_calls:
-            return False
-        await self._trigger_policy.wait_reply_delay(started_at, is_followup=is_followup)
-        last_item = items[-1]
-        burst_at_uids = [uid for it in items for uid in it.at_user_ids]
-        filtered_target_uids = tuple(
-            dict.fromkeys(uid for uid in burst_at_uids if uid and uid != last_item.self_id)
-        )
-        scope = SessionScope(
-            platform=last_item.platform,
-            session_id=last_item.session_id,
-            target_id=last_item.target_id,
+        return await execute_deferred_tool_calls(
+            PipelineDeps(self),
+            adapter=adapter,
+            reply_result=reply_result,
+            items=items,
+            current_content=current_content,
+            is_direct=is_direct,
             is_private=is_private,
-            is_public_channel=bool(adapter.capabilities.is_public_channel),
-        )
-        channel_profile = derive_channel_profile(adapter.capabilities, scope)
-        effective_turn_id = str(turn_id or "").strip() or uuid.uuid4().hex
-        fallback_comment, _ = extract_sticker_tag(
-            reply_result.text, [], sticker_manager=self.stickers
-        )
-        tool_ctx = self._build_action_context(
-            adapter,
-            platform=last_item.platform,
-            session_id=last_item.session_id,
-            target_id=last_item.target_id,
-            user_id=last_item.user_id,
-            self_id=last_item.self_id,
-            text=current_content,
-            is_private=is_private,
-            at_user_ids=burst_at_uids,
-            is_at_bot=is_direct,
+            is_followup=is_followup,
             has_images=has_images,
-            is_direct_signal=is_direct,
+            started_at=started_at,
+            turn_id=turn_id,
         )
-        handled = False
-        for idx, call in enumerate(reply_result.tool_calls[:MAX_TOOL_ROUNDS]):
-            request = self.execution_guard.build_request(
-                tool_name=call.name,
-                args=call.args,
-                scope=scope,
-                channel_profile=channel_profile,
-                actor_user_id=last_item.user_id,
-                target_session_id=last_item.session_id,
-                target_user_ids=filtered_target_uids,
-            )
-            try:
-                exec_result = await asyncio.wait_for(
-                    self.execution_guard.execute(
-                        request,
-                        executor=self.actions,
-                        ctx=tool_ctx,
-                        fallback_text=(fallback_comment if idx == 0 else ""),
-                        turn_id=effective_turn_id,
-                        self_id=last_item.self_id,
-                    ),
-                    timeout=8.0,
-                )
-            except TimeoutError:
-                logger.warning(
-                    "[%s] Function Calling 工具 %s 超时，静默降级", last_item.session_id, call.name
-                )
-                continue
-            if not exec_result.ok or not isinstance(exec_result.value, dict):
-                logger.warning(
-                    "[%s] Function Calling 工具 %s 未通过门禁或执行失败 (reason=%s)，静默降级",
-                    last_item.session_id,
-                    call.name,
-                    exec_result.error or "denied",
-                )
-                continue
-            if exec_result.value.get("ok"):
-                handled = True
-        return handled
 
     async def start_background_services(self) -> None:
         """校验配置、执行启动离线追赶、启动 45s 短睡探针与后台定时调度循环。"""

@@ -1,9 +1,11 @@
-"""Offline module and function size ratchet guards for hub slimming."""
+"""Offline module/function size ratchets and AST boundary guards for hub slimming."""
 
 from __future__ import annotations
 
 import ast
+import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 
 CHATROBOT_ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +15,9 @@ DESKTOP_ROOT = REPOSITORY_ROOT / "Desktop"
 
 DEFAULT_MAX_FILE_LINES = 800
 DEFAULT_MAX_PY_FUNCTION_LINES = 150
+COGNITION_COLLECTOR_MAX_FILE_LINES = 300
+PIPELINE_ORCHESTRATOR_MAX_FILE_LINES = 700
+BRAIN_INIT_MAX_LINES = 80
 
 # Existing files exceeding DEFAULT_MAX_FILE_LINES at baseline (v0.8.0 / c1fed4b).
 # Ratchet invariant: budgets may only decrease as modules are slimmed, never increase.
@@ -20,7 +25,7 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/adapters/bilibili/adapter.py": 2212,
     "ChatRobot/src/adapters/desktop/bridge_server.py": 1167,
     "ChatRobot/src/adapters/desktop/dto.py": 1083,
-    "ChatRobot/src/core/brain.py": 1190,
+    "ChatRobot/src/core/brain.py": 874,
     "ChatRobot/src/core/cognition/expression.py": 809,
     "ChatRobot/src/core/config.py": 825,
     "ChatRobot/src/core/content_assets.py": 1376,
@@ -33,7 +38,6 @@ LEGACY_PYTHON_FILE_LINE_BUDGETS: dict[str, int] = {
     "ChatRobot/src/core/perception/ocr.py": 803,
     "ChatRobot/src/core/persona/affect_flavors.py": 2048,
     "ChatRobot/src/core/persona/state.py": 1124,
-    "ChatRobot/src/core/reply_pipeline.py": 2180,
     "ChatRobot/src/integrations/bilibili/client.py": 809,
 }
 
@@ -55,7 +59,6 @@ LEGACY_PY_FUNCTION_LINE_BUDGETS: dict[tuple[str, str], int] = {
     ("adapters/bilibili/adapter.py", "approve_pending_comment"): 383,
     ("adapters/bilibili/adapter.py", "maybe_comment_on_browsed_video"): 177,
     ("adapters/bilibili/adapter.py", "poll_once"): 182,
-    ("core/brain.py", "__init__"): 259,
     ("core/brain_dispatch.py", "dispatch_private_message"): 175,
     ("core/cognition/expression.py", "plan_expression"): 162,
     ("core/cognition/stages.py", "guard_expression_plan_for_execution"): 160,
@@ -75,11 +78,6 @@ LEGACY_PY_FUNCTION_LINE_BUDGETS: dict[tuple[str, str], int] = {
     ("core/persona/affect_flavors.py", "apply_affect_stimuli"): 242,
     ("core/persona/affect_flavors.py", "extract_affect_stimuli"): 224,
     ("core/persona/lifecycle.py", "evaluate_and_maybe_send"): 285,
-    ("core/reply_pipeline.py", "_evolve_cognition"): 453,
-    ("core/reply_pipeline.py", "_execute_expression_plan"): 341,
-    ("core/reply_pipeline.py", "_perceive_burst"): 220,
-    ("core/reply_pipeline.py", "_plan_expression"): 175,
-    ("core/reply_pipeline.py", "deliver_reply_and_record"): 231,
     ("core/simulation/reducer.py", "reduce_risk_state"): 215,
     ("core/simulation/sleep_consolidation.py", "run_sleep_consolidation_batch"): 200,
     ("core/trigger_policy.py", "decide_group_trigger"): 151,
@@ -102,6 +100,69 @@ def _desktop_source_files(repo_root: Path) -> list[Path]:
     return files
 
 
+def _resolve_import_module(path: Path, source_root: Path, module: str | None, level: int) -> str:
+    if level == 0:
+        return module or ""
+    relative = path.relative_to(source_root).with_suffix("")
+    package_parts = relative.parts[:-1]
+    trim = level - 1
+    base = package_parts[: len(package_parts) - trim] if trim <= len(package_parts) else ()
+    suffix = tuple(module.split(".")) if module else ()
+    return ".".join((*base, *suffix))
+
+
+def _import_targets(path: Path, source_root: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    targets: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            targets.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            resolved = _resolve_import_module(path, source_root, node.module, node.level)
+            if resolved:
+                targets.append(resolved)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                targets.append(f"{resolved}.{alias.name}" if resolved else alias.name)
+    return targets
+
+
+def _matches_module(target: str, module_name: str) -> bool:
+    return target in {module_name, f"src.{module_name}"} or target.startswith(
+        (f"{module_name}.", f"src.{module_name}.")
+    )
+
+
+def _forbidden_brain_coupling_violations(paths: Sequence[Path], source_root: Path) -> list[str]:
+    violations: list[str] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(source_root).as_posix()
+        for target in _import_targets(path, source_root):
+            if _matches_module(target, "core.brain"):
+                violations.append(f"{rel}: forbidden import {target}")
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "_brain":
+                violations.append(f"{rel}: attribute ._brain")
+    return violations
+
+
+def _legacy_reply_pipeline_import_violations(source_root: Path) -> list[str]:
+    violations: list[str] = []
+    shell_path = (source_root / "core" / "reply_pipeline.py").resolve()
+    for path in sorted(source_root.rglob("*.py")):
+        if path.resolve() == shell_path:
+            continue
+        rel = path.relative_to(source_root).as_posix()
+        for target in _import_targets(path, source_root):
+            if _matches_module(target, "core.reply_pipeline"):
+                violations.append(f"{rel}: legacy import {target}")
+    return violations
+
+
 class ModuleSizeBudgetTests(unittest.TestCase):
     def test_python_src_file_line_budgets(self) -> None:
         violations: list[str] = []
@@ -114,6 +175,37 @@ class ModuleSizeBudgetTests(unittest.TestCase):
         self.assertEqual(
             violations, [], "Python file size budget exceeded:\n" + "\n".join(violations)
         )
+
+    def test_pipeline_cognition_and_brain_init_structural_budgets(self) -> None:
+        violations: list[str] = []
+        cognition_dir = SRC_ROOT / "core" / "pipeline" / "cognition"
+        for path in sorted(cognition_dir.rglob("*.py")):
+            actual = _line_count(path)
+            if actual > COGNITION_COLLECTOR_MAX_FILE_LINES:
+                rel = path.relative_to(SRC_ROOT).as_posix()
+                violations.append(
+                    f"{rel}: {actual} lines > cognition budget {COGNITION_COLLECTOR_MAX_FILE_LINES}"
+                )
+        orchestrator_path = SRC_ROOT / "core" / "pipeline" / "orchestrator.py"
+        orchestrator_lines = _line_count(orchestrator_path)
+        if orchestrator_lines > PIPELINE_ORCHESTRATOR_MAX_FILE_LINES:
+            violations.append(
+                f"core/pipeline/orchestrator.py: {orchestrator_lines} lines > budget "
+                f"{PIPELINE_ORCHESTRATOR_MAX_FILE_LINES}"
+            )
+        brain_path = SRC_ROOT / "core" / "brain.py"
+        brain_tree = ast.parse(brain_path.read_text(encoding="utf-8"), filename=str(brain_path))
+        for node in ast.walk(brain_tree):
+            if isinstance(node, ast.ClassDef) and node.name == "BotBrain":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        span = (item.end_lineno or item.lineno) - item.lineno + 1
+                        if span > BRAIN_INIT_MAX_LINES:
+                            violations.append(
+                                f"core/brain.py:BotBrain.__init__: {span} lines > budget "
+                                f"{BRAIN_INIT_MAX_LINES}"
+                            )
+        self.assertEqual(violations, [], "Structural budget exceeded:\n" + "\n".join(violations))
 
     def test_desktop_source_file_line_budgets(self) -> None:
         violations: list[str] = []
@@ -150,24 +242,61 @@ class ModuleSizeBudgetTests(unittest.TestCase):
             SRC_ROOT / "core" / "desktop_service.py",
             SRC_ROOT / "core" / "memory" / "approval_service.py",
         )
-        violations: list[str] = []
-        for path in service_files:
-            if not path.is_file():
-                continue
-            source = path.read_text(encoding="utf-8")
-            tree = ast.parse(source, filename=str(path))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.name == "core.brain" or alias.name.startswith("core.brain."):
-                            violations.append(f"{path.name}: import {alias.name}")
-                elif isinstance(node, ast.ImportFrom):
-                    mod = node.module or ""
-                    if mod == "core.brain" or mod.startswith("core.brain."):
-                        violations.append(f"{path.name}: from {mod} import ...")
-                elif isinstance(node, ast.Attribute) and node.attr == "_brain":
-                    violations.append(f"{path.name}: attribute ._brain")
+        violations = _forbidden_brain_coupling_violations(service_files, SRC_ROOT)
         self.assertEqual(violations, [], "Forbidden core.brain coupling:\n" + "\n".join(violations))
+
+    def test_pipeline_and_wiring_never_import_core_brain_or_compat_shell(self) -> None:
+        pipeline_files = list(sorted((SRC_ROOT / "core" / "pipeline").rglob("*.py")))
+        wiring_file = SRC_ROOT / "core" / "wiring.py"
+        violations = _forbidden_brain_coupling_violations([*pipeline_files, wiring_file], SRC_ROOT)
+        violations.extend(_legacy_reply_pipeline_import_violations(SRC_ROOT))
+        self.assertEqual(
+            violations, [], "Pipeline/wiring boundary violated:\n" + "\n".join(violations)
+        )
+
+    def test_ast_guards_catch_direct_from_relative_and_attr_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "core" / "pipeline").mkdir(parents=True)
+            (src / "core" / "__init__.py").write_text("", encoding="utf-8")
+            (src / "core" / "reply_pipeline.py").write_text(
+                "from core.pipeline import ReplyPipeline\n", encoding="utf-8"
+            )
+            bad_files = {
+                "bad_import.py": "import core.brain\n",
+                "bad_from_mod.py": "from core import brain\n",
+                "bad_relative.py": "from .. import brain\n",
+                "bad_attr.py": "def f(x):\n    return x._brain\n",
+                "bad_legacy_from.py": "from core.reply_pipeline import ReplyPipeline\n",
+                "bad_legacy_mod.py": "from core import reply_pipeline\n",
+                "bad_legacy_rel.py": "from .. import reply_pipeline\n",
+            }
+            created: list[Path] = []
+            for name, content in bad_files.items():
+                p = src / "core" / "pipeline" / name
+                p.write_text(content, encoding="utf-8")
+                created.append(p)
+
+            brain_violations = _forbidden_brain_coupling_violations(created, src)
+            legacy_violations = _legacy_reply_pipeline_import_violations(src)
+
+        self.assertEqual(
+            {v.split(":", 1)[0] for v in brain_violations},
+            {
+                "core/pipeline/bad_import.py",
+                "core/pipeline/bad_from_mod.py",
+                "core/pipeline/bad_relative.py",
+                "core/pipeline/bad_attr.py",
+            },
+        )
+        self.assertEqual(
+            {v.split(":", 1)[0] for v in legacy_violations},
+            {
+                "core/pipeline/bad_legacy_from.py",
+                "core/pipeline/bad_legacy_mod.py",
+                "core/pipeline/bad_legacy_rel.py",
+            },
+        )
 
 
 if __name__ == "__main__":
