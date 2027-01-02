@@ -12,6 +12,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -20,6 +21,8 @@ from core.llm_context import CAPTION_MAX_OUTPUT_TOKENS as _CAPTION_MAX_OUTPUT_TO
 from core.llm_context import DEFAULT_EMBED_DIM as _DEFAULT_EMBED_DIM
 from core.llm_context import (
     MAX_TOOL_ROUNDS,
+    OWNER_MEMORIES_SCHEMA,
+    PROFILE_RELATIONS_SCHEMA,
     apply_thinking_token_floor,
     build_chat_prompt,
     build_thinking_config,
@@ -37,6 +40,7 @@ from core.llm_context import SUMMARY_MAX_OUTPUT_TOKENS as _SUMMARY_MAX_OUTPUT_TO
 from core.llm_context import TEMP_ONLINE_LOOKUP as _TEMP_ONLINE_LOOKUP
 from core.llm_context import TEMP_STRUCTURED as _TEMP_STRUCTURED
 from core.llm_context import TEMP_SUMMARY as _TEMP_SUMMARY
+from core.llm_context import coerce_contents_to_messages as _coerce_contents_to_messages
 from core.llm_context import extract_function_calls as _extract_function_call_data
 from core.llm_error_reporter import LLMErrorEvent, LLMErrorReporter
 from core.llm_providers import (
@@ -77,63 +81,10 @@ from core.token_ledger import TokenLedger, TokenUsageRecord
 
 logger = logging.getLogger(__name__)
 
-
-PROFILE_RELATIONS_SCHEMA: dict[str, Any] = {
-    "type": "OBJECT",
-    "properties": {
-        "profiles": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "user_id": {"type": "STRING"},
-                    "traits": {"type": "STRING"},
-                },
-                "required": ["user_id", "traits"],
-            },
-        },
-        "relations": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "user_a": {"type": "STRING"},
-                    "user_b": {"type": "STRING"},
-                    "relation": {"type": "STRING"},
-                },
-                "required": ["user_a", "user_b", "relation"],
-            },
-        },
-    },
-    "required": ["profiles", "relations"],
-}
-
-OWNER_MEMORIES_SCHEMA: dict[str, Any] = {
-    "type": "OBJECT",
-    "properties": {
-        "memories": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "category": {"type": "STRING"},
-                    "content": {"type": "STRING"},
-                    "share_in_group": {"type": "BOOLEAN"},
-                    "event_mmdd": {"type": "STRING", "nullable": True},
-                    "ttl_days": {"type": "INTEGER", "nullable": True},
-                },
-                "required": [
-                    "category",
-                    "content",
-                    "share_in_group",
-                    "event_mmdd",
-                    "ttl_days",
-                ],
-            },
-        },
-    },
-    "required": ["memories"],
-}
+_ACTIVE_CHAT_ROUTE_STATS: ContextVar[dict[str, Any] | None] = ContextVar(
+    "muai_active_chat_route_stats", default=None
+)
+__all_schemas__ = (PROFILE_RELATIONS_SCHEMA, OWNER_MEMORIES_SCHEMA)
 
 
 @dataclass
@@ -152,54 +103,15 @@ class ChatReplyResult:
     budget_blocked_reason: str = ""
     failed: bool = False
     error_fallback_text: str = ""
+    provider_slot: str = ""
+    route_name: str = ""
+    fallback_used: bool = False
+    tokens_in: int = 0
+    tokens_out: int = 0
+    structured_failure: str = ""
 
 
 ToolExecutor = Callable[[ToolCallRequest], Awaitable[dict[str, Any] | None]]
-
-
-def _coerce_contents_to_messages(contents: Any) -> tuple[ProviderMessage, ...]:
-    """将文本或中性消息序列归一化为 `tuple[ProviderMessage, ...]`。"""
-    if isinstance(contents, ProviderMessage):
-        return (contents,)
-    if isinstance(contents, str):
-        return (ProviderMessage(role="user", parts=(ProviderPart(kind="text", text=contents),)),)
-    if isinstance(contents, Sequence) and not isinstance(contents, (bytes, bytearray)):
-        messages: list[ProviderMessage] = []
-        loose_parts: list[ProviderPart] = []
-        for item in contents:
-            if isinstance(item, ProviderMessage):
-                if loose_parts:
-                    messages.append(ProviderMessage(role="user", parts=tuple(loose_parts)))
-                    loose_parts.clear()
-                messages.append(item)
-            elif isinstance(item, ProviderPart):
-                loose_parts.append(item)
-            elif isinstance(item, str):
-                loose_parts.append(ProviderPart(kind="text", text=item))
-            elif isinstance(item, Mapping):
-                role = str(item.get("role", "user") or "user")
-                raw_parts = item.get("parts", ()) or ()
-                parts: list[ProviderPart] = []
-                for part in raw_parts:
-                    if isinstance(part, ProviderPart):
-                        parts.append(part)
-                    elif isinstance(part, Mapping) and "text" in part:
-                        parts.append(ProviderPart(kind="text", text=str(part.get("text", ""))))
-                    elif isinstance(part, str):
-                        parts.append(ProviderPart(kind="text", text=part))
-                messages.append(ProviderMessage(role=role, parts=tuple(parts)))
-            else:
-                loose_parts.append(ProviderPart(kind="text", text=str(item)))
-        if loose_parts:
-            messages.append(ProviderMessage(role="user", parts=tuple(loose_parts)))
-        if messages:
-            return tuple(messages)
-    return (
-        ProviderMessage(
-            role="user",
-            parts=(ProviderPart(kind="text", text="" if contents is None else str(contents)),),
-        ),
-    )
 
 
 class GeminiLLM:
@@ -698,6 +610,15 @@ class GeminiLLM:
                 reserved_tokens=decision.reserved_tokens,
             )
             claim_settled = True
+            route_stats = _ACTIVE_CHAT_ROUTE_STATS.get()
+            if route_stats is not None:
+                route_stats["used_fallback"] = bool(
+                    route_stats["used_fallback"] or routed.used_fallback
+                )
+                route_stats["route_name"] = routed.response.provider or route_stats["route_name"]
+                route_stats["tokens_in"] += budget_usage.input_tokens
+                route_stats["tokens_out"] += budget_usage.output_tokens
+                route_stats["recorded"] = True
         finally:
             if not claim_settled:
                 self.token_budget.release(decision.claim_id)
@@ -933,6 +854,84 @@ class GeminiLLM:
             validated.append(dict(item))
         return validated
 
+    def _finalize_chat_reply(
+        self,
+        *,
+        response: LLMResponse,
+        reply: str,
+        tool_calls: list[ToolCallRequest],
+        thinking_level: str,
+        latency_sec: float,
+        route_stats: dict[str, Any],
+        tpl: PromptTemplateManager,
+    ) -> ChatReplyResult:
+        if not route_stats["recorded"]:
+            usage_obj = self._extract_budget_usage(response)
+            route_stats["route_name"] = response.provider or getattr(
+                self.router, "primary_name", ""
+            )
+            route_stats["tokens_in"] = usage_obj.input_tokens
+            route_stats["tokens_out"] = usage_obj.output_tokens
+        used_fb = bool(route_stats["used_fallback"])
+        is_empty = not reply and not tool_calls
+        return ChatReplyResult(
+            text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
+            if is_empty
+            else reply,
+            tool_calls=[] if is_empty else tool_calls,
+            thinking_level=thinking_level,
+            latency_sec=latency_sec,
+            thinking_tokens=response.thoughts_token_count,
+            provider_slot="fallback" if used_fb else "primary",
+            route_name=str(route_stats["route_name"] or ""),
+            fallback_used=used_fb,
+            tokens_in=int(route_stats["tokens_in"]),
+            tokens_out=int(route_stats["tokens_out"]),
+            structured_failure="empty_reply" if is_empty else "",
+        )
+
+    def _handle_chat_reply_error(
+        self,
+        exc: Exception,
+        *,
+        chat_thinking_level: str,
+        latency_sec: float,
+        session_id: str,
+        should_notify_error: Callable[[], bool] | None,
+        route_stats: dict[str, Any],
+        tpl: PromptTemplateManager,
+    ) -> ChatReplyResult:
+        notify_allowed = True
+        if should_notify_error is not None:
+            try:
+                notify_allowed = bool(should_notify_error())
+            except Exception:
+                notify_allowed = False
+        fail_cat = str(getattr(exc, "category", "") or type(exc).__name__)
+        if notify_allowed:
+            ev = self._report_error(
+                operation="对话回复",
+                model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
+                exc=exc,
+                session_id=session_id,
+                capability=ProviderCapability.CHAT.value,
+            )
+            fail_cat = ev.category
+            logger.error("调用 LLM 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary)
+        else:
+            logger.info("对话回复失败但调用代次已过期，抑制告警上报: %s", type(exc).__name__)
+        return ChatReplyResult(
+            text="",
+            thinking_level=chat_thinking_level,
+            latency_sec=latency_sec,
+            failed=True,
+            error_fallback_text=tpl.render("reply_error_fallback", bot_name=self.settings.bot_name),
+            provider_slot="fallback" if route_stats["used_fallback"] else "primary",
+            route_name=str(route_stats["route_name"] or getattr(self.router, "primary_name", "")),
+            fallback_used=bool(route_stats["used_fallback"]),
+            structured_failure=fail_cat,
+        )
+
     async def chat_reply_with_tools(
         self,
         *,
@@ -1030,6 +1029,14 @@ class GeminiLLM:
         messages: list[ProviderMessage] = list(base_request.messages)
 
         t0 = time.monotonic()
+        route_stats: dict[str, Any] = {
+            "used_fallback": False,
+            "route_name": "",
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "recorded": False,
+        }
+        stats_token = _ACTIVE_CHAT_ROUTE_STATS.set(route_stats)
         try:
             response = await self._generate_content(
                 base_request,
@@ -1137,20 +1144,14 @@ class GeminiLLM:
                 tool_calls = []
                 reply = reply or tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name)
 
-            thinking_tokens = response.thoughts_token_count
-            if not reply and not tool_calls:
-                return ChatReplyResult(
-                    text=tpl.render("reply_empty_fallback", bot_name=self.settings.bot_name),
-                    thinking_level=chat_thinking_level,
-                    latency_sec=latency_sec,
-                    thinking_tokens=thinking_tokens,
-                )
-            return ChatReplyResult(
-                text=reply,
+            return self._finalize_chat_reply(
+                response=response,
+                reply=reply,
                 tool_calls=tool_calls,
                 thinking_level=chat_thinking_level,
                 latency_sec=latency_sec,
-                thinking_tokens=thinking_tokens,
+                route_stats=route_stats,
+                tpl=tpl,
             )
         except TokenBudgetExceeded as exc:
             self.last_budget_decision = exc.decision
@@ -1162,38 +1163,20 @@ class GeminiLLM:
                 exc.decision.remaining_tokens,
             )
             return ChatReplyResult(
-                text="",
-                budget_blocked_reason=exc.reason,
+                text="", budget_blocked_reason=exc.reason, structured_failure="budget_blocked"
             )
         except Exception as exc:
-            notify_allowed = True
-            if should_notify_error is not None:
-                try:
-                    notify_allowed = bool(should_notify_error())
-                except Exception:
-                    notify_allowed = False
-            if notify_allowed:
-                ev = self._report_error(
-                    operation="对话回复",
-                    model=self._resolve_reported_model(exc, slot=ModelSlot.CHAT),
-                    exc=exc,
-                    session_id=session_id,
-                    capability=ProviderCapability.CHAT.value,
-                )
-                logger.error(
-                    "调用 LLM 对话接口失败 [%s] %s: %s", ev.error_id, ev.category, ev.summary
-                )
-            else:
-                logger.info("对话回复失败但调用代次已过期，抑制告警上报: %s", type(exc).__name__)
-            return ChatReplyResult(
-                text="",
-                thinking_level=chat_thinking_level,
+            return self._handle_chat_reply_error(
+                exc,
+                chat_thinking_level=chat_thinking_level,
                 latency_sec=max(0.0, time.monotonic() - t0),
-                failed=True,
-                error_fallback_text=tpl.render(
-                    "reply_error_fallback", bot_name=self.settings.bot_name
-                ),
+                session_id=session_id,
+                should_notify_error=should_notify_error,
+                route_stats=route_stats,
+                tpl=tpl,
             )
+        finally:
+            _ACTIVE_CHAT_ROUTE_STATS.reset(stats_token)
 
     async def describe_images(
         self,

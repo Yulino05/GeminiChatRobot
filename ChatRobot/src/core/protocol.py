@@ -260,6 +260,10 @@ class DesktopStatePort(Protocol):
         """返回只读脱敏 `doctor` 诊断摘要（零写盘，由桥接层施以短 TTL 缓存保护）。"""
         ...
 
+    def get_desktop_turn_traces(self, limit: int = 50) -> Sequence[Mapping[str, Any]]:
+        """按时间倒序返回只读、零内容的单轮决策追踪列表（`limit` 钳制于配置容量内）。"""
+        ...
+
 
 @runtime_checkable
 class DesktopActionPort(Protocol):

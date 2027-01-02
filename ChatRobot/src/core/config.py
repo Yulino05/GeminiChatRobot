@@ -336,6 +336,8 @@ class Settings:
     token_budget_config_valid: bool = True
     enable_interaction_telemetry: bool = False
     telemetry_ttl_days: int = 14
+    enable_turn_trace: bool = False
+    turn_trace_max_items: int = 50
     llm_error_notify_owner: bool = True
     llm_error_notify_cooldown_seconds: float = 60.0
 

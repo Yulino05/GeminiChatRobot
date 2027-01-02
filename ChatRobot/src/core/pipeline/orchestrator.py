@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -59,6 +60,7 @@ from core.pipeline.plan import (
     resolve_actually_injected_deep_memories as _resolve_injected_deep_impl,
 )
 from core.pipeline.scratch import TurnScratch, get_active_turn_scratch, turn_scratch_scope
+from core.pipeline.turn_trace import NULL_TURN_TRACE_BUILDER
 from core.protocol import ChannelAdapter, ChannelProfile, IncomingMessage, SendOutcome
 from core.runtime_context import RuntimeContext
 from skills import SkillPromptInjection
@@ -318,12 +320,13 @@ class ReplyPipeline:
         *,
         turn: TurnScratch | None = None,
     ) -> PerceptionFrame:
-        self._resolve_turn(turn, create_standalone=True)
+        active_turn = self._resolve_turn(turn, create_standalone=True)
         return await _perceive_burst_impl(
             self._deps,
             session_id,
             items,
             select_history_fn=self.select_context_history,
+            turn=active_turn,
         )
 
     async def _evolve_cognition(
@@ -381,6 +384,16 @@ class ReplyPipeline:
             turn=active_turn,
         )
 
+    def _begin_turn_trace(self) -> Any:
+        recorder = self._deps.turn_trace_recorder
+        if recorder is None or not getattr(recorder, "enabled", False):
+            return NULL_TURN_TRACE_BUILDER
+        try:
+            return recorder.begin_turn()
+        except Exception as exc:
+            logger.debug("TurnTrace begin_turn 异常已静默降级: %s", type(exc).__name__)
+            return NULL_TURN_TRACE_BUILDER
+
     async def flush_burst(
         self,
         session_id: SessionId,
@@ -391,15 +404,27 @@ class ReplyPipeline:
         adapter = items[-1].adapter
         lifecycle = self._runtime_ctx.lifecycle
         entry_gen = lifecycle.wake_generation
+        trace_builder = self._begin_turn_trace()
         try:
             async with self._deps.get_session_lock(session_id):
                 if lifecycle.wake_generation != entry_gen:
+                    trace_builder.mark_failure("stale_wake_generation", send_outcome="SKIPPED")
                     logger.info("[%s] 等锁期间唤醒代次已切换，丢弃过时批次", session_id)
                     return
-                with turn_scratch_scope(TurnScratch()):
+                active = bool(getattr(trace_builder, "is_active", False))
+                with turn_scratch_scope(TurnScratch(trace_builder=trace_builder)):
+                    t0 = time.monotonic() if active else 0.0
                     frame = await self._perceive_burst(session_id, items)
+                    if active:
+                        trace_builder.record_stage_ms("perceive", (time.monotonic() - t0) * 1000.0)
+                    t1 = time.monotonic() if active else 0.0
                     cognition = await self._evolve_cognition(frame, adapter=adapter)
+                    if active:
+                        trace_builder.record_stage_ms("cognition", (time.monotonic() - t1) * 1000.0)
+                    t2 = time.monotonic() if active else 0.0
                     plan = self._plan_expression(frame, cognition)
+                    if active:
+                        trace_builder.record_stage_ms("plan", (time.monotonic() - t2) * 1000.0)
                     await self._execute_expression_plan(
                         frame,
                         cognition,
@@ -409,10 +434,19 @@ class ReplyPipeline:
                         entry_generation=entry_gen,
                     )
         except asyncio.CancelledError:
+            trace_builder.mark_failure("cancelled", send_outcome="SKIPPED")
             if lifecycle.wake_generation != entry_gen:
                 logger.info("[%s] 在途生成因系统唤醒代次切换已取消并静默丢弃", session_id)
                 return
             raise
+        except Exception:
+            trace_builder.mark_failure("unknown_error", send_outcome="FAILED")
+            raise
+        finally:
+            try:
+                trace_builder.finish()
+            except Exception as exc:
+                logger.debug("TurnTrace finish 异常已静默降级: %s", type(exc).__name__)
 
 
 __all__ = [

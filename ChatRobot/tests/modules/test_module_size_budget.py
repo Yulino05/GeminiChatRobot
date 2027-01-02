@@ -163,6 +163,42 @@ def _legacy_reply_pipeline_import_violations(source_root: Path) -> list[str]:
     return violations
 
 
+_TURN_TRACE_READ_ALLOWED_FILES: frozenset[str] = frozenset(
+    {
+        "core/desktop_service.py",
+        "core/pipeline/turn_trace.py",
+    }
+)
+_TURN_TRACE_PORT_ALLOWED_PREFIXES: tuple[str, ...] = (
+    "core/desktop_service.py",
+    "core/brain.py",
+    "core/protocol.py",
+    "adapters/desktop/",
+)
+
+
+def _turn_trace_write_only_violations(source_root: Path) -> list[str]:
+    """Enforce that only `desktop_service.py` reads `TurnTraceRecorder` across `src/`."""
+    violations: list[str] = []
+    for path in sorted(source_root.rglob("*.py")):
+        rel = path.relative_to(source_root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                if node.attr == "get_recent_traces" and rel not in _TURN_TRACE_READ_ALLOWED_FILES:
+                    violations.append(f"{rel}: forbidden read attribute .{node.attr}")
+                elif node.attr == "get_desktop_turn_traces" and not (
+                    rel in _TURN_TRACE_PORT_ALLOWED_PREFIXES or rel.startswith("adapters/desktop/")
+                ):
+                    violations.append(f"{rel}: forbidden port read .{node.attr}")
+                elif node.attr == "_ring" and rel != "core/pipeline/turn_trace.py":
+                    violations.append(f"{rel}: forbidden ring buffer access ._ring")
+            elif isinstance(node, ast.Name) and node.id == "get_recent_traces":
+                if rel not in _TURN_TRACE_READ_ALLOWED_FILES:
+                    violations.append(f"{rel}: forbidden read symbol {node.id}")
+    return violations
+
+
 class ModuleSizeBudgetTests(unittest.TestCase):
     def test_python_src_file_line_budgets(self) -> None:
         violations: list[str] = []
@@ -255,6 +291,39 @@ class ModuleSizeBudgetTests(unittest.TestCase):
         violations.extend(_legacy_reply_pipeline_import_violations(SRC_ROOT))
         self.assertEqual(
             violations, [], "Pipeline/wiring boundary violated:\n" + "\n".join(violations)
+        )
+
+    def test_turn_trace_recorder_is_write_only_outside_desktop_service(self) -> None:
+        violations = _turn_trace_write_only_violations(SRC_ROOT)
+        self.assertEqual(
+            violations, [], "TurnTrace write-only boundary violated:\n" + "\n".join(violations)
+        )
+
+    def test_turn_trace_write_only_ast_guard_catches_pipeline_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "core" / "pipeline").mkdir(parents=True)
+            (src / "core" / "cognition").mkdir(parents=True)
+            (src / "core" / "desktop_service.py").write_text(
+                "def ok(r):\n    return r.get_recent_traces(10)\n", encoding="utf-8"
+            )
+            (src / "core" / "pipeline" / "bad_read.py").write_text(
+                "def bad(r):\n    return r.get_recent_traces(5)\n", encoding="utf-8"
+            )
+            (src / "core" / "cognition" / "bad_port.py").write_text(
+                "def bad(h):\n    return h.get_desktop_turn_traces(5)\n", encoding="utf-8"
+            )
+            (src / "core" / "pipeline" / "bad_ring.py").write_text(
+                "def bad(r):\n    return list(r._ring)\n", encoding="utf-8"
+            )
+            violations = _turn_trace_write_only_violations(src)
+        self.assertEqual(
+            {v.split(":", 1)[0] for v in violations},
+            {
+                "core/pipeline/bad_read.py",
+                "core/cognition/bad_port.py",
+                "core/pipeline/bad_ring.py",
+            },
         )
 
     def test_ast_guards_catch_direct_from_relative_and_attr_violations(self) -> None:

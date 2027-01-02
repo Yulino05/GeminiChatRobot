@@ -605,3 +605,100 @@ def build_chat_prompt(
         max_output_tokens=effective_max_tokens,
         tools=normalized_tools,
     )
+
+
+PROFILE_RELATIONS_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "profiles": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "user_id": {"type": "STRING"},
+                    "traits": {"type": "STRING"},
+                },
+                "required": ["user_id", "traits"],
+            },
+        },
+        "relations": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "user_a": {"type": "STRING"},
+                    "user_b": {"type": "STRING"},
+                    "relation": {"type": "STRING"},
+                },
+                "required": ["user_a", "user_b", "relation"],
+            },
+        },
+    },
+    "required": ["profiles", "relations"],
+}
+
+OWNER_MEMORIES_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "memories": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "category": {"type": "STRING"},
+                    "content": {"type": "STRING"},
+                    "share_in_group": {"type": "BOOLEAN"},
+                    "event_mmdd": {"type": "STRING", "nullable": True},
+                    "ttl_days": {"type": "INTEGER", "nullable": True},
+                },
+                "required": ["category", "content", "share_in_group", "event_mmdd", "ttl_days"],
+            },
+        },
+    },
+    "required": ["memories"],
+}
+
+
+def coerce_contents_to_messages(contents: Any) -> tuple[ProviderMessage, ...]:
+    """将文本或中性消息序列归一化为 `tuple[ProviderMessage, ...]`。"""
+    if isinstance(contents, ProviderMessage):
+        return (contents,)
+    if isinstance(contents, str):
+        return (ProviderMessage(role="user", parts=(ProviderPart(kind="text", text=contents),)),)
+    if isinstance(contents, Sequence) and not isinstance(contents, (bytes, bytearray)):
+        messages: list[ProviderMessage] = []
+        loose_parts: list[ProviderPart] = []
+        for item in contents:
+            if isinstance(item, ProviderMessage):
+                if loose_parts:
+                    messages.append(ProviderMessage(role="user", parts=tuple(loose_parts)))
+                    loose_parts.clear()
+                messages.append(item)
+            elif isinstance(item, ProviderPart):
+                loose_parts.append(item)
+            elif isinstance(item, str):
+                loose_parts.append(ProviderPart(kind="text", text=item))
+            elif isinstance(item, Mapping):
+                role = str(item.get("role", "user") or "user")
+                raw_parts = item.get("parts", ()) or ()
+                parts: list[ProviderPart] = []
+                for part in raw_parts:
+                    if isinstance(part, ProviderPart):
+                        parts.append(part)
+                    elif isinstance(part, Mapping) and "text" in part:
+                        parts.append(ProviderPart(kind="text", text=str(part.get("text", ""))))
+                    elif isinstance(part, str):
+                        parts.append(ProviderPart(kind="text", text=part))
+                messages.append(ProviderMessage(role=role, parts=tuple(parts)))
+            else:
+                loose_parts.append(ProviderPart(kind="text", text=str(item)))
+        if loose_parts:
+            messages.append(ProviderMessage(role="user", parts=tuple(loose_parts)))
+        if messages:
+            return tuple(messages)
+    return (
+        ProviderMessage(
+            role="user",
+            parts=(ProviderPart(kind="text", text="" if contents is None else str(contents)),),
+        ),
+    )

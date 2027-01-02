@@ -20,6 +20,8 @@ from core.pacing import (
 )
 from core.persona.affect_flavors import FlavorStateSnapshot
 from core.pipeline.deps import BurstSummary, PendingMessageItem, PipelineDeps
+from core.pipeline.scratch import get_active_turn_scratch
+from core.pipeline.turn_trace import NULL_TURN_TRACE_BUILDER
 from core.protocol import (
     ChannelAdapter,
     ChannelProfile,
@@ -342,10 +344,13 @@ async def deliver_reply_and_record(
     affect_snapshot_to_persist: FlavorStateSnapshot | None = None,
     affect_cue_id: str = "",
 ) -> bool:
+    active_turn = get_active_turn_scratch()
+    tb = active_turn.trace_builder if active_turn is not None else NULL_TURN_TRACE_BUILDER
     last_item = items[-1]
     target_id = last_item.target_id
     raw_reply = _strip_orphan_backticks(raw_reply)
     if allow_pass and is_pass_reply(raw_reply):
+        tb.record_delivery(send_outcome="PASS", bubbles=0, sticker_sent=False)
         logger.info("[%s] 随机插话命中但 AI 判断无需插嘴 ([PASS])，默默潜水", session_id)
         return False
 
@@ -363,6 +368,7 @@ async def deliver_reply_and_record(
     )
     if not reply_text and (sticker_path is None or not sticker_category):
         if not is_direct and not is_private:
+            tb.record_delivery(send_outcome="PASS", bubbles=0, sticker_sent=False)
             logger.info("[%s] 随机插话解析结果为空，跳过本次回复", session_id)
             return False
         reply_text = "呜喵？"
@@ -398,7 +404,7 @@ async def deliver_reply_and_record(
     )
 
     await deps.wait_reply_delay(started_at, is_followup=is_followup)
-    sent_bubbles, sticker_sent, sent_msg_id, _last_status = await _send_bubbles_and_sticker(
+    sent_bubbles, sticker_sent, sent_msg_id, last_status = await _send_bubbles_and_sticker(
         deps,
         recent_stickers,
         adapter=adapter,
@@ -413,7 +419,11 @@ async def deliver_reply_and_record(
         bubble_delay_scale=bubble_delay_scale,
     )
     if not (sent_bubbles or sticker_sent):
+        outcome_str = "UNCONFIRMED" if last_status is SendStatus.UNCONFIRMED else "FAILED"
+        tb.record_delivery(send_outcome=outcome_str, bubbles=0, sticker_sent=False)
         return False
+
+    tb.record_delivery(send_outcome="SENT", bubbles=len(sent_bubbles), sticker_sent=sticker_sent)
 
     _record_sent_reply_state(
         deps,

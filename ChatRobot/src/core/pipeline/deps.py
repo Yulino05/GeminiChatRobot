@@ -160,6 +160,10 @@ class PipelineDeps:
         return getattr(self._host, "telemetry_writer", None)
 
     @property
+    def turn_trace_recorder(self) -> Any:
+        return getattr(self._host, "turn_trace_recorder", None)
+
+    @property
     def execution_guard(self) -> Any:
         return getattr(self._host, "execution_guard", None)
 

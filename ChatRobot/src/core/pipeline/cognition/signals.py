@@ -15,6 +15,7 @@ from core.persona.affect_flavors import (
     extract_affect_stimuli,
 )
 from core.pipeline.deps import PipelineDeps
+from core.reply_context import memory_event_is_related as _memory_event_is_related
 from core.runtime_context import RuntimeContext
 
 logger = logging.getLogger("jiqimao.brain")
@@ -132,9 +133,11 @@ async def run_auto_web_search(
     skill_injection: Any,
     is_self_or_changelog_query: bool,
 ) -> tuple[str, str]:
+    if is_public_scope:
+        return "", "public_disabled"
     auto_web_search = deps.auto_web_search
-    if is_public_scope or not deps.cfg.enable_auto_web_search or auto_web_search is None:
-        return "", ""
+    if not deps.cfg.enable_auto_web_search or auto_web_search is None:
+        return "", "disabled"
     try:
         search_res = await auto_web_search.maybe_search(
             frame.clean_text,
@@ -148,10 +151,120 @@ async def run_auto_web_search(
             is_self_or_changelog_query=is_self_or_changelog_query,
             current_sender_is_owner=frame.current_sender_is_owner,
         )
-        reason = str(getattr(search_res, "reason", "") or "")
         if search_res.triggered and search_res.context_block:
-            return search_res.context_block, reason
-        return "", reason
+            return search_res.context_block, "triggered"
+        reason = str(
+            getattr(search_res, "skipped_reason", "") or getattr(search_res, "reason", "") or ""
+        )
+        return "", reason or "unknown"
     except Exception as exc:
         logger.debug("自动联网搜索异常（已静默降级）: %s", type(exc).__name__)
         return "", "error"
+
+
+def resolve_relevant_timeline(
+    deps: PipelineDeps,
+    frame: PerceptionFrame,
+    *,
+    is_public_scope: bool,
+) -> tuple[Any, ...]:
+    recent_timeline = frame.memory_snapshot.timeline_events
+    if is_public_scope:
+        recent_timeline = tuple(
+            ev for ev in recent_timeline if ev.sanitized_source_platform == "public"
+        )
+    recent_event_is_allowed = (not deps.cfg.enable_memory_pull_tools) and (
+        not frame.recent_messages
+        or any(
+            _memory_event_is_related(frame.clean_text, ev.first_person_summary)
+            for ev in recent_timeline
+        )
+    )
+    return recent_timeline if recent_event_is_allowed else ()
+
+
+def extract_skill_kwargs(skill_injection: Any) -> tuple[dict[str, Any], bool]:
+    suppress_casual_extras = bool(skill_injection and skill_injection.disable_stickers_and_tools)
+    skill_kwargs: dict[str, Any] = {
+        "skill_context": (skill_injection.context_block if skill_injection else ""),
+        "skill_guidance": (skill_injection.length_guidance if skill_injection else ""),
+        "skill_temperature": (skill_injection.temperature if skill_injection else None),
+        "skill_min_output_tokens": (
+            skill_injection.min_max_output_tokens if skill_injection else 0
+        ),
+        "suppress_casual_extras": suppress_casual_extras,
+        "skill_disables_split": bool(skill_injection and skill_injection.disable_bubble_split),
+    }
+    return skill_kwargs, suppress_casual_extras
+
+
+def _count_bullet_lines(text: str) -> int:
+    if not text or not text.strip():
+        return 0
+    bullets = sum(1 for ln in text.splitlines() if ln.strip().startswith("-"))
+    return bullets if bullets > 0 else 1
+
+
+def record_cognition_trace(
+    turn: Any,
+    snapshot: Any,
+    *,
+    is_public_scope: bool,
+    meme_count: int,
+    skill_injection: Any,
+    web_search_context: str = "",
+    web_search_reason: str = "",
+    dedup_removed: int = 0,
+    candidate_affect_snapshot: FlavorStateSnapshot | None = None,
+) -> None:
+    tb = getattr(turn, "trace_builder", None)
+    if tb is None or not tb.is_active:
+        return
+    eff_lore = "" if is_public_scope else str(snapshot.lore_context or "")
+    eff_self = "" if is_public_scope else str(snapshot.self_knowledge_context or "")
+    eff_search = "" if is_public_scope else web_search_context
+    meme_ctx = str(snapshot.meme_context or "")
+    changelog_ctx = str(snapshot.changelog_context or "")
+    skill_ctx = str(skill_injection.context_block or "") if skill_injection is not None else ""
+    skill_name = str(getattr(skill_injection, "skill_name", "") or "") if skill_injection else ""
+    tb.record_source(
+        "lore", injected=bool(eff_lore), count=_count_bullet_lines(eff_lore), chars=len(eff_lore)
+    )
+    tb.record_source(
+        "memes", injected=bool(meme_ctx), count=meme_count if meme_ctx else 0, chars=len(meme_ctx)
+    )
+    timeline = snapshot.relevant_timeline
+    timeline_chars = sum(len(str(getattr(ev, "first_person_summary", "") or "")) for ev in timeline)
+    tb.record_source("timeline", injected=bool(timeline), count=len(timeline), chars=timeline_chars)
+    tb.record_source(
+        "changelog",
+        injected=bool(changelog_ctx),
+        count=_count_bullet_lines(changelog_ctx),
+        chars=len(changelog_ctx),
+    )
+    tb.record_source(
+        "self_knowledge",
+        injected=bool(eff_self),
+        count=_count_bullet_lines(eff_self),
+        chars=len(eff_self),
+    )
+    tb.record_source(
+        "skill", injected=bool(skill_ctx), count=1 if skill_ctx else 0, chars=len(skill_ctx)
+    )
+    tb.record_source(
+        "web_search", injected=bool(eff_search), count=1 if eff_search else 0, chars=len(eff_search)
+    )
+    active_affects: list[tuple[str, float]] = []
+    if not is_public_scope and candidate_affect_snapshot is not None:
+        active_affects = [(f.flavor_id, f.intensity) for f in candidate_affect_snapshot.active]
+    st = snapshot.state_snapshot
+    tb.record_cognition(
+        dedup_removed=dedup_removed,
+        skill_name=skill_name,
+        web_search_reason="public_disabled" if is_public_scope else web_search_reason,
+        active_affects=active_affects,
+        activity_mode=str(getattr(st, "activity_mode", "unknown")),
+        mood_fast=float(getattr(st, "mood_fast", 0.0)),
+        mood_slow=float(getattr(st, "mood_slow", 60.0)),
+        energy=float(getattr(st, "energy", 100.0)),
+    )

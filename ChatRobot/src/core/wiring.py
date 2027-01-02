@@ -63,7 +63,7 @@ from core.persona import (
     SealedSnapshot,
     StateEngine,
 )
-from core.pipeline import PendingMessageItem, PipelineDeps, ReplyPipeline
+from core.pipeline import PendingMessageItem, PipelineDeps, ReplyPipeline, TurnTraceRecorder
 from core.profile_growth import ProfileGrowthService
 from core.runtime_context import RuntimeContext
 from core.simulation import GlobalAttentionTracker
@@ -166,6 +166,7 @@ class BrainComponents:
     changelog: ChangelogManager
     http_client: httpx.AsyncClient
     telemetry_writer: TelemetryWriter
+    turn_trace_recorder: TurnTraceRecorder
     skills: SkillRegistry
     sc_guide_skill: StarCitizenGuideSkill | None
     video_watcher_skill: VideoWatcherSkill | None
@@ -363,6 +364,10 @@ def _seal_and_build_base_engines(cfg: Settings) -> dict[str, Any]:
             enabled=cfg.enable_interaction_telemetry,
             ttl_days=cfg.telemetry_ttl_days,
         ),
+        "turn_trace_recorder": TurnTraceRecorder(
+            enabled=cfg.enable_turn_trace,
+            max_items=cfg.turn_trace_max_items,
+        ),
     }
 
 
@@ -538,6 +543,7 @@ def build_brain_components(
         instance_dir=base["instance_dir"],
         feed_bot_callback=callbacks.feed_bot_callback,
         approval_service=memory_approval_service,
+        turn_trace_recorder=base["turn_trace_recorder"],
     )
     llm.error_reporter.set_notify_callback(callbacks.notify_owners_on_llm_error)
     growth = ProfileGrowthService(cfg=cfg, memory=memory, llm=llm, spawn_task=callbacks.spawn_task)

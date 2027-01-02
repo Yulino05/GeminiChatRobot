@@ -99,6 +99,10 @@ class _FakeDesktopHost:
     def get_desktop_doctor_summary(self) -> Mapping[str, Any]:
         return {"schema_version": 1, "mode": "offline", "checks": []}
 
+    def get_desktop_turn_traces(self, limit: int = 50) -> Sequence[Mapping[str, Any]]:
+        _ = limit
+        return ()
+
     @property
     def canonical_owner_user_id(self) -> str:
         return self._canonical_owner
@@ -727,10 +731,10 @@ class TestDesktopDTOsSanitizationAndMicroState(unittest.TestCase):
 
         for bad_zone in ("", "tail", "ear", "../head", 123):
             with self.assertRaises(ValueError):
-                DesktopTouchEvent(zone=bad_zone, gesture="tap")  # type: ignore[arg-type]
+                DesktopTouchEvent(zone=cast(Any, bad_zone), gesture="tap")
         for bad_gesture in ("", "punch", "shake", None):
             with self.assertRaises(ValueError):
-                DesktopTouchEvent(zone="head", gesture=bad_gesture)  # type: ignore[arg-type]
+                DesktopTouchEvent(zone="head", gesture=cast(Any, bad_gesture))
         with self.assertRaises(ValueError):
             DesktopTouchEvent(zone="head", gesture="tap", client_ts=True)
         with self.assertRaises(ValueError):

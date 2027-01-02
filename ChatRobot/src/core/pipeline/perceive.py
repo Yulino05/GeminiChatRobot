@@ -14,9 +14,12 @@ from core.cognition import (
     PerceptionFrame,
 )
 from core.identifiers import (
+    DESKTOP_PLATFORM,
     ExternalMessageId,
     SessionId,
+    SessionKind,
     UserId,
+    get_session_kind,
     normalize_external_message_id,
 )
 from core.media import PreparedImage, download_and_prepare_images
@@ -27,6 +30,7 @@ from core.memory import (
 )
 from core.perception import format_ocr_quote_block, rerank_deep_memories
 from core.pipeline.deps import BurstSummary, PendingMessageItem, PipelineDeps
+from core.pipeline.scratch import TurnScratch
 from core.protocol import (
     ChannelAdapter,
     IncomingMessage,
@@ -368,12 +372,65 @@ def _resolve_evidence_source(
     return EvidenceSource.USER_EXPLICIT.value
 
 
+def _record_perception_trace(
+    turn: TurnScratch | None,
+    frame: PerceptionFrame,
+    *,
+    is_public_scope: bool,
+) -> None:
+    if turn is None or not turn.trace_builder.is_active:
+        return
+    if frame.scope.platform == DESKTOP_PLATFORM:
+        session_kind = "desktop"
+        trigger_kind = "desktop_dm"
+    elif is_public_scope:
+        session_kind = (
+            "public_feed"
+            if get_session_kind(frame.scope.session_id) is SessionKind.FEED
+            else "public_thread"
+        )
+        trigger_kind = "public_mention" if frame.is_direct else "public_comment"
+    elif frame.is_owner_dm:
+        session_kind = "owner_private"
+        trigger_kind = "owner_dm"
+    elif frame.is_private:
+        session_kind = "private"
+        trigger_kind = "private_dm"
+    else:
+        session_kind = "group"
+        trigger_kind = (
+            "followup" if frame.is_followup else ("direct" if frame.is_direct else "ambient")
+        )
+    tb = turn.trace_builder
+    tb.record_perception(
+        session_id=frame.scope.session_id,
+        session_kind=session_kind,
+        platform=frame.scope.platform,
+        is_direct=frame.is_direct,
+        is_followup=frame.is_followup,
+        burst_count=frame.burst_count,
+        has_images=bool(frame.prepared_images or frame.sensor_signals.get("ocr")),
+        trigger_kind=trigger_kind,
+        is_public_channel=is_public_scope,
+    )
+    owner_ctx = "" if is_public_scope else str(frame.memory_snapshot.owner_memory_context or "")
+    tb.record_source(
+        "owner_memory",
+        injected=bool(owner_ctx.strip()),
+        count=len([ln for ln in owner_ctx.splitlines() if ln.strip().startswith("-")])
+        if owner_ctx.strip()
+        else 0,
+        chars=len(owner_ctx),
+    )
+
+
 async def perceive_burst(
     deps: PipelineDeps,
     session_id: SessionId,
     items: list[PendingMessageItem],
     *,
     select_history_fn: Any = None,
+    turn: TurnScratch | None = None,
 ) -> PerceptionFrame:
     """阶段 ①（感知）：收集连发摘要、引用/图片、历史上下文与单向隐私膜快照，产出深层只读 `PerceptionFrame`。"""
     last_item = items[-1]
@@ -465,7 +522,7 @@ async def perceive_burst(
     current_sender_is_owner = deps.is_owner(last_item.user_id)
     is_owner_dm = bool(is_private and not is_public_scope and current_sender_is_owner)
 
-    return PerceptionFrame(
+    frame = PerceptionFrame(
         scope=scope,
         channel_profile=channel_profile,
         burst_sender=summary.current_sender,
@@ -495,3 +552,5 @@ async def perceive_burst(
         evidence_source=evidence_source,
         sensor_signals=sensor_signals,
     )
+    _record_perception_trace(turn, frame, is_public_scope=is_public_scope)
+    return frame

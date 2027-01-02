@@ -15,6 +15,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from core.pipeline.turn_trace import NULL_TURN_TRACE_BUILDER
+
 if TYPE_CHECKING:
     from core.memory import DeepMemory
     from core.persona.affect_flavors import FlavorStateSnapshot
@@ -36,7 +38,7 @@ class TurnScratch:
     candidate_affect_snapshot: FlavorStateSnapshot | None = None
     web_search_context: str = ""
     planned_affect_cue_id: str = ""
-    trace_builder: Any = None
+    trace_builder: Any = NULL_TURN_TRACE_BUILDER
 
 
 def get_active_turn_scratch() -> TurnScratch | None:

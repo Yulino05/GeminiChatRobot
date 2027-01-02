@@ -30,7 +30,6 @@ from core.identifiers import (
     normalize_user_id,
 )
 from core.knowledge import KnowledgeBase
-from core.llm import ChatReplyResult
 from core.llm_error_reporter import LLMErrorEvent
 from core.media import download_and_prepare_images
 from core.perception import format_ocr_background_caption
@@ -121,6 +120,7 @@ class BotBrain:
         self.changelog = c.changelog
         self.http_client = c.http_client
         self.telemetry_writer = c.telemetry_writer
+        self.turn_trace_recorder = c.turn_trace_recorder
         self.skills = c.skills
         self._sc_guide_skill = c.sc_guide_skill
         self._video_watcher_skill = c.video_watcher_skill
@@ -429,6 +429,10 @@ class BotBrain:
             enabled=self.cfg.enable_interaction_telemetry,
             ttl_days=self.cfg.telemetry_ttl_days,
         )
+        self.turn_trace_recorder.update_config(
+            enabled=self.cfg.enable_turn_trace,
+            max_items=self.cfg.turn_trace_max_items,
+        )
         self.local_perception.update_config(self.cfg)
         self.execution_guard.update_config(
             max_calls_per_turn=self.cfg.tool_execution_max_calls_per_turn,
@@ -652,6 +656,9 @@ class BotBrain:
     def get_desktop_doctor_summary(self) -> Mapping[str, Any]:
         return self.desktop_service.get_desktop_doctor_summary()
 
+    def get_desktop_turn_traces(self, limit: int = 50) -> Sequence[Mapping[str, Any]]:
+        return self.desktop_service.get_desktop_turn_traces(limit=limit)
+
     def feed_pet(
         self,
         food_name: str | None = None,
@@ -692,33 +699,8 @@ class BotBrain:
             candidate_id, operator_user_id=operator_user_id
         )
 
-    async def _try_execute_tool_calls(
-        self,
-        *,
-        adapter: ChannelAdapter,
-        reply_result: ChatReplyResult,
-        items: list[_PendingMessageItem],
-        current_content: str,
-        is_direct: bool,
-        is_private: bool,
-        is_followup: bool,
-        has_images: bool,
-        started_at: float,
-        turn_id: str = "",
-    ) -> bool:
-        return await execute_deferred_tool_calls(
-            PipelineDeps(self),
-            adapter=adapter,
-            reply_result=reply_result,
-            items=items,
-            current_content=current_content,
-            is_direct=is_direct,
-            is_private=is_private,
-            is_followup=is_followup,
-            has_images=has_images,
-            started_at=started_at,
-            turn_id=turn_id,
-        )
+    async def _try_execute_tool_calls(self, **kwargs: Any) -> bool:
+        return await execute_deferred_tool_calls(PipelineDeps(self), **kwargs)
 
     async def start_background_services(self) -> None:
         """校验配置、执行启动离线追赶、启动 45s 短睡探针与后台定时调度循环。"""

@@ -40,6 +40,7 @@ from core.persona.affect_flavors import (
     advance_flavors,
     apply_affect_stimuli,
 )
+from core.pipeline.turn_trace import TurnTraceRecorder
 from core.runtime_context import RuntimeContext
 from platform_constants import BILI_PLATFORM_NAME
 
@@ -65,6 +66,7 @@ class DesktopBridgeService:
         instance_dir: Path,
         feed_bot_callback: Callable[[str, SessionId], dict[str, Any]],
         approval_service: MemoryApprovalService,
+        turn_trace_recorder: TurnTraceRecorder | None = None,
     ) -> None:
         self._cfg = cfg
         self._memory = memory
@@ -76,6 +78,7 @@ class DesktopBridgeService:
         self._instance_dir = instance_dir
         self._feed_bot_callback = feed_bot_callback
         self._approval_service = approval_service
+        self._turn_trace_recorder = turn_trace_recorder
         self._last_desktop_touch_ts: int = 0
 
     @property
@@ -608,6 +611,12 @@ class DesktopBridgeService:
 
     def list_pending_memory_candidates(self, *, limit: int = 20) -> Sequence[Mapping[str, Any]]:
         return self._approval_service.list_pending_desktop_views(limit=limit)
+
+    def get_desktop_turn_traces(self, limit: int = 50) -> Sequence[Mapping[str, Any]]:
+        recorder = self._turn_trace_recorder
+        if recorder is None or not recorder.enabled:
+            return ()
+        return recorder.get_recent_traces(limit=limit)
 
     def approve_memory_candidate(
         self,

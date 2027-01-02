@@ -29,7 +29,8 @@ from core.pipeline.delivery import (
 )
 from core.pipeline.deps import BurstSummary, PendingMessageItem, PipelineDeps
 from core.pipeline.plan import resolve_actually_injected_deep_memories
-from core.pipeline.scratch import TurnScratch
+from core.pipeline.scratch import TurnScratch, get_active_turn_scratch
+from core.pipeline.turn_trace import NULL_TURN_TRACE_BUILDER
 from core.protocol import ChannelAdapter, MemoryReadScope, SessionScope, derive_channel_profile
 from core.reply_context import build_native_multiturn_contents
 from core.runtime_context import RuntimeContext
@@ -84,6 +85,8 @@ async def execute_deferred_tool_calls(
         is_direct_signal=is_direct,
     )
     handled = False
+    active_turn = get_active_turn_scratch()
+    tb = active_turn.trace_builder if active_turn is not None else NULL_TURN_TRACE_BUILDER
     for idx, call in enumerate(reply_result.tool_calls[:MAX_TOOL_ROUNDS]):
         request = deps.execution_guard.build_request(
             tool_name=call.name,
@@ -107,11 +110,13 @@ async def execute_deferred_tool_calls(
                 timeout=8.0,
             )
         except TimeoutError:
+            tb.record_tool_call(call.name, "timeout")
             logger.warning(
                 "[%s] Function Calling 工具 %s 超时，静默降级", last_item.session_id, call.name
             )
             continue
         if not exec_result.ok or not isinstance(exec_result.value, dict):
+            tb.record_tool_call(call.name, "denied")
             logger.warning(
                 "[%s] Function Calling 工具 %s 未通过门禁或执行失败 (reason=%s)，静默降级",
                 last_item.session_id,
@@ -120,7 +125,10 @@ async def execute_deferred_tool_calls(
             )
             continue
         if exec_result.value.get("ok"):
+            tb.record_tool_call(call.name, "allowed")
             handled = True
+        else:
+            tb.record_tool_call(call.name, "error")
     return handled
 
 
@@ -192,8 +200,11 @@ def _build_pull_tool_executor(
     async def _execute_pull_tool(call: Any) -> dict[str, Any] | None:
         if call.name not in MEMORY_RECALL_TOOL_NAMES:
             return {"_defer": True}
+        active_turn = get_active_turn_scratch()
+        tb = active_turn.trace_builder if active_turn is not None else NULL_TURN_TRACE_BUILDER
         guard = deps.execution_guard
         if guard is None:
+            tb.record_tool_call(call.name, "denied")
             return {"ok": False, "error": "execution_guard_unavailable"}
         req = guard.build_request(
             tool_name=call.name,
@@ -212,7 +223,9 @@ def _build_pull_tool_executor(
             self_id=frame.self_id,
         )
         if exec_res.ok and isinstance(exec_res.value, dict):
+            tb.record_tool_call(call.name, "allowed" if exec_res.value.get("ok") else "error")
             return exec_res.value
+        tb.record_tool_call(call.name, "denied")
         return {"ok": False, "error": exec_res.error or "execution_guard_denied"}
 
     return _execute_pull_tool
@@ -259,10 +272,12 @@ async def _invoke_model_chat(
     tool_executor: Callable[[Any], Awaitable[dict[str, Any] | None]] | None,
     effective_entry_gen: int,
     web_search_context: str,
+    turn: TurnScratch,
 ) -> ChatReplyResult:
     lifecycle = runtime_ctx.lifecycle
+    t0 = time.monotonic() if turn.trace_builder.is_active else 0.0
     with lifecycle.track_pre_dispatch_task():
-        return cast(
+        result = cast(
             ChatReplyResult,
             await deps.llm.chat_reply_with_tools(
                 recent_messages=cast(Any, list(frame.recent_messages)),
@@ -303,6 +318,18 @@ async def _invoke_model_chat(
                 web_search_context=web_search_context,
             ),
         )
+    if turn.trace_builder.is_active:
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        turn.trace_builder.record_model(
+            provider_slot=str(getattr(result, "provider_slot", "") or ""),
+            route_name=str(getattr(result, "route_name", "") or ""),
+            fallback_used=bool(getattr(result, "fallback_used", False)),
+            tokens_in=int(getattr(result, "tokens_in", 0) or 0),
+            tokens_out=int(getattr(result, "tokens_out", 0) or 0),
+            structured_failure=str(getattr(result, "structured_failure", "") or ""),
+            model_ms=elapsed_ms,
+        )
+    return result
 
 
 def _format_llm_tail(reply_result: ChatReplyResult) -> str:
@@ -319,10 +346,12 @@ async def _handle_model_reply_abort(
     adapter: ChannelAdapter,
     frame: PerceptionFrame,
     reply_result: ChatReplyResult,
+    turn: TurnScratch,
 ) -> bool:
     """处理预算门禁与模型失败兜底；若本轮应终止后续交付返回 True。"""
     session_id = frame.scope.session_id
     if reply_result.budget_blocked_reason:
+        turn.trace_builder.mark_failure("budget_blocked", send_outcome="SKIPPED")
         logger.info(
             "[%s] 本轮回复触发 Token 预算门禁（reason=%s），跳过发送与记忆/冷却更新",
             session_id,
@@ -331,7 +360,10 @@ async def _handle_model_reply_abort(
         return True
     if not reply_result.failed:
         return False
+    fail_code = str(getattr(reply_result, "structured_failure", "") or "") or "llm_error"
+    turn.trace_builder.mark_failure(fail_code, send_outcome="FAILED")
     if (frame.is_direct or frame.is_private) and reply_result.error_fallback_text.strip():
+        t_deliv = time.monotonic() if turn.trace_builder.is_active else 0.0
         await send_transient_failure_fallback(
             deps,
             adapter=adapter,
@@ -343,6 +375,8 @@ async def _handle_model_reply_abort(
                 frame.reply_target_msg_id if (not frame.is_private and frame.is_direct) else None
             ),
         )
+        if turn.trace_builder.is_active:
+            turn.trace_builder.record_stage_ms("delivery", (time.monotonic() - t_deliv) * 1000.0)
     return True
 
 
@@ -394,6 +428,7 @@ async def _deliver_reply_with_telemetry(
         and not is_public_scope
         and cognition.wake_hint in effective_plan.dynamic_tail_cue
     )
+    t_deliv = time.monotonic() if turn.trace_builder.is_active else 0.0
     replied = await deliver_callback(
         adapter=adapter,
         session_id=session_id,
@@ -422,6 +457,8 @@ async def _deliver_reply_with_telemetry(
         ),
         affect_cue_id=planned_affect_cue_id,
     )
+    if turn.trace_builder.is_active:
+        turn.trace_builder.record_stage_ms("delivery", (time.monotonic() - t_deliv) * 1000.0)
     record_flush_telemetry(
         deps,
         session_id=session_id,
@@ -430,6 +467,95 @@ async def _deliver_reply_with_telemetry(
         current_content=frame.clean_text,
         replied=replied,
     )
+
+
+def _prepare_model_call_inputs(
+    deps: PipelineDeps,
+    frame: PerceptionFrame,
+    cognition: CognitionSnapshot,
+    effective_plan: ExpressionPlan,
+    *,
+    adapter: ChannelAdapter,
+    is_public_scope: bool,
+    slim_prompt: bool,
+) -> tuple[
+    str,
+    list[Any],
+    list[dict[str, Any]] | None,
+    str,
+    Callable[[Any], Awaitable[dict[str, Any] | None]] | None,
+    list[str],
+]:
+    ai_tool_decls = (
+        deps.actions.get_ai_tool_declarations()
+        if (cognition.allow_tools and not is_public_scope)
+        else []
+    )
+    ocr_outbound_appendix = str(frame.sensor_signals.get("ocr_outbound_appendix") or "").strip()
+    outbound_current_content = (
+        f"{frame.clean_text}\n\n{ocr_outbound_appendix}"
+        if (ocr_outbound_appendix and frame.clean_text)
+        else (ocr_outbound_appendix or frame.clean_text)
+    )
+    native_contents = _build_native_contents(
+        deps, frame, outbound_current_content=outbound_current_content, slim_prompt=slim_prompt
+    )
+    turn_id = uuid.uuid4().hex
+    tool_executor = _build_pull_tool_executor(
+        deps, frame, adapter=adapter, turn_id=turn_id, ai_tool_decls=ai_tool_decls
+    )
+    return (
+        outbound_current_content,
+        ai_tool_decls,
+        native_contents,
+        turn_id,
+        tool_executor,
+        list(effective_plan.available_stickers),
+    )
+
+
+async def _try_deferred_tools_with_telemetry(
+    deps: PipelineDeps,
+    *,
+    adapter: ChannelAdapter,
+    frame: PerceptionFrame,
+    cognition: CognitionSnapshot,
+    reply_result: ChatReplyResult,
+    resolved_items: list[PendingMessageItem],
+    turn_id: str,
+    turn: TurnScratch,
+) -> bool:
+    t_tools = time.monotonic() if turn.trace_builder.is_active else 0.0
+    if not await deps.try_execute_tool_calls(
+        adapter=adapter,
+        reply_result=reply_result,
+        items=resolved_items,
+        current_content=frame.clean_text,
+        is_direct=frame.is_direct,
+        is_private=frame.is_private,
+        is_followup=frame.is_followup,
+        has_images=bool(frame.prepared_images),
+        started_at=frame.started_at,
+        turn_id=turn_id,
+    ):
+        return False
+    turn.trace_builder.record_delivery(
+        send_outcome="SENT",
+        bubbles=0,
+        sticker_sent=False,
+        delivery_ms=(
+            (time.monotonic() - t_tools) * 1000.0 if turn.trace_builder.is_active else None
+        ),
+    )
+    record_flush_telemetry(
+        deps,
+        session_id=frame.scope.session_id,
+        channel_profile=frame.channel_profile,
+        state_snapshot=cognition.state_snapshot,
+        current_content=frame.clean_text,
+        replied=True,
+    )
+    return True
 
 
 async def execute_expression_plan(
@@ -467,6 +593,10 @@ async def execute_expression_plan(
     )
     if guard_result.violated:
         logger.warning("%s", guard_result.format_sanitized_warning(session_id=session_id))
+    turn.trace_builder.record_gate2(
+        stripped_count=len(guard_result.stripped_fields),
+        violated=guard_result.violated,
+    )
     if guard_result.is_public_channel:
         candidate_affect_snapshot, web_search_context, planned_affect_cue_id = None, "", ""
     effective_plan = guard_result.plan
@@ -478,30 +608,28 @@ async def execute_expression_plan(
         current_content=frame.clean_text,
         reply_target_msg_id=frame.reply_target_msg_id,
     )
-    ai_tool_decls = (
-        deps.actions.get_ai_tool_declarations()
-        if (cognition.allow_tools and not is_public_scope)
-        else []
+    (
+        outbound_current_content,
+        ai_tool_decls,
+        native_contents,
+        turn_id,
+        tool_executor,
+        available_stickers_list,
+    ) = _prepare_model_call_inputs(
+        deps,
+        frame,
+        cognition,
+        effective_plan,
+        adapter=adapter,
+        is_public_scope=is_public_scope,
+        slim_prompt=slim_prompt,
     )
-    ocr_outbound_appendix = str(frame.sensor_signals.get("ocr_outbound_appendix") or "").strip()
-    outbound_current_content = (
-        f"{frame.clean_text}\n\n{ocr_outbound_appendix}"
-        if (ocr_outbound_appendix and frame.clean_text)
-        else (ocr_outbound_appendix or frame.clean_text)
-    )
-    native_contents = _build_native_contents(
-        deps, frame, outbound_current_content=outbound_current_content, slim_prompt=slim_prompt
-    )
-    turn_id = uuid.uuid4().hex
-    tool_executor = _build_pull_tool_executor(
-        deps, frame, adapter=adapter, turn_id=turn_id, ai_tool_decls=ai_tool_decls
-    )
-    available_stickers_list = list(effective_plan.available_stickers)
     lifecycle = runtime_ctx.lifecycle
     effective_entry_gen = (
         lifecycle.wake_generation if entry_generation is None else entry_generation
     )
     if lifecycle.wake_generation != effective_entry_gen:
+        turn.trace_builder.mark_failure("stale_wake_generation", send_outcome="SKIPPED")
         logger.info("[%s] 执行模型前唤醒代次已切换，丢弃过时批次", session_id)
         return guard_result
 
@@ -518,12 +646,14 @@ async def execute_expression_plan(
         tool_executor=tool_executor,
         effective_entry_gen=effective_entry_gen,
         web_search_context=web_search_context,
+        turn=turn,
     )
     if lifecycle.wake_generation != effective_entry_gen:
+        turn.trace_builder.mark_failure("stale_wake_generation", send_outcome="SKIPPED")
         logger.info("[%s] LLM 回复完成但唤醒代次已过期，静默丢弃", session_id)
         return guard_result
     if await _handle_model_reply_abort(
-        deps, adapter=adapter, frame=frame, reply_result=reply_result
+        deps, adapter=adapter, frame=frame, reply_result=reply_result, turn=turn
     ):
         return guard_result
 
@@ -535,26 +665,16 @@ async def execute_expression_plan(
         is_public_scope=is_public_scope,
         guard_is_public=guard_result.is_public_channel,
     )
-    if await deps.try_execute_tool_calls(
+    if await _try_deferred_tools_with_telemetry(
+        deps,
         adapter=adapter,
+        frame=frame,
+        cognition=cognition,
         reply_result=reply_result,
-        items=resolved_items,
-        current_content=frame.clean_text,
-        is_direct=frame.is_direct,
-        is_private=frame.is_private,
-        is_followup=frame.is_followup,
-        has_images=bool(frame.prepared_images),
-        started_at=frame.started_at,
+        resolved_items=resolved_items,
         turn_id=turn_id,
+        turn=turn,
     ):
-        record_flush_telemetry(
-            deps,
-            session_id=session_id,
-            channel_profile=frame.channel_profile,
-            state_snapshot=cognition.state_snapshot,
-            current_content=frame.clean_text,
-            replied=True,
-        )
         return guard_result
 
     await _deliver_reply_with_telemetry(

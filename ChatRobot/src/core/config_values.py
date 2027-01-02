@@ -635,6 +635,9 @@ DESKTOP_BRIDGE_HOT_RELOAD_KEYS: frozenset[str] = frozenset(
         "DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS",
     }
 )
+TURN_TRACE_MAX_ITEMS_DEFAULT: int = 50
+TURN_TRACE_MAX_ITEMS_MIN: int = 10
+TURN_TRACE_MAX_ITEMS_MAX: int = 200
 
 
 def validate_desktop_bridge_host(raw: str) -> str:

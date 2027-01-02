@@ -14,6 +14,7 @@ from core.cognition import (
     PerceptionFrame,
     derive_somatic_cue,
 )
+from core.cognition.expression import MAX_DYNAMIC_TAIL_CHARS
 from core.identifiers import SessionId
 from core.memory import (
     MAX_INJECTED_DEEP_MEMORIES,
@@ -27,6 +28,7 @@ from core.persona.affect_flavors import (
 from core.pipeline.cognition.signals import extract_query_embedding
 from core.pipeline.deps import PipelineDeps
 from core.pipeline.scratch import TurnScratch
+from core.pipeline.turn_trace import compute_fixed_prefix_sha12
 from core.protocol import MemoryReadScope
 from core.reply_context import build_anti_repetition_hint, filter_recent_stickers
 
@@ -124,6 +126,78 @@ def _select_candidate_stickers(
             affect_bundle.sticker_bucket_bias,
         )
     return candidate_stickers
+
+
+def _derive_length_budget(
+    deps: PipelineDeps,
+    frame: PerceptionFrame,
+    cognition: CognitionSnapshot,
+    plan: ExpressionPlan,
+    *,
+    is_public_scope: bool,
+) -> str:
+    if is_public_scope:
+        return "public_short"
+    if plan.affect_max_output_tokens > 0:
+        return "adaptive_extended" if plan.affect_max_output_tokens >= 320 else "adaptive_compact"
+    if cognition.is_question_mode:
+        return "question_focused"
+    verbosity = str(getattr(deps.cfg, "reply_verbosity", "") or "").strip().lower()
+    if verbosity in {"short", "medium", "long"}:
+        return verbosity
+    return "private_natural" if frame.is_private else "group_concise"
+
+
+def _record_plan_trace(
+    deps: PipelineDeps,
+    frame: PerceptionFrame,
+    cognition: CognitionSnapshot,
+    plan: ExpressionPlan,
+    turn: TurnScratch,
+    *,
+    is_public_scope: bool,
+    injected_deep: Sequence[DeepMemory],
+) -> None:
+    tb = turn.trace_builder
+    if not tb.is_active:
+        return
+    if is_public_scope:
+        tb.record_source("deep_memories", injected=False, count=0, chars=0, ids=())
+        tb.record_source("stickers", injected=False, count=0, chars=0)
+    else:
+        tb.record_source(
+            "deep_memories",
+            injected=bool(injected_deep),
+            count=len(injected_deep),
+            chars=sum(len(str(m.content or "")) for m in injected_deep),
+            ids=[int(m.id) for m in injected_deep],
+        )
+        tb.record_source(
+            "stickers",
+            injected=bool(plan.available_stickers),
+            count=len(plan.available_stickers),
+            chars=sum(len(s) for s in plan.available_stickers),
+        )
+    split_allowed = (
+        not is_public_scope
+        and bool(deps.cfg.split_reply_bubbles)
+        and not bool(cognition.skill_disables_split)
+        and not bool(plan.affect_disables_split)
+    )
+    max_bubbles = int(deps.cfg.max_reply_bubbles) if split_allowed else 1
+    tail_chars = len(plan.dynamic_tail_cue)
+    tb.record_plan(
+        thinking_level=plan.thinking_level,
+        max_bubbles=max_bubbles,
+        length_budget=_derive_length_budget(
+            deps, frame, cognition, plan, is_public_scope=is_public_scope
+        ),
+        allow_pass=plan.allow_pass,
+        dynamic_tail_chars=tail_chars,
+        within_cap=(tail_chars <= MAX_DYNAMIC_TAIL_CHARS),
+        fixed_prefix_sha12=compute_fixed_prefix_sha12(deps.fixed_system_prefix),
+        affect_cue_id="" if is_public_scope else turn.planned_affect_cue_id,
+    )
 
 
 def plan_expression(
@@ -238,10 +312,21 @@ def plan_expression(
         is_direct=frame.is_direct,
         is_question_mode=cognition.is_question_mode,
     )
+    injected_deep: tuple[DeepMemory, ...] = ()
     if not is_public_scope:
-        turn.injected_deep_memories = resolve_actually_injected_deep_memories(
+        injected_deep = resolve_actually_injected_deep_memories(
             candidate_deep_memories,
             plan.dynamic_tail_cue,
         )
+        turn.injected_deep_memories = injected_deep
         turn.planned_affect_cue_id = affect_bundle.cue_id if affect_bundle is not None else ""
+    _record_plan_trace(
+        deps,
+        frame,
+        cognition,
+        plan,
+        turn,
+        is_public_scope=is_public_scope,
+        injected_deep=injected_deep,
+    )
     return plan
