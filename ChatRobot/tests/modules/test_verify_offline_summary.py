@@ -119,6 +119,56 @@ class TestVerifyOfflineSummary(unittest.TestCase):
                 verify_offline.main(["--base", "origin/main", "--changed", "tools/doctor.py"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_skip_tests_marks_unittest_skipped_and_enforces_static_gates(self) -> None:
+        changed = [verify_offline.CHATROBOT_ROOT / "tools" / "verify_offline.py"]
+        seen_names: list[str] = []
+
+        def fake_run(name: str, _cmd: object, **_kwargs: object) -> verify_offline.CheckResult:
+            seen_names.append(name)
+            return verify_offline.CheckResult(name, "PASS")
+
+        output = io.StringIO()
+        with (
+            patch.object(verify_offline, "_changed_python_files", return_value=changed),
+            patch.object(verify_offline, "_module_is_installed", return_value=True),
+            patch.object(verify_offline, "_run_command", side_effect=fake_run),
+            redirect_stdout(output),
+        ):
+            code = verify_offline.run_validation(skip_tests=True)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(seen_names, ["ruff", "ruff format", "mypy"])
+        text = output.getvalue()
+        self.assertIn("[SKIPPED] offline unittest", text)
+        self.assertIn(
+            "[SUMMARY] PASS=3 FAIL=0 SKIPPED=1 NOT_INSTALLED=0 RESULT=PASSED",
+            text,
+        )
+
+        # Static failure still returns non-zero even when tests are skipped
+        output_fail = io.StringIO()
+        with (
+            patch.object(verify_offline, "_changed_python_files", return_value=changed),
+            patch.object(verify_offline, "_module_is_installed", return_value=True),
+            patch.object(
+                verify_offline,
+                "_run_command",
+                return_value=verify_offline.CheckResult("mypy", "FAIL", returncode=1),
+            ),
+            redirect_stdout(output_fail),
+        ):
+            fail_code = verify_offline.run_validation(skip_tests=True)
+
+        self.assertEqual(fail_code, 1)
+        self.assertIn("RESULT=FAILED", output_fail.getvalue())
+
+    def test_main_forwards_lint_only_and_skip_tests_flags(self) -> None:
+        for flag in ("--lint-only", "--skip-tests"):
+            with patch.object(verify_offline, "run_validation", return_value=0) as mock_run:
+                code = verify_offline.main(["--base", "main", flag])
+            self.assertEqual(code, 0)
+            mock_run.assert_called_once_with(None, base_ref="main", skip_tests=True)
+
 
 if __name__ == "__main__":
     unittest.main()

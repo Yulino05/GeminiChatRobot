@@ -32,7 +32,7 @@
 
 - **离线验收命令**（`ChatRobot/` 目录下，100% 离线，零真实网络/LLM/生产库）：
   - 定向与全量单测：`python -m unittest discover -s tests -v`（新增测试必须可被 `unittest` 发现）。
-  - 统一离线门禁：`python tools/verify_offline.py`（版本封板及获批 `git push` 前执行 `python tools/verify_offline.py --base origin/main` 对齐远端 CI 检查范围）。
+  - 统一离线门禁：`python tools/verify_offline.py`（支线 Phase 提交、版本封板及获批 `git push` 前执行 `python tools/verify_offline.py --base main` 或 `--base origin/main` 对齐远端 CI 检查范围；本地迭代快检可用 `--lint-only` / `--skip-tests` 仅跑静态检查）。
   - 增量静态检查：`python -m ruff check <changed.py>`、`python -m mypy --explicit-package-bases --follow-imports=skip <changed.py>`（工具未安装须明示，不得当作通过）。
 - **防文档碎片化**：归档施工书与发布留证坚持**一版本一文件**（`docs/archive/vX.Y.Z_*.md`、`docs/release/vX.Y.Z_release_report.md`），不随手散落过程碎文件。
 - **变更与提交门禁**：

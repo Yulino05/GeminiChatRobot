@@ -241,6 +241,7 @@ def run_validation(
     explicit_files: Sequence[str] | None = None,
     *,
     base_ref: str | None = None,
+    skip_tests: bool = False,
 ) -> int:
     resolved_base: str | None = None
     if base_ref is not None:
@@ -318,12 +319,21 @@ def run_validation(
                 CheckResult("mypy", "NOT INSTALLED", detail="python module mypy is unavailable")
             )
 
-    results.append(
-        _run_command(
-            "offline unittest",
-            (sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"),
+    if skip_tests:
+        results.append(
+            CheckResult(
+                "offline unittest",
+                "SKIPPED",
+                detail="skipped via --lint-only / --skip-tests",
+            )
         )
-    )
+    else:
+        results.append(
+            _run_command(
+                "offline unittest",
+                (sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"),
+            )
+        )
 
     for result in results:
         print(_format_command_result(result))
@@ -355,8 +365,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             "in addition to uncommitted working-tree changes"
         ),
     )
+    parser.add_argument(
+        "--lint-only",
+        "--skip-tests",
+        dest="skip_tests",
+        action="store_true",
+        help=(
+            "Run incremental ruff/format/mypy checks only and skip the full offline "
+            "unittest suite (fast local iteration; do not replace full gate before commit)"
+        ),
+    )
     args = parser.parse_args(argv)
-    return run_validation(args.changed, base_ref=args.base)
+    return run_validation(args.changed, base_ref=args.base, skip_tests=args.skip_tests)
 
 
 if __name__ == "__main__":

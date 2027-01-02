@@ -163,7 +163,7 @@ Desktop/
 **全局纪律**：
 - 共享枢纽（`brain.py`、`reply_pipeline.py`、`config.py`、`llm.py`、`wiring.py`）必须串行修改。
 - 每个 Phase 验收通过后执行 `git commit --only <本 Phase 写域>`，**严禁 `git push`**。
-- 每个 Phase 都要过 `python tools/verify_offline.py`，并确认三场景 `inspect-prompt` 的 `fixed_prefix_sha256` 与基线**字节级一致**。
+- 每个 Phase 调试期可先跑 `python tools/verify_offline.py --base main --lint-only`（秒级全支线 `ruff` / `format` / `mypy`）与定向单测；提交前必须过 `python tools/verify_offline.py --base main`，并确认三场景 `inspect-prompt` 的 `fixed_prefix_sha256` 与基线**字节级一致**。
 
 ### P0　基线与防回潮护栏（零 `src/` 改动）
 
