@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FYulino05%2FGeminiChatRobot%2Fmain%2Fdocs%2FUPDATELOG.md&search=%23%23%20(v%5B0-9%5D%2B%5C.%5B0-9%5D%2B%5C.%5B0-9%5D%2B(%3F%3A%5C.%5B0-9%5D%2B)%3F)&replace=%241&label=version&color=blue)](./docs/UPDATELOG.md)
 [![Python](https://img.shields.io/badge/python-3.13%2B-3776AB)](./ChatRobot/pyproject.toml)
 
-本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）+ `core/cognition/` 四段单向认知插槽 + 独立 `Desktop/` Tauri v2 桌宠陪伴端与主人可视化控制中心**架构，以 **MUAI 生命实例（schema v10）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、仅限主人私聊的 8 维正负双极拟真人类情绪味道层（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/停机休眠离线空白防误触）、单向隐私膜（`PrivacyMembrane`）叠加双道公域表达硬门禁（Gate 1 / Gate 2）保障公域零泄露、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 副作用门禁、双层单向合规 SSRF/防 DNS Rebinding IP 钉死防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、挂载 `ExpressionPlan` 的场景自适应 `thinking_level`、0-Token 规则触发自动联网搜索与 4 项离线回归指标、主人私聊 5 段文本 `/看板`、可选轻量本地 ONNX 感知两件套（通用槽位 `embedding` + `ocr`，默认关闭零依赖）、适配器窄接口（`core/protocol.py` `AdapterHostPort` & `DesktopBridgePorts`）与组合根装配（`core/wiring.py`）、8 能力模型无关 `ProviderRouter`（显式 `LLM_FALLBACK_PROVIDER` 故障切换 + 单 claim 独立本地 Token 预算门禁 + 双尝试账本）、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检（18 项检查），以及独立进程托管的 Local Alpha 本地常驻与 **`Desktop/` Windows 纯 2 窗桌宠陪伴 + 6-Tab 星轨主人控制中心**（含 105 动作全激活、0-Token 打字机气泡、0-Token 番茄钟与 8 维情绪实时强度透视，正式替代并退役旧 Web 面板）。
+本仓库采用**协议端与机器人本体物理分离 + 四层单向解耦（`core/` · `integrations/` · `adapters/` · `skills/` & `actions/`）+ `core/pipeline/` & `core/cognition/` 四段单向认知插槽 + 独立 `Desktop/` Tauri v2 桌宠陪伴端与主人可视化控制中心**架构，以 **MUAI 生命实例（schema v10）** 为核心：蓝图人设与只读实例封存分离、快慢双尺度情绪与施密特迟滞作息、仅限主人私聊的 8 维正负双极拟真人类情绪味道层（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/停机休眠离线空白防误触）、单向隐私膜（`PrivacyMembrane`）叠加双道公域表达硬门禁（Gate 1 / Gate 2）保障公域零泄露、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 副作用门禁、双层单向合规 SSRF/防 DNS Rebinding IP 钉死防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、挂载 `ExpressionPlan` 的场景自适应 `thinking_level`、0-Token 规则触发自动联网搜索与 4 项离线回归指标、默认关闭/零内容/只写不读的单轮决策追踪（`TurnTraceRecorder`，`ENABLE_TURN_TRACE`）、主人私聊 5 段文本 `/看板`、可选轻量本地 ONNX 感知两件套（通用槽位 `embedding` + `ocr`，默认关闭零依赖）、适配器窄接口（`core/protocol.py` `AdapterHostPort` & `DesktopBridgePorts`）、声明式配置 Schema（`core/config_schema.py`）与组合根装配（`core/wiring.py`）、8 能力模型无关 `ModelGateway` + `ProviderRouter`（显式 `LLM_FALLBACK_PROVIDER` 故障切换 + 单 claim 独立本地 Token 预算门禁 + 双尝试账本）、跨重启调度连续性、0 Token 群聊动态监听窗口、B 站核心风控与统一 429 限流分类、默认只读离线的 `tools/doctor.py` 全仓自检（18 项检查），以及独立进程托管的 Local Alpha 本地常驻与 **`Desktop/` Windows 纯 2 窗桌宠陪伴 + 6-Tab 星轨主人控制中心**（含 105 动作全激活、0-Token 打字机气泡、0-Token 番茄钟、8 维情绪实时强度透视与「运行」页只读决策追踪，正式替代并退役旧 Web 面板）。
 
 ## 仓库目录结构
 
@@ -22,7 +22,7 @@ GeminiChatRobot/
 │   ├── DATABASE_SCHEMA.md           # SQLite schema v10 表结构与自动增量迁移说明
 │   ├── AGENTS_PLAN_STANDARD.md      # 版本计划书撰写、命名与编审标准
 │   ├── updatePlans/                 # 待施工主线计划书与独立支线设计
-│   ├── archive/                     # 已完成版本归档施工书（v0.4.0 → v0.7.5，一版本一文件）
+│   ├── archive/                     # 已完成版本归档施工书（v0.4.0 → v0.8.0，一版本一文件）
 │   └── release/                     # 各版本发布留证总报告（一级平铺，如 v0.7.0_release_report.md 至 v0.8.0_release_report.md）
 ├── start_alpha.bat                  # Local Alpha 一键无黑框常驻（静默 NapCat + Supervisor + Desktop 桌宠）
 ├── stop_alpha.bat                   # Local Alpha 一键按序安全关闭（Desktop 桌宠 -> MUAI+Supervisor -> NapCat）
@@ -31,15 +31,20 @@ GeminiChatRobot/
 │   ├── THIRD_PARTY_LICENSES.md      # 三方 MIT 许可与非商业二创形象声明
 │   ├── scripts/import_asset_pack.py # 外置 MIT 动作素材包离线导入/烘焙脚本（原片不入 Git）
 │   ├── assets/                      # manifest.schema.json、内置中性回退占位图与本地 .gitignore 素材包目录
-│   ├── src/                         # Vite + TypeScript + Canvas 引擎、纯 2 窗（桌宠 + 6-Tab 控制中心）、0-Token 气泡与番茄钟
-│   └── src-tauri/                   # Tauri v2 Rust 原生壳（Win32 穿透、托盘、Bearer 回环代理、prefs.json）
+│   ├── src/                         # Vite + TypeScript + Canvas 引擎、模块化纯 2 窗（windows/pet/* + windows/panel/{tabs/,actions/}，含只读 trace_panel.ts）
+│   └── src-tauri/                   # Tauri v2 Rust 原生壳（lib/state/assets/commands 23 条 IPC + window_win/* + bridge_proxy/* + prefs.json）
 ├── NapCat/                          # 协议端目录（NapCatQQ + 内置 QQ 运行环境）
 │   └── start_napcat.bat             # 单独启动 NapCat
 └── ChatRobot/                       # 机器人本体（完全自包含，可独立打包迁移）
     ├── README.md                    # 本体完整功能、配置、指令与运维调试手册
     ├── start.bat                    # 单独启动机器人本体
     ├── personas/                    # 纯声明式人设蓝图（personas/<name>/persona.md）
-    └── instances/                   # 运行期生命实例（含只读 id_snapshot.md 与独立 memory.db）
+    ├── instances/                   # 运行期生命实例（含只读 id_snapshot.md 与独立 memory.db）
+    └── src/                         # 四层单向解耦源码（完整结构见 ChatRobot/README.md）
+        ├── core/                    # 内核：brain / wiring / desktop_service / config_schema / pipeline/*(含 TurnScratch 与 TurnTrace) / cognition/* / assets/* / scheduler/* / llm.py(ModelGateway) + llm_tasks/* + llm_providers/* / memory/{living_memory/*,approval_service.py} / persona/* / perception/*；兼容壳 reply_pipeline.py、living_memory_store.py、content_assets.py 锁定 src/ 禁导
+        ├── integrations/            # 纯协议层（common/url_safety、onebot_v11、napcat、bilibili；零 core 依赖）
+        ├── adapters/                # 平台胶水层（common、qq、bilibili、desktop/{bridge_server,ws_hub,http_codec,dto,adapter,factory}；零 core.brain 导入）
+        └── skills/ & actions/       # 跨平台技能与 Function Calling 动作
 ```
 
 ## 快速启动

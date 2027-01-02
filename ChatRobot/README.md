@@ -13,7 +13,7 @@
 
 ### 1. 生命实例、四段认知管线、双尺度状态机与双道公域门禁
 - **蓝图与只读实例封存**：人设蓝图（`personas/<name>/persona.md`）与运行期实例（`instances/<instance_id>/`）解耦；支持内存试聊与 SHA-256 只读封存校验（`id_snapshot.md`），改人设后经 `tools/reseal_persona.py` 无损重封存（初次部署与自定义指南见 [docs/guides/](../docs/guides/)）。
-- **四段单向认知管线与组合根解耦（`core/cognition/` · `core/protocol.py` · `core/wiring.py`）**：`ReplyPipeline` 固定按「① 深层只读 `PerceptionFrame` → ② 不可变 `CognitionSnapshot` → ③ 纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`（Gate 1）→ ④ 执行期二次公域门禁（Gate 2）+ `ProviderRouter` + `PublishGate`」单向推进；适配器仅依赖窄接口 `AdapterHostPort`（零 `core.brain` 导入），`Actions`/`Skills` 由 `core/wiring.py` 组合根注入。
+- **四段单向认知管线、单轮决策追踪与组合根解耦（`core/pipeline/*` · `core/cognition/` · `core/protocol.py` · `core/wiring.py` · `core/config_schema.py`）**：`ReplyPipeline`（`core/pipeline/orchestrator.py`，旧路径 `core/reply_pipeline.py` 留兼容壳且 `src/` 禁导）通过窄依赖 `PipelineDeps` 与每轮私有 `TurnScratch` 固定按「① 深层只读 `PerceptionFrame` → ② 不可变 `CognitionSnapshot` → ③ 纯函数 `ExpressionPlanner` 产出不可变 `ExpressionPlan`（Gate 1）→ ④ 执行期二次公域门禁（Gate 2）+ `ModelGateway` / `ProviderRouter` + `PublishGate`」单向推进；`core/pipeline/turn_trace.py` 提供默认关闭、零内容、只写不读的纯内存单轮决策追踪（`ENABLE_TURN_TRACE=false`、`TURN_TRACE_MAX_ITEMS=50`）；适配器仅依赖窄接口 `AdapterHostPort` / `DesktopBridgePorts`（零 `core.brain` 导入），全量组件由 `core/wiring.py` (`build_brain_components()`) 统一装配，`.env` 配置解析由 `core/config_schema.py` 表驱动统一管理。
 - **快慢双尺度情绪 + 施密特迟滞 + 主人私聊 8 维情绪味道层（`core/persona/state.py` · `affect_flavors.py`）**：唯一 `dual_scale` 内核维护快情绪 `mood_fast` 与慢心境 `mood_slow`，经施密特迟滞双阈值与最小休眠时长驱动中文四档 `activity_mode`（`活跃` / `摸鱼` / `犯困` / `休眠`）；在主人私聊叠加 8 维正负双极拟真人类情绪味道层（3 条声明式表驱动阶段链 + 单链互斥 + 习惯化 + 告别闭合 + 停机/OS 休眠离线空白只读护栏 + 1–6 句弹性篇幅 + 拆泡缩放/中度生气单泡直出 + 表情包桶偏置），群聊与公域物理隔离零读写；配合 0 Token 饱食度懒衰减、P1–P7 张力短句与纯内存跨会话注意力 `GlobalAttentionTracker`。
 - **结构性单向隐私膜、双道公域门禁与安全治理（`core/memory/privacy_membrane.py` · `core/cognition/stages.py` · `core/execution_guard.py` · `core/network_guard.py` · `integrations/common/url_safety.py`）**：公开渠道（`PUBLIC_READONLY`）对所有私域表与 `affect_flavors_json` 执行零查询、零注入，自动跳过斜杠指令、工具、自动联网搜索与拆泡，且永不自动抬升 `thinking_level`；Gate 1 + Gate 2 双道守卫私域情绪与思考档位；`ExecutionGuard` 对全部 AI Function Calling 工具实施 8 步能力/强 Schema/目标白名单与 `outbound_intents` 副作用门禁；双层单向合规 SSRF 防护在 `connect_tcp()` 层钉死已校验公网 IP 封堵 DNS Rebinding 与无界重定向；外部不可信文本统一包装为防注入引用块进入动态上下文，绝不污染 `fixed_system_prefix`。
 - **场景自适应思考与 0-Token 自动联网搜索（`core/cognition/expression.py` · `core/auto_web_search.py`）**：`ENABLE_ADAPTIVE_THINKING=true` 时仅在基准档为 `low` 且非公域下，对主人私聊/直呼提问/情绪波动期单向抬升至 `medium`（尊重显式高档与 `minimal`）；`ENABLE_AUTO_WEB_SEARCH`（默认 `false` 保守关闭）支持 0-Token 规则触发联网事实检索，带单会话冷却/日配额、公域 fail-closed 与纯 `openai_compat` 通道 0 请求静默降级。
@@ -26,7 +26,7 @@
 
 ### 3. 主动陪伴、长期学习与多模态能力
 - **主动日常分享（`core/persona/lifecycle.py`）**：7 项本地 0 Token 硬门禁 + 代码层 `hook_quality == "strong"` 二次复核 + 被忽略指数退避 + 低饱食度不限饭点饥饿素材；已接入 `outbound_intents` 发送前原子预占与启动 `pending -> aborted` 崩溃恢复（明确失败保留 P0-1 重试能力，发送后崩溃绝不重发）。
-- **四大后台演化循环（`core/learning_scheduler.py`）**：兴趣演化与 7 天衰减（高分兴趣并入 0 Token 唤醒词）、每日夜间反思（慢语义校准）、7 天周度人设漂移检查（只读告警）、自我知识库维护（`prepare → validate → commit` 原子写入 + zip 快照回滚）。
+- **四大后台演化循环与执行器子包（`core/learning_scheduler.py` · `core/scheduler/*`）**：`LearningScheduler` 聚焦节拍编排、2 态 Readiness Gate 与休眠追赶，具体执行器拆入 `core/scheduler/{learning_tasks,video_learning,bili_browse,perception_maintenance}.py`，覆盖兴趣演化与 7 天衰减（高分兴趣并入 0 Token 唤醒词）、每日夜间反思（慢语义校准）、7 天周度人设漂移检查（只读告警）、视频学习、B 站只读浏览、本地感知维护与自我知识库维护（`prepare → validate → commit` 原子写入 + zip 快照回滚）。
 - **多模态、本地轻量感知两件套（可选）与知识检索**：透明底图转码、动图首/中/尾 3 帧拼接、`thinking_level="minimal"` 静默识图与哈希缓存；可选挂载本地轻量 ONNX 两件套（通用槽位 `embedding` + `ocr`，当前使用 `bge-base-zh-v1.5-int8` 768 维 + `rapidocr-ppocrv6-small-onnx`，默认 `ENABLE_LOCAL_PERCEPTION=false` 零依赖零内存，开启后提供深层记忆/设定语义召回、四源语义近义去重、纯文字截图本地 OCR 省费截流与表情包侧车配文语义选图，无模型/异常 100% 静默回退 `v0.7.3` 规则基线）；实时 Google Search 联网搜索；`runtime/knowledge.db` 本地攻略 RAG 向量检索（支持本地/云端维度切换 staging 原子重建）。
 
 ### 4. 模型无关 Provider 组合层、独立 Token 预算、B 站 429 分类与本地常驻运维
@@ -55,12 +55,23 @@ ChatRobot/
 ├── runtime/                    # 运行锁、凭证、共享向量库、遥测/数据集（默认关闭）
 ├── logs/                       # 三分流按天轮转日志（bot.log / error.log / http.log / llm_errors.log）
 ├── tools/                      # 常驻运维（muai_supervisor / muai_launcher / muai_ctl / muai_mcp_bridge / muai_alpha_drill）、doctor 自检与开发工具
-├── tests/                      # 模块化离线测试套件（894 项，100% 离线，支持 unittest / pytest；全仓 mypy src 146 源文件 0 错误）
+├── tests/                      # 模块化离线测试套件（931 项，100% 离线，支持 unittest / pytest；全仓 mypy src 195 源文件 0 错误）
 └── src/                        # 四层单向解耦源码
     ├── main.py                 # 入口：三分流日志 + 单实例锁 + --control-stdio + 组合根装配启动
-    ├── core/                   # 【大脑】brain / wiring / protocol(AdapterHostPort + DesktopBridgePorts + 三态发送) / cognition(四段认知插槽 + 自适应思考) / execution_guard(8步工具能力门禁) / network_guard(SSRF IP钉死 + 防注入包装) / auto_web_search(0-Token自动联网) / eval_metrics(4项离线回归指标) / lifecycle_wake / perception(可选本地 ONNX 两件套) / runtime_context / token_budget / doctor / path_policy / reply_pipeline / persona(含8维情绪 affect_flavors) / memory(v10) / simulation / llm_providers / commands(含主人私聊 /看板) / knowledge
+    ├── core/                   # 【大脑】四段认知插槽与窄依赖核心（零 adapters/integrations 导入）
+    │   ├── brain.py / wiring.py / desktop_service.py / config.py / config_schema.py / protocol.py / runtime_context.py / lifecycle_wake.py / path_policy.py
+    │   ├── pipeline/           # 四段回复管线模块化子包（orchestrator / deps / scratch / turn_trace / perceive / plan / execute / delivery / cognition/*）
+    │   ├── reply_pipeline.py   # 重导出兼容壳（AST 守卫禁止 src/ 新代码导入）
+    │   ├── cognition/          # 感知与表达纯函数 DTO（perception / expression / stages）+ context_dedup / auto_web_search / execution_guard / network_guard / eval_metrics
+    │   ├── assets/             # 本地内容资产子包（lore / stickers / sticker_ocr / catchphrases / memes / foods）
+    │   ├── content_assets.py   # 重导出兼容壳（AST 守卫禁止 src/ 新代码导入）
+    │   ├── scheduler/          # 后台任务执行器子包（learning_tasks / video_learning / bili_browse / perception_maintenance，零 core.brain 耦合）
+    │   ├── learning_scheduler.py # 后台节拍编排、2 态 Readiness Gate、休眠追赶与既有对外门面
+    │   ├── llm.py / llm_tasks/ / llm_providers/ / token_budget.py # ModelGateway（保留 GeminiLLM 过渡别名）+ 领域任务子包 + 8 能力 ProviderRouter + 独立预算
+    │   ├── memory/             # SQLite v10：living_memory/* 子仓库 + living_memory_store.py（重导出兼容壳，src/ 禁导）+ approval_service.py + memory_production / migrations / privacy_membrane
+    │   └── persona/ / simulation/ / perception/ / commands/ / knowledge/ / doctor.py
     ├── integrations/           # 【协议层】common 凭证、只读执行器与 url_safety 短链防 SSRF / onebot_v11 / napcat / bilibili（零 core/adapters 依赖）
-    ├── adapters/               # 【外设层】common 通用护栏 / qq / bilibili / desktop（127.0.0.1 Bearer 桥接；零 core.brain 导入）
+    ├── adapters/               # 【外设层】common 通用护栏 / qq / bilibili / desktop（bridge_server / ws_hub / http_codec / dto / adapter / factory；11 端点；零 core.brain 导入）
     ├── skills/                 # 【技能层】star_citizen_guide / video_watcher
     └── actions/                # 【动作层】feed_bot / keyword_sticker / memory_recall / repeat_plus_one / bili_search（零厂商 SDK 导入）
 ```
@@ -94,7 +105,7 @@ pip install -e ".[local-perception]"
 >   - OCR 插件 ②（4 项）：`ENABLE_LOCAL_OCR`（默认 `true`）、`LOCAL_OCR_MIN_CONFIDENCE`（默认 `0.78`）、`LOCAL_OCR_MIN_CHARS`（默认 `12`）、`LOCAL_OCR_SKIP_CLOUD_VISION`（默认 `true`）
 
 ### 2. 配置 `.env` 与封存实例
-复制 `.env.example` 为 `.env` 并填写核心配置（除第 1 节连接、代理与桌面桥接监听配置外，其余参数保存即热重载；**v0.8.0 新增 5 项桌面桥接配置键**：`ENABLE_DESKTOP_BRIDGE=false`、`DESKTOP_BRIDGE_HOST=127.0.0.1`、`DESKTOP_BRIDGE_PORT=0`（三项重启生效，非回环地址 fail-fast 拒启）及 `DESKTOP_TOUCH_COOLDOWN_SECONDS=20`、`DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS=1.0`（热重载），详见 `.env.example`）：
+复制 `.env.example` 为 `.env` 并填写核心配置（除第 1 节连接、代理与桌面桥接监听配置外，其余参数保存即热重载；桌面桥接 5 项键：`ENABLE_DESKTOP_BRIDGE=false`、`DESKTOP_BRIDGE_HOST=127.0.0.1`、`DESKTOP_BRIDGE_PORT=0` 三项重启生效且非回环 fail-fast，`DESKTOP_TOUCH_COOLDOWN_SECONDS=20`、`DESKTOP_STATE_PUSH_MIN_INTERVAL_SECONDS=1.0` 两项热重载；单轮决策追踪 2 项热重载键：`ENABLE_TURN_TRACE=false`、`TURN_TRACE_MAX_ITEMS=50`（`10–200`），详见 `.env.example`）：
 ```env
 NAPCAT_WS_URL=ws://127.0.0.1:3001
 GEMINI_API_KEY=你的_Gemini_API_Key
@@ -178,7 +189,7 @@ python tools/reseal_persona.py
 在 `ChatRobot/` 目录下运行（全部 100% 离线，不访问真实网络/LLM/生产库）：
 
 ```bash
-# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 894 项单测）
+# 1. 统一离线验收门禁（自动隔离回环代理 + 增量 ruff + ruff format + mypy + 全量 931 项单测；快速静态检查可加 --lint-only）
 python tools/verify_offline.py
 # 版本封板或推送前对齐远端 CI 检查范围：
 python tools/verify_offline.py --base origin/main
