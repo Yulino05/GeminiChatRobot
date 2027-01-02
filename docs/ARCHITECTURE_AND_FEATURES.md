@@ -1,6 +1,6 @@
-# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.8.0 基线 · 工程轨瘦身收口）
+# MUAI 当前模块架构、主线程关系与功能全景汇报（v0.8.0.1）
 
-> **统计基线**：`v0.8.0` 已发布基线叠加工程轨「中枢瘦身与单轮决策追踪」（分支 `refactor/hub-slimming`，版本号待维护者合并时指定）：Python 核心枢纽按域拆分为 `core/pipeline/*`、`core/assets/*`、`core/scheduler/*`、`core/llm_tasks/*`、`core/memory/living_memory/*`、`core/config_schema.py`、`core/desktop_service.py` 与 `core/memory/approval_service.py`（三大兼容壳 `core/reply_pipeline.py`、`core/memory/living_memory_store.py`、`core/content_assets.py` 由 AST 守卫锁定 `src/` 禁导）；`adapters/desktop/` 拆出 `ws_hub.py` 与 `http_codec.py` 并扩展至 11 个 `/api/v1/*` 端点；独立 `Desktop/` Tauri v2 桌宠与 6-Tab 星轨控制中心完成前后端按域瘦身（23 条 Tauri IPC 命令），并交付默认关闭、零内容、只写不读的单轮决策追踪（Turn Trace）与「运行」页只读追踪面板；主库 schema 维持 **`v10`** 零迁移；**931 项** Python 离线单测 + **58 项** Desktop 前端 Vitest 单测 + **34 项** Desktop Rust 单测全通过，全仓 `mypy src` **195 源文件 0 错误**）
+> **统计基线**：`v0.8.0.1` 已签收发布基线（基于 `v0.8.0` Echo 首版完成工程轨「中枢瘦身与单轮决策追踪」）：Python 核心枢纽按域拆分为 `core/pipeline/*`、`core/assets/*`、`core/scheduler/*`、`core/llm_tasks/*`、`core/memory/living_memory/*`、`core/config_schema.py`、`core/desktop_service.py` 与 `core/memory/approval_service.py`（三大兼容壳 `core/reply_pipeline.py`、`core/memory/living_memory_store.py`、`core/content_assets.py` 由 AST 守卫锁定 `src/` 禁导）；`adapters/desktop/` 拆出 `ws_hub.py` 与 `http_codec.py` 并扩展至 11 个 `/api/v1/*` 端点；独立 `Desktop/` Tauri v2 桌宠与 6-Tab 星轨控制中心完成前后端按域瘦身（23 条 Tauri IPC 命令），并交付默认关闭、零内容、只写不读的单轮决策追踪（Turn Trace）与「运行」页只读追踪面板；主库 schema 维持 **`v10`** 零迁移；**931 项** Python 离线单测 + **58 项** Desktop 前端 Vitest 单测 + **34 项** Desktop Rust 单测全通过，全仓 `mypy src` **195 源文件 0 错误**）
 >
 > **文档用途**：盘点当前仓库所有已落地模块、与主线程/事件循环的执行关系及全部功能现状，供维护者评审与路线图调整参考。
 
@@ -92,7 +92,7 @@ flowchart TB
 
 ---
 
-## 三、当前全部功能全景汇报（截至 v0.8.0 基线 · 工程轨中枢瘦身收口）
+## 三、当前全部功能全景汇报（截至 v0.8.0.1）
 
 ### 1. 核心大脑、四段认知管线、单轮决策追踪、自适应思考、工具门禁与双道公域门禁
 - **四段单向认知管线与阶段插槽（`core/pipeline/*` + `core/cognition/*`；`core/reply_pipeline.py` 留重导出兼容壳）**：`ReplyPipeline.flush_burst()`（`core/pipeline/orchestrator.py`）通过窄依赖 `PipelineDeps` 与每轮私有 `TurnScratch`（替代旧 `id()` 旁路字典）固定按「① `perceive.py` 感知（产出深层只读 `PerceptionFrame`，冻结 `PreparedImage`、`MappingProxyType` 包装 `sensor_signals`、只读包装 `ScopedMemoryContext` 且公域物理强制空）→ ② `cognition/{evolve,signals,lore_meme,dedup}.py` 认知演化（产出不可变 `CognitionSnapshot`，公域前置短路，私域执行四源上下文减法、主人私聊内存 8 维情绪推演与非公域 0-Token 自动联网搜索）→ ③ `plan.py` + 无状态纯函数 `ExpressionPlanner` 表达规划（产出不可变 `ExpressionPlan`，挂载场景自适应 `thinking_level`、8 维情绪复合短句/弹性篇幅/拆泡缩放/表情包偏置，并对 `dynamic_tail_cue` 施加 `MAX_DYNAMIC_TAIL_CHARS = 2048` 句/换行边界硬裁剪，无活跃味道时字节零变化）→ ④ `execute.py` + `delivery.py` 模型与执行（执行期二次公域门禁 Gate 2 + `ProviderRouter` + `ExecutionGuard` 8 步工具能力门禁 + 私域实际注入后 `record_deep_memory_recall()` + `PublishGate` + 发送三态落库）」单向推进；`core/pipeline/**` 严禁导入 `core.brain` 或访问 `._brain`，`core/reply_pipeline.py` 仅作重导出兼容壳（AST 守卫禁止 `src/` 新代码导入）。
@@ -201,7 +201,7 @@ flowchart TB
 4. **本地轻量感知两件套可选插件与桌面休眠韧性补丁已发布（v0.7.4 / v0.7.4.1，schema 维持 v9）**：`v0.7.4` 已落地独立可选依赖组 `local-perception`、统一受控单 worker ONNX 执行器 `muai-local-onnx`、`manifest.py` SHA-256 清单校验、`similarity.py` 纯向量+词面回退共享匹配工具、`bge-base-zh-v1.5-int8` 768 维 Embedding、`RapidOCR`（含 `CropRegion` 区域裁剪）、`KnowledgeBase` staging 原子维度切换、表情包 OCR 侧车缓存、`doctor.py` 18 项只读诊断与 `dev_cli.py verify-models`（留证见 [v0.7.4_release_report.md](release/v0.7.4_release_report.md)）；`v0.7.4.1` 已前置落地 `core/lifecycle_wake.py`（`SleepEpisode` / 45s `WakeProbe` / `scheduler:lifecycle_heartbeat` / 平台无关 2 态 Readiness Gate / 未外发取消）、结构化失败出口、发送三态、LLM 请求级超时与脱敏 cause 三元组及 OneBot 正常关机降噪（留证见 [v0.7.4.1_release_report.md](release/v0.7.4.1_release_report.md)）。
 5. **8 维拟真情绪味道层与安全治理已发布（v0.7.5，schema v10）**：已落地纯计算 `affect_flavors.py`（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/离线空白只读护栏 + `AffectReadonlySummary` 只读契约）、`schema v10` 窄字段落盘与回滚演练、`ExecutionGuard` 8 步 AI 工具能力门禁、双层单向合规 SSRF/防 DNS Rebinding 防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、场景自适应 `thinking_level`、0-Token `AutoWebSearchCoordinator`、4 项离线回归指标 `core/eval_metrics.py` 与主人私聊 5 段 `/看板`（归档施工书见 [v0.7.5_affect_flavors_and_safety_governance_plan.md](archive/v0.7.5_affect_flavors_and_safety_governance_plan.md)，留证见 [v0.7.5_release_report.md](release/v0.7.5_release_report.md)）。
 6. **独立桌面载体已发布，后续体验轨按远景重排（`v0.8.0 ✅` → `v0.8.1–v0.8.3` → `v0.9.0` → `v1.0.0`）**：`v0.8.0`（已发布，归档施工书见 [v0.8.0_desktop_companion_plan.md](archive/v0.8.0_desktop_companion_plan.md)，留证见 [v0.8.0_release_report.md](release/v0.8.0_release_report.md)）已正式落地根目录独立 `Desktop/`（Tauri v2 纯 2 窗）陪伴桌宠 + `src/adapters/desktop/` `127.0.0.1` Bearer 桥接 + 6-Tab 星轨主人控制中心（含 8 维情绪实时强度、活体记忆审批流、105 动作全激活、0-Token 打字机气泡与番茄钟），并正式退役 `tools/alpha_panel/`。后续安排（2027-01-02 按远景重排，以 [ROADMAP.md](ROADMAP.md) 为准）：
-   - 先借桌宠完成 1–2 周 `v0.7.5` 情绪实盘观察；同期在工程轨完成中枢瘦身与单轮决策追踪（分支 `refactor/hub-slimming` 已完成 P0–P9 收口，单文件留证草案见 [hub_slimming_turn_trace_release_report.md](release/hub_slimming_turn_trace_release_report.md)，待维护者指定版本号并批准合并）。
+   - 先借桌宠完成 1–2 周 `v0.7.5` 情绪实盘观察；工程轨「中枢瘦身与单轮决策追踪」已于 **`v0.8.0.1 ✅`** 正式签收发布（归档计划见 [v0.8.0.1_hub_slimming_turn_trace_plan.md](archive/v0.8.0.1_hub_slimming_turn_trace_plan.md)，单文件留证见 [v0.8.0.1_release_report.md](release/v0.8.0.1_release_report.md)），为 `v0.8.1` 提供模块化插槽与单轮决策追踪底座。
    - 体验轨依次进入 `v0.8.1`（Reverie：见闻口袋、顺嘴带出、EMA 轻拉一把、长缺席收敛）、`v0.8.2`（模糊回忆、铭刻、时光手记）、`v0.8.3`（非像素桌面信号、轻量 ToM、SN 快通路、缝隙探头）。
    - 再到 `v0.9.0` Anamnesis（开放生命档案、迁移醒来演练、断网轻盈模式），最后 `v1.0.0` Eos。
    - 看屏 OCR 场景（复用 `CropRegion` / `recognize_region()`）与重型多模态（`SenseVoice-Small` / `CLIP` / `Reranker` / 本地 LLM）改为 1.x 外置可选插件，不常驻核心。

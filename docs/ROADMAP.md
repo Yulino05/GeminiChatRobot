@@ -1,14 +1,14 @@
 # MUAI 主路线图（v0.8.0 基线 → v1.0.0）
 
 > **文档定位**：v0.8.0 → v1.0.0 的**唯一真相源**。排期、版本范围、schema 归属、架构演进边界、冻结决策与砍掉/延后清单只在本文定义；所有待施工计划与支线草案均以本文为准。
-> **当前基线**：**v0.8.0（Echo 首版：独立 `Desktop/` 陪伴桌宠 + 主人可视化控制中心 & 活体记忆审批流，schema v10 不变）** 已正式签收发布，全部离线验证、静态检查、Release 构建与归档留证已收口。
+> **当前基线**：**v0.8.0.1（工程轨：中枢瘦身、单轮决策追踪与双端模块化收口，基于 v0.8.0 Echo 首版，schema v10 不变）** 已正式签收发布，全部离线验证、静态检查、隔离真机抽检、Release 构建与归档留证已收口。
 > **节奏规则（2027-01-02 起，冻结决策 9）**：双轨。**体验轨**严格串行，每个版本发布后至少浸泡 7 天，以单轮决策追踪和主人反馈为证，之后才能开始下一个体验版本；**工程轨**在独立 `git worktree` 上并行施工、不改体验，只在两个体验版本之间合并。
 > **执行规则**：每个版本施工前，按 [docs/AGENTS_PLAN_STANDARD.md](AGENTS_PLAN_STANDARD.md) 在 `docs/updatePlans/` 编写或修订 `v<版本>_<topic>_plan.md`，一次只执行一个 Phase；完工后归档至 `docs/archive/vX.Y.Z_<topic>_plan.md` 并在 `docs/release/vX.Y.Z_release_report.md` 留证。执行前必须先通读根目录 `AGENTS.md`。
 > **状态标记**：✅ 已完成（有 `docs/UPDATELOG.md` 条目与归档施工书）｜📋 规划中（未施工，任何描述都不代表现状）。
 
 ---
 
-## 一、已完成基线（✅ v0.6.1 – v0.8.0）
+## 一、已完成基线（✅ v0.6.1 – v0.8.0.1）
 
 实现细节以 [docs/UPDATELOG.md](UPDATELOG.md)、[docs/ARCHITECTURE_AND_FEATURES.md](ARCHITECTURE_AND_FEATURES.md) 与归档施工书为准，本文不再复述。
 
@@ -27,6 +27,7 @@
 | v0.7.4.1 | 桌面常态关机与休眠韧性补丁：`core/lifecycle_wake.py` 统一 `SleepEpisode` 与 45s 独立 `WakeProbe`、`scheduler:lifecycle_heartbeat` 先读后判再写、平台无关 2 态 Readiness Gate、未外发任务取消与 `wake_generation`、分段精力恢复、一次性私聊苏醒体感、结构化失败出口与发送三态（`SENT`/`FAILED`/`UNCONFIRMED`）、LLM 请求级超时与脱敏 cause 安全三元组、锁内 CAS 冷却回滚及 OneBot 正常关机降噪 | v9（不变） | `docs/archive/v0.7.4.1_desktop_sleep_resilience_plan.md` / `docs/release/v0.7.4.1_release_report.md` |
 | v0.7.5 | 拟真人类情绪味道层与安全治理：主人私聊专属 8 维情绪纯计算内核 `affect_flavors.py`（3 条表驱动阶段链 + 单链互斥 + 习惯化/告别闭合/离线空白只读护栏）与 `schema v10` 窄字段 `affect_flavors_json`、`ExecutionGuard` 8 步 AI 工具能力与 `outbound_intents` 门禁、双层单向合规 SSRF/防 DNS Rebinding 防护（`core/network_guard.py` + `integrations/common/url_safety.py`）、场景自适应 `thinking_level`、0-Token `AutoWebSearchCoordinator`、4 项离线回归指标 `core/eval_metrics.py` 与主人私聊零写入 5 段 `/看板` | v10 | `docs/archive/v0.7.5_affect_flavors_and_safety_governance_plan.md` / `docs/release/v0.7.5_release_report.md` |
 | v0.8.0 | **Echo 首版**：`ChatRobot` 极薄 `127.0.0.1` Bearer 桥接 `src/adapters/desktop/`（窄端口解耦、`ContextVar` 并发捕获隔离、`state_updated` 序列号对齐与 8 维情绪实时强度本机只读透传）+ 独立 `Desktop/` Tauri v2 纯 2 窗透明桌宠与 6-Tab 浅/深色星轨主人控制中心（像素穿透、120Hz 原生拖拽、105/106 动作全激活、0-Token 打字机气泡、0-Token 双窗番茄钟与活体记忆审批流）+ 正式退役 `tools/alpha_panel/` | v10（不变） | `docs/archive/v0.8.0_desktop_companion_plan.md` / `docs/release/v0.8.0_release_report.md` |
+| v0.8.0.1 | **工程轨 · 中枢瘦身与单轮决策追踪**：Python 核心按域拆出 `core/pipeline/*`（`TurnScratch` + `PipelineDeps`）、`core/wiring.py`、`core/desktop_service.py`、`core/memory/{living_memory/*,approval_service.py}`、`core/config_schema.py`、`core/llm_tasks/*`（改名 `ModelGateway`）、`core/assets/*`、`core/scheduler/*` 与三大 `src/` 禁导兼容壳；`adapters/desktop/` 抽离 `ws_hub.py`/`http_codec.py` 并扩至 11 端点；独立 `Desktop/` 前后端按域瘦身（23 条 IPC）并新增默认关闭/零内容/只写不读的单轮决策追踪与「运行」页只读追踪面板；Python/Desktop 双端行数与 AST 防回潮棘轮锁定 | v10（不变） | `docs/archive/v0.8.0.1_hub_slimming_turn_trace_plan.md` / `docs/release/v0.8.0.1_release_report.md` |
 
 ### 1.1 历史漂移校准（以当前源码为准）
 
@@ -135,7 +136,7 @@ flowchart LR
 | 版本 | 轨道 | 状态 | 定位与主线 | schema |
 | :--- | :---: | :---: | :--- | :---: |
 | **v0.8.0** | 体验 | ✅ | **Echo 首版（已发布）**：`ChatRobot` 侧极薄的 `127.0.0.1` `DesktopAdapter`，加上独立 `Desktop/` 的 Tauri v2 桌宠和 6-Tab 主人控制中心 | 不变（v10） |
-| 中枢瘦身与单轮决策追踪 | 工程 | 📋 | 见 [hub_slimming_turn_trace_plan.md](updatePlans/hub_slimming_turn_trace_plan.md)。在 v0.8.0 观察期内于 worktree 施工，**必须先于 v0.8.1 合并** | 不变 |
+| **v0.8.0.1**（中枢瘦身与单轮决策追踪） | 工程 | ✅ | **已于 v0.8.0.1 落地发布**：见归档计划 [v0.8.0.1_hub_slimming_turn_trace_plan.md](archive/v0.8.0.1_hub_slimming_turn_trace_plan.md) 与留证 [v0.8.0.1_release_report.md](release/v0.8.0.1_release_report.md)；已先于 `v0.8.1` 完成并合入 `main` | 不变（v10） |
 | **v0.8.1** | 体验 | 📋 | **Reverie（心澜，精简版）**：见闻口袋 + 顺嘴带出 + EMA 常态基线“轻拉一把” + 复用小纸条的预测误差 + 长缺席收敛护栏 + 主人反馈三键 + 桌宠动态反应第一层（人设外置与情绪/连击调制，0-Token） | 不变（v10） |
 | G4 感官扩展边界 | 工程 | 📋 | G4、Allowlist / 隐私黑名单 / 本地脱敏、`Fake Desktop` / `Fake Sensor` 回放。**必须在 v0.8.3 之前合并** | 不变 |
 | **v0.8.2** | 体验 | 📋 | **记忆的质地与时间纵深**：模糊回忆 + 铭刻记忆 + 周 / 月时光手记 + 月度自我回看 + 她的梦 + 生日与里程碑 + 桌宠动态反应第二层（每日后台预酿短句池） | **v11（待评估）** |
@@ -157,7 +158,7 @@ flowchart LR
 
 > **前置门禁**：
 > 1. v0.8.0 完成 1–2 周实盘观察，通过 `docs/release/v0.8.0_release_report.md` 第 6 节的出站清单。
-> 2. 工程轨「中枢瘦身与单轮决策追踪」已经合并。新器官直接挂到 `core/pipeline/` 插槽，决策追踪作为浸泡验收的底座。
+> 2. ✅ 工程轨「中枢瘦身与单轮决策追踪」已于 **`v0.8.0.1`** 合并发布（留证见 `docs/release/v0.8.0.1_release_report.md`）。新器官可直接挂到 `core/pipeline/` 插槽，单轮决策追踪已作为浸泡验收的底座就绪。
 >
 > 持久化全部复用 v0.7.1 `scheduler_state_store` 的按 key 窄 JSON，**不升 schema**。
 
@@ -325,7 +326,7 @@ flowchart LR
 | 支线 | 路径 | 范围 | 与主线的协同 |
 | :--- | :--- | :--- | :--- |
 | B 站视频能力 | [docs/updatePlans/bili_video_capabilities_plan.md](updatePlans/bili_video_capabilities_plan.md) | 官方 AI 摘要与章节时间轴、字幕游标分页、评论雷达、按接口熔断、稀疏关键帧看视频、**顺路拆分 `adapters/bilibili/adapter.py`** | **2027-01-02 起重新定位**：读侧（闲逛、看视频、摘要、字幕）升格为她看世界的窗口，是 v0.8.1 见闻口袋的主要来源，可以插在任意两个体验版本之间作为工程轨合入；写侧（实弹发评）冻结，只维护不加新能力；adapter 拆分仍归本支线 |
-| 中枢瘦身与单轮决策追踪 | [docs/updatePlans/hub_slimming_turn_trace_plan.md](updatePlans/hub_slimming_turn_trace_plan.md) | `brain.py` 拆出 Desktop/记忆审批服务与组合根归位、`config.py` 声明式表驱动、`reply_pipeline.py` → `core/pipeline/` 阶段插槽 + `TurnScratch` + `PipelineDeps`、`living_memory_store.py` 子仓库、`llm.py` 领域任务外移并改名 `ModelGateway`；借 `TurnScratch` 交付默认关闭、零内容、只写不读的单轮决策追踪（Desktop「运行」页只读可视化）；行数/函数长度只降不升棘轮守卫 | 方案 A：`v0.8.0 → v0.8.1` 实盘观察期内于独立 `git worktree` 分支施工、`main` 冻结仅热修；观察通过后 rebase 合并、版本号由维护者合并时指定，须先于 `v0.8.1` 施工；不改 schema；B 站 adapter 拆分仍归 B 站支线 |
+| 中枢瘦身与单轮决策追踪 | [docs/archive/v0.8.0.1_hub_slimming_turn_trace_plan.md](archive/v0.8.0.1_hub_slimming_turn_trace_plan.md) | `brain.py` 拆出 Desktop/记忆审批服务与组合根归位、`config.py` 声明式表驱动、`reply_pipeline.py` → `core/pipeline/` 阶段插槽 + `TurnScratch` + `PipelineDeps`、`living_memory_store.py` 子仓库、`llm.py` 领域任务外移并改名 `ModelGateway`、`content_assets.py` → `core/assets/`、`learning_scheduler.py` → `core/scheduler/`、`adapters/desktop/{ws_hub,http_codec}` 与 `Desktop/` 双端拆包；借 `TurnScratch` 交付默认关闭、零内容、只写不读的单轮决策追踪（Desktop「运行」页只读可视化）；行数/函数长度只降不升棘轮守卫 | **✅ 已于 v0.8.0.1 落地发布**（不改 schema v10，留证见 [docs/release/v0.8.0.1_release_report.md](release/v0.8.0.1_release_report.md)）；B 站 `adapter.py` 拆分仍归 B 站支线 |
 | 运行时治理 | [docs/updatePlans/runtime_architecture_governance_plan.md](updatePlans/runtime_architecture_governance_plan.md) | G1 同会话入站序号顺序提交、G2 阶段性能观测与等待预算、G3 增量持久化、G4 扩展边界 | `doctor` 已归 v0.7.1；能力门禁和 SSRF 已归 v0.7.5；**G4 归工程轨，必须在 `v0.8.3` 之前合并**；G1/G2 依据决策追踪的阶段耗时数据按需合入，最晚随 `v0.8.3`；G3 按需后置 |
 | 拟真人类情绪味道层 | [docs/updatePlans/affect_flavors_plan.md](updatePlans/affect_flavors_plan.md) | 主人私聊专属 8 维正负双极情绪（5 潮汐 + 3 条表驱动阶段链：`18 h` 委屈链 / `4 h` 正向余温链 / `3 h` 中度生气退烧链，单链互斥 ≤ 1）、`tanh` 软饱和/指数衰减、Top-2 复合渲染与 1–6 句弹性篇幅 | 依赖 v0.7.2 `PerceptionFrame`/`ExpressionPlanner` 与 v0.7.4 通用 `embedding` 槽位（无 ONNX 回退规则），**✅ 已于 v0.7.5（schema v10）落地发布，保留作设计参考** |
 | 人类认知回路远景 | [docs/futureVision/HUMAN_COGNITIVE_LOOP_VISION.md](futureVision/HUMAN_COGNITIVE_LOOP_VISION.md) | 九大类人认知子系统（含远期 ToM / SN）、「单轮单向 × 跨轮闭环」原则与六条理智安全护栏 | 长期演化蓝图。EMA 基线、复用小纸条的预期，以及只走顺嘴出口的 DMN，落地于 **`v0.8.1`**；快通路 SN、轻量 ToM 和 DMN 主动出口落地于 **`v0.8.3`**；完整 ToM 与 SN 慢裁判归 1.x |
@@ -349,7 +350,7 @@ flowchart LR
 | — | v0.9.0 | 不新增 schema，冻结核心契约、生命档案格式 v1 和阅历层插槽接口 | 📋 |
 | — | v1.0.0 | 纯验证判定 | 📋 |
 
-v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4、v0.7.4.1、`v0.8.0`、`v0.8.1`、`v0.8.3` 以及所有工程轨支线均不改 schema，唯一候选变更是 `v0.8.2` 的 v11。`v0.7.4.1`、`v0.8.1` Reverie 和 `v0.8.x` 的核心瞬态都复用 `v0.7.1` `scheduler_state_store` 按 key 存窄 JSON；桌宠本地偏好存在 `Desktop/` 的本地配置文件里。
+v0.6.5、v0.7.0、v0.7.2、v0.7.3、v0.7.4、v0.7.4.1、`v0.8.0`、`v0.8.0.1`、`v0.8.1`、`v0.8.3` 以及所有工程轨支线均不改 schema，唯一候选变更是 `v0.8.2` 的 v11。`v0.7.4.1`、`v0.8.1` Reverie 和 `v0.8.x` 的核心瞬态都复用 `v0.7.1` `scheduler_state_store` 按 key 存窄 JSON；桌宠本地偏好存在 `Desktop/` 的本地配置文件里。
 
 ---
 
