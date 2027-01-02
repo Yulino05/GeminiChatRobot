@@ -2776,6 +2776,7 @@ class TestReplyPipelineLocalPerceptionWiring(unittest.IsolatedAsyncioTestCase):
                 confidence=0.9,
                 now_ts=now_ts - 3600,
             )
+            assert cand_id is not None
             brain.memory.living.promote_candidate_to_deep_memory(
                 cand_id,
                 now_ts=now_ts - 1800,
